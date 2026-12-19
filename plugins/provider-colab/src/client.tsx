@@ -1,10 +1,21 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { RefreshCw, ExternalLink, Square, Clock, Cloud, X } from 'lucide-react';
-import type { ComputeOverview, PluginClientHost } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, Select, StatusDot } from '@nova/ui';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { RefreshCw, Plus, ChevronDown, Check, Cpu } from 'lucide-react';
+import type { ComputeOverview, ComputeSession, PluginClientHost } from '@nova/plugin-sdk';
+import { Button, SegmentedControl, StatusDot } from '@nova/ui';
+import { AccountsTab, SwitchAccountModal } from './ui/AccountsTab.js';
+import { GuardDefaultsTab } from './ui/GuardDefaultsTab.js';
+import { NewSessionModal } from './ui/NewSessionModal.js';
+import { QuickExecDrawer } from './ui/QuickExecDrawer.js';
+import { SessionsTab } from './ui/SessionsTab.js';
+import { SetupChecklist } from './ui/SetupChecklist.js';
+import { NewForwardModal, TunnelsTab } from './ui/TunnelsTab.js';
+import type { ColabWorkspaceState, SwitchImpactView } from './ui/types.js';
 
 const TopbarWidget: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pluginId }) => {
   const [ov, setOv] = useState<ComputeOverview | null>(null);
+  const [open, setOpen] = useState(false);
+  const [switching, setSwitching] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
 
   const load = useCallback(async () => {
     try {
@@ -17,51 +28,154 @@ const TopbarWidget: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ 
 
   useEffect(() => {
     void load();
-    const unsub = host.subscribe((ev) => {
+    return host.subscribe((ev) => {
       if (ev.type === 'compute.changed' || ev.type === 'run.updated') void load();
     });
-    return unsub;
   }, [host, load]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
   const activeAcc = ov?.accounts.find((a) => a.active);
-  const tone = !ov?.connected ? 'idle' : ov.sessions.length > 0 ? 'active' : 'warning';
+  const tone = !ov?.connected ? 'idle' : ov.sessions.length > 0 ? 'active' : activeAcc ? 'warning' : 'idle';
   const label = !ov?.connected
-    ? 'Colab 离线'
-    : `${ov.sessions.length > 0 ? `${ov.sessions.length} 卡运行` : 'Colab 就绪'}${
-        typeof activeAcc?.balanceCu === 'number' ? ` · ${activeAcc.balanceCu.toFixed(1)} CU` : ''
-      }`;
+    ? 'Colab 待引导'
+    : !activeAcc
+      ? 'Colab 未登录'
+      : `${ov.sessions.length > 0 ? `${ov.sessions.length} 卡运行` : 'Colab 就绪'}${
+          typeof activeAcc.balanceCu === 'number' ? ` · ${activeAcc.balanceCu.toFixed(1)} CU` : ''
+        }`;
+
+  const quickSwitch = async (accountId: string) => {
+    setSwitching(true);
+    try {
+      await host.fetchJson(`/api/plugins/${pluginId}/switch-account`, {
+        method: 'POST',
+        body: JSON.stringify({ accountId }),
+      });
+      host.toast('success', '已切换 Google 账号');
+      setOpen(false);
+      await load();
+    } catch (err) {
+      host.toast('error', '切换账号失败', err instanceof Error ? err.message : String(err));
+    } finally {
+      setSwitching(false);
+    }
+  };
 
   return (
-    <button
-      type="button"
-      onClick={() => host.navigate(`/p/${pluginId}`)}
-      style={{
-        background: 'var(--nova-surface-elevated)',
-        border: '1px solid var(--nova-border)',
-      }}
-      className="h-7 px-2.5 rounded-lg inline-flex items-center gap-2 text-xs hover:border-[var(--nova-border-strong)] transition-colors cursor-pointer"
-    >
-      <StatusDot tone={tone} pulse={ov?.sessions.length ? ov.sessions.length > 0 : false} />
-      <span className="tabular-nums font-medium">{label}</span>
-    </button>
+    <div ref={wrapRef} className="relative">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        style={{ background: 'var(--nova-surface-elevated)', border: '1px solid var(--nova-border)' }}
+        className="h-7 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-xs hover:border-[var(--nova-border-strong)] transition-colors cursor-pointer"
+      >
+        <StatusDot tone={tone} pulse={Boolean(ov?.sessions.length)} />
+        <span className="tabular-nums font-medium">{label}</span>
+        <ChevronDown className="w-3 h-3 opacity-60" />
+      </button>
+
+      {open ? (
+        <div
+          style={{
+            background: 'var(--nova-surface-elevated)',
+            border: '1px solid var(--nova-border)',
+            boxShadow: 'var(--nova-shadow-md)',
+          }}
+          className="absolute right-0 mt-1.5 w-72 rounded-2xl p-3 z-50 space-y-2.5"
+        >
+          <div className="flex items-center justify-between text-xs pb-2" style={{ borderBottom: '1px solid var(--nova-border)' }}>
+            <span className="font-semibold flex items-center gap-1.5">
+              <Cpu className="w-3.5 h-3.5" style={{ color: 'var(--nova-accent)' }} />
+              Google Colab 算力
+            </span>
+            {typeof ov?.totalBurnRateCuPerHour === 'number' && ov.totalBurnRateCuPerHour > 0 ? (
+              <span className="tabular-nums text-[11px]" style={{ color: 'var(--nova-amber)' }}>
+                {ov.totalBurnRateCuPerHour.toFixed(2)} CU/h
+              </span>
+            ) : null}
+          </div>
+
+          {ov?.accounts.length ? (
+            <div className="space-y-1 max-h-44 overflow-y-auto">
+              {ov.accounts.map((a) => (
+                <button
+                  key={a.id}
+                  type="button"
+                  disabled={switching || a.active}
+                  onClick={() => quickSwitch(a.id)}
+                  className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs flex items-center justify-between gap-2 hover:bg-[var(--nova-surface-hover)] disabled:opacity-90 cursor-pointer"
+                >
+                  <span className="truncate flex items-center gap-1.5">
+                    {a.active ? <Check className="w-3 h-3" style={{ color: 'var(--nova-accent)' }} /> : <span className="w-3" />}
+                    <span className="truncate">{a.email || a.label}</span>
+                  </span>
+                  <span className="tabular-nums flex-shrink-0 text-[11px]" style={{ color: 'var(--nova-text-muted)' }}>
+                    {typeof a.balanceCu === 'number' ? `${a.balanceCu.toFixed(1)} CU` : '—'}
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="text-[11px] py-2 text-center" style={{ color: 'var(--nova-text-muted)' }}>
+              尚未登录 Google 账号，点击下方进入算力中心完成引导
+            </div>
+          )}
+
+          <div className="pt-1 flex gap-2" style={{ borderTop: '1px solid var(--nova-border)' }}>
+            <Button
+              variant="primary"
+              size="sm"
+              className="flex-1"
+              onClick={() => {
+                setOpen(false);
+                host.navigate(`/p/${pluginId}`);
+              }}
+            >
+              打开算力中心
+            </Button>
+          </div>
+        </div>
+      ) : null}
+    </div>
   );
 };
 
 const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pluginId }) => {
-  const [ov, setOv] = useState<ComputeOverview | null>(null);
+  const [state, setState] = useState<ColabWorkspaceState | null>(null);
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [tab, setTab] = useState<'sessions' | 'accounts' | 'tunnels' | 'guard'>('sessions');
+  const [newSessOpen, setNewSessOpen] = useState(false);
+  const [addAccOpen, setAddAccOpen] = useState(false);
+  const [execSession, setExecSession] = useState<ComputeSession | null>(null);
+  const [fwdModal, setFwdModal] = useState<{ open: boolean; session: ComputeSession | null }>({ open: false, session: null });
+  const [switchImpact, setSwitchImpact] = useState<SwitchImpactView | null>(null);
+  const [switching, setSwitching] = useState(false);
 
   const load = useCallback(
     async (fresh = false) => {
       setLoading(true);
       try {
-        const data = await host.fetchJson<ComputeOverview>(
-          `/api/plugins/${pluginId}/overview${fresh ? '?fresh=1' : ''}`,
+        const data = await host.fetchJson<ColabWorkspaceState>(
+          `/api/plugins/${pluginId}/state${fresh ? '?fresh=1' : ''}`,
         );
-        setOv(data);
+        setState(data);
       } catch (err) {
-        host.toast('error', '获取 Colab 状态失败', err instanceof Error ? err.message : String(err));
+        host.toast('error', '加载算力工作台失败', err instanceof Error ? err.message : String(err));
       } finally {
         setLoading(false);
       }
@@ -76,180 +190,183 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     });
   }, [host, load]);
 
-  const act = async (key: string, endpoint: string, body: Record<string, unknown>, okTitle: string) => {
-    setBusy(key);
+  const requestSwitchAccount = async (accountId: string) => {
     try {
-      await host.fetchJson(`/api/plugins/${pluginId}${endpoint}`, {
+      const res = await host.fetchJson<{ impact: SwitchImpactView }>(`/api/plugins/${pluginId}/accounts/switch-preview`, {
         method: 'POST',
-        body: JSON.stringify(body),
+        body: JSON.stringify({ accountId }),
       });
-      host.toast('success', okTitle);
-      await load(true);
+      setSwitchImpact(res.impact);
     } catch (err) {
-      host.toast('error', '操作失败', err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(null);
+      host.toast('error', '无法预览切号影响', err instanceof Error ? err.message : String(err));
     }
   };
 
+  const confirmSwitch = async () => {
+    if (!switchImpact) return;
+    setSwitching(true);
+    try {
+      await host.fetchJson(`/api/plugins/${pluginId}/switch-account`, {
+        method: 'POST',
+        body: JSON.stringify({ accountId: switchImpact.targetAccount.id }),
+      });
+      host.toast('success', '已切换 Google 账号', switchImpact.targetAccount.email);
+      setSwitchImpact(null);
+      await load(true);
+    } catch (err) {
+      host.toast('error', '切换账号失败', err instanceof Error ? err.message : String(err));
+    } finally {
+      setSwitching(false);
+    }
+  };
+
+  const env = state?.environment;
+  const ov = state?.overview;
+  const hasAccount = Boolean(ov && ov.accounts.length > 0 && ov.activeAccountId);
+  const setupReady = Boolean(env?.wslOk && env.shellToolsOk && env.cliOk && hasAccount);
+
   return (
-    <div className="max-w-5xl mx-auto px-7 py-7 space-y-6">
-      <div className="flex items-end justify-between gap-4">
+    <div className="max-w-6xl mx-auto px-7 py-7 space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-[22px] font-semibold tracking-tight">算力中心 · Google Colab</h1>
+          <h1 className="text-[22px] font-semibold tracking-tight">云端算力中心 · Google Colab</h1>
           <p className="text-[13px] mt-1" style={{ color: 'var(--nova-text-secondary)' }}>
-            由插件 <code className="font-mono text-xs">{pluginId}</code> 提供 · 2 秒 IPC 合并缓存，零无效轮询
+            星枢原生驱动 · 多账号独立 Keyring · 双层防烧卡看门狗 · 原生 OpenSSH 隧道
           </p>
         </div>
         <div className="flex items-center gap-2">
           <Button variant="secondary" disabled={loading} onClick={() => load(true)}>
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            刷新状态
+            刷新额度与会话
           </Button>
-          {!ov?.connected ? (
-            <Button
-              variant="primary"
-              disabled={busy !== null}
-              onClick={() => act('launch', '/launch-client', {}, '已拉起 Colab Playground')}
-            >
-              <Cloud className="w-3.5 h-3.5" />
-              启动 Colab Playground
-            </Button>
-          ) : null}
+          <Button variant="primary" disabled={!setupReady} onClick={() => setNewSessOpen(true)}>
+            <Plus className="w-3.5 h-3.5" />
+            新建云端会话
+          </Button>
         </div>
       </div>
 
-      {!ov?.connected ? (
-        <Card elevated>
-          <EmptyState
-            title="Colab Playground 未连接"
-            description={ov?.error?.message || '请先启动本机 Colab Playground 客户端并登录 Google 账号。'}
-            action={
-              <Button variant="primary" onClick={() => act('launch', '/launch-client', {}, '正在启动 Colab Playground')}>
-                一键启动客户端
-              </Button>
+      {state && !setupReady ? (
+        <SetupChecklist
+          host={host}
+          pluginId={pluginId}
+          env={state.environment}
+          slotStatus={state.slotStatus}
+          cliInstall={state.cliInstall}
+          hasAccount={hasAccount}
+          onRefresh={() => load(true)}
+          onOpenAddAccount={() => {
+            setTab('accounts');
+            setAddAccOpen(true);
+          }}
+          onAdoptCli={async () => {
+            try {
+              await host.fetchJson(`/api/plugins/${pluginId}/accounts/adopt`, { method: 'POST', body: '{}' });
+              host.toast('success', '已认领当前标准 CLI 账号');
+              await load(true);
+            } catch (err) {
+              host.toast('error', '认领失败', err instanceof Error ? err.message : String(err));
             }
+          }}
+        />
+      ) : null}
+
+      <SegmentedControl
+        value={tab}
+        onChange={(v) => setTab(v as typeof tab)}
+        options={[
+          { value: 'sessions', label: `会话与开卡 (${ov?.sessions.length ?? 0})` },
+          { value: 'accounts', label: `账号与额度 (${ov?.accounts.length ?? 0})` },
+          { value: 'tunnels', label: `端口隧道 (${ov?.forwards.length ?? 0})` },
+          { value: 'guard', label: '计费守卫策略' },
+        ]}
+      />
+
+      {state ? (
+        tab === 'sessions' ? (
+          <SessionsTab
+            host={host}
+            pluginId={pluginId}
+            accounts={state.overview.accounts}
+            sessions={state.overview.sessions}
+            forwards={state.overview.forwards}
+            activeProvisions={state.activeProvisions}
+            recentlyEnded={state.recentlyEnded}
+            defaultExtendMin={Math.round((state.defaults.maxRuntimeSec ?? 7200) / 60)}
+            onRefresh={() => load(true)}
+            onOpenNewSession={() => setNewSessOpen(true)}
+            onOpenQuickExec={(s) => setExecSession(s)}
+            onOpenForward={(s) => setFwdModal({ open: true, session: s })}
+            onSwitchAccount={requestSwitchAccount}
           />
-        </Card>
-      ) : (
+        ) : tab === 'accounts' ? (
+          <AccountsTab
+            host={host}
+            pluginId={pluginId}
+            accounts={state.overview.accounts}
+            sessions={state.overview.sessions}
+            totalBalanceCu={state.overview.totalBalanceCu}
+            totalBurnRateCuPerHour={state.overview.totalBurnRateCuPerHour}
+            slotStatus={state.slotStatus}
+            pendingOAuth={state.pendingOAuth}
+            addModalOpen={addAccOpen}
+            onOpenAddModal={() => setAddAccOpen(true)}
+            onCloseAddModal={() => setAddAccOpen(false)}
+            onRefresh={() => load(true)}
+            onRequestSwitch={requestSwitchAccount}
+          />
+        ) : tab === 'tunnels' ? (
+          <TunnelsTab
+            host={host}
+            pluginId={pluginId}
+            sessions={state.overview.sessions}
+            forwards={state.overview.forwards}
+            onRefresh={() => load(true)}
+            onOpenModal={() => setFwdModal({ open: true, session: null })}
+          />
+        ) : (
+          <GuardDefaultsTab
+            host={host}
+            pluginId={pluginId}
+            defaults={state.defaults}
+            onUpdated={() => load(false)}
+          />
+        )
+      ) : null}
+
+      {state ? (
         <>
-          <Card elevated>
-            <CardHeader>
-              <CardTitle>活跃 Google 账号与 CU 余额</CardTitle>
-              <StatusDot tone={ov.canMutate ? 'active' : 'warning'} label={ov.canMutate ? '控制权限正常' : '只读 / 忙碌'} />
-            </CardHeader>
-            <CardContent className="flex flex-wrap items-center justify-between gap-4">
-              <div className="w-full sm:w-80">
-                <Select
-                  value={ov.activeAccountId || ''}
-                  disabled={busy !== null}
-                  onChange={(e) => act('switch', '/switch-account', { accountId: e.target.value }, '已切换 Google 账号')}
-                >
-                  {ov.accounts.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.email || a.label}
-                      {typeof a.balanceCu === 'number' ? ` (${a.balanceCu.toFixed(1)} CU)` : ''}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-              <div className="flex items-center gap-2">
-                {ov.accounts
-                  .filter((a) => a.active)
-                  .map((a) => (
-                    <Badge key={a.id} tone="accent">
-                      剩余 {typeof a.balanceCu === 'number' ? `${a.balanceCu.toFixed(1)} CU` : '未知'}
-                    </Badge>
-                  ))}
-              </div>
-            </CardContent>
-          </Card>
-
-          <Card elevated>
-            <CardHeader>
-              <CardTitle>运行中的云端 GPU 会话（{ov.sessions.length}）</CardTitle>
-            </CardHeader>
-            <CardContent className="p-0">
-              {ov.sessions.length === 0 ? (
-                <EmptyState title="当前无计费中的云卡" description="前往「云端炼丹」或「ComfyUI 隧道」自动抢卡启动。" />
-              ) : (
-                <div className="divide-y" style={{ borderColor: 'var(--nova-border)' }}>
-                  {ov.sessions.map((s) => (
-                    <div key={s.name} className="px-5 py-3.5 flex items-center justify-between gap-4">
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <StatusDot tone="active" pulse />
-                          <span className="text-[14px] font-semibold font-mono">{s.name}</span>
-                          <Badge tone="accent">{s.gpuName || s.hardware}</Badge>
-                          {s.vramMib ? <Badge tone="neutral">{(s.vramMib / 1024).toFixed(1)} GB</Badge> : null}
-                        </div>
-                        <div className="text-xs mt-1" style={{ color: 'var(--nova-text-secondary)' }}>
-                          {s.estimatedRateCuPerHour ? `约 ${s.estimatedRateCuPerHour.toFixed(2)} CU/小时` : 'Colab 云端会话运行中'}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          disabled={busy !== null}
-                          onClick={() => act(`ext-${s.name}`, '/extend', { sessionName: s.name, accountId: s.accountId }, `已为 ${s.name} 续期`)}
-                        >
-                          <Clock className="w-3.5 h-3.5" />
-                          续期
-                        </Button>
-                        <Button
-                          variant="danger"
-                          size="sm"
-                          disabled={busy !== null}
-                          onClick={() => act(`stop-${s.name}`, '/stop', { sessionName: s.name, accountId: s.accountId }, `已停止云卡 ${s.name}`)}
-                        >
-                          <Square className="w-3.5 h-3.5" />
-                          停卡
-                        </Button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </CardContent>
-          </Card>
-
-          <Card elevated>
-            <CardHeader>
-              <CardTitle>本机端口转发（{ov.forwards.length}）</CardTitle>
-            </CardHeader>
-            <CardContent className="p-0">
-              {ov.forwards.length === 0 ? (
-                <EmptyState title="暂无活跃端口转发" description="启动云端 ComfyUI 隧道后将在此显示本机映射端口。" />
-              ) : (
-                <div className="divide-y" style={{ borderColor: 'var(--nova-border)' }}>
-                  {ov.forwards.map((f) => (
-                    <div key={f.localPort} className="px-5 py-3 flex items-center justify-between gap-4">
-                      <div className="text-[13px] font-mono">
-                        {f.url} <span style={{ color: 'var(--nova-text-muted)' }}>→ {f.sessionName}:{f.remotePort}</span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <Button variant="secondary" size="sm" onClick={() => host.openExternal(f.url)}>
-                          <ExternalLink className="w-3.5 h-3.5" />
-                          打开
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={busy !== null}
-                          onClick={() => act(`fwd-${f.localPort}`, '/close-forward', { localPort: f.localPort }, `已关闭端口 ${f.localPort}`)}
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </Button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </CardContent>
-          </Card>
+          <NewSessionModal
+            open={newSessOpen}
+            onClose={() => setNewSessOpen(false)}
+            host={host}
+            pluginId={pluginId}
+            defaults={state.defaults}
+            onStarted={() => load(false)}
+          />
+          <QuickExecDrawer
+            session={execSession}
+            onClose={() => setExecSession(null)}
+            host={host}
+            pluginId={pluginId}
+          />
+          <NewForwardModal
+            open={fwdModal.open}
+            defaultSession={fwdModal.session}
+            sessions={state.overview.sessions}
+            host={host}
+            pluginId={pluginId}
+            onClose={() => setFwdModal({ open: false, session: null })}
+            onCreated={() => load(false)}
+          />
+          <SwitchAccountModal
+            impact={switchImpact}
+            busy={switching}
+            onClose={() => setSwitchImpact(null)}
+            onConfirm={confirmSwitch}
+          />
         </>
-      )}
+      ) : null}
     </div>
   );
 };

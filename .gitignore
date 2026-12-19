@@ -23,9 +23,6 @@ data/
 *.sqlite
 *.sqlite3
 
-# 本机独立算力客户端目录（非本仓库源码）
-colab-playground/
-
 # 日志与临时文件
 *.log
 *.log.bak

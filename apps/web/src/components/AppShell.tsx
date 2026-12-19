@@ -30,6 +30,7 @@ import {
 import { useTheme } from '../lib/theme.js';
 import { useEventStream } from '../lib/eventStream.js';
 import { PluginTopbarSlot } from '../lib/pluginHost.js';
+import { QuitGuardModal } from './QuitGuardModal.js';
 import { SpotlightModal } from './SpotlightModal.js';
 
 const ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
@@ -305,6 +306,7 @@ export const AppShell: React.FC<{
         onNavigate={(p) => navigate(p)}
         onScanPlugins={onScanPlugins}
       />
+      <QuitGuardModal />
     </div>
   );
 };

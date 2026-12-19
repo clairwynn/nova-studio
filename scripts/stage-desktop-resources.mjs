@@ -56,7 +56,15 @@ async function main() {
   // 3. Copy built web frontend assets
   copyDir(path.join(rootDir, 'apps', 'web', 'dist'), path.join(stageRoot, 'apps', 'web', 'dist'));
 
-  // 4. Copy built official plugins (manifest + dist/*.mjs + scripts/*)
+  // 4. Copy CLI / MCP bridge scripts
+  const scriptsDst = path.join(stageRoot, 'scripts');
+  fs.mkdirSync(scriptsDst, { recursive: true });
+  for (const name of ['nova-ctl.mjs', 'nova-mcp.mjs']) {
+    const s = path.join(rootDir, 'scripts', name);
+    if (fs.existsSync(s)) fs.copyFileSync(s, path.join(scriptsDst, name));
+  }
+
+  // 5. Copy built official plugins (manifest + dist/*.mjs + scripts/*)
   const pluginsSrc = path.join(rootDir, 'plugins');
   const pluginsDst = path.join(stageRoot, 'plugins');
   fs.mkdirSync(pluginsDst, { recursive: true });

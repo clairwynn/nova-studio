@@ -30,8 +30,32 @@ export async function toggleMaximizeWindow(): Promise<void> {
 export async function closeOrHideWindow(): Promise<void> {
   if (!isTauriDesktop()) return;
   const { getCurrentWindow } = await import('@tauri-apps/api/window');
-  // Hide to system tray so active cloud runs stay monitored in the background
-  await getCurrentWindow().hide();
+  await getCurrentWindow().close();
+}
+
+export async function setCloseToTray(enabled: boolean): Promise<void> {
+  if (!isTauriDesktop()) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('set_close_to_tray', { enabled });
+  } catch {
+    // ignore
+  }
+}
+
+export async function confirmDesktopQuit(): Promise<void> {
+  if (!isTauriDesktop()) return;
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('confirm_quit');
+}
+
+export async function onDesktopQuitRequested(handler: () => void): Promise<() => void> {
+  if (!isTauriDesktop()) return () => {};
+  const { listen } = await import('@tauri-apps/api/event');
+  const unlisten = await listen('nova://request-quit', () => handler());
+  return () => {
+    unlisten();
+  };
 }
 
 export async function pickDirectory(title = '选择文件夹'): Promise<string | null> {

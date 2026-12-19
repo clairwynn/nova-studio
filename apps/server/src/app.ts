@@ -10,6 +10,7 @@ import {
   PluginManager,
   RunOrchestrator,
 } from '@nova/core';
+import { registerControlApi } from './controlApi.js';
 
 export interface NovaServerOptions {
   rootDir: string;
@@ -57,6 +58,27 @@ const CORE_SETTINGS_SCHEMA = [
     description: '云端训练完成后自动分片回传并解压到此目录（留空则使用默认 data/output）',
     type: 'folder' as const,
     placeholder: '默认使用 data/output',
+  },
+  {
+    key: 'closeToTray',
+    label: '点击关闭按钮时最小化到系统托盘',
+    description: '开启后点 X 将窗口收起到托盘保持后台监控；关闭后点 X 直接触发退出与计费云卡检查',
+    type: 'boolean' as const,
+    defaultValue: true,
+  },
+  {
+    key: 'externalControlEnabled',
+    label: '允许外部 CLI / MCP 控制（只读查询）',
+    description: '开启后本机脚本或 MCP 客户端可携带 data/control-token.json 令牌查询账号、CU 余额与会话',
+    type: 'boolean' as const,
+    defaultValue: false,
+  },
+  {
+    key: 'externalChangesEnabled',
+    label: '允许外部 CLI / MCP 修改（开卡 / 停卡 / 执行 / 转发）',
+    description: '仅在上方「只读控制」同时开启时生效；用于让 AI 助手或命令行自动开卡、停卡与执行命令',
+    type: 'boolean' as const,
+    defaultValue: false,
   },
 ];
 
@@ -286,6 +308,9 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
       }),
     };
   });
+
+  // --- External CLI / MCP Control Plane (two-stage gated + Bearer token) ---
+  registerControlApi({ app, db, registry, plugins, dataDir });
 
   // --- Dynamic Plugin Route Dispatcher ---
   app.all('/api/plugins/:pluginId/*', async (req, reply) => {

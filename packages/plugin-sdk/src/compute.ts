@@ -7,6 +7,11 @@ export interface ComputeAccount {
   email?: string;
   active: boolean;
   balanceCu?: number | null;
+  burnRateCuPerHour?: number | null;
+  etaHours?: number | null;
+  assignmentsCount?: number;
+  usageStale?: boolean;
+  usageUpdatedAt?: number | null;
   tier?: string;
 }
 
@@ -19,18 +24,32 @@ export interface ComputeSession {
   hardware: string;
   gpuName?: string;
   vramMib?: number;
+  region?: string;
+  highMem?: boolean;
+  unmanaged?: boolean;
+  driveMounted?: boolean;
   status: 'running' | 'starting' | 'stopping' | 'stopped';
   endpoint?: string;
   reused?: boolean;
   startedAt?: string;
   estimatedRateCuPerHour?: number | null;
+  estimatedSpendCu?: number;
+  autoStopAt?: number | null;
+  watchdogArmed?: boolean;
+  guardWarnings?: string[];
 }
 
 export interface PortForwardInfo {
+  id?: string;
   localPort: number;
   remotePort: number;
   sessionName: string;
+  accountId?: string;
   url: string;
+  healthPath?: string;
+  health?: 'unknown' | 'healthy' | 'unhealthy';
+  state?: 'starting' | 'up' | 'reconnecting' | 'error';
+  error?: string;
 }
 
 export interface ComputeOverview {
@@ -42,16 +61,26 @@ export interface ComputeOverview {
   accounts: ComputeAccount[];
   sessions: ComputeSession[];
   forwards: PortForwardInfo[];
+  totalBalanceCu?: number | null;
+  totalBurnRateCuPerHour?: number | null;
   error?: { code: string; message: string };
 }
 
 export interface AcquireGpuRequest {
   hardware: GpuTier;
+  highMem?: boolean;
   minVramMib?: number;
   reuseSession?: string;
+  sessionName?: string;
   autoRetry?: boolean;
   retryIntervalSec?: number;
   maxAttempts?: number;
+  maxWaitSec?: number;
+  onExhausted?: 'stop_and_fail' | 'keep_last';
+  maxRuntimeSec?: number | null;
+  idleTimeoutSec?: number | null;
+  maxSpendCu?: number | null;
+  minBalanceCu?: number | null;
   labelPrefix?: string;
 }
 

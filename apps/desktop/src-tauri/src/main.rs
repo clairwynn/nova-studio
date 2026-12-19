@@ -3,17 +3,19 @@
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
 struct MicrokernelProcess(Mutex<Option<Child>>);
+struct CloseToTray(AtomicBool);
 
 fn is_tcp_open(addr: &str, timeout_ms: u64) -> bool {
     TcpStream::connect_timeout(
@@ -39,7 +41,6 @@ fn find_runtime_root(app: &tauri::App) -> Option<(PathBuf, Option<PathBuf>)> {
         }
     }
 
-    // Check dev workspace ancestors first (distinguished by presence of `packages/`)
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
         let mut cur = Some(cwd.as_path());
@@ -65,7 +66,6 @@ fn find_runtime_root(app: &tauri::App) -> Option<(PathBuf, Option<PathBuf>)> {
         }
     }
 
-    // Packaged NSIS/standalone runtime inside Tauri resource_dir -> writable %LOCALAPPDATA%\NovaStudio\data
     if let Ok(res_dir) = app.path().resource_dir() {
         let runtime = res_dir.join("runtime");
         if has_server_entry(&runtime) {
@@ -77,7 +77,6 @@ fn find_runtime_root(app: &tauri::App) -> Option<(PathBuf, Option<PathBuf>)> {
         }
     }
 
-    // Fallback: sibling runtime folder next to portable exe
     for dir in candidates {
         if has_server_entry(&dir) {
             return Some((dir, None));
@@ -102,7 +101,6 @@ fn spawn_microkernel_if_needed(app: &tauri::App) -> Option<Child> {
         cmd.env("NOVA_DATA_DIR", data);
     }
 
-    // Auto-inject local Clash/Mihomo proxy (127.0.0.1:7890) if listening and unset
     if std::env::var("HTTP_PROXY").is_err()
         && std::env::var("HTTPS_PROXY").is_err()
         && is_tcp_open("127.0.0.1:7890", 80)
@@ -141,9 +139,36 @@ fn stop_microkernel(state: &MicrokernelProcess) {
     }
 }
 
+fn request_app_quit(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+        let _ = win.emit("nova://request-quit", ());
+    } else {
+        if let Some(state) = app.try_state::<MicrokernelProcess>() {
+            stop_microkernel(&state);
+        }
+        app.exit(0);
+    }
+}
+
+#[tauri::command]
+fn set_close_to_tray(enabled: bool, state: State<'_, CloseToTray>) {
+    state.0.store(enabled, Ordering::Relaxed);
+}
+
+#[tauri::command]
+fn confirm_quit(app: AppHandle, state: State<'_, MicrokernelProcess>) {
+    stop_microkernel(&state);
+    app.exit(0);
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(MicrokernelProcess(Mutex::new(None)))
+        .manage(CloseToTray(AtomicBool::new(true)))
+        .invoke_handler(tauri::generate_handler![set_close_to_tray, confirm_quit])
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_shell::init())
@@ -159,7 +184,7 @@ fn main() {
             }
 
             let show_item = MenuItem::with_id(app, "show", "显示星枢 Nova Studio", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "退出星枢（停止本地内核）", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出星枢...", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
             let mut tray_builder = TrayIconBuilder::new()
@@ -173,12 +198,7 @@ fn main() {
                             let _ = win.set_focus();
                         }
                     }
-                    "quit" => {
-                        if let Some(state) = app.try_state::<MicrokernelProcess>() {
-                            stop_microkernel(&state);
-                        }
-                        app.exit(0);
-                    }
+                    "quit" => request_app_quit(app),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -210,7 +230,16 @@ fn main() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.hide();
+                let tray_mode = window
+                    .app_handle()
+                    .try_state::<CloseToTray>()
+                    .map(|s| s.0.load(Ordering::Relaxed))
+                    .unwrap_or(true);
+                if tray_mode {
+                    let _ = window.hide();
+                } else {
+                    request_app_quit(window.app_handle());
+                }
             }
         })
         .build(tauri::generate_context!())

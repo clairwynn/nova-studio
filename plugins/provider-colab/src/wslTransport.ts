@@ -104,18 +104,20 @@ export function runWslScript(
   });
 }
 
-export function buildColabCmdSnippet(sessionName: string, accountId?: string): string {
+export function buildColabCmdSnippet(sessionName: string, accountId?: string, colabPath?: string): string {
   const safeSess = shellQuote(sessionName);
   const accLine = accountId
-    ? `CFG="\${XDG_DATA_HOME:-$HOME/.local/share}/colab-playground/accounts/${accountId}/sessions.json"`
-    : `CFG="$(grep -rl -- ${safeSess} "\${XDG_DATA_HOME:-$HOME/.local/share}/colab-playground/accounts" 2>/dev/null | head -n 1 || true)"`;
+    ? `CFG="\${XDG_DATA_HOME:-$HOME/.local/share}/nova-studio/accounts/${accountId}/sessions.json"`
+    : `CFG="$(grep -rl -- ${safeSess} "\${XDG_DATA_HOME:-$HOME/.local/share}/nova-studio/accounts" 2>/dev/null | head -n 1 || true)"`;
+  const binLine = colabPath?.trim() ? `COLAB_BIN=${shellQuote(colabPath.trim())}` : `COLAB_BIN="$(command -v colab)"`;
   return `
-export PATH="$HOME/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+${binLine}
 ${accLine}
 if [ -n "$CFG" ] && [ -f "$CFG" ]; then
-  COLAB_CMD=(colab --config "$CFG")
+  COLAB_CMD=("$COLAB_BIN" --config "$CFG")
 else
-  COLAB_CMD=(colab)
+  COLAB_CMD=("$COLAB_BIN")
 fi
 `.trim();
 }
