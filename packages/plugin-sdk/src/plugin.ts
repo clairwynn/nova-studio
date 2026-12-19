@@ -1,0 +1,190 @@
+import type { ComputeProvider, ComputeSession } from './compute.js';
+import type { DatasetProvider } from './dataset.js';
+import type { PluginDescriptor, PluginManifest } from './manifest.js';
+import type { TrainingEngine } from './training.js';
+
+export interface Disposable {
+  dispose(): void | Promise<void>;
+}
+
+export type RunStatus =
+  | 'idle'
+  | 'grabbing'
+  | 'mounting'
+  | 'awaiting_auth'
+  | 'uploading'
+  | 'installing'
+  | 'running'
+  | 'finishing'
+  | 'cancelling'
+  | 'completed'
+  | 'stopped'
+  | 'failed';
+
+export interface RunRecord {
+  id: string;
+  pluginId: string;
+  kind: 'train' | 'comfyui' | 'workload';
+  title: string;
+  status: RunStatus;
+  providerId: string;
+  engineId?: string | null;
+  session: ComputeSession | null;
+  remoteRunDir?: string | null;
+  logOffset: number;
+  config: Record<string, unknown>;
+  metrics: {
+    step?: number;
+    totalSteps?: number;
+    loss?: number;
+    speedText?: string;
+    message?: string;
+    authUrl?: string;
+    authAccountEmail?: string;
+    forwardUrl?: string;
+    localPort?: number;
+    localOutputPath?: string;
+    driveOutputPath?: string;
+    autoStopped?: boolean;
+  };
+  autoStop: boolean;
+  startedAt: number;
+  updatedAt: number;
+  finishedAt: number | null;
+}
+
+export interface RunEventRecord {
+  id: number;
+  runId: string;
+  seq: number;
+  level: 'info' | 'warn' | 'error' | 'metric';
+  message: string;
+  step?: number | null;
+  loss?: number | null;
+  createdAt: number;
+}
+
+export type NovaEvent =
+  | { type: 'plugin.changed'; plugins: PluginDescriptor[] }
+  | { type: 'run.updated'; run: RunRecord }
+  | { type: 'run.log'; runId: string; entry: RunEventRecord }
+  | { type: 'compute.changed'; providerId: string }
+  | { type: 'dataset.changed' }
+  | { type: 'settings.changed'; scope: string }
+  | { type: 'notification'; level: 'info' | 'success' | 'warning' | 'error'; title: string; body?: string };
+
+export interface ScopedLogger {
+  info(msg: string, meta?: Record<string, unknown>): void;
+  warn(msg: string, meta?: Record<string, unknown>): void;
+  error(msg: string, meta?: Record<string, unknown>): void;
+}
+
+export interface ScopedEventBus {
+  emit(event: NovaEvent): void;
+  on<T extends NovaEvent['type']>(
+    type: T,
+    handler: (event: Extract<NovaEvent, { type: T }>) => void,
+  ): Disposable;
+}
+
+export interface PluginSettingsStore {
+  getAll(): Record<string, unknown>;
+  get<T = unknown>(key: string, fallback?: T): T;
+  set(key: string, value: unknown, opts?: { secret?: boolean }): void;
+  getCore<T = unknown>(key: string, fallback?: T): T;
+}
+
+export interface CapabilityRegistry {
+  registerComputeProvider(provider: ComputeProvider): Disposable;
+  getComputeProvider(id?: string): ComputeProvider | null;
+  listComputeProviders(): ComputeProvider[];
+
+  registerTrainingEngine(engine: TrainingEngine): Disposable;
+  getTrainingEngine(id: string): TrainingEngine | null;
+  listTrainingEngines(): TrainingEngine[];
+
+  registerDatasetProvider(provider: DatasetProvider): Disposable;
+  getDatasetProvider(): DatasetProvider | null;
+}
+
+export interface RunOrchestratorPort {
+  createRun(input: Omit<RunRecord, 'startedAt' | 'updatedAt' | 'finishedAt' | 'logOffset'>): RunRecord;
+  getRun(id: string): RunRecord | null;
+  listRuns(filter?: { kind?: RunRecord['kind']; pluginId?: string; limit?: number }): RunRecord[];
+  updateRun(id: string, patch: Partial<Pick<RunRecord, 'status' | 'session' | 'remoteRunDir' | 'logOffset' | 'config' | 'metrics' | 'finishedAt'>>): RunRecord | null;
+  appendLog(runId: string, level: RunEventRecord['level'], message: string, metric?: { step?: number; loss?: number }): RunEventRecord;
+  listLogs(runId: string, opts?: { sinceSeq?: number; limit?: number }): RunEventRecord[];
+  acquireGlobalGrabLock(ownerId: string): Disposable | null;
+  registerReattachHandler(pluginId: string, handler: (run: RunRecord) => Promise<void>): Disposable;
+}
+
+export interface PluginHttpRequest {
+  method: string;
+  path: string;
+  query: Record<string, string | undefined>;
+  params: Record<string, string>;
+  body: unknown;
+  headers: Record<string, string | undefined>;
+  rawRequest?: unknown;
+  rawReply?: unknown;
+  signal: AbortSignal;
+}
+
+export interface PluginHttpResponse {
+  status?: number;
+  headers?: Record<string, string>;
+  body?: unknown;
+  handled?: boolean;
+}
+
+export interface PluginRouteDefinition {
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  path: string;
+  rawBody?: boolean;
+  handler: (req: PluginHttpRequest) => Promise<PluginHttpResponse> | PluginHttpResponse;
+}
+
+export interface PluginContext {
+  readonly pluginId: string;
+  readonly manifest: PluginManifest;
+  readonly rootDir: string;
+  readonly dataDir: string;
+  readonly appDataRoot: string;
+  readonly logger: ScopedLogger;
+  readonly events: ScopedEventBus;
+  readonly settings: PluginSettingsStore;
+  readonly registry: CapabilityRegistry;
+  readonly runs: RunOrchestratorPort;
+  readonly subscriptions: Disposable[];
+  registerRoute(route: PluginRouteDefinition): Disposable;
+  registerInterval(fn: () => void | Promise<void>, intervalMs: number): Disposable;
+}
+
+export interface PluginServerModule {
+  activate(ctx: PluginContext): Promise<void> | void;
+  deactivate?(): Promise<void> | void;
+}
+
+export function defineServerPlugin(mod: PluginServerModule): PluginServerModule {
+  return mod;
+}
+
+export interface PluginClientHost {
+  apiBase: string;
+  fetchJson<T = unknown>(path: string, init?: RequestInit): Promise<T>;
+  toast(level: 'info' | 'success' | 'warning' | 'error', title: string, detail?: string): void;
+  pickDirectory(title?: string): Promise<string | null>;
+  pickFile(opts?: { title?: string; extensions?: string[] }): Promise<string | null>;
+  openExternal(url: string): Promise<void>;
+  subscribe(listener: (event: NovaEvent) => void): () => void;
+  navigate(path: string): void;
+}
+
+export interface PluginClientModule {
+  Page?: (props: { host: PluginClientHost; pluginId: string }) => unknown;
+  TopbarWidget?: (props: { host: PluginClientHost; pluginId: string }) => unknown;
+}
+
+export function defineClientPlugin(mod: PluginClientModule): PluginClientModule {
+  return mod;
+}

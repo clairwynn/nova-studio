@@ -1,0 +1,45 @@
+{
+  "id": "nova.engine-custom-script",
+  "name": "万能自定义脚本引擎",
+  "version": "2.0.0",
+  "apiVersion": "1",
+  "category": "training-engine",
+  "description": "零代码接入任意全新开源或自研训练器（如 musubi-tuner / kohya-ss / SimpleTuner / 自定义 PyTorch 脚本）",
+  "author": "Nova Studio",
+  "entry": {
+    "server": "./dist/server.mjs"
+  },
+  "contributes": {
+    "navItems": [],
+    "topbarWidget": false,
+    "settings": [
+      {
+        "key": "installScript",
+        "label": "默认云端环境安装脚本",
+        "description": "支持 Bash，在抢卡后、训练前自动执行",
+        "type": "text",
+        "defaultValue": "pip install -q accelerate safetensors"
+      },
+      {
+        "key": "launchTemplate",
+        "label": "默认训练启动命令模板",
+        "description": "可用变量：{{DATASET_DIR}}、{{OUTPUT_DIR}}、{{STEPS}}、{{LR}}、{{RANK}}、{{JOB_NAME}}",
+        "type": "text",
+        "defaultValue": "python3 train.py --data {{DATASET_DIR}} --out {{OUTPUT_DIR}} --steps {{STEPS}} --lr {{LR}}"
+      },
+      {
+        "key": "stepRegex",
+        "label": "进度步数解析正则",
+        "type": "text",
+        "defaultValue": "(\\d+)\\s*/\\s*(\\d+)"
+      },
+      {
+        "key": "lossRegex",
+        "label": "Loss 指标解析正则",
+        "type": "text",
+        "defaultValue": "loss[:=]\\s*([0-9]+(?:\\.[0-9]+)?)"
+      }
+    ]
+  },
+  "permissions": ["network.remote"]
+}

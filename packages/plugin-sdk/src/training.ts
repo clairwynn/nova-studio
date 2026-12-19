@@ -1,0 +1,82 @@
+import { z } from 'zod';
+import { SettingsFieldSchema } from './manifest.js';
+
+export const TrainingRecipeSchema = z.object({
+  id: z.string().min(1),
+  engineId: z.string().min(1),
+  name: z.string().min(1),
+  modelArch: z.string().min(1),
+  description: z.string().default(''),
+  recommendedGpu: z.string().default('L4'),
+  minVramGb: z.number().min(0).default(22),
+  estimatedSecPerStepL4: z.number().positive().default(7.5),
+  schemaVersion: z.literal(1).default(1),
+  isBuiltin: z.boolean().default(false),
+  defaultConfig: z.record(z.unknown()),
+  advancedFields: z.array(SettingsFieldSchema).default([]),
+  warnings: z.array(z.string()).default([]),
+});
+
+export type TrainingRecipe = z.infer<typeof TrainingRecipeSchema>;
+
+export interface TrainJobSpec {
+  runId: string;
+  jobName: string;
+  engineId: string;
+  recipeId: string;
+  datasetId: string;
+  datasetName: string;
+  datasetLocalPath?: string;
+  datasetRemotePath: string;
+  triggerWord: string;
+  steps: number;
+  learningRate: number;
+  loraRank: number;
+  batchSize: number;
+  gradAccum: number;
+  saveEvery: number;
+  resolution: number;
+  disableSampling: boolean;
+  cacheTextEmbeddings: boolean;
+  resumeCheckpointPath?: string;
+  extraConfig: Record<string, unknown>;
+}
+
+export interface RemoteTrainContext {
+  runId: string;
+  remoteRunDir: string;
+  remoteDatasetDir: string;
+  remoteOutputDir: string;
+  remoteSecretsPath: string;
+  hfToken?: string;
+  driveOutputDir?: string;
+}
+
+export interface RemoteFilePayload {
+  remotePath: string;
+  content: string;
+  mode?: '0600' | '0644' | '0755';
+}
+
+export interface TrainProgressEvent {
+  step?: number;
+  totalSteps?: number;
+  loss?: number;
+  speedText?: string;
+}
+
+export interface TrainingEngine {
+  readonly id: string;
+  readonly displayName: string;
+  readonly description: string;
+  getVersionInfo(): Promise<{ repoUrl?: string; pinnedRef: string; mode: 'pinned' | 'branch' | 'custom' }>;
+  setPinnedRef?(ref: string): Promise<void>;
+  checkUpstreamUpdate?(): Promise<{ currentRef: string; latestCommit: string | null; hasUpdate: boolean; message: string }>;
+  listRecipes(): Promise<TrainingRecipe[]>;
+  importRecipe(recipe: TrainingRecipe): Promise<TrainingRecipe>;
+  deleteRecipe?(recipeId: string): Promise<boolean>;
+  buildInstallScript(ctx: RemoteTrainContext): string;
+  buildJobFiles(spec: TrainJobSpec, ctx: RemoteTrainContext): RemoteFilePayload[];
+  buildLaunchScript(spec: TrainJobSpec, ctx: RemoteTrainContext): string;
+  parseLogLine(line: string): TrainProgressEvent | null;
+}

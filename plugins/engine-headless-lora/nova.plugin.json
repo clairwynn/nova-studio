@@ -1,0 +1,40 @@
+{
+  "id": "nova.engine-headless-lora",
+  "name": "通用无头 LoRA 训练引擎",
+  "version": "2.0.0",
+  "apiVersion": "1",
+  "category": "training-engine",
+  "description": "云端按需拉取无头训练内核，内置 Anima / MOSS-Image / FLUX 配方，支持 Git Commit 版本锁定、一键检查上游更新与外部 JSON 配方热导入",
+  "author": "Nova Studio",
+  "entry": {
+    "server": "./dist/server.mjs"
+  },
+  "contributes": {
+    "navItems": [],
+    "topbarWidget": false,
+    "settings": [
+      {
+        "key": "repoUrl",
+        "label": "云端训练内核 Git 仓库地址",
+        "description": "支持替换为个人 Fork 或镜像源，本地仓库不含任何上游源码",
+        "type": "text",
+        "defaultValue": "https://github.com/ostris/ai-toolkit.git"
+      },
+      {
+        "key": "pinnedRef",
+        "label": "锁定分支 / Tag / Commit",
+        "description": "填 main 跟随最新，或填写指定 Commit 哈希锁定稳定版本",
+        "type": "text",
+        "defaultValue": "main",
+        "placeholder": "main 或 5124595"
+      },
+      {
+        "key": "uvTimeoutSec",
+        "label": "云端依赖下载超时（秒）",
+        "type": "number",
+        "defaultValue": 300
+      }
+    ]
+  },
+  "permissions": ["network.remote"]
+}

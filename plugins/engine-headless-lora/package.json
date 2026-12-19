@@ -1,0 +1,13 @@
+{
+  "name": "@nova/plugin-engine-headless-lora",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@nova/plugin-sdk": "workspace:*",
+    "yaml": "^2.7.1"
+  }
+}

@@ -1,0 +1,289 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Play, Square, ExternalLink, RefreshCw, Sparkles, CheckCircle2, Monitor } from 'lucide-react';
+import type { PluginClientHost, RunEventRecord, RunRecord } from '@nova/plugin-sdk';
+import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+  Input,
+  Select,
+  StatusDot,
+  Switch,
+  TerminalLog,
+} from '@nova/ui';
+
+interface LocalComfyMeta {
+  desktopExe: string;
+  desktopExists: boolean;
+  workflowsDir: string;
+  workflowCount: number;
+  loras: { relPath: string; sizeMb: number }[];
+}
+
+const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pluginId }) => {
+  const [meta, setMeta] = useState<LocalComfyMeta | null>(null);
+  const [hardware, setHardware] = useState('L4');
+  const [localPort, setLocalPort] = useState('8188');
+  const [syncWorkflows, setSyncWorkflows] = useState(true);
+  const [useDrive, setUseDrive] = useState(false);
+  const [selectedLoras, setSelectedLoras] = useState<string[]>([]);
+  const [activeRun, setActiveRun] = useState<RunRecord | null>(null);
+  const [logs, setLogs] = useState<RunEventRecord[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  const loadMeta = useCallback(async () => {
+    try {
+      const m = await host.fetchJson<LocalComfyMeta>(`/api/plugins/${pluginId}/meta`);
+      setMeta(m);
+    } catch {
+      // ignore
+    }
+  }, [host, pluginId]);
+
+  useEffect(() => {
+    void loadMeta();
+    host
+      .fetchJson<{ runs: RunRecord[] }>('/api/core/runs?kind=comfyui&limit=1')
+      .then((res) => {
+        if (res.runs[0]) {
+          setActiveRun(res.runs[0]);
+          host
+            .fetchJson<{ logs: RunEventRecord[] }>(`/api/core/runs/${res.runs[0].id}/logs?limit=300`)
+            .then((l) => setLogs(l.logs))
+            .catch(() => {});
+        }
+      })
+      .catch(() => {});
+  }, [host, loadMeta]);
+
+  useEffect(() => {
+    return host.subscribe((ev) => {
+      if (ev.type === 'run.updated' && ev.run.pluginId === pluginId) {
+        setActiveRun(ev.run);
+      } else if (ev.type === 'run.log' && activeRun && ev.runId === activeRun.id) {
+        setLogs((prev) => [...prev.slice(-299), ev.entry]);
+      }
+    });
+  }, [host, pluginId, activeRun]);
+
+  const handleStart = async () => {
+    setBusy(true);
+    setLogs([]);
+    try {
+      const res = await host.fetchJson<{ run: RunRecord }>(`/api/plugins/${pluginId}/start`, {
+        method: 'POST',
+        body: JSON.stringify({
+          hardware,
+          localPort: Number(localPort) || 8188,
+          syncWorkflows,
+          syncLoras: selectedLoras,
+          useDrive,
+        }),
+      });
+      setActiveRun(res.run);
+      host.toast('success', '正在启动 ComfyUI 云显卡隧道');
+    } catch (err) {
+      host.toast('error', '启动失败', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStop = async (stopSession: boolean) => {
+    setBusy(true);
+    try {
+      await host.fetchJson(`/api/plugins/${pluginId}/stop`, {
+        method: 'POST',
+        body: JSON.stringify({ runId: activeRun?.id, stopSession }),
+      });
+      host.toast('info', stopSession ? '已关闭隧道并释放云卡' : '已关闭端口转发');
+    } catch (err) {
+      host.toast('error', '停止失败', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const isRunning = Boolean(
+    activeRun && ['grabbing', 'mounting', 'awaiting_auth', 'installing', 'uploading', 'running'].includes(activeRun.status),
+  );
+
+  return (
+    <div className="max-w-5xl mx-auto px-7 py-7 space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-[22px] font-semibold tracking-tight">ComfyUI 云显卡隧道</h1>
+          <p className="text-[13px] mt-1" style={{ color: 'var(--nova-text-secondary)' }}>
+            轻量隧道模式：外部浏览器直连或拉起本机 Comfy Desktop（绝不修改本机 installations.json）
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button variant="secondary" onClick={() => loadMeta()}>
+            <RefreshCw className="w-3.5 h-3.5" />
+            刷新本地资产
+          </Button>
+          {meta?.desktopExists ? (
+            <Button
+              variant="secondary"
+              onClick={() =>
+                host
+                  .fetchJson(`/api/plugins/${pluginId}/launch-desktop`, { method: 'POST', body: '{}' })
+                  .then(() => host.toast('success', '已拉起本机 Comfy Desktop'))
+                  .catch((e: Error) => host.toast('error', e.message))
+              }
+            >
+              <Monitor className="w-3.5 h-3.5" />
+              打开 Comfy Desktop
+            </Button>
+          ) : null}
+          {activeRun?.status === 'running' && activeRun.metrics.forwardUrl ? (
+            <Button variant="primary" onClick={() => host.openExternal(activeRun.metrics.forwardUrl!)}>
+              <ExternalLink className="w-3.5 h-3.5" />
+              在浏览器打开 ComfyUI
+            </Button>
+          ) : (
+            <Button variant="primary" disabled={busy || isRunning} onClick={handleStart}>
+              <Play className="w-3.5 h-3.5" />
+              一键启动云端 ComfyUI
+            </Button>
+          )}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <Card elevated>
+          <CardHeader>
+            <CardTitle>显卡与转发配置</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium">云端显卡</label>
+                <Select value={hardware} onChange={(e) => setHardware(e.target.value)}>
+                  <option value="L4">L4 · 22.5 GB（推荐）</option>
+                  <option value="T4">T4 · 15 GB</option>
+                  <option value="A100">A100 · 40 / 80 GB</option>
+                </Select>
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium">本机转发端口（禁 8080）</label>
+                <Input value={localPort} onChange={(e) => setLocalPort(e.target.value)} className="font-mono" />
+              </div>
+            </div>
+            <div className="space-y-2.5">
+              <Switch
+                checked={syncWorkflows}
+                onChange={setSyncWorkflows}
+                label={`自动同步本机工作流（已扫到 ${meta?.workflowCount ?? 0} 个 .json）`}
+              />
+              <Switch checked={useDrive} onChange={setUseDrive} label="挂载 Google Drive 保存生图输出" />
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card elevated>
+          <CardHeader>
+            <CardTitle>勾选要同步的本机 LoRA（{meta?.loras.length ?? 0}）</CardTitle>
+            <Badge tone="neutral">按任务子目录同步防重名</Badge>
+          </CardHeader>
+          <CardContent>
+            {!meta || meta.loras.length === 0 ? (
+              <div className="text-xs py-6 text-center" style={{ color: 'var(--nova-text-muted)' }}>
+                本地产物目录暂无 `.safetensors` LoRA 文件
+              </div>
+            ) : (
+              <div className="max-h-36 overflow-y-auto space-y-1.5">
+                {meta.loras.map((l) => {
+                  const checked = selectedLoras.includes(l.relPath);
+                  return (
+                    <label
+                      key={l.relPath}
+                      className="flex items-center justify-between gap-2 text-xs px-2.5 py-1.5 rounded-lg hover:bg-[var(--nova-surface-hover)] cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setSelectedLoras((prev) =>
+                              checked ? prev.filter((x) => x !== l.relPath) : [...prev, l.relPath],
+                            )
+                          }
+                        />
+                        <span className="truncate font-mono">{l.relPath}</span>
+                      </span>
+                      <span className="tabular-nums flex-shrink-0" style={{ color: 'var(--nova-text-muted)' }}>
+                        {l.sizeMb} MB
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      {activeRun ? (
+        <Card elevated>
+          <CardHeader>
+            <div className="flex items-center gap-2">
+              <StatusDot
+                tone={activeRun.status === 'running' ? 'active' : activeRun.status === 'failed' ? 'error' : isRunning ? 'warning' : 'idle'}
+                pulse={isRunning}
+              />
+              <Sparkles className="w-4 h-4" />
+              <CardTitle>{activeRun.title}</CardTitle>
+              <Badge tone="neutral">{activeRun.status}</Badge>
+            </div>
+            {isRunning ? (
+              <div className="flex items-center gap-2">
+                <Button variant="secondary" size="sm" disabled={busy} onClick={() => handleStop(false)}>
+                  仅关转发
+                </Button>
+                <Button variant="danger" size="sm" disabled={busy} onClick={() => handleStop(true)}>
+                  <Square className="w-3 h-3" />
+                  关闭并停卡
+                </Button>
+              </div>
+            ) : null}
+          </CardHeader>
+          <CardContent className="space-y-4">
+            {activeRun.metrics.authUrl ? (
+              <div
+                style={{ background: 'rgba(255,149,0,0.1)', border: '1px solid rgba(255,149,0,0.3)' }}
+                className="rounded-xl p-3.5 flex items-center justify-between gap-3"
+              >
+                <span className="text-xs font-medium">请在浏览器完成 Google Drive 授权后继续</span>
+                <div className="flex gap-2">
+                  <Button variant="secondary" size="sm" onClick={() => host.openExternal(activeRun.metrics.authUrl!)}>
+                    打开授权页
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() =>
+                      host.fetchJson(`/api/plugins/${pluginId}/confirm-drive`, { method: 'POST', body: '{}' })
+                    }
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    已完成授权
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+            <div className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
+              {activeRun.metrics.message || activeRun.status}
+            </div>
+            <TerminalLog lines={logs} maxHeightClass="max-h-[280px]" />
+          </CardContent>
+        </Card>
+      ) : null}
+    </div>
+  );
+};
+
+export default { Page };

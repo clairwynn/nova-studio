@@ -1,0 +1,12 @@
+{
+  "name": "@nova/plugin-engine-custom-script",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@nova/plugin-sdk": "workspace:*"
+  }
+}

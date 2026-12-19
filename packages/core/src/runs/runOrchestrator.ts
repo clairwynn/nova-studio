@@ -1,0 +1,273 @@
+import type {
+  ComputeSession,
+  Disposable,
+  RunEventRecord,
+  RunOrchestratorPort,
+  RunRecord,
+  RunStatus,
+} from '@nova/plugin-sdk';
+import type { NovaDatabase, RunEventRow, RunRow } from '../db/database.js';
+import type { EventBus } from '../events/eventBus.js';
+
+const ACTIVE_STATUSES: ReadonlySet<RunStatus> = new Set([
+  'grabbing',
+  'mounting',
+  'awaiting_auth',
+  'uploading',
+  'installing',
+  'running',
+  'finishing',
+  'cancelling',
+]);
+
+export class RunOrchestrator implements RunOrchestratorPort {
+  private globalGrabOwner: string | null = null;
+  private readonly reattachHandlers = new Map<string, (run: RunRecord) => Promise<void>>();
+  private readonly seqCounter = new Map<string, number>();
+
+  constructor(
+    private readonly storage: NovaDatabase,
+    private readonly events: EventBus,
+  ) {}
+
+  createRun(
+    input: Omit<RunRecord, 'startedAt' | 'updatedAt' | 'finishedAt' | 'logOffset'>,
+  ): RunRecord {
+    const now = Date.now();
+    this.storage.db
+      .prepare(
+        `INSERT INTO runs (
+           id, plugin_id, kind, title, status, provider_id, engine_id,
+           session_json, remote_run_dir, log_offset, config_json, metrics_json,
+           auto_stop, started_at, updated_at, finished_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, NULL)`,
+      )
+      .run(
+        input.id,
+        input.pluginId,
+        input.kind,
+        input.title,
+        input.status,
+        input.providerId,
+        input.engineId ?? null,
+        input.session ? JSON.stringify(input.session) : null,
+        input.remoteRunDir ?? null,
+        JSON.stringify(input.config ?? {}),
+        JSON.stringify(input.metrics ?? {}),
+        input.autoStop ? 1 : 0,
+        now,
+        now,
+      );
+    this.seqCounter.set(input.id, 0);
+    const created = this.getRun(input.id)!;
+    this.events.emit({ type: 'run.updated', run: created });
+    return created;
+  }
+
+  getRun(id: string): RunRecord | null {
+    const row = this.storage.db.prepare('SELECT * FROM runs WHERE id = ?').get(id) as RunRow | undefined;
+    return row ? this.mapRunRow(row) : null;
+  }
+
+  listRuns(filter?: { kind?: RunRecord['kind']; pluginId?: string; limit?: number }): RunRecord[] {
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (filter?.kind) {
+      where.push('kind = ?');
+      params.push(filter.kind);
+    }
+    if (filter?.pluginId) {
+      where.push('plugin_id = ?');
+      params.push(filter.pluginId);
+    }
+    const limit = Math.min(Math.max(filter?.limit ?? 50, 1), 200);
+    const sql = `SELECT * FROM runs ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY started_at DESC LIMIT ?`;
+    params.push(limit);
+    const rows = this.storage.db.prepare(sql).all(...params) as unknown as RunRow[];
+    return rows.map((r) => this.mapRunRow(r));
+  }
+
+  updateRun(
+    id: string,
+    patch: Partial<
+      Pick<
+        RunRecord,
+        'status' | 'session' | 'remoteRunDir' | 'logOffset' | 'config' | 'metrics' | 'finishedAt'
+      >
+    >,
+  ): RunRecord | null {
+    const existing = this.getRun(id);
+    if (!existing) return null;
+    const now = Date.now();
+    const nextStatus = patch.status ?? existing.status;
+    const nextSession = patch.session !== undefined ? patch.session : existing.session;
+    const nextRemoteDir = patch.remoteRunDir !== undefined ? patch.remoteRunDir : existing.remoteRunDir;
+    const nextLogOffset = patch.logOffset !== undefined ? patch.logOffset : existing.logOffset;
+    const nextConfig = patch.config ? { ...existing.config, ...patch.config } : existing.config;
+    const nextMetrics = patch.metrics ? { ...existing.metrics, ...patch.metrics } : existing.metrics;
+    const nextFinished =
+      patch.finishedAt !== undefined
+        ? patch.finishedAt
+        : !ACTIVE_STATUSES.has(nextStatus) && existing.finishedAt === null
+          ? now
+          : existing.finishedAt;
+
+    this.storage.db
+      .prepare(
+        `UPDATE runs SET
+           status = ?, session_json = ?, remote_run_dir = ?, log_offset = ?,
+           config_json = ?, metrics_json = ?, updated_at = ?, finished_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        nextStatus,
+        nextSession ? JSON.stringify(nextSession) : null,
+        nextRemoteDir ?? null,
+        nextLogOffset,
+        JSON.stringify(nextConfig),
+        JSON.stringify(nextMetrics),
+        now,
+        nextFinished,
+        id,
+      );
+
+    const updated = this.getRun(id)!;
+    this.events.emit({ type: 'run.updated', run: updated });
+    return updated;
+  }
+
+  appendLog(
+    runId: string,
+    level: RunEventRecord['level'],
+    message: string,
+    metric?: { step?: number; loss?: number },
+  ): RunEventRecord {
+    let seq = this.seqCounter.get(runId);
+    if (seq === undefined) {
+      const row = this.storage.db
+        .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM run_events WHERE run_id = ?')
+        .get(runId) as { max_seq: number } | undefined;
+      seq = row?.max_seq ?? 0;
+    }
+    seq += 1;
+    this.seqCounter.set(runId, seq);
+
+    const now = Date.now();
+    const res = this.storage.db
+      .prepare(
+        `INSERT INTO run_events (run_id, seq, level, message, step, loss, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(runId, seq, level, message, metric?.step ?? null, metric?.loss ?? null, now);
+
+    const entry: RunEventRecord = {
+      id: Number(res.lastInsertRowid),
+      runId,
+      seq,
+      level,
+      message,
+      step: metric?.step ?? null,
+      loss: metric?.loss ?? null,
+      createdAt: now,
+    };
+    this.events.emit({ type: 'run.log', runId, entry });
+    return entry;
+  }
+
+  listLogs(runId: string, opts?: { sinceSeq?: number; limit?: number }): RunEventRecord[] {
+    const sinceSeq = opts?.sinceSeq ?? 0;
+    const limit = Math.min(Math.max(opts?.limit ?? 300, 1), 2000);
+    const rows = this.storage.db
+      .prepare(
+        'SELECT * FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?',
+      )
+      .all(runId, sinceSeq, limit) as unknown as RunEventRow[];
+    return rows.map((r) => ({
+      id: r.id,
+      runId: r.run_id,
+      seq: r.seq,
+      level: r.level as RunEventRecord['level'],
+      message: r.message,
+      step: r.step,
+      loss: r.loss,
+      createdAt: r.created_at,
+    }));
+  }
+
+  acquireGlobalGrabLock(ownerId: string): Disposable | null {
+    if (this.globalGrabOwner && this.globalGrabOwner !== ownerId) {
+      return null;
+    }
+    this.globalGrabOwner = ownerId;
+    return {
+      dispose: () => {
+        if (this.globalGrabOwner === ownerId) {
+          this.globalGrabOwner = null;
+        }
+      },
+    };
+  }
+
+  registerReattachHandler(pluginId: string, handler: (run: RunRecord) => Promise<void>): Disposable {
+    this.reattachHandlers.set(pluginId, handler);
+    return {
+      dispose: () => {
+        if (this.reattachHandlers.get(pluginId) === handler) {
+          this.reattachHandlers.delete(pluginId);
+        }
+      },
+    };
+  }
+
+  async reconcileActiveRuns(): Promise<{ reattached: number; orphaned: number }> {
+    const rows = this.storage.db
+      .prepare(
+        `SELECT * FROM runs WHERE status IN ('grabbing','mounting','awaiting_auth','uploading','installing','running','finishing','cancelling')`,
+      )
+      .all() as unknown as RunRow[];
+
+    let reattached = 0;
+    let orphaned = 0;
+    for (const row of rows) {
+      const run = this.mapRunRow(row);
+      const handler = this.reattachHandlers.get(run.pluginId);
+      if (handler && run.session) {
+        try {
+          await handler(run);
+          reattached++;
+          continue;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.appendLog(run.id, 'warn', `重启恢复重附着失败：${msg}`);
+        }
+      }
+      this.updateRun(run.id, {
+        status: 'stopped',
+        metrics: { message: '服务重启后未检测到可续接的云端会话，已标记为已停止' },
+      });
+      orphaned++;
+    }
+    return { reattached, orphaned };
+  }
+
+  private mapRunRow(row: RunRow): RunRecord {
+    return {
+      id: row.id,
+      pluginId: row.plugin_id,
+      kind: row.kind as RunRecord['kind'],
+      title: row.title,
+      status: row.status as RunStatus,
+      providerId: row.provider_id,
+      engineId: row.engine_id,
+      session: row.session_json ? (JSON.parse(row.session_json) as ComputeSession) : null,
+      remoteRunDir: row.remote_run_dir,
+      logOffset: row.log_offset,
+      config: JSON.parse(row.config_json) as Record<string, unknown>,
+      metrics: JSON.parse(row.metrics_json) as RunRecord['metrics'],
+      autoStop: row.auto_stop === 1,
+      startedAt: row.started_at,
+      updatedAt: row.updated_at,
+      finishedAt: row.finished_at,
+    };
+  }
+}

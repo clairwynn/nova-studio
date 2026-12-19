@@ -1,0 +1,55 @@
+# ==============================================================================
+# 星枢 Nova Studio 2.0 — 安全忽略规则
+# ==============================================================================
+
+# 密钥、环境变量与证书
+.env
+.env.*
+*.env
+*.pem
+*.key
+*.p12
+*.pfx
+*credentials*.json
+*secret*.json
+*token*.json
+cookies.txt
+
+# 本地运行数据、SQLite 数据库、数据集、权重与用户外部插件
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# 本机独立算力客户端目录（非本仓库源码）
+colab-playground/
+
+# 日志与临时文件
+*.log
+*.log.bak
+tmp/
+.tmp/
+
+# 依赖与构建产物
+node_modules/
+dist/
+build/
+.turbo/
+*.tsbuildinfo
+
+# Rust / Tauri 构建产物
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 系统与编辑器文件
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo

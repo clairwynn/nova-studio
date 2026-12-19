@@ -1,0 +1,17 @@
+[package]
+name = "nova-studio"
+version = "2.0.0"
+description = "星枢 Nova Studio — 原生轻盈、动态热插拔插件化的云端 AI 算力与训练工作台"
+authors = ["WZC628"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-shell = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,24 @@
+{
+  "name": "@nova/core",
+  "version": "2.0.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsup src/index.ts --format esm --platform node --target node24 --dts --clean --external node:sqlite",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@nova/plugin-sdk": "workspace:*",
+    "adm-zip": "^0.5.16"
+  },
+  "devDependencies": {
+    "@types/adm-zip": "^0.5.7"
+  }
+}

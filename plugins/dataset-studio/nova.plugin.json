@@ -1,0 +1,37 @@
+{
+  "id": "nova.dataset-studio",
+  "name": "数据集工作台",
+  "version": "2.0.0",
+  "apiVersion": "1",
+  "category": "dataset",
+  "description": "本机文件夹 NTFS Junction 零拷贝联接、安全压缩包导入、图文预览与 Inspector 标注编辑",
+  "author": "Nova Studio",
+  "entry": {
+    "server": "./dist/server.mjs",
+    "client": "./dist/client.mjs"
+  },
+  "contributes": {
+    "navItems": [
+      {
+        "id": "datasets",
+        "label": "数据集",
+        "description": "本机联接、压缩包导入与图文标注",
+        "path": "/p/nova.dataset-studio",
+        "icon": "Images",
+        "order": 20,
+        "section": "assets"
+      }
+    ],
+    "topbarWidget": false,
+    "settings": [
+      {
+        "key": "datasetsDir",
+        "label": "自定义数据集根目录",
+        "description": "留空则使用默认 data/datasets",
+        "type": "folder",
+        "placeholder": "默认 data/datasets"
+      }
+    ]
+  },
+  "permissions": ["fs.datasets", "fs.external"]
+}

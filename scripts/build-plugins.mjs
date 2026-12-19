@@ -1,0 +1,139 @@
+#!/usr/bin/env node
+/**
+ * Builds every plugin under `plugins/*` into runtime-loadable ESM bundles:
+ *   - `dist/server.mjs` (loaded dynamically by PluginManager via Node `import()`)
+ *   - `dist/client.mjs` (loaded dynamically by Web PluginHost, sharing host React / @nova/ui / lucide-react)
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as esbuild from 'esbuild';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, '..');
+const pluginsRoot = path.join(rootDir, 'plugins');
+
+const HOST_EXTERNALS = {
+  react: 'React',
+  'react/jsx-runtime': 'jsxRuntime',
+  'react/jsx-dev-runtime': 'jsxRuntime',
+  'react-dom': 'ReactDOM',
+  '@nova/ui': 'ui',
+  '@nova/plugin-sdk/client': 'sdkClient',
+  'lucide-react': 'icons',
+};
+
+const hostExternalsPlugin = {
+  name: 'nova-host-externals',
+  setup(build) {
+    const filter = new RegExp(
+      `^(${Object.keys(HOST_EXTERNALS)
+        .map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+        .join('|')})$`,
+    );
+    build.onResolve({ filter }, (args) => ({
+      path: args.path,
+      namespace: 'nova-host',
+    }));
+    build.onLoad({ filter: /.*/, namespace: 'nova-host' }, (args) => {
+      const prop = HOST_EXTERNALS[args.path];
+      if (!prop) return null;
+      if (args.path === 'react') {
+        return {
+          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod; export const { useState, useEffect, useMemo, useCallback, useRef, useContext, createContext, Fragment, memo, forwardRef } = mod;`,
+          loader: 'js',
+        };
+      }
+      if (args.path === 'react/jsx-runtime' || args.path === 'react/jsx-dev-runtime') {
+        return {
+          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export const { jsx, jsxs, Fragment, jsxDEV } = mod; export default mod;`,
+          loader: 'js',
+        };
+      }
+      if (args.path === '@nova/ui') {
+        return {
+          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod; export const { Button, Card, CardHeader, CardTitle, CardContent, Badge, StatusDot, Input, Textarea, Select, Switch, SegmentedControl, Tabs, InspectorDrawer, Modal, EmptyState, TerminalLog, MetricCard, SchemaForm, ProgressBar, cn } = mod;`,
+          loader: 'js',
+        };
+      }
+      if (args.path === 'lucide-react') {
+        return {
+          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod; export const { Cpu, Cloud, Play, Square, RefreshCw, Plus, Trash2, FolderOpen, FolderPlus, Upload, Download, Check, X, AlertTriangle, Settings, Terminal, ExternalLink, Sparkles, Database, Layers, Sliders, Puzzle, Search, ChevronRight, ChevronDown, Clock, HardDrive, Shield, Zap, Copy, RotateCcw, Eye, FileCode, Image, Pause, ArrowRight, ArrowLeft, Info, Key, Link2, CheckCircle2, XCircle, Loader2, Activity, Globe, Wrench, Monitor, Flame, LayoutGrid, Save, Sun, Moon, Server, Package } = mod;`,
+          loader: 'js',
+        };
+      }
+      return {
+        contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod;`,
+        loader: 'js',
+      };
+    });
+  },
+};
+
+async function buildPlugin(pluginDir) {
+  const manifestPath = path.join(pluginDir, 'nova.plugin.json');
+  if (!fs.existsSync(manifestPath)) return;
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const distDir = path.join(pluginDir, 'dist');
+  fs.mkdirSync(distDir, { recursive: true });
+
+  const serverSrc = path.join(pluginDir, 'src', 'server.ts');
+  if (fs.existsSync(serverSrc)) {
+    await esbuild.build({
+      entryPoints: [serverSrc],
+      outfile: path.join(distDir, 'server.mjs'),
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      target: 'node24',
+      sourcemap: true,
+      external: ['node:*'],
+      banner: {
+        js: `// Nova Studio Plugin Server Bundle: ${manifest.id}@${manifest.version}\nimport { createRequire as __novaCreateRequire } from 'node:module'; const require = __novaCreateRequire(import.meta.url);`,
+      },
+    });
+  }
+
+  const clientSrcTsx = path.join(pluginDir, 'src', 'client.tsx');
+  const clientSrcTs = path.join(pluginDir, 'src', 'client.ts');
+  const clientSrc = fs.existsSync(clientSrcTsx)
+    ? clientSrcTsx
+    : fs.existsSync(clientSrcTs)
+      ? clientSrcTs
+      : null;
+
+  if (clientSrc) {
+    await esbuild.build({
+      entryPoints: [clientSrc],
+      outfile: path.join(distDir, 'client.mjs'),
+      bundle: true,
+      format: 'esm',
+      platform: 'browser',
+      target: 'es2022',
+      jsx: 'automatic',
+      sourcemap: true,
+      plugins: [hostExternalsPlugin],
+      banner: {
+        js: `// Nova Studio Plugin Client Bundle: ${manifest.id}@${manifest.version}`,
+      },
+    });
+  }
+
+  console.log(`[plugins] built ${manifest.id} (${path.basename(pluginDir)})`);
+}
+
+async function main() {
+  if (!fs.existsSync(pluginsRoot)) {
+    console.log('[plugins] no plugins/ directory yet; skipping');
+    return;
+  }
+  const entries = fs.readdirSync(pluginsRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
+  for (const entry of entries) {
+    await buildPlugin(path.join(pluginsRoot, entry.name));
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

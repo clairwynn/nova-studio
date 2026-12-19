@@ -1,0 +1,37 @@
+{
+  "name": "nova-studio",
+  "version": "2.0.0",
+  "private": true,
+  "description": "星枢 Nova Studio — 原生轻盈、动态热插拔插件化的云端 AI 算力与训练工作台",
+  "packageManager": "pnpm@11.25.0",
+  "engines": {
+    "node": ">=24.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "build:packages": "pnpm --filter @nova/plugin-sdk --filter @nova/ui --filter @nova/core build",
+    "build:plugins": "node scripts/build-plugins.mjs",
+    "build:server": "pnpm --filter @nova/server build",
+    "build:web": "pnpm --filter @nova/web build",
+    "build": "pnpm build:packages && pnpm build:plugins && pnpm build:server && pnpm build:web",
+    "build:desktop": "pnpm build && pnpm --filter @nova/desktop build",
+    "dev:server": "pnpm --filter @nova/server dev",
+    "dev:web": "pnpm --filter @nova/web dev",
+    "dev": "concurrently -k -n SERVER,WEB \"pnpm dev:server\" \"pnpm dev:web\"",
+    "dev:desktop": "pnpm --filter @nova/desktop dev",
+    "start": "node apps/server/dist/index.js",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "verify": "pnpm typecheck && pnpm test && pnpm build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "concurrently": "^9.1.2",
+    "esbuild": "^0.25.2",
+    "tsup": "^8.4.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.2"
+  }
+}

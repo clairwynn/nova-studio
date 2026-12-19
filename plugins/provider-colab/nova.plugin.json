@@ -1,0 +1,53 @@
+{
+  "id": "nova.provider-colab",
+  "name": "Colab 算力引擎",
+  "version": "2.0.0",
+  "apiVersion": "1",
+  "category": "compute-provider",
+  "description": "联动本机 Colab Playground IPC 与 WSL2 分片传输通道，提供抢卡排卡、续期停卡、端口转发与 Drive 交互挂载",
+  "author": "Nova Studio",
+  "entry": {
+    "server": "./dist/server.mjs",
+    "client": "./dist/client.mjs"
+  },
+  "contributes": {
+    "navItems": [
+      {
+        "id": "compute",
+        "label": "算力中心",
+        "description": "Colab 账号、CU 余额、活跃云卡与端口转发",
+        "path": "/p/nova.provider-colab",
+        "icon": "Cloud",
+        "order": 10,
+        "section": "compute"
+      }
+    ],
+    "topbarWidget": true,
+    "settings": [
+      {
+        "key": "colabPlaygroundExe",
+        "label": "Colab Playground 主程序路径",
+        "description": "用于调用 ctl IPC 控制云端显卡（留空自动查找同级 colab-playground 目录）",
+        "type": "path",
+        "placeholder": "默认自动探测 colab-playground/colab-playground-x86_64-pc-windows-msvc.exe"
+      },
+      {
+        "key": "wslDistro",
+        "label": "WSL2 发行版名称",
+        "description": "用于执行 12 MiB 分片传收、Drive 交互挂载与热补丁",
+        "type": "text",
+        "defaultValue": "Ubuntu-24.04",
+        "placeholder": "Ubuntu-24.04"
+      },
+      {
+        "key": "driveSubdir",
+        "label": "Google Drive 默认子目录",
+        "description": "开启 Drive 挂载时对应 MyDrive/<子目录>",
+        "type": "text",
+        "defaultValue": "ai-toolkit",
+        "placeholder": "ai-toolkit"
+      }
+    ]
+  },
+  "permissions": ["process.exec", "wsl", "network.local"]
+}

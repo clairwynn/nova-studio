@@ -1,0 +1,94 @@
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import type { NovaEvent } from '@nova/plugin-sdk';
+import { getApiBase, sendDesktopNotification } from './desktopBridge.js';
+import { useToast } from './toast.js';
+
+type EventListener = (event: NovaEvent) => void;
+
+interface EventStreamCtxValue {
+  connected: boolean;
+  subscribe: (listener: EventListener) => () => void;
+}
+
+const EventStreamCtx = createContext<EventStreamCtxValue>({
+  connected: false,
+  subscribe: () => () => {},
+});
+
+export function useEventStream(): EventStreamCtxValue {
+  return useContext(EventStreamCtx);
+}
+
+export const EventStreamProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
+  const [connected, setConnected] = useState(false);
+  const listenersRef = useRef<Set<EventListener>>(new Set());
+
+  const subscribe = useCallback((listener: EventListener) => {
+    listenersRef.current.add(listener);
+    return () => {
+      listenersRef.current.delete(listener);
+    };
+  }, []);
+
+  useEffect(() => {
+    const url = `${getApiBase()}/api/core/events`;
+    let closed = false;
+    let es: EventSource | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      es = new EventSource(url);
+      es.addEventListener('connected', () => setConnected(true));
+      es.addEventListener('nova', (ev) => {
+        try {
+          const parsed = JSON.parse((ev as MessageEvent).data) as NovaEvent;
+          if (parsed.type === 'plugin.changed') {
+            queryClient.invalidateQueries({ queryKey: ['plugins'] });
+            queryClient.invalidateQueries({ queryKey: ['capabilities'] });
+            queryClient.invalidateQueries({ queryKey: ['settings'] });
+          } else if (parsed.type === 'run.updated') {
+            queryClient.invalidateQueries({ queryKey: ['runs'] });
+          } else if (parsed.type === 'settings.changed') {
+            queryClient.invalidateQueries({ queryKey: ['settings'] });
+          } else if (parsed.type === 'dataset.changed') {
+            queryClient.invalidateQueries({ queryKey: ['datasets'] });
+          } else if (parsed.type === 'notification') {
+            toast(parsed.level, parsed.title, parsed.body);
+            sendDesktopNotification(parsed.title, parsed.body);
+          }
+          for (const fn of listenersRef.current) {
+            try {
+              fn(parsed);
+            } catch {
+              // isolate plugin subscriber errors
+            }
+          }
+        } catch {
+          // ignore malformed SSE frame
+        }
+      });
+      es.onerror = () => {
+        setConnected(false);
+        es?.close();
+        if (!closed) {
+          retryTimer = setTimeout(connect, 2500);
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      es?.close();
+    };
+  }, [queryClient, toast]);
+
+  return (
+    <EventStreamCtx.Provider value={{ connected, subscribe }}>{children}</EventStreamCtx.Provider>
+  );
+};

@@ -1,0 +1,94 @@
+/* ==========================================================================
+   星枢 Nova Studio 2.0 — Apple Light Minimalism First (macOS HIG)
+   Default: Crisp Pure-White Canvas + Frosted Light Sidebar (#F5F5F7)
+   Optional Dark Mode (.dark): Matte Obsidian Studio (#0D0E11)
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+  --nova-bg: #ffffff;
+  --nova-sidebar: #f5f5f7;
+  --nova-surface: #fafafc;
+  --nova-surface-elevated: #ffffff;
+  --nova-surface-hover: #f2f2f5;
+  --nova-surface-active: #e8e8ed;
+  --nova-border: rgba(0, 0, 0, 0.08);
+  --nova-border-strong: rgba(0, 0, 0, 0.15);
+  --nova-text: #1d1d1f;
+  --nova-text-secondary: #6e6e73;
+  --nova-text-muted: #98989d;
+  --nova-accent: #007aff;
+  --nova-accent-hover: #0066d6;
+  --nova-accent-soft: rgba(0, 122, 255, 0.1);
+  --nova-ink: #1d1d1f;
+  --nova-ink-fg: #ffffff;
+  --nova-green: #34c759;
+  --nova-amber: #ff9500;
+  --nova-red: #ff3b30;
+  --nova-terminal-bg: #141518;
+  --nova-terminal-fg: #e5e7eb;
+  --nova-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --nova-shadow-md: 0 10px 30px -12px rgba(0, 0, 0, 0.14);
+}
+
+.dark {
+  color-scheme: dark;
+  --nova-bg: #0d0e11;
+  --nova-sidebar: #141519;
+  --nova-surface: #17191e;
+  --nova-surface-elevated: #1e2027;
+  --nova-surface-hover: rgba(255, 255, 255, 0.06);
+  --nova-surface-active: rgba(255, 255, 255, 0.1);
+  --nova-border: rgba(255, 255, 255, 0.085);
+  --nova-border-strong: rgba(255, 255, 255, 0.16);
+  --nova-text: #f5f5f7;
+  --nova-text-secondary: #98989f;
+  --nova-text-muted: #63636a;
+  --nova-accent: #0a84ff;
+  --nova-accent-hover: #2c95ff;
+  --nova-accent-soft: rgba(10, 132, 255, 0.16);
+  --nova-ink: #f5f5f7;
+  --nova-ink-fg: #0d0e11;
+  --nova-green: #30d158;
+  --nova-amber: #ff9f0a;
+  --nova-red: #ff453a;
+  --nova-terminal-bg: #090a0d;
+  --nova-terminal-fg: #d8dce3;
+  --nova-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --nova-shadow-md: 0 18px 44px -14px rgba(0, 0, 0, 0.65);
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--nova-bg);
+  color: var(--nova-text);
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'PingFang SC',
+    'Hiragino Sans GB', 'Microsoft YaHei UI', 'Segoe UI', sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  letter-spacing: -0.01em;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--nova-border-strong) transparent;
+}
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--nova-border-strong);
+  border-radius: 999px;
+}
