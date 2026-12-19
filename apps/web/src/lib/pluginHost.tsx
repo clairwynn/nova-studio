@@ -2,9 +2,131 @@ import React, { useEffect, useState } from 'react';
 import * as jsxRuntime from 'react/jsx-runtime';
 import * as ReactDOM from 'react-dom';
 import * as ui from '@nova/ui';
-import * as icons from 'lucide-react';
+import {
+  Cpu,
+  Cloud,
+  Play,
+  Square,
+  RefreshCw,
+  Plus,
+  Trash2,
+  FolderOpen,
+  FolderPlus,
+  Upload,
+  UploadCloud,
+  Download,
+  Check,
+  X,
+  AlertTriangle,
+  Settings,
+  Terminal,
+  ExternalLink,
+  Sparkles,
+  Database,
+  Layers,
+  Sliders,
+  Puzzle,
+  Search,
+  ChevronLeft,
+  ChevronRight,
+  ChevronDown,
+  Clock,
+  HardDrive,
+  Shield,
+  ShieldCheck,
+  Zap,
+  Copy,
+  RotateCcw,
+  RotateCw,
+  Eye,
+  FileCode,
+  Image,
+  Images,
+  Pause,
+  ArrowRight,
+  ArrowLeft,
+  Info,
+  Key,
+  Link2,
+  CheckCircle2,
+  XCircle,
+  Loader2,
+  Activity,
+  Globe,
+  Wrench,
+  Monitor,
+  Flame,
+  LayoutGrid,
+  Save,
+  Sun,
+  Moon,
+  Server,
+  Package,
+} from 'lucide-react';
 import type { PluginClientHost, PluginClientModule } from '@nova/plugin-sdk';
 import { getApiBase } from './desktopBridge.js';
+
+const HOST_ICONS = {
+  Cpu,
+  Cloud,
+  Play,
+  Square,
+  RefreshCw,
+  Plus,
+  Trash2,
+  FolderOpen,
+  FolderPlus,
+  Upload,
+  UploadCloud,
+  Download,
+  Check,
+  X,
+  AlertTriangle,
+  Settings,
+  Terminal,
+  ExternalLink,
+  Sparkles,
+  Database,
+  Layers,
+  Sliders,
+  Puzzle,
+  Search,
+  ChevronLeft,
+  ChevronRight,
+  ChevronDown,
+  Clock,
+  HardDrive,
+  Shield,
+  ShieldCheck,
+  Zap,
+  Copy,
+  RotateCcw,
+  RotateCw,
+  Eye,
+  FileCode,
+  Image,
+  Images,
+  Pause,
+  ArrowRight,
+  ArrowLeft,
+  Info,
+  Key,
+  Link2,
+  CheckCircle2,
+  XCircle,
+  Loader2,
+  Activity,
+  Globe,
+  Wrench,
+  Monitor,
+  Flame,
+  LayoutGrid,
+  Save,
+  Sun,
+  Moon,
+  Server,
+  Package,
+};
 
 declare global {
   // eslint-disable-next-line no-var
@@ -14,7 +136,7 @@ declare global {
         jsxRuntime: typeof jsxRuntime;
         ReactDOM: typeof ReactDOM;
         ui: typeof ui;
-        icons: typeof icons;
+        icons: typeof HOST_ICONS;
       }
     | undefined;
 }
@@ -25,11 +147,20 @@ export function installPluginHostGlobals(): void {
     jsxRuntime,
     ReactDOM,
     ui,
-    icons,
+    icons: HOST_ICONS,
   };
 }
 
 const moduleCache = new Map<string, PluginClientModule>();
+
+function prunePluginCache(pluginId: string, keepKey: string): void {
+  const prefix = `${pluginId}@`;
+  for (const k of moduleCache.keys()) {
+    if (k.startsWith(prefix) && k !== keepKey) {
+      moduleCache.delete(k);
+    }
+  }
+}
 
 export function usePluginClientModule(
   pluginId: string | null,
@@ -64,6 +195,7 @@ export function usePluginClientModule(
         if (cancelled) return;
         const mod = imported.default ?? null;
         if (!mod) throw new Error('插件前端模块未默认导出 defineClientPlugin(...)');
+        prunePluginCache(pluginId, targetKey);
         moduleCache.set(targetKey, mod);
         setState({ cacheKey: targetKey, mod, loading: false, error: null });
       })
@@ -90,6 +222,7 @@ export function usePluginClientModule(
 
 interface BoundaryProps {
   pluginId: string;
+  resetKey?: string | number | null;
   onReload?: () => void;
   children: React.ReactNode;
 }
@@ -106,7 +239,10 @@ export class PluginErrorBoundary extends React.Component<BoundaryProps, Boundary
   }
 
   override componentDidUpdate(prevProps: BoundaryProps): void {
-    if (prevProps.pluginId !== this.props.pluginId && this.state.error) {
+    if (
+      (prevProps.pluginId !== this.props.pluginId || prevProps.resetKey !== this.props.resetKey) &&
+      this.state.error
+    ) {
       this.setState({ error: null });
     }
   }
@@ -150,7 +286,7 @@ export const PluginTopbarSlot: React.FC<{
   if (!mod?.TopbarWidget) return null;
   const Widget = mod.TopbarWidget as React.FC<{ host: PluginClientHost; pluginId: string }>;
   return (
-    <PluginErrorBoundary pluginId={pluginId}>
+    <PluginErrorBoundary pluginId={pluginId} resetKey={loadedAt}>
       <Widget host={host} pluginId={pluginId} />
     </PluginErrorBoundary>
   );

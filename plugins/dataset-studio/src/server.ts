@@ -12,9 +12,12 @@ import {
 import {
   decodeZipEntryName,
   getImageMime,
+  IMAGE_EXTS,
+  isPathContainedReal,
   isSameOrNested,
   pathExistsOrSymlink,
   resolveSafeChildPath,
+  resolveSingleSegmentChild,
   safeDeleteDatasetDir,
   sanitizeDatasetName,
   scanDatasetItems,
@@ -37,6 +40,33 @@ async function extractTarArchiveSafely(buf: Buffer, filename: string, dst: strin
   const tmpFile = path.join(os.tmpdir(), `nova-ds-${Date.now()}-${Math.random().toString(36).slice(2, 6)}${path.extname(filename) || '.tar'}`);
   fs.writeFileSync(tmpFile, buf);
   try {
+    const verboseRes = await runTar(['-tvf', tmpFile]);
+    if (!verboseRes.ok) throw new Error(`读取 tar 压缩包元数据失败：${verboseRes.stderr}`);
+    const vLines = verboseRes.stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (vLines.length > MAX_ARCHIVE_FILES) {
+      throw new Error(`压缩包条目数超出上限（${MAX_ARCHIVE_FILES}）`);
+    }
+    let declaredBytes = 0;
+    for (const line of vLines) {
+      const entryType = line[0];
+      if (entryType !== '-' && entryType !== 'd') {
+        throw new Error(`压缩包包含不安全的符号链接/硬链接或特殊设备条目，已拦截：${line.slice(0, 120)}`);
+      }
+      const cols = line.split(/\s+/);
+      // bsdtar: mode links owner group size ... ; GNU tar: mode owner/group size ...
+      const sizeStr = /^\d+$/.test(cols[1] || '') ? cols[4] : cols[2];
+      const sz = Number(sizeStr);
+      if (Number.isFinite(sz) && sz > 0) {
+        declaredBytes += sz;
+        if (declaredBytes > MAX_ARCHIVE_BYTES) {
+          throw new Error('压缩包声明解压体积超过 2 GiB 安全限制');
+        }
+      }
+    }
+
     const listRes = await runTar(['-tf', tmpFile]);
     if (!listRes.ok) throw new Error(`读取 tar 压缩包失败：${listRes.stderr}`);
     const entries = listRes.stdout
@@ -70,41 +100,53 @@ export default defineServerPlugin({
       return dir;
     };
 
-    const listAll = async (): Promise<(DatasetRecord & { imageCount: number })[]> => {
+    const readDatasetRecord = (
+      root: string,
+      name: string,
+    ): (DatasetRecord & { imageCount: number; broken?: boolean }) | null => {
+      const full = resolveSingleSegmentChild(root, name);
+      if (!full) return null;
+      let lst: fs.Stats;
+      try {
+        lst = fs.lstatSync(full);
+      } catch {
+        return null;
+      }
+      const isLink = lst.isSymbolicLink();
+      let targetPath: string | null = null;
+      let broken = false;
+      if (isLink) {
+        try {
+          targetPath = fs.realpathSync(full);
+        } catch {
+          targetPath = null;
+          broken = true;
+        }
+      } else if (!lst.isDirectory()) {
+        return null;
+      }
+      const stats = broken ? { fileCount: 0, imageCount: 0, totalBytes: 0 } : scanDatasetStats(full);
+      return {
+        id: name,
+        name,
+        localPath: full,
+        importMode: isLink ? 'junction' : 'folder',
+        sourcePath: targetPath,
+        fileCount: stats.fileCount,
+        imageCount: stats.imageCount,
+        totalBytes: stats.totalBytes,
+        createdAt: Math.floor(lst.birthtimeMs || lst.mtimeMs),
+        ...(broken ? { broken: true } : {}),
+      };
+    };
+
+    const listAll = async (): Promise<(DatasetRecord & { imageCount: number; broken?: boolean })[]> => {
       const root = getRoot();
-      const out: (DatasetRecord & { imageCount: number })[] = [];
+      const out: (DatasetRecord & { imageCount: number; broken?: boolean })[] = [];
       for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
         if (ent.name.startsWith('.')) continue;
-        const full = path.join(root, ent.name);
-        let lst: fs.Stats;
-        try {
-          lst = fs.lstatSync(full);
-        } catch {
-          continue;
-        }
-        const isLink = lst.isSymbolicLink();
-        let targetPath: string | null = null;
-        if (isLink) {
-          try {
-            targetPath = fs.realpathSync(full);
-          } catch {
-            targetPath = null;
-          }
-        } else if (!lst.isDirectory()) {
-          continue;
-        }
-        const stats = scanDatasetStats(full);
-        out.push({
-          id: ent.name,
-          name: ent.name,
-          localPath: full,
-          importMode: isLink ? 'junction' : 'folder',
-          sourcePath: targetPath,
-          fileCount: stats.fileCount,
-          imageCount: stats.imageCount,
-          totalBytes: stats.totalBytes,
-          createdAt: Math.floor(lst.birthtimeMs || lst.mtimeMs),
-        });
+        const rec = readDatasetRecord(root, ent.name);
+        if (rec) out.push(rec);
       }
       return out.sort((a, b) => b.createdAt - a.createdAt);
     };
@@ -113,8 +155,9 @@ export default defineServerPlugin({
       id: ctx.pluginId,
       listDatasets: () => listAll(),
       getDataset: async (idOrName) => {
-        const items = await listAll();
-        return items.find((d) => d.id === idOrName || d.name === idOrName) ?? null;
+        const rec = readDatasetRecord(getRoot(), idOrName);
+        if (!rec || rec.broken) return null;
+        return rec;
       },
     };
     ctx.registry.registerDatasetProvider(provider);
@@ -140,7 +183,7 @@ export default defineServerPlugin({
         if (!name) return { status: 400, body: { ok: false, error: '数据集名称无效' } };
 
         const root = getRoot();
-        const dst = resolveSafeChildPath(root, name);
+        const dst = resolveSingleSegmentChild(root, name);
         if (!dst) return { status: 400, body: { ok: false, error: '非法目标路径' } };
         if (isSameOrNested(src, root) || isSameOrNested(src, dst)) {
           return { status: 400, body: { ok: false, error: '源文件夹不能与数据集根目录重叠或互相嵌套' } };
@@ -153,7 +196,15 @@ export default defineServerPlugin({
         if (mode === 'link') {
           fs.symlinkSync(src, dst, process.platform === 'win32' ? 'junction' : 'dir');
         } else {
-          fs.cpSync(src, dst, { recursive: true });
+          try {
+            await fs.promises.cp(src, dst, { recursive: true });
+          } catch (err) {
+            fs.rmSync(dst, { recursive: true, force: true });
+            return {
+              status: 500,
+              body: { ok: false, error: `复制文件夹失败：${err instanceof Error ? err.message : String(err)}` },
+            };
+          }
         }
         ctx.events.emit({ type: 'dataset.changed' });
         return { body: { ok: true, name, mode, path: dst } };
@@ -172,7 +223,7 @@ export default defineServerPlugin({
         const name = sanitizeDatasetName(rawName);
         if (!name) return { status: 400, body: { ok: false, error: '数据集名称无效' } };
         const root = getRoot();
-        const dst = resolveSafeChildPath(root, name);
+        const dst = resolveSingleSegmentChild(root, name);
         if (!dst) return { status: 400, body: { ok: false, error: '非法路径' } };
         if (pathExistsOrSymlink(dst)) return { status: 409, body: { ok: false, error: `数据集「${name}」已存在` } };
 
@@ -189,6 +240,10 @@ export default defineServerPlugin({
             }
             let totalBytes = 0;
             for (const entry of entries) {
+              const unixMode = (entry.header.attr >>> 16) & 0o170000;
+              if (unixMode === 0o120000) {
+                throw new Error(`ZIP 压缩包包含符号链接条目，已拦截：${entry.entryName}`);
+              }
               const isUtf8 = (entry.header.flags & 0x800) !== 0;
               const entryName = decodeZipEntryName(entry.rawEntryName, isUtf8);
               const target = validateArchiveEntryPath(dst, entryName);
@@ -196,6 +251,10 @@ export default defineServerPlugin({
               if (entry.isDirectory) {
                 fs.mkdirSync(target, { recursive: true });
               } else {
+                const declaredSize = Number(entry.header.size);
+                if (Number.isFinite(declaredSize) && totalBytes + declaredSize > MAX_ARCHIVE_BYTES) {
+                  throw new Error('压缩包解压体积超过 2 GiB 安全限制');
+                }
                 const data = entry.getData();
                 totalBytes += data.length;
                 if (totalBytes > MAX_ARCHIVE_BYTES) {
@@ -220,7 +279,7 @@ export default defineServerPlugin({
       method: 'DELETE',
       path: '/:name',
       handler: async (req) => {
-        const dst = resolveSafeChildPath(getRoot(), req.params.name || '');
+        const dst = resolveSingleSegmentChild(getRoot(), req.params.name || '');
         if (!dst || !pathExistsOrSymlink(dst)) {
           return { status: 404, body: { ok: false, error: '数据集不存在' } };
         }
@@ -234,8 +293,13 @@ export default defineServerPlugin({
       method: 'GET',
       path: '/:name/items',
       handler: async (req) => {
-        const dir = resolveSafeChildPath(getRoot(), req.params.name || '');
-        if (!dir || !fs.existsSync(dir)) return { status: 404, body: { ok: false, error: '数据集不存在' } };
+        const dir = resolveSingleSegmentChild(getRoot(), req.params.name || '');
+        if (!dir || !pathExistsOrSymlink(dir)) {
+          return { status: 404, body: { ok: false, error: '数据集不存在' } };
+        }
+        if (!fs.existsSync(dir)) {
+          return { status: 404, body: { ok: false, error: '数据集链接目标已失效（源文件夹不存在）' } };
+        }
         const items = scanDatasetItems(dir);
         return { body: { name: req.params.name, items } };
       },
@@ -245,33 +309,52 @@ export default defineServerPlugin({
       method: 'PUT',
       path: '/:name/caption',
       handler: async (req) => {
-        const dir = resolveSafeChildPath(getRoot(), req.params.name || '');
-        const body = (req.body ?? {}) as { filename?: string; caption?: string };
-        if (!dir || !body.filename) return { status: 400, body: { ok: false, error: '缺少参数' } };
+        const dir = resolveSingleSegmentChild(getRoot(), req.params.name || '');
+        const body = (req.body ?? {}) as { filename?: unknown; caption?: unknown };
+        if (!dir || typeof body.filename !== 'string' || !body.filename.trim() || typeof body.caption !== 'string') {
+          return { status: 400, body: { ok: false, error: '缺少或无效的参数' } };
+        }
+        if (!fs.existsSync(dir)) {
+          return { status: 404, body: { ok: false, error: '数据集不存在或链接已失效' } };
+        }
         const imgPath = resolveSafeChildPath(dir, body.filename);
         if (!imgPath) return { status: 400, body: { ok: false, error: '非法文件名' } };
-        const ext = path.extname(imgPath);
-        const capPath = path.join(path.dirname(imgPath), `${path.basename(imgPath, ext)}.txt`);
-        fs.writeFileSync(capPath, body.caption ?? '', 'utf8');
+        const ext = path.extname(imgPath).toLowerCase();
+        if (!IMAGE_EXTS.has(ext)) {
+          return { status: 400, body: { ok: false, error: '仅允许为支持的图片文件编辑标注' } };
+        }
+        if (!fs.existsSync(imgPath) || !fs.statSync(imgPath).isFile() || !isPathContainedReal(dir, imgPath)) {
+          return { status: 404, body: { ok: false, error: '目标图片不存在或越出数据集目录' } };
+        }
+        const capFileName = `${path.basename(imgPath, path.extname(imgPath))}.txt`;
+        const capPath = resolveSingleSegmentChild(path.dirname(imgPath), capFileName);
+        if (!capPath) return { status: 400, body: { ok: false, error: '非法标注文件名' } };
+        fs.writeFileSync(capPath, body.caption, 'utf8');
         return { body: { ok: true } };
       },
     });
 
-    const serveImage = (datasetName: string, relFile: string) => {
-      const dir = resolveSafeChildPath(getRoot(), datasetName);
-      if (!dir) return { status: 400, body: { error: '非法数据集' } };
+    const serveImage = async (datasetName: string, relFile: string) => {
+      const dir = resolveSingleSegmentChild(getRoot(), datasetName);
+      if (!dir || !fs.existsSync(dir)) return { status: 400, body: { error: '非法数据集' } };
       const img = resolveSafeChildPath(dir, relFile);
       if (!img || !fs.existsSync(img)) return { status: 404, body: { error: '图片不存在' } };
+      const ext = path.extname(img).toLowerCase();
+      if (!IMAGE_EXTS.has(ext)) {
+        return { status: 403, body: { error: '仅允许访问图片文件' } };
+      }
       try {
-        if (!fs.statSync(img).isFile()) return { status: 404, body: { error: '目标不是图片文件' } };
+        if (!fs.statSync(img).isFile() || !isPathContainedReal(dir, img)) {
+          return { status: 404, body: { error: '目标不是合法图片文件' } };
+        }
       } catch {
         return { status: 404, body: { error: '图片不可读取' } };
       }
-      const mime = getImageMime(path.extname(img));
+      const mime = getImageMime(ext);
       return {
         status: 200,
         headers: { 'Content-Type': mime, 'Cache-Control': 'public, max-age=60' },
-        body: fs.readFileSync(img),
+        body: await fs.promises.readFile(img),
       };
     };
 

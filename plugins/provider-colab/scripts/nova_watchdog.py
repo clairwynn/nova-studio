@@ -86,10 +86,11 @@ class Watchdog:
         if not addr:
             self.log("cannot release (%s): TBE_RUNTIME_ADDR unknown" % reason)
             return False
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         for attempt in range(1, RELEASE_ATTEMPTS + 1):
             try:
                 req = urllib.request.Request("http://%s/unassign" % addr, data=b"", method="POST")
-                with urllib.request.urlopen(req, timeout=30) as resp:
+                with opener.open(req, timeout=30) as resp:
                     status = resp.status
                 if status == 200:
                     self.log("released runtime (%s)" % reason)
@@ -102,13 +103,18 @@ class Watchdog:
 
     def idle_for(self, now):
         last = self.started
+        has_heartbeat = False
         heartbeat = self.config.get("heartbeat")
         if heartbeat:
             try:
                 last = max(last, os.path.getmtime(heartbeat))
+                has_heartbeat = True
             except OSError:
                 pass
         util = self.gpu_utilisation()
+        if util is None and not has_heartbeat:
+            # Non-GPU VM (CPU/TPU) without explicit heartbeat: do not falsely treat as idle
+            return 0.0
         if util is not None and util >= GPU_BUSY_PERCENT:
             self.last_gpu_busy = now
         return now - max(last, self.last_gpu_busy)
@@ -128,8 +134,10 @@ class Watchdog:
                 grace = grace if isinstance(grace, (int, float)) and grace >= 0 else 300
                 if deadline - grace <= now < deadline and not os.path.exists(self.marker):
                     try:
-                        with open(self.marker, "w") as fh:
+                        tmp_m = self.marker + ".tmp"
+                        with open(tmp_m, "w") as fh:
                             json.dump({"deadline_epoch": deadline, "started": now}, fh)
+                        os.replace(tmp_m, self.marker)
                     except OSError:
                         pass
                 if now >= deadline and self.release("deadline"):
@@ -151,8 +159,10 @@ def main():
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     pid_path = os.path.join(os.path.dirname(os.path.abspath(args.config)), "watchdog.pid")
     try:
-        with open(pid_path, "w") as fh:
+        tmp_pid = pid_path + ".tmp"
+        with open(tmp_pid, "w") as fh:
             fh.write(str(os.getpid()))
+        os.replace(tmp_pid, pid_path)
     except OSError:
         pass
     return Watchdog(args.config).run()

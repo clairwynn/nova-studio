@@ -8,6 +8,7 @@ import { runWslScript, shellQuote } from './wslTransport.js';
 
 export const MAX_CODE_BYTES = 256 * 1024;
 export const MAX_CONCURRENT_EXEC_SLOTS = 4;
+const MAX_OUTPUT_BUFFER_CHARS = 262_144;
 
 export interface TrackedCodeRun {
   id: string;
@@ -26,6 +27,7 @@ export interface ExecRunnerDeps {
   getDistro: () => string;
   getColabPath: () => string;
   getPythonPath: () => string;
+  getProxyUrl?: () => string;
   keepalive: WslHostKeepalive;
   accounts: AccountStore;
 }
@@ -59,12 +61,13 @@ export class ColabExecRunner {
   ): Promise<ExecResult> {
     const distro = this.deps.getDistro();
     await this.deps.keepalive.ensure(distro);
-    const timeoutSec = Math.max(15, Math.min(900, opts?.timeoutSec ?? 120));
+    const rawTimeout = typeof opts?.timeoutSec === 'number' && Number.isFinite(opts.timeoutSec) ? opts.timeoutSec : 120;
+    const timeoutSec = Math.max(15, Math.min(900, Math.round(rawTimeout)));
     const stateExpr = buildAccountStatePathExpr(accountId);
     const codeB64 = Buffer.from(pythonCode.replace(/\r\n/g, '\n'), 'utf8').toString('base64');
 
     const wslScript = `set -euo pipefail
-${buildColabResolveSnippet(this.deps.getColabPath(), this.deps.getPythonPath())}
+${buildColabResolveSnippet(this.deps.getColabPath(), this.deps.getPythonPath(), this.deps.getProxyUrl?.())}
 STATE=${stateExpr}
 TMP_PY=$(mktemp /tmp/nova_cell_XXXXXX.py)
 trap 'rm -f "$TMP_PY"' EXIT
@@ -90,6 +93,26 @@ fi`;
     });
   }
 
+  private evictCompletedEntries(): void {
+    if (this.tracked.size <= 40) return;
+    for (const [id, entry] of this.tracked.entries()) {
+      if (this.tracked.size <= 40) break;
+      if (entry.state !== 'running') {
+        this.tracked.delete(id);
+      }
+    }
+  }
+
+  private redactHistoryBestEffort(sessionName: string, script: string): void {
+    const secrets = new Set<string>();
+    for (const m of script.matchAll(/\b(hf_[A-Za-z0-9]{16,}|ya29\.[A-Za-z0-9._-]{20,}|ghp_[A-Za-z0-9]{20,})\b/g)) {
+      if (m[1]) secrets.add(m[1]);
+    }
+    if (secrets.size === 0) return;
+    const payload = Buffer.from(JSON.stringify(Array.from(secrets)), 'utf8');
+    void this.deps.accounts.callHelper('history-redact', [sessionName], payload, 10_000).catch(() => {});
+  }
+
   /**
    * Executes a Bash or Python script detached inside `/root/.nova-studio/code/<id>/`
    * so long commands never block the single-threaded Jupyter kernel and can be cancelled cleanly.
@@ -113,7 +136,8 @@ fi`;
     }
 
     const activeCount = Array.from(this.tracked.values()).filter((t) => t.state === 'running').length;
-    if (activeCount >= MAX_CONCURRENT_EXEC_SLOTS) {
+    // Never reject ignoreCancel teardown/kill commands even when normal slots are full (AGENTS.md §2.4)
+    if (!opts?.ignoreCancel && activeCount >= MAX_CONCURRENT_EXEC_SLOTS) {
       return {
         ok: false,
         exitCode: null,
@@ -136,19 +160,21 @@ fi`;
       finishedAt: null,
     };
     this.tracked.set(runId, rec);
-    // Keep only latest 40 tracked runs in memory
-    if (this.tracked.size > 40) {
-      const oldest = Array.from(this.tracked.keys())[0];
-      if (oldest && this.tracked.get(oldest)?.state !== 'running') this.tracked.delete(oldest);
-    }
+    this.evictCompletedEntries();
 
-    const ext = language === 'python' ? 'py' : 'sh';
-    const payloadB64 = Buffer.from(script.replace(/\r\n/g, '\n'), 'utf8').toString('base64');
-    const runnerCmd = language === 'python' ? '["python3", "-u", code_file]' : '["bash", code_file]';
+    try {
+      const ext = language === 'python' ? 'py' : 'sh';
+      const payloadB64 = Buffer.from(script.replace(/\r\n/g, '\n'), 'utf8').toString('base64');
+      const runnerCmd = language === 'python' ? '["python3", "-u", code_file]' : '["bash", code_file]';
 
-    const launcherPy = `import base64, os, subprocess, sys
+      const launcherPy = `import base64, os, subprocess, sys
 base = f"/root/.nova-studio/code/${runId}"
 os.makedirs(base, exist_ok=True)
+try:
+    with open("/root/.nova-studio/heartbeat", "a"):
+        os.utime("/root/.nova-studio/heartbeat", None)
+except OSError:
+    pass
 code_file = os.path.join(base, "code.${ext}")
 with open(code_file, "wb") as f:
     f.write(base64.b64decode(${JSON.stringify(payloadB64)}))
@@ -160,11 +186,21 @@ log_p = os.path.join(base, "output.log")
 exit_p = os.path.join(base, "exit")
 pid_p = os.path.join(base, "pid")
 os.chdir("/content" if os.path.isdir("/content") else "/")
-with open(log_p, "ab", buffering=0) as log_f:
-    p = subprocess.Popen(${runnerCmd}, stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)
-    with open(pid_p, "w") as pf:
-        pf.write(str(p.pid))
-    rc = p.wait()
+rc = 1
+try:
+    with open(log_p, "ab", buffering=0) as log_f:
+        p = subprocess.Popen(${runnerCmd}, stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)
+        with open(pid_p + ".tmp", "w") as pf:
+            pf.write(str(p.pid))
+        os.replace(pid_p + ".tmp", pid_p)
+        rc = p.wait()
+except Exception as exc:
+    try:
+        with open(log_p, "ab") as log_f:
+            log_f.write(f"\\n[nova-exec] launch error: {exc}\\n".encode("utf-8", "replace"))
+    except OSError:
+        pass
+    rc = 1
 tmp_e = exit_p + ".tmp"
 with open(tmp_e, "w") as ef:
     ef.write(str(rc))
@@ -176,95 +212,133 @@ subprocess.Popen([sys.executable, wrapper, base, code_file], stdin=subprocess.DE
 print("NOVA_EXEC_STARTED:${runId}")
 `;
 
-    const startRes = await this.runDirectPython(sessionName, accountId, launcherPy, {
-      timeoutSec: 60,
-      signal: opts?.signal,
-      ignoreCancel: opts?.ignoreCancel,
-    });
-    if (!startRes.ok || !startRes.stdout.includes(`NOVA_EXEC_STARTED:${runId}`)) {
-      rec.state = 'failed';
-      rec.finishedAt = Date.now();
-      rec.error = startRes.error || '启动远端命令失败';
-      return { ok: false, exitCode: null, stdout: '', stderr: startRes.stderr, error: rec.error };
-    }
-
-    const deadline = Date.now() + (opts?.timeoutMs ?? 600_000);
-    let offset = 0;
-    let pollErrs = 0;
-
-    while (true) {
-      const userAborted = (!opts?.ignoreCancel && Boolean(opts?.signal?.aborted)) || this.cancelFlags.has(runId);
-      if (userAborted || Date.now() > deadline) {
-        await this.killRemoteCode(sessionName, accountId, runId).catch(() => {});
-        rec.state = userAborted ? 'cancelled' : 'failed';
+      const startRes = await this.runDirectPython(sessionName, accountId, launcherPy, {
+        timeoutSec: 60,
+        signal: opts?.signal,
+        ignoreCancel: opts?.ignoreCancel,
+      });
+      if (!startRes.ok || !startRes.stdout.includes(`NOVA_EXEC_STARTED:${runId}`)) {
+        rec.state = 'failed';
         rec.finishedAt = Date.now();
-        rec.error = userAborted ? '命令已取消' : '命令执行超时';
-        this.cancelFlags.delete(runId);
-        return { ok: false, exitCode: rec.exitCode, stdout: rec.output, stderr: '', error: rec.error };
+        rec.error = startRes.error || '启动远端命令失败';
+        return { ok: false, exitCode: null, stdout: '', stderr: startRes.stderr, error: rec.error };
       }
 
-      const pollPy = `import json, os
+      const timeoutMs =
+        typeof opts?.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+          ? opts.timeoutMs
+          : 600_000;
+      const deadline = Date.now() + timeoutMs;
+      let offset = 0;
+      let pollErrs = 0;
+
+      while (true) {
+        const userAborted = (!opts?.ignoreCancel && Boolean(opts?.signal?.aborted)) || this.cancelFlags.has(runId);
+        if (userAborted || Date.now() > deadline) {
+          await this.killRemoteCode(sessionName, accountId, runId).catch(() => {});
+          rec.state = userAborted ? 'cancelled' : 'failed';
+          rec.finishedAt = Date.now();
+          rec.error = userAborted ? '命令已取消' : '命令执行超时';
+          return { ok: false, exitCode: rec.exitCode, stdout: rec.output, stderr: '', error: rec.error };
+        }
+
+        const pollPy = `import json, os, shutil
 base = "/root/.nova-studio/code/${runId}"
 log_p = os.path.join(base, "output.log")
 exit_p = os.path.join(base, "exit")
 off = ${offset}
 chunk = ""
 new_off = off
+sz = 0
 if os.path.exists(log_p):
     sz = os.path.getsize(log_p)
     if off < sz:
         with open(log_p, "rb") as f:
             f.seek(off)
-            raw = f.read(32768)
+            raw = f.read(131072)
             new_off = off + len(raw)
             chunk = raw.decode("utf-8", errors="replace")
 rc = None
-if os.path.exists(exit_p):
+if os.path.exists(exit_p) and new_off >= sz:
     try:
         rc = int(open(exit_p).read().strip())
     except Exception:
         rc = 1
+    shutil.rmtree(base, ignore_errors=True)
 print("NOVA_CODE_POLL:" + json.dumps({"offset": new_off, "rc": rc, "chunk": chunk}))
 `;
-      const p = await this.runDirectPython(sessionName, accountId, pollPy, {
-        timeoutSec: 45,
-        signal: opts?.signal,
-        ignoreCancel: opts?.ignoreCancel,
-      });
-      if (!p.ok) {
-        pollErrs++;
-        if (pollErrs >= 5) {
-          rec.state = 'failed';
-          rec.finishedAt = Date.now();
-          rec.error = p.error || '轮询命令输出失败';
-          return { ok: false, exitCode: null, stdout: rec.output, stderr: p.stderr, error: rec.error };
+        const p = await this.runDirectPython(sessionName, accountId, pollPy, {
+          timeoutSec: 45,
+          signal: opts?.signal,
+          ignoreCancel: opts?.ignoreCancel,
+        });
+        const abortedAfterPoll = (!opts?.ignoreCancel && Boolean(opts?.signal?.aborted)) || this.cancelFlags.has(runId);
+        if (abortedAfterPoll) continue;
+        if (!p.ok) {
+          pollErrs++;
+          if (pollErrs >= 5) {
+            rec.state = 'failed';
+            rec.finishedAt = Date.now();
+            rec.error = p.error || '轮询命令输出失败';
+            return { ok: false, exitCode: null, stdout: rec.output, stderr: p.stderr, error: rec.error };
+          }
+          await sleepAbortable(2000 * pollErrs, opts?.ignoreCancel ? undefined : opts?.signal);
+          continue;
         }
-        await sleep(2000 * pollErrs);
-        continue;
+        pollErrs = 0;
+        const pollLine = p.stdout.split(/\r?\n/).find((l) => l.startsWith('NOVA_CODE_POLL:'));
+        if (pollLine) {
+          let parsed: { offset: number; rc: number | null; chunk: string } | null = null;
+          try {
+            parsed = JSON.parse(pollLine.slice('NOVA_CODE_POLL:'.length)) as {
+              offset: number;
+              rc: number | null;
+              chunk: string;
+            };
+          } catch {
+            parsed = null;
+          }
+          if (parsed) {
+            offset = parsed.offset;
+            if (parsed.chunk) {
+              rec.output = (rec.output + parsed.chunk).slice(-MAX_OUTPUT_BUFFER_CHARS);
+              opts?.onOutput?.(parsed.chunk);
+            }
+            if (parsed.rc !== null) {
+              rec.exitCode = parsed.rc;
+              rec.state = parsed.rc === 0 ? 'succeeded' : 'failed';
+              rec.finishedAt = Date.now();
+              const tail = rec.output.trim().slice(-400);
+              const errMsg =
+                parsed.rc === 0 ? undefined : tail ? `退出码 ${parsed.rc}：${tail}` : `退出码 ${parsed.rc}`;
+              rec.error = errMsg;
+              return {
+                ok: parsed.rc === 0,
+                exitCode: parsed.rc,
+                stdout: rec.output,
+                stderr: '',
+                error: errMsg,
+              };
+            }
+          }
+        }
+        await sleepAbortable(1500, opts?.ignoreCancel ? undefined : opts?.signal);
       }
-      pollErrs = 0;
-      const m = p.stdout.match(/NOVA_CODE_POLL:(\{.*\})/);
-      if (m) {
-        const parsed = JSON.parse(m[1]!) as { offset: number; rc: number | null; chunk: string };
-        offset = parsed.offset;
-        if (parsed.chunk) {
-          rec.output = (rec.output + parsed.chunk).slice(-65_536);
-          opts?.onOutput?.(parsed.chunk);
-        }
-        if (parsed.rc !== null) {
-          rec.exitCode = parsed.rc;
-          rec.state = parsed.rc === 0 ? 'succeeded' : 'failed';
-          rec.finishedAt = Date.now();
-          return {
-            ok: parsed.rc === 0,
-            exitCode: parsed.rc,
-            stdout: rec.output,
-            stderr: '',
-            error: parsed.rc === 0 ? undefined : `退出码 ${parsed.rc}`,
-          };
-        }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (rec.state === 'running') {
+        rec.state = 'failed';
+        rec.finishedAt = Date.now();
+        rec.error = msg;
       }
-      await sleep(1500);
+      return { ok: false, exitCode: rec.exitCode, stdout: rec.output, stderr: '', error: msg };
+    } finally {
+      if (rec.state === 'running') {
+        rec.state = 'failed';
+        rec.finishedAt = Date.now();
+      }
+      this.cancelFlags.delete(runId);
+      this.redactHistoryBestEffort(sessionName, script);
     }
   }
 
@@ -277,20 +351,26 @@ print("NOVA_CODE_POLL:" + json.dumps({"offset": new_off, "rc": rc, "chunk": chun
   }
 
   private async killRemoteCode(sessionName: string, accountId: string, runId: string): Promise<void> {
-    const killPy = `import os, signal, time
-pid_p = "/root/.nova-studio/code/${runId}/pid"
+    const killPy = `import os, shutil, signal, time
+base = "/root/.nova-studio/code/${runId}"
+pid_p = os.path.join(base, "pid")
 if os.path.exists(pid_p):
-    pid = int(open(pid_p).read().strip())
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(pid, sig)
-        except Exception:
+    try:
+        pid = int(open(pid_p).read().strip())
+    except Exception:
+        pid = None
+    if pid:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
-                os.kill(pid, sig)
+                os.killpg(pid, sig)
             except Exception:
-                pass
-        if sig == signal.SIGTERM:
-            time.sleep(2)
+                try:
+                    os.kill(pid, sig)
+                except Exception:
+                    pass
+            if sig == signal.SIGTERM:
+                time.sleep(2)
+shutil.rmtree(base, ignore_errors=True)
 `;
     await this.runDirectPython(sessionName, accountId, killPy, { timeoutSec: 25, ignoreCancel: true });
   }
@@ -304,6 +384,7 @@ if os.path.exists(pid_p):
       idleTimeoutSec: number | null;
       graceSec: number;
     },
+    signal?: AbortSignal,
   ): Promise<boolean> {
     const watchdogSrc = fs.readFileSync(path.join(pluginRootDir, 'scripts', 'nova_watchdog.py'), 'utf8');
     const srcB64 = Buffer.from(watchdogSrc, 'utf8').toString('base64');
@@ -322,12 +403,20 @@ base = "/root/.nova-studio"
 os.makedirs(base, exist_ok=True)
 wp = os.path.join(base, "watchdog.py")
 cp = os.path.join(base, "watchdog.json")
-with open(wp, "wb") as f:
+marker = os.path.join(base, "winddown")
+if os.path.exists(marker):
+    try:
+        os.remove(marker)
+    except OSError:
+        pass
+with open(wp + ".tmp", "wb") as f:
     f.write(base64.b64decode(${JSON.stringify(srcB64)}))
+os.replace(wp + ".tmp", wp)
 cfg = json.loads(${JSON.stringify(cfgJson)})
 cfg["runtime_addr"] = os.environ.get("TBE_RUNTIME_ADDR") or ""
-with open(cp, "w", encoding="utf-8") as f:
+with open(cp + ".tmp", "w", encoding="utf-8") as f:
     json.dump(cfg, f)
+os.replace(cp + ".tmp", cp)
 pid_p = os.path.join(base, "watchdog.pid")
 if os.path.exists(pid_p):
     try:
@@ -338,9 +427,10 @@ subprocess.Popen([sys.executable, wp, "--config", cp], stdin=subprocess.DEVNULL,
 print("NOVA_WATCHDOG_ARMED")
 `;
     for (let attempt = 1; attempt <= 3; attempt++) {
-      const r = await this.runDirectPython(sessionName, accountId, py, { timeoutSec: 45 });
+      if (signal?.aborted) return false;
+      const r = await this.runDirectPython(sessionName, accountId, py, { timeoutSec: 45, signal });
       if (r.ok && r.stdout.includes('NOVA_WATCHDOG_ARMED')) return true;
-      await sleep(1500);
+      await sleepAbortable(1500, signal);
     }
     return false;
   }
@@ -351,26 +441,63 @@ print("NOVA_WATCHDOG_ARMED")
     patch: { deadline_epoch?: number | null; idle_timeout_s?: number | null; cancelled?: boolean },
   ): Promise<boolean> {
     const py = `import json, os
-cp = "/root/.nova-studio/watchdog.json"
+base = "/root/.nova-studio"
+cp = os.path.join(base, "watchdog.json")
+pid_p = os.path.join(base, "watchdog.pid")
+marker = os.path.join(base, "winddown")
 cfg = {}
 if os.path.exists(cp):
     try:
         cfg = json.load(open(cp))
     except Exception:
         cfg = {}
-cfg.update(json.loads(${JSON.stringify(JSON.stringify(patch))}))
-os.makedirs("/root/.nova-studio", exist_ok=True)
+patch = json.loads(${JSON.stringify(JSON.stringify(patch))})
+cfg.update(patch)
+os.makedirs(base, exist_ok=True)
 tmp = cp + ".tmp"
 with open(tmp, "w", encoding="utf-8") as f:
     json.dump(cfg, f)
 os.replace(tmp, cp)
-print("NOVA_WATCHDOG_UPDATED")
+if patch.get("deadline_epoch") is not None and os.path.exists(marker):
+    try:
+        os.remove(marker)
+    except OSError:
+        pass
+try:
+    with open(os.path.join(base, "heartbeat"), "a"):
+        os.utime(os.path.join(base, "heartbeat"), None)
+except OSError:
+    pass
+alive = False
+if os.path.exists(pid_p):
+    try:
+        os.kill(int(open(pid_p).read().strip()), 0)
+        alive = True
+    except Exception:
+        try:
+    with open(os.path.join(base, "heartbeat"), "a"):
+        os.utime(os.path.join(base, "heartbeat"), None)
+except OSError:
+    pass
+alive = False
+print("NOVA_WATCHDOG_UPDATED" if (alive or patch.get("cancelled")) else "NOVA_WATCHDOG_DEAD")
 `;
     const r = await this.runDirectPython(sessionName, accountId, py, { timeoutSec: 30 });
     return r.ok && r.stdout.includes('NOVA_WATCHDOG_UPDATED');
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }

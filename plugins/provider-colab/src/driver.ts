@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -41,6 +42,7 @@ export interface CliInstallState {
   running: boolean;
   method: CliInstallMethod | null;
   logs: string[];
+  logSeq: number;
   ok: boolean | null;
   error?: string;
 }
@@ -56,7 +58,7 @@ export interface ColabDriver {
   startCliInstall(method: CliInstallMethod): Promise<CliInstallState>;
   cancelCliInstall(): void;
   getCliInstallState(): CliInstallState;
-  getSlotStatus(): Promise<KeyringSlotStatus>;
+  getSlotStatus(force?: boolean): Promise<KeyringSlotStatus>;
   getPendingOAuth(): PendingOAuthState | null;
   adoptCliAccount(): Promise<SavedAccountMeta>;
   startOAuthLogin(): Promise<PendingOAuthState>;
@@ -66,11 +68,17 @@ export interface ColabDriver {
   switchAccount(targetId: string): Promise<SavedAccountMeta>;
   removeAccount(targetId: string): Promise<void>;
   getOverview(bypassCache?: boolean): Promise<ComputeOverview>;
+  validateStartRequest(req: AcquireGpuRequest): Promise<{ ok: true } | { ok: false; status: number; error: string }>;
   acquire(req: AcquireGpuRequest, onEvent: (e: ProvisionEvent) => void, signal?: AbortSignal): Promise<ComputeSession>;
   listActiveProvisions(): Omit<ActiveProvisionTask, 'abort'>[];
   cancelProvision(taskId: string): boolean;
   stopSession(target: Pick<ComputeSession, 'name' | 'endpoint' | 'accountId'>, reason?: 'user' | 'cli' | 'cost_guard'): Promise<void>;
-  extendSession(nameOrEp: string, accountId?: string, bySec?: number): Promise<{ ok: boolean; autoStopAtMs: number | null; message?: string }>;
+  extendSession(
+    nameOrEp: string,
+    accountId?: string,
+    bySec?: number,
+    mode?: 'additive' | 'sliding',
+  ): Promise<{ ok: boolean; autoStopAtMs: number | null; message?: string }>;
   setAutoStop(nameOrEp: string, accountId: string | undefined, inSec: number): Promise<{ ok: boolean; autoStopAtMs: number }>;
   cancelAutoStop(nameOrEp: string, accountId?: string): Promise<{ ok: boolean }>;
   openPortForward(session: ComputeSession, remotePort: number, localPort: number, healthPath?: string): Promise<PortForwardInfo>;
@@ -102,6 +110,8 @@ export interface WslColabDriverOpts {
   onNotify: (level: 'info' | 'warning' | 'error', title: string, body: string) => void;
 }
 
+const SLOT_STATUS_CACHE_MS = 15_000;
+
 export class WslColabDriver implements ColabDriver {
   private readonly keepalive = new WslHostKeepalive();
   private readonly accounts: AccountStore;
@@ -112,12 +122,13 @@ export class WslColabDriver implements ColabDriver {
   private readonly costGuard: ColabCostGuard;
   private readonly provisioner: ColabProvisioner;
 
-  private envCache: { ts: number; data: EnvironmentReport } | null = null;
+  private envCache: { ts: number; sig: string; data: EnvironmentReport } | null = null;
   private overviewCache: { ts: number; data: ComputeOverview } | null = null;
   private inflightOverview: Promise<ComputeOverview> | null = null;
-  private lastSlotStatus: KeyringSlotStatus | null = null;
+  private lastSlotStatus: { ts: number; data: KeyringSlotStatus } | null = null;
   private cliInstallAbort: AbortController | null = null;
-  private cliInstallState: CliInstallState = { running: false, method: null, logs: [], ok: null };
+  private cliInstallEmitTimer: ReturnType<typeof setTimeout> | null = null;
+  private cliInstallState: CliInstallState = { running: false, method: null, logs: [], logSeq: 0, ok: null };
 
   constructor(private readonly opts: WslColabDriverOpts) {
     this.accounts = new AccountStore({
@@ -134,6 +145,7 @@ export class WslColabDriver implements ColabDriver {
       getDistro: opts.getDistro,
       getColabPath: opts.getColabPath,
       getPythonPath: opts.getPythonPath,
+      getProxyUrl: opts.getProxyUrl,
       keepalive: this.keepalive,
       accounts: this.accounts,
     });
@@ -142,17 +154,25 @@ export class WslColabDriver implements ColabDriver {
       getDistro: opts.getDistro,
       getColabPath: opts.getColabPath,
       getPythonPath: opts.getPythonPath,
+      getProxyUrl: opts.getProxyUrl,
+      slotLock: this.accounts.slotLock,
       keepalive: this.keepalive,
       onChange: () => {
         this.overviewCache = null;
         this.opts.onChanged();
       },
     });
+    this.usage = new UsageTracker(this.accounts, this.ledger, opts.providerId, async () => {
+      await this.costGuard.runGuardRound();
+      this.overviewCache = null;
+      this.opts.onChanged();
+    });
     this.costGuard = new ColabCostGuard({
       pluginRootDir: opts.pluginRootDir,
       getDistro: opts.getDistro,
       getColabPath: opts.getColabPath,
       getPythonPath: opts.getPythonPath,
+      getProxyUrl: opts.getProxyUrl,
       accounts: this.accounts,
       ledger: this.ledger,
       execRunner: this.execRunner,
@@ -160,17 +180,13 @@ export class WslColabDriver implements ColabDriver {
       closeTunnelsForSession: (s) => this.tunnels.closeForSession(s),
       onNotify: opts.onNotify,
     });
-    this.usage = new UsageTracker(this.accounts, this.ledger, opts.providerId, async () => {
-      await this.costGuard.runGuardRound();
-      this.overviewCache = null;
-      this.opts.onChanged();
-    });
     this.provisioner = new ColabProvisioner({
       providerId: opts.providerId,
       pluginRootDir: opts.pluginRootDir,
       getDistro: opts.getDistro,
       getColabPath: opts.getColabPath,
       getPythonPath: opts.getPythonPath,
+      getProxyUrl: opts.getProxyUrl,
       keepalive: this.keepalive,
       accounts: this.accounts,
       ledger: this.ledger,
@@ -186,14 +202,32 @@ export class WslColabDriver implements ColabDriver {
 
   async dispose(): Promise<void> {
     this.usage.dispose();
+    if (this.cliInstallEmitTimer) {
+      clearTimeout(this.cliInstallEmitTimer);
+      this.cliInstallEmitTimer = null;
+    }
     this.cliInstallAbort?.abort();
     await this.tunnels.closeAll();
     this.accounts.dispose();
     this.keepalive.stop();
   }
 
+  private assertActiveAccountForCli(sessionAccountId?: string): string {
+    const activeId = this.accounts.getActiveAccountId();
+    if (!activeId) {
+      throw new Error('当前未激活 Google 账号，请先在「云端算力 → 账号与额度」登录或激活账号');
+    }
+    if (sessionAccountId && sessionAccountId !== activeId) {
+      const owner = this.accounts.listSaved().find((a) => a.id === sessionAccountId);
+      const label = owner ? owner.email : sessionAccountId;
+      throw new Error(`该会话属于账号 ${label}，请先切换为活跃账号后再执行此操作`);
+    }
+    return sessionAccountId || activeId;
+  }
+
   async getEnvironment(force = false): Promise<EnvironmentReport> {
-    if (!force && this.envCache && Date.now() - this.envCache.ts < 30_000) {
+    const sig = `${this.opts.getDistro()}|${this.opts.getColabPath()}|${this.opts.getPythonPath()}`;
+    if (!force && this.envCache && this.envCache.sig === sig && Date.now() - this.envCache.ts < 30_000) {
       return this.envCache.data;
     }
     const data = await probeWslEnvironment({
@@ -202,7 +236,7 @@ export class WslColabDriver implements ColabDriver {
       colabPath: this.opts.getColabPath(),
       pythonPath: this.opts.getPythonPath(),
     });
-    this.envCache = { ts: Date.now(), data };
+    this.envCache = { ts: Date.now(), sig, data };
     return data;
   }
 
@@ -210,26 +244,47 @@ export class WslColabDriver implements ColabDriver {
     return { ...this.cliInstallState, logs: [...this.cliInstallState.logs] };
   }
 
+  private scheduleCliInstallEmit(): void {
+    if (this.cliInstallEmitTimer) return;
+    this.cliInstallEmitTimer = setTimeout(() => {
+      this.cliInstallEmitTimer = null;
+      this.opts.onChanged();
+    }, 250);
+  }
+
   async startCliInstall(method: CliInstallMethod): Promise<CliInstallState> {
     if (this.cliInstallState.running) return this.getCliInstallState();
     const abort = new AbortController();
     this.cliInstallAbort = abort;
-    this.cliInstallState = { running: true, method, logs: [`[*] 开始通过 ${method} 安装 google-colab-cli...`], ok: null };
+    this.cliInstallState = {
+      running: true,
+      method,
+      logs: [`[*] 开始通过 ${method} 安装 google-colab-cli...`],
+      logSeq: 1,
+      ok: null,
+    };
     this.opts.onChanged();
 
     void installColabCliInWsl({
       distro: this.opts.getDistro(),
       method,
+      proxyUrl: this.opts.getProxyUrl?.(),
       signal: abort.signal,
       onLog: (line) => {
         this.cliInstallState.logs = [...this.cliInstallState.logs.slice(-199), line];
-        this.opts.onChanged();
+        this.cliInstallState.logSeq++;
+        this.scheduleCliInstallEmit();
       },
     }).then(async (res) => {
+      if (this.cliInstallEmitTimer) {
+        clearTimeout(this.cliInstallEmitTimer);
+        this.cliInstallEmitTimer = null;
+      }
       this.cliInstallState.running = false;
       this.cliInstallState.ok = res.ok;
       this.cliInstallState.error = res.error;
       this.envCache = null;
+      this.lastSlotStatus = null;
       this.accounts.stopHelper();
       await this.getEnvironment(true).catch(() => {});
       this.opts.onChanged();
@@ -242,9 +297,12 @@ export class WslColabDriver implements ColabDriver {
     this.cliInstallAbort?.abort();
   }
 
-  async getSlotStatus(): Promise<KeyringSlotStatus> {
+  async getSlotStatus(force = false): Promise<KeyringSlotStatus> {
+    if (!force && this.lastSlotStatus && Date.now() - this.lastSlotStatus.ts < SLOT_STATUS_CACHE_MS) {
+      return this.lastSlotStatus.data;
+    }
     const st = await this.accounts.syncSlotStatus();
-    this.lastSlotStatus = st;
+    this.lastSlotStatus = { ts: Date.now(), data: st };
     return st;
   }
 
@@ -254,6 +312,7 @@ export class WslColabDriver implements ColabDriver {
 
   async adoptCliAccount(): Promise<SavedAccountMeta> {
     const acc = await this.accounts.adoptCliAccount();
+    this.lastSlotStatus = null;
     this.overviewCache = null;
     await this.usage.refreshAll().catch(() => {});
     this.opts.onChanged();
@@ -262,12 +321,14 @@ export class WslColabDriver implements ColabDriver {
 
   async startOAuthLogin(): Promise<PendingOAuthState> {
     const st = await this.accounts.startOAuthLogin(() => this.tunnels.closeAll());
+    this.lastSlotStatus = null;
     this.opts.onChanged();
     return st;
   }
 
   async submitOAuthCode(code: string): Promise<SavedAccountMeta> {
     const acc = await this.accounts.submitOAuthCode(code);
+    this.lastSlotStatus = null;
     this.overviewCache = null;
     await this.usage.refreshAll().catch(() => {});
     this.opts.onChanged();
@@ -276,6 +337,7 @@ export class WslColabDriver implements ColabDriver {
 
   async cancelOAuthLogin(): Promise<void> {
     await this.accounts.cancelOAuthLogin();
+    this.lastSlotStatus = null;
     this.opts.onChanged();
   }
 
@@ -293,6 +355,7 @@ export class WslColabDriver implements ColabDriver {
 
   async switchAccount(targetId: string): Promise<SavedAccountMeta> {
     const acc = await this.accounts.switchAccount(targetId, () => this.tunnels.closeAll());
+    this.lastSlotStatus = null;
     this.overviewCache = null;
     await this.usage.refreshAll().catch(() => {});
     this.opts.onChanged();
@@ -300,9 +363,14 @@ export class WslColabDriver implements ColabDriver {
   }
 
   async removeAccount(targetId: string): Promise<void> {
-    const built = this.usage.buildAccountsAndSessions();
-    const hasLive = built.sessions.some((s) => s.accountId === targetId);
+    // Refresh live assignments first AND cross-check local managed ledger so offline mode never deletes an account with active VMs
+    const live = await this.usage.refreshAll().catch(() => this.usage.buildAccountsAndSessions());
+    const hasLive =
+      live.sessions.some((s) => s.accountId === targetId) ||
+      this.ledger.listManaged().some((m) => m.accountId === targetId);
     await this.accounts.removeAccount(targetId, hasLive);
+    this.usage.purgeAccount(targetId);
+    this.lastSlotStatus = null;
     this.overviewCache = null;
     this.opts.onChanged();
   }
@@ -319,7 +387,7 @@ export class WslColabDriver implements ColabDriver {
         return data;
       })
       .finally(() => {
-        this.inflightOverview = null;
+        if (this.inflightOverview === task) this.inflightOverview = null;
       });
     this.inflightOverview = task;
     return task;
@@ -342,7 +410,7 @@ export class WslColabDriver implements ColabDriver {
       };
     }
 
-    const slot = await this.getSlotStatus();
+    const slot = await this.getSlotStatus(forceRefresh);
     if (!slot.keyringAvailable) {
       return {
         providerId: this.opts.providerId,
@@ -377,6 +445,10 @@ export class WslColabDriver implements ColabDriver {
     };
   }
 
+  validateStartRequest(req: AcquireGpuRequest) {
+    return this.provisioner.validateStartPreconditions(req);
+  }
+
   acquire(req: AcquireGpuRequest, onEvent: (e: ProvisionEvent) => void, signal?: AbortSignal): Promise<ComputeSession> {
     return this.provisioner.acquire(req, onEvent, signal);
   }
@@ -399,14 +471,18 @@ export class WslColabDriver implements ColabDriver {
     this.opts.onChanged();
   }
 
-  async extendSession(nameOrEp: string, accountId?: string, bySec?: number) {
-    const res = await this.costGuard.extendSession(nameOrEp, accountId, bySec);
+  async extendSession(nameOrEp: string, accountId?: string, bySec?: number, mode: 'additive' | 'sliding' = 'additive') {
+    const rec = this.ledger.getManaged(nameOrEp, accountId);
+    if (rec) this.assertActiveAccountForCli(rec.accountId);
+    const res = await this.costGuard.extendSession(nameOrEp, accountId, bySec, mode);
     this.overviewCache = null;
     this.opts.onChanged();
     return res;
   }
 
   async setAutoStop(nameOrEp: string, accountId: string | undefined, inSec: number) {
+    const rec = this.ledger.getManaged(nameOrEp, accountId);
+    if (rec) this.assertActiveAccountForCli(rec.accountId);
     const res = await this.costGuard.setAutoStop(nameOrEp, accountId, inSec);
     this.overviewCache = null;
     this.opts.onChanged();
@@ -414,6 +490,8 @@ export class WslColabDriver implements ColabDriver {
   }
 
   async cancelAutoStop(nameOrEp: string, accountId?: string) {
+    const rec = this.ledger.getManaged(nameOrEp, accountId);
+    if (rec) this.assertActiveAccountForCli(rec.accountId);
     const res = await this.costGuard.cancelAutoStop(nameOrEp, accountId);
     this.overviewCache = null;
     this.opts.onChanged();
@@ -421,7 +499,7 @@ export class WslColabDriver implements ColabDriver {
   }
 
   openPortForward(session: ComputeSession, remotePort: number, localPort: number, healthPath?: string): Promise<PortForwardInfo> {
-    const accId = session.accountId || this.accounts.getActiveAccountId() || '';
+    const accId = this.assertActiveAccountForCli(session.accountId);
     return this.tunnels.open({ sessionName: session.name, accountId: accId, remotePort, localPort, healthPath });
   }
 
@@ -430,7 +508,7 @@ export class WslColabDriver implements ColabDriver {
   }
 
   exec(session: ComputeSession, script: string, opts?: ExecOptions, language: 'bash' | 'python' = 'bash'): Promise<ExecResult> {
-    const accId = session.accountId || this.accounts.getActiveAccountId() || '';
+    const accId = this.assertActiveAccountForCli(session.accountId);
     return this.execRunner.runDetachedScript(session.name, accId, language, script, opts);
   }
 
@@ -438,27 +516,39 @@ export class WslColabDriver implements ColabDriver {
     return this.execRunner.cancelTracked(runId);
   }
 
-  uploadFile(session: ComputeSession, localPath: string, remotePath: string, transfer?: TransferOptions): Promise<void> {
+  async uploadFile(session: ComputeSession, localPath: string, remotePath: string, transfer?: TransferOptions): Promise<void> {
+    const accId = this.assertActiveAccountForCli(session.accountId);
+    await this.keepalive.ensure(this.opts.getDistro());
     return uploadFileSmart({
       distro: this.opts.getDistro(),
       sessionName: session.name,
-      accountId: session.accountId || this.accounts.getActiveAccountId() || undefined,
+      accountId: accId,
+      colabPath: this.opts.getColabPath(),
+      proxyUrl: this.opts.getProxyUrl?.(),
       localPath,
       remotePath,
       transfer,
-      runRemoteBash: (s, t) => this.exec(session, s, { timeoutMs: t }),
+      withSlotRead: (fn) => this.accounts.slotLock.acquireRead(fn),
+      runRemoteBash: (s, t, ignoreCancel) =>
+        this.exec(session, s, { timeoutMs: t, signal: ignoreCancel ? undefined : transfer?.signal, ignoreCancel }),
     });
   }
 
-  downloadFile(session: ComputeSession, remotePath: string, localPath: string, transfer?: TransferOptions): Promise<void> {
+  async downloadFile(session: ComputeSession, remotePath: string, localPath: string, transfer?: TransferOptions): Promise<void> {
+    const accId = this.assertActiveAccountForCli(session.accountId);
+    await this.keepalive.ensure(this.opts.getDistro());
     return downloadFileSmart({
       distro: this.opts.getDistro(),
       sessionName: session.name,
-      accountId: session.accountId || this.accounts.getActiveAccountId() || undefined,
+      accountId: accId,
+      colabPath: this.opts.getColabPath(),
+      proxyUrl: this.opts.getProxyUrl?.(),
       remotePath,
       localPath,
       transfer,
-      runRemoteBash: (s, t) => this.exec(session, s, { timeoutMs: t }),
+      withSlotRead: (fn) => this.accounts.slotLock.acquireRead(fn),
+      runRemoteBash: (s, t, ignoreCancel) =>
+        this.exec(session, s, { timeoutMs: t, signal: ignoreCancel ? undefined : transfer?.signal, ignoreCancel }),
     });
   }
 
@@ -468,22 +558,29 @@ export class WslColabDriver implements ColabDriver {
     remoteDir: string,
     transfer?: TransferOptions,
   ): Promise<{ fileCount: number; archiveBytes: number }> {
-    const tmpTar = path.join(os.tmpdir(), `nova-dir-${Date.now()}.tar`);
+    const id = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    const tmpTar = path.join(os.tmpdir(), `nova-dir-${id}.tar`);
+    const remoteTar = `/content/_dir_${id}.tar`;
+    let uploaded = false;
     try {
-      await packDirToPaxTar(this.opts.getDistro(), localDir, tmpTar);
+      await packDirToPaxTar(this.opts.getDistro(), localDir, tmpTar, transfer?.signal);
       const archiveBytes = fs.statSync(tmpTar).size;
-      const remoteTar = `/content/_dir_${Date.now()}.tar`;
       await this.uploadFile(session, tmpTar, remoteTar, transfer);
+      uploaded = true;
       const unpack = await this.exec(
         session,
         `set -euo pipefail\nmkdir -p ${shellQuote(remoteDir)}\ntar -xf ${shellQuote(remoteTar)} -C ${shellQuote(remoteDir)}\nrm -f ${shellQuote(remoteTar)}\nfind ${shellQuote(remoteDir)} -type f | wc -l`,
         { timeoutMs: 180_000, signal: transfer?.signal },
       );
       if (!unpack.ok) throw new Error(unpack.error || unpack.stderr || '远端解压数据集失败');
+      uploaded = false;
       const fileCount = Number(unpack.stdout.trim().split(/\s+/).pop() || 0);
       return { fileCount, archiveBytes };
     } finally {
       fs.rmSync(tmpTar, { force: true });
+      if (uploaded) {
+        await this.exec(session, `rm -f ${shellQuote(remoteTar)}`, { timeoutMs: 30_000, ignoreCancel: true }).catch(() => {});
+      }
     }
   }
 
@@ -493,8 +590,10 @@ export class WslColabDriver implements ColabDriver {
     localDir: string,
     transfer?: TransferOptions,
   ): Promise<{ downloadedBytes: number; fileCount: number }> {
-    const remoteTar = `/content/_out_${Date.now()}.tar`;
-    const tmpTar = path.join(os.tmpdir(), `nova-out-${Date.now()}.tar`);
+    const id = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    const remoteTar = `/content/_out_${id}.tar`;
+    const tmpTar = path.join(os.tmpdir(), `nova-out-${id}.tar`);
+    let createdRemote = false;
     try {
       const pack = await this.exec(
         session,
@@ -502,13 +601,16 @@ export class WslColabDriver implements ColabDriver {
         { timeoutMs: 300_000, signal: transfer?.signal },
       );
       if (!pack.ok) throw new Error(pack.error || '远端打包产物失败');
+      createdRemote = true;
       await this.downloadFile(session, remoteTar, tmpTar, transfer);
       const downloadedBytes = fs.statSync(tmpTar).size;
-      const { fileCount } = await extractPaxTarToDir(this.opts.getDistro(), tmpTar, localDir);
-      await this.exec(session, `rm -f ${shellQuote(remoteTar)}`, { timeoutMs: 30_000 }).catch(() => {});
+      const { fileCount } = await extractPaxTarToDir(this.opts.getDistro(), tmpTar, localDir, transfer?.signal);
       return { downloadedBytes, fileCount };
     } finally {
       fs.rmSync(tmpTar, { force: true });
+      if (createdRemote) {
+        await this.exec(session, `rm -f ${shellQuote(remoteTar)}`, { timeoutMs: 30_000, ignoreCancel: true }).catch(() => {});
+      }
     }
   }
 
@@ -517,10 +619,13 @@ export class WslColabDriver implements ColabDriver {
     req: MountStorageRequest,
     hooks: InteractiveAuthHooks,
   ): Promise<MountStorageResult> {
+    const accountId = this.assertActiveAccountForCli(session.accountId);
     const maxAttempts = req.maxAttempts ?? 3;
-    const accountId = session.accountId || this.accounts.getActiveAccountId() || '';
     let lastErr = '';
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (hooks.signal?.aborted) {
+        return { ok: false, mountPath: '/content/drive', error: 'Drive 挂载已取消' };
+      }
       hooks.onLog(attempt === 1 ? '[*] 正在挂载 Google Drive...' : `[*] 第 ${attempt}/${maxAttempts} 次重试挂载 Drive...`);
       const res = await mountDriveNative({
         distro: this.opts.getDistro(),
@@ -530,6 +635,8 @@ export class WslColabDriver implements ColabDriver {
         accountEmail: session.accountEmail,
         colabPath: this.opts.getColabPath(),
         pythonPath: this.opts.getPythonPath(),
+        proxyUrl: this.opts.getProxyUrl?.(),
+        slotLock: this.accounts.slotLock,
         keepalive: this.keepalive,
         execRunner: this.execRunner,
         hooks,
@@ -540,9 +647,10 @@ export class WslColabDriver implements ColabDriver {
         return res;
       }
       lastErr = res.error || 'Drive 挂载失败';
+      if (res.cancelled || hooks.signal?.aborted) break;
       hooks.onLog(`[!] 第 ${attempt}/${maxAttempts} 次挂载失败：${lastErr}`);
     }
-    return { ok: false, mountPath: '/content/drive', error: lastErr };
+    return { ok: false, mountPath: '/content/drive', error: lastErr || 'Drive 挂载已取消' };
   }
 
   getDefaults(): ColabDefaults {
@@ -566,12 +674,12 @@ export class WslColabDriver implements ColabDriver {
   }
 
   getCachedSlotStatus(): KeyringSlotStatus | null {
-    return this.lastSlotStatus;
+    return this.lastSlotStatus?.data ?? null;
   }
 
   async checkHealth(): Promise<{ ok: boolean; checks: { id: string; label: string; ok: boolean; detail: string }[] }> {
     const env = await this.getEnvironment(true);
-    const slot = env.cliOk ? await this.getSlotStatus() : null;
+    const slot = env.cliOk ? await this.getSlotStatus(true) : null;
     const checks = [
       { id: 'wsl', label: `WSL2 (${env.wslDistro})`, ok: env.wslOk, detail: env.wslOk ? `可用发行版：${env.distros.join(', ')}` : env.shellToolsDetail },
       { id: 'tools', label: 'SSH / Bash 基础工具', ok: env.shellToolsOk, detail: env.shellToolsDetail },

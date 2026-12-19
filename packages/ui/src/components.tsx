@@ -336,7 +336,9 @@ export const InspectorDrawer: React.FC<{
       aria-modal="true"
       aria-label={title}
       className="fixed inset-0 z-50 flex justify-end bg-black/20 backdrop-blur-[2px]"
-      onClick={onClose}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
       <aside
         style={{
@@ -345,7 +347,6 @@ export const InspectorDrawer: React.FC<{
           boxShadow: 'var(--nova-shadow-md)',
         }}
         className="w-full max-w-[380px] h-full flex flex-col"
-        onClick={(e) => e.stopPropagation()}
       >
         <div
           style={{ borderBottom: '1px solid var(--nova-border)' }}
@@ -392,7 +393,9 @@ export const Modal: React.FC<{
       aria-modal="true"
       aria-label={title}
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/25 backdrop-blur-[3px]"
-      onClick={onClose}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
       <div
         style={{
@@ -400,19 +403,18 @@ export const Modal: React.FC<{
           border: '1px solid var(--nova-border)',
           boxShadow: 'var(--nova-shadow-md)',
         }}
-        className={cn('w-full rounded-2xl overflow-hidden', maxWidthClass)}
-        onClick={(e) => e.stopPropagation()}
+        className={cn('w-full max-h-[90vh] flex flex-col rounded-2xl overflow-hidden', maxWidthClass)}
       >
         <div
           style={{ borderBottom: '1px solid var(--nova-border)' }}
-          className="px-5 py-3.5 flex items-center justify-between"
+          className="px-5 py-3.5 flex items-center justify-between flex-shrink-0"
         >
           <h3 className="text-[15px] font-semibold">{title}</h3>
-          <Button variant="ghost" size="sm" onClick={onClose}>
+          <Button variant="ghost" size="sm" onClick={onClose} aria-label="关闭弹窗">
             <X className="w-4 h-4" />
           </Button>
         </div>
-        <div className="p-5">{children}</div>
+        <div className="p-5 overflow-y-auto flex-1">{children}</div>
       </div>
     </div>
   );
@@ -439,14 +441,26 @@ export const TerminalLog: React.FC<{
   maxHeightClass?: string;
 }> = ({ lines, maxHeightClass = 'max-h-[360px]' }) => {
   const ref = React.useRef<HTMLDivElement>(null);
+  const pinnedToBottomRef = React.useRef(true);
   const lastSeq = lines[lines.length - 1]?.seq;
+
+  const handleScroll = () => {
+    const el = ref.current;
+    if (!el) return;
+    pinnedToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
+  };
+
   React.useEffect(() => {
-    if (ref.current) ref.current.scrollTop = ref.current.scrollHeight;
+    const el = ref.current;
+    if (el && pinnedToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
   }, [lines.length, lastSeq]);
 
   return (
     <div
       ref={ref}
+      onScroll={handleScroll}
       style={{
         background: 'var(--nova-terminal-bg)',
         color: 'var(--nova-terminal-fg)',

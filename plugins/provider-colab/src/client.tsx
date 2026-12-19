@@ -16,21 +16,33 @@ const TopbarWidget: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ 
   const [open, setOpen] = useState(false);
   const [switching, setSwitching] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const reqSeqRef = useRef(0);
+  const sseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const load = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
     try {
       const data = await host.fetchJson<ComputeOverview>(`/api/plugins/${pluginId}/overview`);
-      setOv(data);
+      if (seq === reqSeqRef.current) setOv(data);
     } catch {
-      setOv(null);
+      if (seq === reqSeqRef.current) setOv(null);
     }
   }, [host, pluginId]);
 
   useEffect(() => {
     void load();
-    return host.subscribe((ev) => {
-      if (ev.type === 'compute.changed' || ev.type === 'run.updated') void load();
+    const unsub = host.subscribe((ev) => {
+      if (ev.type !== 'compute.changed') return;
+      if (sseTimerRef.current) clearTimeout(sseTimerRef.current);
+      sseTimerRef.current = setTimeout(() => {
+        sseTimerRef.current = null;
+        void load();
+      }, 300);
     });
+    return () => {
+      unsub();
+      if (sseTimerRef.current) clearTimeout(sseTimerRef.current);
+    };
   }, [host, load]);
 
   useEffect(() => {
@@ -60,6 +72,18 @@ const TopbarWidget: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ 
         }`;
 
   const quickSwitch = async (accountId: string) => {
+    const outgoingLive = ov?.sessions.filter((s) => s.accountId === ov.activeAccountId) ?? [];
+    const activeTunnels = ov?.forwards ?? [];
+    if (outgoingLive.length > 0 || activeTunnels.length > 0) {
+      setOpen(false);
+      host.toast(
+        'warning',
+        '切换账号前请先确认影响',
+        `当前有 ${outgoingLive.length} 张云卡或 ${activeTunnels.length} 条隧道运行中，请在算力中心「账号与额度」中确认切换。`,
+      );
+      host.navigate(`/p/${pluginId}`);
+      return;
+    }
     setSwitching(true);
     try {
       await host.fetchJson(`/api/plugins/${pluginId}/switch-account`, {
@@ -157,7 +181,7 @@ const TopbarWidget: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ 
 
 const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pluginId }) => {
   const [state, setState] = useState<ColabWorkspaceState | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [tab, setTab] = useState<'sessions' | 'accounts' | 'tunnels' | 'guard'>('sessions');
   const [newSessOpen, setNewSessOpen] = useState(false);
   const [addAccOpen, setAddAccOpen] = useState(false);
@@ -165,29 +189,47 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const [fwdModal, setFwdModal] = useState<{ open: boolean; session: ComputeSession | null }>({ open: false, session: null });
   const [switchImpact, setSwitchImpact] = useState<SwitchImpactView | null>(null);
   const [switching, setSwitching] = useState(false);
+  const reqSeqRef = useRef(0);
+  const sseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const load = useCallback(
-    async (fresh = false) => {
-      setLoading(true);
+    async (fresh = false, showSpinner = fresh) => {
+      const seq = ++reqSeqRef.current;
+      if (showSpinner) setRefreshing(true);
       try {
         const data = await host.fetchJson<ColabWorkspaceState>(
           `/api/plugins/${pluginId}/state${fresh ? '?fresh=1' : ''}`,
         );
-        setState(data);
+        if (seq === reqSeqRef.current) {
+          setState(data);
+        }
       } catch (err) {
-        host.toast('error', '加载算力工作台失败', err instanceof Error ? err.message : String(err));
+        if (showSpinner) {
+          host.toast('error', '加载算力工作台失败', err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        setLoading(false);
+        if (showSpinner && seq === reqSeqRef.current) {
+          setRefreshing(false);
+        }
       }
     },
     [host, pluginId],
   );
 
   useEffect(() => {
-    void load(false);
-    return host.subscribe((ev) => {
-      if (ev.type === 'compute.changed') void load(false);
+    void load(false, true);
+    const unsub = host.subscribe((ev) => {
+      if (ev.type !== 'compute.changed') return;
+      if (sseTimerRef.current) clearTimeout(sseTimerRef.current);
+      sseTimerRef.current = setTimeout(() => {
+        sseTimerRef.current = null;
+        void load(false, false);
+      }, 300);
     });
+    return () => {
+      unsub();
+      if (sseTimerRef.current) clearTimeout(sseTimerRef.current);
+    };
   }, [host, load]);
 
   const requestSwitchAccount = async (accountId: string) => {
@@ -223,7 +265,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const env = state?.environment;
   const ov = state?.overview;
   const hasAccount = Boolean(ov && ov.accounts.length > 0 && ov.activeAccountId);
-  const setupReady = Boolean(env?.wslOk && env.shellToolsOk && env.cliOk && hasAccount);
+  const setupReady = Boolean(env?.wslOk && env.shellToolsOk && env.cliOk && env.patchOk && hasAccount);
 
   return (
     <div className="max-w-6xl mx-auto px-7 py-7 space-y-6">
@@ -235,8 +277,8 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <Button variant="secondary" disabled={loading} onClick={() => load(true)}>
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <Button variant="secondary" disabled={refreshing} onClick={() => load(true, true)}>
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
             刷新额度与会话
           </Button>
           <Button variant="primary" disabled={!setupReady} onClick={() => setNewSessOpen(true)}>
@@ -293,7 +335,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
             activeProvisions={state.activeProvisions}
             recentlyEnded={state.recentlyEnded}
             defaultExtendMin={Math.round((state.defaults.maxRuntimeSec ?? 7200) / 60)}
-            onRefresh={() => load(true)}
+            onRefresh={() => load(false, false)}
             onOpenNewSession={() => setNewSessOpen(true)}
             onOpenQuickExec={(s) => setExecSession(s)}
             onOpenForward={(s) => setFwdModal({ open: true, session: s })}
@@ -321,7 +363,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
             pluginId={pluginId}
             sessions={state.overview.sessions}
             forwards={state.overview.forwards}
-            onRefresh={() => load(true)}
+            onRefresh={() => load(false, false)}
             onOpenModal={() => setFwdModal({ open: true, session: null })}
           />
         ) : (
@@ -354,10 +396,11 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
             open={fwdModal.open}
             defaultSession={fwdModal.session}
             sessions={state.overview.sessions}
+            activeAccountId={state.overview.activeAccountId}
             host={host}
             pluginId={pluginId}
             onClose={() => setFwdModal({ open: false, session: null })}
-            onCreated={() => load(false)}
+            onCreated={() => load(false, false)}
           />
           <SwitchAccountModal
             impact={switchImpact}

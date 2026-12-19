@@ -19,8 +19,10 @@ import {
   Cloud,
   Layers,
 } from 'lucide-react';
+import { useQuery } from '@tanstack/react-query';
 import type { PluginClientHost, PluginDescriptor } from '@nova/plugin-sdk';
 import { StatusDot, cn } from '@nova/ui';
+import { apiFetch } from '../lib/api.js';
 import {
   closeOrHideWindow,
   isTauriDesktop,
@@ -58,6 +60,12 @@ export const AppShell: React.FC<{
   const [collapsed, setCollapsed] = useState(false);
   const [spotlightOpen, setSpotlightOpen] = useState(false);
   const isDesktop = isTauriDesktop();
+  const settingsQuery = useQuery({
+    queryKey: ['settings'],
+    queryFn: () => apiFetch<{ scopes: { scope: string; values: Record<string, unknown> }[] }>('/api/core/settings'),
+    enabled: isDesktop,
+  });
+  const closeToTray = settingsQuery.data?.scopes.find((s) => s.scope === 'core')?.values?.closeToTray !== false;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -171,7 +179,7 @@ export const AppShell: React.FC<{
             >
               <button
                 type="button"
-                onClick={() => minimizeWindow()}
+                onClick={() => void minimizeWindow().catch(() => {})}
                 className="w-7 h-7 rounded-md hover:bg-[var(--nova-surface-hover)] inline-flex items-center justify-center cursor-pointer"
                 title="最小化"
               >
@@ -179,7 +187,7 @@ export const AppShell: React.FC<{
               </button>
               <button
                 type="button"
-                onClick={() => toggleMaximizeWindow()}
+                onClick={() => void toggleMaximizeWindow().catch(() => {})}
                 className="w-7 h-7 rounded-md hover:bg-[var(--nova-surface-hover)] inline-flex items-center justify-center cursor-pointer"
                 title="最大化 / 还原"
               >
@@ -187,9 +195,9 @@ export const AppShell: React.FC<{
               </button>
               <button
                 type="button"
-                onClick={() => closeOrHideWindow()}
+                onClick={() => void closeOrHideWindow().catch(() => {})}
                 className="w-7 h-7 rounded-md hover:bg-red-500 hover:text-white inline-flex items-center justify-center transition-colors cursor-pointer"
-                title="最小化到系统托盘"
+                title={closeToTray ? '最小化到系统托盘' : '退出星枢'}
               >
                 <X className="w-3.5 h-3.5" />
               </button>

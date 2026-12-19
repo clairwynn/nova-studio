@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Plus, ExternalLink, Copy, X, AlertTriangle } from 'lucide-react';
 import type { ComputeSession, PluginClientHost, PortForwardInfo } from '@nova/plugin-sdk';
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, Input, Modal, Select, StatusDot } from '@nova/ui';
@@ -128,43 +128,72 @@ export const NewForwardModal: React.FC<{
   open: boolean;
   defaultSession: ComputeSession | null;
   sessions: ComputeSession[];
+  activeAccountId?: string;
   host: PluginClientHost;
   pluginId: string;
   onClose: () => void;
   onCreated: () => void;
-}> = ({ open, defaultSession, sessions, host, pluginId, onClose, onCreated }) => {
+}> = ({ open, defaultSession, sessions, activeAccountId, host, pluginId, onClose, onCreated }) => {
   const [sessionName, setSessionName] = useState('');
   const [remotePort, setRemotePort] = useState('8188');
   const [localPort, setLocalPort] = useState('8188');
   const [healthPath, setHealthPath] = useState('');
   const [busy, setBusy] = useState(false);
+  const wasOpenRef = useRef(false);
+
+  const eligibleSessions = useMemo(
+    () => sessions.filter((s) => !s.unmanaged && (!activeAccountId || s.accountId === activeAccountId)),
+    [sessions, activeAccountId],
+  );
 
   useEffect(() => {
-    if (!open) return;
-    setSessionName(defaultSession?.name || sessions[0]?.name || '');
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!justOpened) return;
+    const initial =
+      defaultSession && !defaultSession.unmanaged && (!activeAccountId || defaultSession.accountId === activeAccountId)
+        ? defaultSession.name
+        : eligibleSessions[0]?.name || '';
+    setSessionName(initial);
     setRemotePort('8188');
     setLocalPort('8188');
     setHealthPath('');
-  }, [open, defaultSession, sessions]);
+  }, [open, defaultSession, activeAccountId, eligibleSessions]);
 
-  const isReserved = Number(remotePort) === 8080;
+  const remoteNum = Number(remotePort);
+  const localNum = Number(localPort.trim() || remotePort);
+  const isReserved = remoteNum === 8080;
+  const trimmedHealth = healthPath.trim();
+  const healthValid =
+    !trimmedHealth ||
+    (trimmedHealth.startsWith('/') &&
+      !trimmedHealth.startsWith('//') &&
+      /^\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]*$/.test(trimmedHealth));
+  const portsValid =
+    Number.isInteger(remoteNum) &&
+    remoteNum >= 1 &&
+    remoteNum <= 65535 &&
+    Number.isInteger(localNum) &&
+    localNum >= 1 &&
+    localNum <= 65535 &&
+    !isReserved;
 
   const handleSubmit = async () => {
-    if (!sessionName || isReserved) return;
+    if (!sessionName || !portsValid || !healthValid) return;
     setBusy(true);
     try {
-      const target = sessions.find((s) => s.name === sessionName);
+      const target = eligibleSessions.find((s) => s.name === sessionName);
       await host.fetchJson(`/api/plugins/${pluginId}/forward`, {
         method: 'POST',
         body: JSON.stringify({
           sessionName,
           accountId: target?.accountId,
-          remotePort: Number(remotePort),
-          localPort: Number(localPort || remotePort),
+          remotePort: remoteNum,
+          localPort: localNum,
           healthPath: healthPath.trim() || undefined,
         }),
       });
-      host.toast('success', `端口转发已建立：127.0.0.1:${localPort}`);
+      host.toast('success', `端口转发已建立：127.0.0.1:${localNum}`);
       onCreated();
       onClose();
     } catch (err) {
@@ -178,10 +207,10 @@ export const NewForwardModal: React.FC<{
     <Modal open={open} title="新建 OpenSSH 端口转发" onClose={onClose}>
       <div className="space-y-4">
         <div className="space-y-1.5">
-          <label className="text-xs font-medium">目标云端会话</label>
+          <label className="text-xs font-medium">目标云端会话（仅当前活跃账号托管会话）</label>
           <Select value={sessionName} onChange={(e) => setSessionName(e.target.value)}>
-            {sessions.length === 0 ? <option value="">当前无运行中的会话</option> : null}
-            {sessions.map((s) => (
+            {eligibleSessions.length === 0 ? <option value="">当前活跃账号无可用托管会话</option> : null}
+            {eligibleSessions.map((s) => (
               <option key={s.name} value={s.name}>
                 {s.name} ({s.gpuName || s.hardware})
               </option>
@@ -220,13 +249,18 @@ export const NewForwardModal: React.FC<{
         <div className="space-y-1.5">
           <label className="text-xs font-medium">HTTP 健康检查路径（选填，例如 /health 或 /system_stats）</label>
           <Input value={healthPath} onChange={(e) => setHealthPath(e.target.value)} placeholder="/health" className="font-mono" />
+          {!healthValid ? (
+            <div className="text-[11px]" style={{ color: 'var(--nova-red)' }}>
+              健康检查路径须以单个 / 开头且不能包含空白或非法字符
+            </div>
+          ) : null}
         </div>
 
         <div className="flex justify-end gap-2 pt-1">
           <Button variant="secondary" onClick={onClose}>
             取消
           </Button>
-          <Button variant="primary" disabled={busy || !sessionName || isReserved} onClick={handleSubmit}>
+          <Button variant="primary" disabled={busy || !sessionName || !portsValid || !healthValid} onClick={handleSubmit}>
             {busy ? '连接中...' : '建立转发'}
           </Button>
         </div>

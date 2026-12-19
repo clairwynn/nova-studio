@@ -24,15 +24,15 @@ const queryClient = new QueryClient({
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <QueryClientProvider client={queryClient}>
-      <ThemeProvider>
-        <ToastProvider>
-          <EventStreamProvider>
+      <ToastProvider>
+        <EventStreamProvider>
+          <ThemeProvider>
             <BrowserRouter>
               <App />
             </BrowserRouter>
-          </EventStreamProvider>
-        </ToastProvider>
-      </ThemeProvider>
+          </ThemeProvider>
+        </EventStreamProvider>
+      </ToastProvider>
     </QueryClientProvider>
   </React.StrictMode>,
 );

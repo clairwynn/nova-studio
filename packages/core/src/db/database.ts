@@ -57,6 +57,7 @@ export interface RunEventRow {
 
 const SCHEMA_SQL = `
 PRAGMA journal_mode = WAL;
+PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -128,6 +129,11 @@ export class NovaDatabase {
   }
 
   close(): void {
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // ignore on read-only or :memory: databases
+    }
     this.db.close();
   }
 
@@ -161,6 +167,10 @@ export class NovaDatabase {
   }
 
   setSetting(scope: string, key: string, value: unknown, isSecret = false): void {
+    if (value === undefined) {
+      this.deleteSetting(scope, key);
+      return;
+    }
     const now = Date.now();
     this.db
       .prepare(
@@ -172,6 +182,10 @@ export class NovaDatabase {
            updated_at = excluded.updated_at`,
       )
       .run(scope, key, JSON.stringify(value), isSecret ? 1 : 0, now);
+  }
+
+  deleteSetting(scope: string, key: string): void {
+    this.db.prepare('DELETE FROM settings WHERE scope = ? AND key = ?').run(scope, key);
   }
 
   deleteScopeSettings(scope: string): void {

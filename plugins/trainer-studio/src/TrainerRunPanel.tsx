@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Square, ExternalLink, CheckCircle2 } from 'lucide-react';
 import type { PluginClientHost, RunEventRecord, RunRecord } from '@nova/plugin-sdk';
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, ProgressBar, StatusDot, TerminalLog } from '@nova/ui';
@@ -19,6 +19,7 @@ interface TrainerRunPanelProps {
   pluginId: string;
   activeRun: RunRecord;
   logs: RunEventRecord[];
+  cancelling?: boolean;
   onCancel: (stopSession: boolean) => void;
 }
 
@@ -27,12 +28,17 @@ export const TrainerRunPanel: React.FC<TrainerRunPanelProps> = ({
   pluginId,
   activeRun,
   logs,
+  cancelling = false,
   onCancel,
 }) => {
+  const [confirming, setConfirming] = useState(false);
   const isRunning = ACTIVE_TRAIN_STATUSES.includes(activeRun.status);
   const showAuthBanner = activeRun.status === 'awaiting_auth' && Boolean(activeRun.metrics.authUrl);
+  const cancelDisabled = cancelling || activeRun.status === 'cancelling';
 
   const handleConfirmDrive = async () => {
+    if (confirming) return;
+    setConfirming(true);
     try {
       await host.fetchJson(`/api/plugins/${pluginId}/confirm-drive`, {
         method: 'POST',
@@ -41,6 +47,8 @@ export const TrainerRunPanel: React.FC<TrainerRunPanelProps> = ({
       host.toast('info', '已确认授权，正在继续挂载 Drive');
     } catch (err) {
       host.toast('error', '确认授权失败', err instanceof Error ? err.message : String(err));
+    } finally {
+      setConfirming(false);
     }
   };
 
@@ -66,11 +74,11 @@ export const TrainerRunPanel: React.FC<TrainerRunPanelProps> = ({
         </div>
         {isRunning ? (
           <div className="flex items-center gap-2">
-            <Button variant="secondary" size="sm" onClick={() => onCancel(false)}>
+            <Button variant="secondary" size="sm" disabled={cancelDisabled} onClick={() => onCancel(false)}>
               <Square className="w-3 h-3" />
               仅停训练（留卡）
             </Button>
-            <Button variant="danger" size="sm" onClick={() => onCancel(true)}>
+            <Button variant="danger" size="sm" disabled={cancelDisabled} onClick={() => onCancel(true)}>
               <Square className="w-3 h-3" />
               停训并释放云卡
             </Button>
@@ -94,9 +102,9 @@ export const TrainerRunPanel: React.FC<TrainerRunPanelProps> = ({
                 <ExternalLink className="w-3.5 h-3.5" />
                 打开授权链接
               </Button>
-              <Button variant="primary" size="sm" onClick={handleConfirmDrive}>
+              <Button variant="primary" size="sm" disabled={confirming} onClick={handleConfirmDrive}>
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                我已完成授权，继续挂载
+                {confirming ? '确认中...' : '我已完成授权，继续挂载'}
               </Button>
             </div>
           </div>

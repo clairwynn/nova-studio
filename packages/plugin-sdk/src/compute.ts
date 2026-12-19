@@ -147,6 +147,6 @@ export interface ComputeProvider {
   packAndUploadDir?(session: ComputeSession, localDir: string, remoteDir: string, opts?: TransferOptions): Promise<{ fileCount: number; archiveBytes: number }>;
   downloadAndExtractDir?(session: ComputeSession, remoteDir: string, localDir: string, opts?: TransferOptions): Promise<{ downloadedBytes: number; fileCount: number }>;
   mountStorage?(session: ComputeSession, req: MountStorageRequest, hooks: InteractiveAuthHooks): Promise<MountStorageResult>;
-  openPortForward(session: ComputeSession, remotePort: number, localPort: number): Promise<PortForwardInfo>;
+  openPortForward(session: ComputeSession, remotePort: number, localPort: number, healthPath?: string): Promise<PortForwardInfo>;
   closePortForward(localPort: number): Promise<void>;
 }

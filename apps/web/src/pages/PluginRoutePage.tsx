@@ -6,9 +6,10 @@ import { PluginErrorBoundary, usePluginClientModule } from '../lib/pluginHost.js
 
 export const PluginRoutePage: React.FC<{
   plugins: PluginDescriptor[];
+  pluginsLoading?: boolean;
   host: PluginClientHost;
   onReloadPlugin: (pluginId: string) => void;
-}> = ({ plugins, host, onReloadPlugin }) => {
+}> = ({ plugins, pluginsLoading, host, onReloadPlugin }) => {
   const { pluginId } = useParams<{ pluginId: string }>();
   const desc = plugins.find((p) => p.manifest.id === pluginId);
 
@@ -18,12 +19,39 @@ export const PluginRoutePage: React.FC<{
     Boolean(desc && desc.status === 'active' && desc.manifest.entry.client),
   );
 
+  if (pluginsLoading && !desc) {
+    return (
+      <div className="p-10 text-center text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
+        正在加载插件清单...
+      </div>
+    );
+  }
+
   if (!desc) {
     return (
       <EmptyState
         title="未找到该插件"
         description={`插件 ${pluginId ?? ''} 未安装或已被卸载。`}
         action={<Button onClick={() => host.navigate('/plugins')}>前往插件中心</Button>}
+      />
+    );
+  }
+
+  if (desc.status === 'error') {
+    return (
+      <EmptyState
+        title={`插件「${desc.manifest.name}」激活失败`}
+        description={desc.lastError || '插件后端激活时发生异常，可尝试热重载或前往插件中心查看详情。'}
+        action={
+          <div className="flex items-center gap-2">
+            <Button variant="primary" onClick={() => onReloadPlugin(desc.manifest.id)}>
+              重新加载插件
+            </Button>
+            <Button variant="secondary" onClick={() => host.navigate('/plugins')}>
+              前往插件中心
+            </Button>
+          </div>
+        }
       />
     );
   }
@@ -58,7 +86,11 @@ export const PluginRoutePage: React.FC<{
 
   const PageComp = mod.Page as React.FC<{ host: PluginClientHost; pluginId: string }>;
   return (
-    <PluginErrorBoundary pluginId={desc.manifest.id} onReload={() => onReloadPlugin(desc.manifest.id)}>
+    <PluginErrorBoundary
+      pluginId={desc.manifest.id}
+      resetKey={`${desc.manifest.id}@${desc.loadedAt}`}
+      onReload={() => onReloadPlugin(desc.manifest.id)}
+    >
       <PageComp key={`${desc.manifest.id}@${desc.loadedAt}`} host={host} pluginId={desc.manifest.id} />
     </PluginErrorBoundary>
   );

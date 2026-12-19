@@ -14,7 +14,9 @@ import {
   Textarea,
 } from '@nova/ui';
 
-type DatasetWithImages = DatasetRecord & { imageCount: number };
+type DatasetWithImages = DatasetRecord & { imageCount: number; broken?: boolean };
+
+const MAX_ARCHIVE_UPLOAD_BYTES = 512 * 1024 * 1024;
 
 interface GalleryItem {
   filename: string;
@@ -39,6 +41,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const [deletingTarget, setDeletingTarget] = useState<DatasetWithImages | null>(null);
   const [busy, setBusy] = useState(false);
   const zipRef = useRef<HTMLInputElement>(null);
+  const gallerySeqRef = useRef(0);
 
   const loadList = useCallback(async () => {
     try {
@@ -51,14 +54,19 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
 
   const loadGallery = useCallback(
     async (name: string) => {
+      const seq = ++gallerySeqRef.current;
       setSelected(name);
+      setEditingItem(null);
       setPage(1);
       try {
         const res = await host.fetchJson<{ items: GalleryItem[] }>(
           `/api/plugins/${pluginId}/${encodeURIComponent(name)}/items`,
         );
+        if (gallerySeqRef.current !== seq) return;
         setItems(res.items);
       } catch (err) {
+        if (gallerySeqRef.current !== seq) return;
+        setItems([]);
         host.toast('error', '加载图片失败', err instanceof Error ? err.message : String(err));
       }
     },
@@ -105,6 +113,10 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    if (file.size > MAX_ARCHIVE_UPLOAD_BYTES) {
+      host.toast('error', '压缩包超过 512 MB 上传限制', '大体积素材建议使用「本机文件夹 → 零拷贝联接」导入');
+      return;
+    }
     setBusy(true);
     try {
       const buf = await file.arrayBuffer();
@@ -136,7 +148,9 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       );
       host.toast('success', res.action === 'unlinked' ? '已解除目录联接（原文件夹未改动）' : '数据集已删除', name);
       if (selected === name) {
+        gallerySeqRef.current++;
         setSelected(null);
+        setEditingItem(null);
         setItems([]);
       }
       setDeletingTarget(null);
@@ -245,6 +259,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                       )}
                     </Badge>
                     <Badge tone="neutral">{ds.fileCount} 文件</Badge>
+                    {ds.broken ? <Badge tone="danger">链接失效</Badge> : null}
                   </div>
                 </CardContent>
               </Card>
@@ -292,7 +307,9 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                 <button
                   key={it.filename}
                   type="button"
+                  disabled={busy}
                   onClick={() => {
+                    if (busy) return;
                     setEditingItem(it);
                     setCaptionDraft(it.caption);
                   }}

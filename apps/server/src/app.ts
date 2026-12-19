@@ -28,6 +28,9 @@ export interface NovaServerContext {
   registry: CoreCapabilityRegistry;
   runs: RunOrchestrator;
   plugins: PluginManager;
+  controlToken: string;
+  controlTokenFile: string;
+  publishControlToken: (port: number) => void;
   close: () => Promise<void>;
 }
 
@@ -104,11 +107,50 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
     runs,
   );
 
-  const app = Fastify({ logger: false, bodyLimit: 512 * 1024 * 1024 });
+  const app = Fastify({ logger: false, bodyLimit: 16 * 1024 * 1024 });
+
+  const allowedOrigins = new Set([
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+    'http://localhost:8675',
+    'http://127.0.0.1:8675',
+    'http://tauri.localhost',
+    'https://tauri.localhost',
+    'tauri://localhost',
+  ]);
+  const isLoopbackHost = (host: string): boolean => /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(host);
+  const isAllowedOrigin = (origin: string | undefined, host?: string): boolean => {
+    if (!origin) return true;
+    const norm = origin.replace(/\/+$/, '');
+    if (allowedOrigins.has(norm)) return true;
+    if (host && isLoopbackHost(host) && norm.toLowerCase() === `http://${host.toLowerCase()}`) {
+      return true;
+    }
+    return false;
+  };
 
   await app.register(cors, {
-    origin: true,
+    origin: (origin, cb) => {
+      cb(null, isAllowedOrigin(origin));
+    },
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  });
+
+  // Security guard: block DNS rebinding (invalid Host) and cross-origin simple-POST CSRF
+  app.addHook('onRequest', async (req, reply) => {
+    const host = typeof req.headers.host === 'string' ? req.headers.host : '';
+    if (host && !isLoopbackHost(host)) {
+      return reply.code(403).send({ ok: false, error: { code: 'forbidden_host', message: '拒绝非本机 Host 访问' } });
+    }
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    if (origin && !isAllowedOrigin(origin, host)) {
+      return reply.code(403).send({ ok: false, error: { code: 'forbidden_origin', message: '拒绝跨站 Origin 访问' } });
+    }
+    const fetchSite = typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'] : '';
+    const isSafeMethod = req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS';
+    if (!isSafeMethod && fetchSite === 'cross-site' && !req.headers.authorization) {
+      return reply.code(403).send({ ok: false, error: { code: 'csrf_blocked', message: '拒绝跨站写操作请求' } });
+    }
   });
 
   // Accept raw octet-stream for zip plugin installs & archive streaming
@@ -141,13 +183,20 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
   });
 
   // --- Unified SSE Event Bus ---
+  const activeSseCleanup = new Set<() => void>();
   app.get('/api/core/events', (req, reply) => {
-    reply.raw.writeHead(200, {
+    reply.hijack();
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const headers: Record<string, string> = {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
-      'Access-Control-Allow-Origin': req.headers.origin || '*',
-    });
+    };
+    if (origin && allowedOrigins.has(origin)) {
+      headers['Access-Control-Allow-Origin'] = origin;
+      headers['Vary'] = 'Origin';
+    }
+    reply.raw.writeHead(200, headers);
     reply.raw.write(`event: connected\ndata: ${JSON.stringify({ ts: Date.now() })}\n\n`);
 
     const sub = events.subscribeAll((ev) => {
@@ -165,10 +214,22 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
       }
     }, 20_000);
 
-    req.raw.on('close', () => {
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      activeSseCleanup.delete(cleanup);
       clearInterval(ping);
       sub.dispose();
-    });
+      try {
+        if (!reply.raw.writableEnded) reply.raw.end();
+      } catch {
+        // ignore
+      }
+    };
+    activeSseCleanup.add(cleanup);
+    reply.raw.on('close', cleanup);
+    req.raw.on('close', cleanup);
   });
 
   // --- Plugin Management API ---
@@ -192,7 +253,7 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
     }
   });
 
-  app.post('/api/core/plugins/install-zip', async (req, reply) => {
+  app.post('/api/core/plugins/install-zip', { bodyLimit: 512 * 1024 * 1024 }, async (req, reply) => {
     if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
       return reply.code(400).send({ ok: false, error: '请上传有效的 .zip 插件压缩包' });
     }
@@ -226,26 +287,42 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
     if (!filePath) {
       return reply.code(404).send({ error: '插件客户端模块不可用' });
     }
-    const content = fs.readFileSync(filePath, 'utf8');
-    return reply
-      .header('Content-Type', 'application/javascript; charset=utf-8')
-      .header('Cache-Control', 'no-store')
-      .send(content);
+    try {
+      const content = await fs.promises.readFile(filePath, 'utf8');
+      return reply
+        .header('Content-Type', 'application/javascript; charset=utf-8')
+        .header('Cache-Control', 'no-store')
+        .send(content);
+    } catch {
+      return reply.code(404).send({ error: '插件客户端模块不可用' });
+    }
   });
 
   // --- Capabilities & Settings ---
-  app.get('/api/core/capabilities', async () => ({
-    computeProviders: registry.listComputeProviders().map((p) => ({ id: p.id, displayName: p.displayName })),
-    trainingEngines: await Promise.all(
-      registry.listTrainingEngines().map(async (e) => ({
+  app.get('/api/core/capabilities', async () => {
+    const engines = registry.listTrainingEngines();
+    const settled = await Promise.allSettled(
+      engines.map(async (e) => ({
         id: e.id,
         displayName: e.displayName,
         description: e.description,
         versionInfo: await e.getVersionInfo(),
       })),
-    ),
-    hasDatasetProvider: registry.getDatasetProvider() !== null,
-  }));
+    );
+    const trainingEngines = settled
+      .filter((r): r is PromiseFulfilledResult<{
+        id: string;
+        displayName: string;
+        description: string;
+        versionInfo: Awaited<ReturnType<(typeof engines)[number]['getVersionInfo']>>;
+      }> => r.status === 'fulfilled')
+      .map((r) => r.value);
+    return {
+      computeProviders: registry.listComputeProviders().map((p) => ({ id: p.id, displayName: p.displayName })),
+      trainingEngines,
+      hasDatasetProvider: registry.getDatasetProvider() !== null,
+    };
+  });
 
   app.get('/api/core/settings', async () => {
     const scopes = [
@@ -270,16 +347,26 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
     return { scopes };
   });
 
-  app.put('/api/core/settings/:scope', async (req) => {
+  app.put('/api/core/settings/:scope', async (req, reply) => {
     const { scope } = req.params as { scope: string };
-    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return reply.code(400).send({ ok: false, error: '设置载荷必须是 JSON 对象' });
+    }
+    const body = req.body as Record<string, unknown>;
     const pluginDesc = scope === 'core' ? null : plugins.getPlugin(scope);
+    if (scope !== 'core' && !pluginDesc) {
+      return reply.code(404).send({ ok: false, error: `未知设置作用域：${scope}` });
+    }
     const fields = scope === 'core' ? CORE_SETTINGS_SCHEMA : (pluginDesc?.manifest.contributes.settings ?? []);
-    const secretKeys = new Set(fields.filter((f) => f.secret).map((f) => f.key));
+    const secretKeys = new Set(fields.filter((f) => f.secret || f.type === 'password').map((f) => f.key));
 
     for (const [k, v] of Object.entries(body)) {
       if (secretKeys.has(k) && v === '__REDACTED__') continue;
-      db.setSetting(scope, k, v, secretKeys.has(k));
+      if (v === null || v === undefined) {
+        db.deleteSetting(scope, k);
+      } else {
+        db.setSetting(scope, k, v, secretKeys.has(k));
+      }
     }
     events.emit({ type: 'settings.changed', scope });
     return { ok: true, values: db.getScopeSettings(scope, true) };
@@ -288,41 +375,47 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
   // --- Unified Runs API ---
   app.get('/api/core/runs', async (req) => {
     const q = req.query as { kind?: 'train' | 'comfyui' | 'workload'; limit?: string };
-    return { runs: runs.listRuns({ kind: q.kind, limit: q.limit ? Number(q.limit) : 50 }) };
+    const parsedLimit = q.limit !== undefined ? Number(q.limit) : 50;
+    const limit = Number.isFinite(parsedLimit) ? parsedLimit : 50;
+    return { runs: runs.listRuns({ kind: q.kind, limit }) };
   });
 
   app.get('/api/core/runs/:runId', async (req, reply) => {
     const { runId } = req.params as { runId: string };
     const run = runs.getRun(runId);
     if (!run) return reply.code(404).send({ error: '找不到该运行记录' });
-    return { run, logs: runs.listLogs(runId, { limit: 400 }) };
+    return { run, logs: runs.listLogs(runId, { limit: 400, tail: true }) };
   });
 
   app.get('/api/core/runs/:runId/logs', async (req) => {
     const { runId } = req.params as { runId: string };
-    const q = req.query as { sinceSeq?: string; limit?: string };
+    const q = req.query as { sinceSeq?: string; limit?: string; tail?: string };
+    const parsedSince = q.sinceSeq !== undefined ? Number(q.sinceSeq) : 0;
+    const parsedLimit = q.limit !== undefined ? Number(q.limit) : 400;
     return {
       logs: runs.listLogs(runId, {
-        sinceSeq: q.sinceSeq ? Number(q.sinceSeq) : 0,
-        limit: q.limit ? Number(q.limit) : 400,
+        sinceSeq: Number.isFinite(parsedSince) ? parsedSince : 0,
+        limit: Number.isFinite(parsedLimit) ? parsedLimit : 400,
+        tail: q.tail === '1',
       }),
     };
   });
 
   // --- External CLI / MCP Control Plane (two-stage gated + Bearer token) ---
-  registerControlApi({ app, db, registry, plugins, dataDir });
+  const controlApi = registerControlApi({ app, db, registry, plugins, dataDir });
 
   // --- Dynamic Plugin Route Dispatcher ---
-  app.all('/api/plugins/:pluginId/*', async (req, reply) => {
+  app.all('/api/plugins/:pluginId/*', { bodyLimit: 512 * 1024 * 1024 }, async (req, reply) => {
     const params = req.params as { pluginId: string; '*': string };
     const matched = plugins.matchRoute(params.pluginId, req.method, `/${params['*'] || ''}`);
     if (!matched) {
       return reply.code(404).send({ ok: false, error: `插件路由未找到或插件未启用：${params.pluginId}/${params['*']}` });
     }
     const abortCtrl = new AbortController();
-    req.raw.on('close', () => {
+    const onClose = () => {
       if (!reply.raw.writableEnded) abortCtrl.abort();
-    });
+    };
+    reply.raw.on('close', onClose);
     try {
       const res = await matched.route.handler({
         method: req.method,
@@ -345,6 +438,8 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return reply.code(500).send({ ok: false, error: message });
+    } finally {
+      reply.raw.off('close', onClose);
     }
   });
 
@@ -366,10 +461,27 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
     registry,
     runs,
     plugins,
+    controlToken: controlApi.token,
+    controlTokenFile: controlApi.tokenFile,
+    publishControlToken: (port: number) => {
+      allowedOrigins.add(`http://127.0.0.1:${port}`);
+      allowedOrigins.add(`http://localhost:${port}`);
+      controlApi.publishTokenFile(port);
+    },
     close: async () => {
-      await plugins.shutdownAll();
-      await app.close();
-      db.close();
+      try {
+        for (const cleanup of Array.from(activeSseCleanup)) {
+          cleanup();
+        }
+        await plugins.shutdownAll();
+        if (typeof app.server?.closeAllConnections === 'function') {
+          app.server.closeAllConnections();
+        }
+        await app.close();
+      } finally {
+        controlApi.cleanup();
+        db.close();
+      }
     },
   };
 }

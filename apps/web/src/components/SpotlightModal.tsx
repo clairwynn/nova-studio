@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Search, ArrowRight, Sun, Moon, Puzzle, Settings, LayoutGrid } from 'lucide-react';
 import type { PluginDescriptor } from '@nova/plugin-sdk';
 import { useTheme } from '../lib/theme.js';
@@ -20,6 +20,7 @@ export const SpotlightModal: React.FC<{
 }> = ({ open, onClose, plugins, onNavigate, onScanPlugins }) => {
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
+  const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const { resolved, setMode } = useTheme();
 
   useEffect(() => {
@@ -112,12 +113,19 @@ export const SpotlightModal: React.FC<{
     return () => window.removeEventListener('keydown', onKey);
   }, [open, items, index, onClose]);
 
+  useEffect(() => {
+    if (!open) return;
+    itemRefs.current[index]?.scrollIntoView({ block: 'nearest' });
+  }, [open, index]);
+
   if (!open) return null;
 
   return (
     <div
       className="fixed inset-0 z-[80] flex items-start justify-center pt-[14vh] px-4 bg-black/20 backdrop-blur-[3px]"
-      onClick={onClose}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
       <div
         style={{
@@ -126,7 +134,6 @@ export const SpotlightModal: React.FC<{
           boxShadow: 'var(--nova-shadow-md)',
         }}
         className="w-full max-w-[560px] rounded-2xl overflow-hidden"
-        onClick={(e) => e.stopPropagation()}
       >
         <div
           style={{ borderBottom: '1px solid var(--nova-border)' }}
@@ -158,6 +165,9 @@ export const SpotlightModal: React.FC<{
               return (
                 <button
                   key={item.id}
+                  ref={(el) => {
+                    itemRefs.current[idx] = el;
+                  }}
                   type="button"
                   onMouseEnter={() => setIndex(idx)}
                   onClick={() => {

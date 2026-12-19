@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { CheckCircle2, XCircle, RefreshCw, Download, Key, Square } from 'lucide-react';
 import type { PluginClientHost } from '@nova/plugin-sdk';
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, SegmentedControl, TerminalLog } from '@nova/ui';
@@ -32,6 +32,15 @@ export const SetupChecklist: React.FC<SetupChecklistProps> = ({
   );
   const [busy, setBusy] = useState(false);
 
+  useEffect(() => {
+    if (cliInstall.running) return;
+    setMethod((prev) => {
+      if (prev === 'uv' && !env.uvAvailable) return env.pipAvailable ? 'pip_user' : 'uv_install';
+      if (prev === 'uv_install' && env.uvAvailable) return 'uv';
+      return prev;
+    });
+  }, [env.uvAvailable, env.pipAvailable, cliInstall.running]);
+
   const steps = [
     {
       id: 'wsl',
@@ -48,7 +57,7 @@ export const SetupChecklist: React.FC<SetupChecklistProps> = ({
     {
       id: 'cli',
       label: '3. google-colab-cli (>= 0.8.1) 与热修复补丁',
-      ok: env.cliOk,
+      ok: env.cliOk && env.patchOk,
       detail: env.cliOk
         ? `${env.cliVersion} · ${env.patchSummary}`
         : env.cliVersion
@@ -155,7 +164,10 @@ export const SetupChecklist: React.FC<SetupChecklistProps> = ({
             </div>
             {cliInstall.logs.length > 0 ? (
               <TerminalLog
-                lines={cliInstall.logs.map((message, idx) => ({ seq: idx + 1, message }))}
+                lines={cliInstall.logs.map((message, idx) => {
+                  const baseSeq = Math.max(0, (cliInstall.logSeq ?? cliInstall.logs.length) - cliInstall.logs.length);
+                  return { seq: baseSeq + idx + 1, message };
+                })}
                 maxHeightClass="max-h-[180px]"
               />
             ) : null}

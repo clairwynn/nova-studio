@@ -19,27 +19,34 @@ WS_OLD = """        self.connection_thread = Thread(target=self._run_websocket)
         self.connection_ready.wait(timeout=self.timeout)
 """
 
-WS_NEW = """        # NOVA-PATCH-V2: daemon websocket thread + 120s handshake + 4x retry on transient SSL EOF
-        _nova_wait = max(float(self.timeout or 0), float(os.getenv("JKC_WS_CONNECT_TIMEOUT", "120")))
+WS_NEW = """        # NOVA-PATCH-V3: isolated per-attempt websocket + 120s handshake + 4x retry on transient SSL EOF
+        _nova_wait = max(float(self.timeout or 0), float(os.getenv("JKC_WS_CONNECT_TIMEOUT") or "120"))
         _nova_max_attempts = 4
         _nova_last_err = None
         for _nova_attempt in range(1, _nova_max_attempts + 1):
             self.connection_ready.clear()
             if _nova_attempt > 1:
-                try:
-                    if self.kernel_socket is not None:
-                        self.kernel_socket.close()
-                except Exception:
-                    pass
-                self.kernel_socket = websocket.WebSocketApp(
+                _prev_sock = self.kernel_socket
+                if _prev_sock is not None:
+                    try:
+                        _prev_sock.close()
+                    except Exception:
+                        pass
+                _nova_sock = websocket.WebSocketApp(
                     url,
                     header=self._headers,
                     subprotocols=subprotocols,
-                    on_close=self._on_close,
-                    on_open=self._on_open,
+                    on_close=lambda ws, *a, **kw: self._on_close(ws, *a, **kw) if ws is self.kernel_socket else None,
+                    on_open=lambda ws, *a, **kw: self._on_open(ws, *a, **kw) if ws is self.kernel_socket else None,
                     on_message=self._on_message,
                 )
-            self.connection_thread = Thread(target=self._run_websocket, daemon=True)
+                self.kernel_socket = _nova_sock
+            else:
+                _nova_sock = self.kernel_socket
+            self.connection_thread = Thread(
+                target=lambda _s=_nova_sock: _s.run_forever() if _s is not None else self._run_websocket(),
+                daemon=True,
+            )
             self.connection_thread.start()
             _nova_deadline = time.monotonic() + _nova_wait
             _nova_connected = False
@@ -51,8 +58,8 @@ WS_NEW = """        # NOVA-PATCH-V2: daemon websocket thread + 120s handshake + 
                 _nova_dead = _nova_thread is None or not _nova_thread.is_alive()
                 if _nova_dead or time.monotonic() >= _nova_deadline:
                     try:
-                        if self.kernel_socket is not None:
-                            self.kernel_socket.close()
+                        if _nova_sock is not None:
+                            _nova_sock.close()
                     except Exception:
                         pass
                     _nova_why = "websocket thread exited" if _nova_dead else f"no handshake within {_nova_wait:g}s"
@@ -167,7 +174,8 @@ def apply(rel: str, name: str, old: str, new: str) -> dict:
         else:
             return {"name": name, "status": "unrecognized", "file": path}
 
-    if not os.path.exists(backup):
+    # Refresh backup whenever patching an unpatched (potentially newly upgraded) upstream file
+    if MARKER not in src or not os.path.exists(backup):
         shutil.copy2(path, backup)
 
     patched = src.replace(old, new, 1)

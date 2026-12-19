@@ -32,29 +32,44 @@ export const SettingsPage: React.FC = () => {
   });
 
   const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({});
-  const [dirtyScopes, setDirtyScopes] = useState<Set<string>>(new Set());
+  const [dirtyKeys, setDirtyKeys] = useState<Record<string, Set<string>>>({});
   const [savingScope, setSavingScope] = useState<string | null>(null);
   const [healthChecks, setHealthChecks] = useState<HealthItem[] | null>(null);
   const [checking, setChecking] = useState(false);
 
-  // Merge fresh server values ONLY for non-dirty scopes so SSE settings.changed never wipes unsaved edits
+  // Merge fresh server values per-key ONLY for non-dirty keys so SSE settings.changed never wipes unsaved edits
   useEffect(() => {
     if (!query.data) return;
     setDrafts((prev) => {
       const next: Record<string, Record<string, unknown>> = { ...prev };
       for (const s of query.data.scopes) {
-        if (!dirtyScopes.has(s.scope)) {
+        const dirty = dirtyKeys[s.scope];
+        if (!dirty || dirty.size === 0) {
           next[s.scope] = { ...s.values };
+        } else {
+          const merged: Record<string, unknown> = { ...s.values };
+          const currentDraft = prev[s.scope] ?? {};
+          for (const k of dirty) {
+            if (k in currentDraft) merged[k] = currentDraft[k];
+          }
+          next[s.scope] = merged;
         }
       }
       return next;
     });
-  }, [query.data, dirtyScopes]);
+  }, [query.data, dirtyKeys]);
 
   const handleSave = async (scope: string) => {
     setSavingScope(scope);
     try {
-      const payload = drafts[scope] ?? {};
+      const dirty = dirtyKeys[scope];
+      const fullDraft = drafts[scope] ?? {};
+      const payload: Record<string, unknown> = {};
+      if (dirty && dirty.size > 0) {
+        for (const k of dirty) {
+          payload[k] = fullDraft[k];
+        }
+      }
       const res = await apiFetch<{ values?: Record<string, unknown> }>(
         `/api/core/settings/${encodeURIComponent(scope)}`,
         {
@@ -65,9 +80,9 @@ export const SettingsPage: React.FC = () => {
       if (scope === 'core' && typeof payload.theme === 'string') {
         setMode(payload.theme as ThemeMode, false);
       }
-      setDirtyScopes((prev) => {
-        const next = new Set(prev);
-        next.delete(scope);
+      setDirtyKeys((prev) => {
+        const next = { ...prev };
+        delete next[scope];
         return next;
       });
       if (res.values) {
@@ -203,7 +218,7 @@ export const SettingsPage: React.FC = () => {
       ) : null}
 
       {(query.data?.scopes ?? []).map((scope) => {
-        const isDirty = dirtyScopes.has(scope.scope);
+        const isDirty = (dirtyKeys[scope.scope]?.size ?? 0) > 0;
         return (
           <Card key={scope.scope} elevated>
             <CardHeader>
@@ -231,7 +246,11 @@ export const SettingsPage: React.FC = () => {
                 fields={scope.fields}
                 values={drafts[scope.scope] ?? {}}
                 onChange={(key, value) => {
-                  setDirtyScopes((prev) => new Set(prev).add(scope.scope));
+                  setDirtyKeys((prev) => {
+                    const nextSet = new Set(prev[scope.scope] ?? []);
+                    nextSet.add(key);
+                    return { ...prev, [scope.scope]: nextSet };
+                  });
                   setDrafts((prev) => ({
                     ...prev,
                     [scope.scope]: { ...(prev[scope.scope] ?? {}), [key]: value },

@@ -42,41 +42,62 @@ export const TrainerInspector: React.FC<TrainerInspectorProps> = ({
           <label className="text-xs font-medium">学习率 (LR)</label>
           <Input
             type="number"
+            min={0.0000001}
             step="0.00001"
             value={state.learningRate}
-            onChange={(e) => onChange('learningRate', Number(e.target.value))}
+            onChange={(e) => {
+              const n = Number(e.target.value);
+              if (Number.isFinite(n) && n > 0) onChange('learningRate', n);
+            }}
           />
         </div>
         <div className="space-y-1">
           <label className="text-xs font-medium">分辨率</label>
           <Input
             type="number"
+            min={64}
+            step={64}
             value={state.resolution}
-            onChange={(e) => onChange('resolution', Number(e.target.value) || 1024)}
+            onChange={(e) => {
+              const n = Math.round(Number(e.target.value));
+              onChange('resolution', Number.isFinite(n) && n >= 64 ? n : 1024);
+            }}
           />
         </div>
         <div className="space-y-1">
           <label className="text-xs font-medium">Batch Size</label>
           <Input
             type="number"
+            min={1}
             value={state.batchSize}
-            onChange={(e) => onChange('batchSize', Number(e.target.value) || 1)}
+            onChange={(e) => {
+              const n = Math.round(Number(e.target.value));
+              onChange('batchSize', Number.isFinite(n) && n >= 1 ? n : 1);
+            }}
           />
         </div>
         <div className="space-y-1">
           <label className="text-xs font-medium">梯度累积</label>
           <Input
             type="number"
+            min={1}
             value={state.gradAccum}
-            onChange={(e) => onChange('gradAccum', Number(e.target.value) || 1)}
+            onChange={(e) => {
+              const n = Math.round(Number(e.target.value));
+              onChange('gradAccum', Number.isFinite(n) && n >= 1 ? n : 1);
+            }}
           />
         </div>
         <div className="space-y-1 col-span-2">
           <label className="text-xs font-medium">保存间隔 (Save Every Steps)</label>
           <Input
             type="number"
+            min={1}
             value={state.saveEvery}
-            onChange={(e) => onChange('saveEvery', Number(e.target.value) || 250)}
+            onChange={(e) => {
+              const n = Math.round(Number(e.target.value));
+              onChange('saveEvery', Number.isFinite(n) && n >= 1 ? n : 250);
+            }}
           />
         </div>
       </div>

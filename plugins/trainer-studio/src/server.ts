@@ -12,7 +12,16 @@ import {
   type TrainJobSpec,
 } from '@nova/plugin-sdk';
 import { monitorRemoteAndFinish, type ActiveRunControl } from './monitor.js';
-import { resolveSafeLocalOutputDir, sanitizeJobName, shQuote } from './policy.js';
+import { resolveSafeLocalOutputDir, sanitizeJobName, shouldAutoStopAfterFinish, shQuote } from './policy.js';
+
+function assertPositiveFinite(name: string, val: unknown, fallback: number, min = 0, allowZero = false): number {
+  if (val === undefined || val === null || val === '') return fallback;
+  const num = Number(val);
+  if (!Number.isFinite(num) || (allowZero ? num < min : num <= min)) {
+    throw new Error(`参数 ${name} 必须为有效数值`);
+  }
+  return num;
+}
 
 interface StartTrainPayload {
   jobName: string;
@@ -85,6 +94,9 @@ export default defineServerPlugin({
       const ov = await provider.getOverview({ bypassCache: true });
       const live = ov.sessions.find((s) => s.name === run.session?.name);
       if (!live) throw new Error(`云端会话 ${run.session.name} 已不存在`);
+      if (live.accountId && ov.activeAccountId && live.accountId !== ov.activeAccountId) {
+        throw new Error(`云端会话 ${live.name} 属于其他账号，当前活跃账号不匹配，无法自动重附着`);
+      }
 
       // Verify remote train.pid or train.exit actually exists so we never spin in an infinite loop
       const probe = await provider.exec(
@@ -112,7 +124,7 @@ export default defineServerPlugin({
         ctrl,
         provider,
         engine,
-        session: live,
+        session: { ...live, reused: Boolean(run.session?.reused) },
         remoteRunDir: run.remoteRunDir,
         remoteOutputDir: `${run.remoteRunDir}/output`,
         useDrive: Boolean(run.config.useDrive),
@@ -187,9 +199,46 @@ export default defineServerPlugin({
         const dataset = dsProv ? await dsProv.getDataset(body.datasetId) : null;
         if (!dataset) return { status: 400, body: { ok: false, error: `找不到数据集：${body.datasetId}` } };
 
-        const resumePath = body.resumeCheckpointPath?.trim();
-        if (resumePath && !fs.existsSync(resumePath)) {
-          return { status: 400, body: { ok: false, error: `找不到断点续训检查点文件：${resumePath}` } };
+        const resumePath = typeof body.resumeCheckpointPath === 'string' ? body.resumeCheckpointPath.trim() : '';
+        if (resumePath) {
+          let isFile = false;
+          try {
+            isFile = fs.existsSync(resumePath) && fs.statSync(resumePath).isFile();
+          } catch {
+            isFile = false;
+          }
+          if (!isFile) {
+            return { status: 400, body: { ok: false, error: `找不到有效的断点续训检查点文件：${resumePath}` } };
+          }
+        }
+
+        let validatedNums: {
+          steps: number;
+          learningRate: number;
+          loraRank: number;
+          batchSize: number;
+          gradAccum: number;
+          saveEvery: number;
+          resolution: number;
+          minVramMib: number;
+          retryIntervalSec: number;
+          maxAttempts: number;
+        };
+        try {
+          validatedNums = {
+            steps: Math.round(assertPositiveFinite('steps', body.steps, 2000, 0)),
+            learningRate: assertPositiveFinite('learningRate', body.learningRate, 0.0001, 0),
+            loraRank: Math.round(assertPositiveFinite('loraRank', body.loraRank, 32, 0)),
+            batchSize: Math.round(assertPositiveFinite('batchSize', body.batchSize, 1, 0)),
+            gradAccum: Math.round(assertPositiveFinite('gradAccum', body.gradAccum, 4, 0)),
+            saveEvery: Math.round(assertPositiveFinite('saveEvery', body.saveEvery, 250, 0)),
+            resolution: Math.round(assertPositiveFinite('resolution', body.resolution, 1024, 0)),
+            minVramMib: Math.round(assertPositiveFinite('minVramMib', body.minVramMib, 0, 0, true)),
+            retryIntervalSec: Math.round(assertPositiveFinite('retryIntervalSec', body.retryIntervalSec, 15, 0)),
+            maxAttempts: Math.round(assertPositiveFinite('maxAttempts', body.maxAttempts, 20, 0)),
+          };
+        } catch (err) {
+          return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
         }
 
         const runId = `train-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
@@ -198,51 +247,67 @@ export default defineServerPlugin({
           return { status: 409, body: { ok: false, error: '当前已有另一项云卡抢占任务正在进行中，请稍候' } };
         }
 
-        const safeJobName = sanitizeJobName(body.jobName, `${dataset.name}_lora`);
-        const remoteRunDir = `/content/runs/${runId}`;
-        const remoteDatasetDir = `${remoteRunDir}/dataset`;
-        const remoteOutputDir = `${remoteRunDir}/output`;
-        const remoteSecretsPath = `${remoteRunDir}/secrets.env`;
-        const driveSubdir = (body.driveSubdir || 'ai-toolkit').replace(/[^a-zA-Z0-9_-]/g, '_');
-        const driveOutputDir = body.useDrive ? `/content/drive/MyDrive/${driveSubdir}/output/${safeJobName}` : undefined;
-        const localOutputDir = resolveSafeLocalOutputDir(getLocalOutputRoot(), safeJobName);
+        let safeJobName: string;
+        let remoteRunDir: string;
+        let remoteDatasetDir: string;
+        let remoteOutputDir: string;
+        let remoteSecretsPath: string;
+        let driveSubdir: string;
+        let driveOutputDir: string | undefined;
+        let localOutputDir: string;
+        let run: ReturnType<typeof ctx.runs.createRun>;
+        let ctrl: ActiveRunControl;
+        try {
+          safeJobName = sanitizeJobName(body.jobName, `${dataset.name}_lora`);
+          remoteRunDir = `/content/runs/${runId}`;
+          remoteDatasetDir = `${remoteRunDir}/dataset`;
+          remoteOutputDir = `${remoteRunDir}/output`;
+          remoteSecretsPath = `${remoteRunDir}/secrets.env`;
+          driveSubdir = (body.driveSubdir || 'ai-toolkit').replace(/[^a-zA-Z0-9_-]/g, '_');
+          driveOutputDir = body.useDrive ? `/content/drive/MyDrive/${driveSubdir}/output/${safeJobName}` : undefined;
+          localOutputDir = resolveSafeLocalOutputDir(getLocalOutputRoot(), safeJobName);
 
-        const run = ctx.runs.createRun({
-          id: runId,
-          pluginId: ctx.pluginId,
-          kind: 'train',
-          title: safeJobName,
-          status: 'grabbing',
-          providerId: provider.id,
-          engineId: engine.id,
-          session: null,
-          remoteRunDir,
-          config: { ...body, jobName: safeJobName, driveOutputDir },
-          metrics: { message: '正在抢占/连接云端 GPU...' },
-          autoStop: body.autoStopOnFinish !== false,
-        });
+          run = ctx.runs.createRun({
+            id: runId,
+            pluginId: ctx.pluginId,
+            kind: 'train',
+            title: safeJobName,
+            status: 'grabbing',
+            providerId: provider.id,
+            engineId: engine.id,
+            session: null,
+            remoteRunDir,
+            config: { ...body, ...validatedNums, jobName: safeJobName, driveOutputDir },
+            metrics: { message: '正在抢占/连接云端 GPU...' },
+            autoStop: body.autoStopOnFinish !== false,
+          });
 
-        const ctrl: ActiveRunControl = {
-          runId,
-          abort: new AbortController(),
-          cancelled: false,
-          stopSessionRequested: false,
-        };
-        controls.set(runId, ctrl);
+          ctrl = {
+            runId,
+            abort: new AbortController(),
+            cancelled: false,
+            stopSessionRequested: false,
+          };
+          controls.set(runId, ctrl);
+        } catch (err) {
+          grabLock.dispose();
+          return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+        }
 
         void (async () => {
           let session: ComputeSession | null = null;
           let trainingLaunched = false;
+          let secretsUploaded = false;
           try {
             // Step A: Acquire GPU
             session = await provider.acquire(
               {
                 hardware: body.hardware || 'L4',
-                minVramMib: body.minVramMib || 0,
+                minVramMib: validatedNums.minVramMib,
                 reuseSession: body.reuseSession?.trim() || undefined,
                 autoRetry: body.autoRetry !== false,
-                retryIntervalSec: body.retryIntervalSec ?? 15,
-                maxAttempts: body.maxAttempts ?? 20,
+                retryIntervalSec: validatedNums.retryIntervalSec,
+                maxAttempts: validatedNums.maxAttempts,
                 labelPrefix: 'nova-train',
               },
               (ev) => {
@@ -275,8 +340,19 @@ export default defineServerPlugin({
                   },
                   waitForConfirm: () =>
                     new Promise<void>((resolve, reject) => {
-                      ctrl.confirmDriveAuth = resolve;
-                      ctrl.abort.signal.addEventListener('abort', () => reject(new Error('已取消')), { once: true });
+                      if (ctrl.abort.signal.aborted) {
+                        reject(new Error('已取消'));
+                        return;
+                      }
+                      const onAbort = () => {
+                        ctrl.confirmDriveAuth = undefined;
+                        reject(new Error('已取消'));
+                      };
+                      ctrl.confirmDriveAuth = () => {
+                        ctrl.abort.signal.removeEventListener('abort', onAbort);
+                        resolve();
+                      };
+                      ctrl.abort.signal.addEventListener('abort', onAbort, { once: true });
                     }),
                 },
               );
@@ -309,25 +385,26 @@ export default defineServerPlugin({
               datasetLocalPath: dataset.localPath,
               datasetRemotePath: remoteDatasetDir,
               triggerWord: body.triggerWord || '',
-              steps: body.steps ?? 2000,
-              learningRate: body.learningRate ?? 0.0001,
-              loraRank: body.loraRank ?? 32,
-              batchSize: body.batchSize ?? 1,
-              gradAccum: body.gradAccum ?? 4,
-              saveEvery: body.saveEvery ?? 250,
-              resolution: body.resolution ?? 1024,
+              steps: validatedNums.steps,
+              learningRate: validatedNums.learningRate,
+              loraRank: validatedNums.loraRank,
+              batchSize: validatedNums.batchSize,
+              gradAccum: validatedNums.gradAccum,
+              saveEvery: validatedNums.saveEvery,
+              resolution: validatedNums.resolution,
               disableSampling: body.disableSampling !== false,
               cacheTextEmbeddings: Boolean(body.cacheTextEmbeddings),
-              resumeCheckpointPath: resumePath,
+              resumeCheckpointPath: resumePath || undefined,
               extraConfig: body.extraConfig ?? {},
             };
 
             const ckptRemoteDir = engine.resolveCheckpointRemoteDir?.(spec, runCtx) ?? remoteOutputDir;
-            await provider.exec(
+            const mkdirRes = await provider.exec(
               session,
               `mkdir -p ${shQuote(remoteRunDir)} ${shQuote(remoteDatasetDir)} ${shQuote(remoteOutputDir)} ${shQuote(ckptRemoteDir)}`,
               { timeoutMs: 30_000, signal: ctrl.abort.signal },
             );
+            if (!mkdirRes.ok) throw new Error(mkdirRes.error || mkdirRes.stderr || '创建云端任务目录失败');
             if (provider.packAndUploadDir) {
               const up = await provider.packAndUploadDir(session, dataset.localPath, remoteDatasetDir, {
                 signal: ctrl.abort.signal,
@@ -352,7 +429,7 @@ export default defineServerPlugin({
             if (hfToken) {
               files.push({
                 remotePath: remoteSecretsPath,
-                content: `export HF_TOKEN=${JSON.stringify(hfToken)}\n`,
+                content: `export HF_TOKEN=${shQuote(hfToken)}\n`,
                 mode: '0600',
               });
             }
@@ -362,8 +439,13 @@ export default defineServerPlugin({
               fs.writeFileSync(tmp, f.content, 'utf8');
               try {
                 await provider.uploadFile(session, tmp, f.remotePath, { signal: ctrl.abort.signal });
+                if (f.remotePath === remoteSecretsPath) secretsUploaded = true;
                 if (f.mode) {
-                  await provider.exec(session, `chmod ${f.mode} ${shQuote(f.remotePath)}`, { timeoutMs: 20_000 });
+                  const chmodRes = await provider.exec(session, `chmod ${f.mode} ${shQuote(f.remotePath)}`, {
+                    timeoutMs: 20_000,
+                    signal: ctrl.abort.signal,
+                  });
+                  if (!chmodRes.ok) throw new Error(chmodRes.error || `chmod ${f.mode} 失败`);
                 }
               } finally {
                 fs.rmSync(tmp, { force: true });
@@ -412,11 +494,25 @@ echo $! > ${shQuote(`${remoteRunDir}/train.pid`)}`,
             grabLock.dispose();
             const msg = err instanceof Error ? err.message : String(err);
             ctx.runs.appendLog(runId, 'error', `[!] 任务中止：${msg}`);
-            const shouldReleaseOnFail =
-              Boolean(session && !session.reused) &&
-              (ctrl.stopSessionRequested || (!ctrl.cancelled && !trainingLaunched && run.autoStop));
+            if (session && secretsUploaded && !trainingLaunched) {
+              await provider
+                .exec(session, `rm -f ${shQuote(remoteSecretsPath)}`, { timeoutMs: 15_000, ignoreCancel: true })
+                .catch(() => {});
+            }
+            const shouldReleaseOnFail = session
+              ? ctrl.cancelled
+                ? shouldAutoStopAfterFinish({
+                    autoStop: run.autoStop,
+                    reused: Boolean(session.reused),
+                    downloadedLocal: false,
+                    syncedDrive: false,
+                    cancelledByUser: true,
+                    stopSessionOnCancel: ctrl.stopSessionRequested,
+                  })
+                : Boolean(!session.reused && !trainingLaunched && run.autoStop)
+              : false;
             if (session && shouldReleaseOnFail) {
-              ctx.runs.appendLog(runId, 'warn', `[*] 正在自动回收新抢云卡 ${session.name} 避免空转计费...`);
+              ctx.runs.appendLog(runId, 'warn', `[*] 正在回收云卡 ${session.name} 避免空转计费...`);
               await provider.release(session).catch(() => {});
             }
             ctx.runs.updateRun(runId, {

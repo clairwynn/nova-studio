@@ -1,5 +1,6 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
+import { assertAccountId } from './validators.js';
 import { runWslScript, shellQuote, stripAnsi, winPathToWsl } from './wslTransport.js';
 
 export type CliInstallMethod = 'uv' | 'uv_install' | 'pip_user';
@@ -41,7 +42,8 @@ export function isCliVersionSupported(raw: string | null): boolean {
 }
 
 export function buildAccountStatePathExpr(accountId: string): string {
-  return `"\${XDG_DATA_HOME:-$HOME/.local/share}/nova-studio/accounts/${accountId}/sessions.json"`;
+  const safeId = assertAccountId(accountId);
+  return `"\${XDG_DATA_HOME:-$HOME/.local/share}/nova-studio/accounts/${safeId}/sessions.json"`;
 }
 
 export function buildColabResolveSnippet(colabPath?: string, pythonPath?: string, proxyUrl?: string): string {
@@ -52,7 +54,7 @@ export function buildColabResolveSnippet(colabPath?: string, pythonPath?: string
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 NOVA_PROXY=${customProxy}
 if [ -n "$NOVA_PROXY" ]; then
-  export HTTP_PROXY="$NOVA_PROXY" HTTPS_PROXY="$NOVA_PROXY" ALL_PROXY="$NOVA_PROXY" http_proxy="$NOVA_PROXY" https_proxy="$NOVA_PROXY"
+  export HTTP_PROXY="$NOVA_PROXY" HTTPS_PROXY="$NOVA_PROXY" ALL_PROXY="$NOVA_PROXY" http_proxy="$NOVA_PROXY" https_proxy="$NOVA_PROXY" all_proxy="$NOVA_PROXY"
 fi
 NOVA_COLAB=${customColab}
 if [ -z "$NOVA_COLAB" ]; then
@@ -63,6 +65,12 @@ if [ -z "$NOVA_PY" ] && [ -n "$NOVA_COLAB" ] && [ -f "$NOVA_COLAB" ]; then
   SHEBANG="$(head -n 1 "$NOVA_COLAB" | sed 's/^#!//; s/\\r$//')"
   case "$SHEBANG" in
     "/usr/bin/env "*) NOVA_PY="$(command -v "\${SHEBANG#/usr/bin/env }" 2>/dev/null || true)" ;;
+    "/bin/sh"*|"/usr/bin/sh"*)
+      # Handle uv/pip #!/bin/sh + '''exec' trampoline scripts for long/spaced venv paths
+      EXEC_LINE="$(head -n 5 "$NOVA_COLAB" | grep -m 1 "'''exec'" || true)"
+      NOVA_PY="$(printf '%s' "$EXEC_LINE" | sed -n "s/.*'''exec' '\\([^']*\\)'.*/\\1/p")"
+      if [ -z "$NOVA_PY" ]; then NOVA_PY="$(command -v python3 2>/dev/null || true)"; fi
+      ;;
     *) NOVA_PY="$SHEBANG" ;;
   esac
 fi
@@ -99,6 +107,13 @@ exec cat >/dev/null
       { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], env: { ...process.env, WSL_UTF8: '1' } },
     );
     this.child = child;
+    child.stdin?.on('error', () => {});
+    child.on('error', () => {
+      if (this.child === child) {
+        this.child = null;
+        this.readyPromise = null;
+      }
+    });
     child.on('exit', () => {
       if (this.child === child) {
         this.child = null;
@@ -114,6 +129,10 @@ exec cat >/dev/null
           clearTimeout(timer);
           resolve();
         }
+      });
+      child.once('error', () => {
+        clearTimeout(timer);
+        resolve();
       });
       child.once('exit', () => {
         clearTimeout(timer);
@@ -276,9 +295,16 @@ printf 'NOVA_ENV:%s|%s|%s|%s|%s|%s|%s|%s\\n' "$HAS_BASH" "$HAS_SSH" "$HAS_KEYGEN
 export function installColabCliInWsl(opts: {
   distro: string;
   method: CliInstallMethod;
+  proxyUrl?: string;
   onLog: (line: string) => void;
   signal?: AbortSignal;
 }): Promise<{ ok: boolean; error?: string }> {
+  if (opts.signal?.aborted) {
+    return Promise.resolve({ ok: false, error: '安装已取消' });
+  }
+  const proxySnippet = opts.proxyUrl?.trim()
+    ? `NOVA_PROXY=${shellQuote(opts.proxyUrl.trim())}\nexport HTTP_PROXY="$NOVA_PROXY" HTTPS_PROXY="$NOVA_PROXY" ALL_PROXY="$NOVA_PROXY" http_proxy="$NOVA_PROXY" https_proxy="$NOVA_PROXY" all_proxy="$NOVA_PROXY"`
+    : '';
   let cmd = '';
   if (opts.method === 'uv') {
     cmd = 'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; uv tool install --upgrade google-colab-cli';
@@ -286,9 +312,10 @@ export function installColabCliInWsl(opts: {
     cmd =
       'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; curl -LsSf https://astral.sh/uv/install.sh | sh && uv tool install --upgrade google-colab-cli';
   } else {
-    cmd = 'export PATH="$HOME/.local/bin:$PATH"; python3 -m pip install --user --upgrade google-colab-cli';
+    cmd =
+      'export PATH="$HOME/.local/bin:$PATH"; python3 -m pip install --user --upgrade --break-system-packages google-colab-cli || python3 -m pip install --user --upgrade google-colab-cli';
   }
-  const b64 = Buffer.from(`set -euo pipefail\n${cmd}\ncolab version`, 'utf8').toString('base64');
+  const b64 = Buffer.from(`set -euo pipefail\n${proxySnippet}\n${cmd}\ncolab version`, 'utf8').toString('base64');
 
   return new Promise((resolve) => {
     const child = spawn(

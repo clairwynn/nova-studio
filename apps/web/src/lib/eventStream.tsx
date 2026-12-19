@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import type { NovaEvent } from '@nova/plugin-sdk';
+import type { NovaEvent, RunEventRecord } from '@nova/plugin-sdk';
 import { getApiBase, sendDesktopNotification } from './desktopBridge.js';
 import { useToast } from './toast.js';
 
@@ -36,13 +36,28 @@ export const EventStreamProvider: React.FC<{ children: React.ReactNode }> = ({ c
   useEffect(() => {
     const url = `${getApiBase()}/api/core/events`;
     let closed = false;
+    let hasConnectedOnce = false;
     let es: EventSource | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
     const connect = () => {
       if (closed) return;
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
       es = new EventSource(url);
-      es.addEventListener('connected', () => setConnected(true));
+      es.addEventListener('connected', () => {
+        setConnected(true);
+        if (hasConnectedOnce) {
+          queryClient.invalidateQueries({ queryKey: ['plugins'] });
+          queryClient.invalidateQueries({ queryKey: ['capabilities'] });
+          queryClient.invalidateQueries({ queryKey: ['runs'] });
+          queryClient.invalidateQueries({ queryKey: ['settings'] });
+          queryClient.invalidateQueries({ queryKey: ['datasets'] });
+        }
+        hasConnectedOnce = true;
+      });
       es.addEventListener('nova', (ev) => {
         try {
           const parsed = JSON.parse((ev as MessageEvent).data) as NovaEvent;
@@ -52,6 +67,16 @@ export const EventStreamProvider: React.FC<{ children: React.ReactNode }> = ({ c
             queryClient.invalidateQueries({ queryKey: ['settings'] });
           } else if (parsed.type === 'run.updated') {
             queryClient.invalidateQueries({ queryKey: ['runs'] });
+            queryClient.invalidateQueries({ queryKey: ['run-detail', parsed.run.id] });
+          } else if (parsed.type === 'run.log') {
+            queryClient.setQueryData(
+              ['run-detail', parsed.runId],
+              (prev: { run: unknown; logs: RunEventRecord[] } | undefined) => {
+                if (!prev) return prev;
+                if (prev.logs.some((l) => l.seq === parsed.entry.seq)) return prev;
+                return { ...prev, logs: [...prev.logs, parsed.entry].slice(-600) };
+              },
+            );
           } else if (parsed.type === 'settings.changed') {
             queryClient.invalidateQueries({ queryKey: ['settings'] });
           } else if (parsed.type === 'dataset.changed') {
@@ -74,7 +99,8 @@ export const EventStreamProvider: React.FC<{ children: React.ReactNode }> = ({ c
       es.onerror = () => {
         setConnected(false);
         es?.close();
-        if (!closed) {
+        es = null;
+        if (!closed && !retryTimer) {
           retryTimer = setTimeout(connect, 2500);
         }
       };

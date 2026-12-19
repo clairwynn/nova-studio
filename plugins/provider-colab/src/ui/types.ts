@@ -39,6 +39,7 @@ export interface CliInstallState {
   running: boolean;
   method: 'uv' | 'uv_install' | 'pip_user' | null;
   logs: string[];
+  logSeq?: number;
   ok: boolean | null;
   error?: string;
 }

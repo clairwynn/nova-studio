@@ -53,8 +53,12 @@ async function main() {
     },
   });
 
-  // 3. Copy built web frontend assets
-  copyDir(path.join(rootDir, 'apps', 'web', 'dist'), path.join(stageRoot, 'apps', 'web', 'dist'));
+  // 3. Copy built web frontend assets (fail fast if web hasn't been built)
+  const webDistSrc = path.join(rootDir, 'apps', 'web', 'dist');
+  if (!fs.existsSync(path.join(webDistSrc, 'index.html'))) {
+    throw new Error('缺少 apps/web/dist/index.html，请先运行 pnpm build');
+  }
+  copyDir(webDistSrc, path.join(stageRoot, 'apps', 'web', 'dist'));
 
   // 4. Copy CLI / MCP bridge scripts
   const scriptsDst = path.join(stageRoot, 'scripts');
@@ -71,10 +75,18 @@ async function main() {
   for (const ent of fs.readdirSync(pluginsSrc, { withFileTypes: true })) {
     if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
     const pSrc = path.join(pluginsSrc, ent.name);
-    if (!fs.existsSync(path.join(pSrc, 'nova.plugin.json'))) continue;
+    const manifestPath = path.join(pSrc, 'nova.plugin.json');
+    if (!fs.existsSync(manifestPath)) continue;
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    if (manifest.entry?.server && !fs.existsSync(path.join(pSrc, manifest.entry.server))) {
+      throw new Error(`插件 ${manifest.id} 缺少后端产物 ${manifest.entry.server}，请先运行 pnpm build:plugins`);
+    }
+    if (manifest.entry?.client && !fs.existsSync(path.join(pSrc, manifest.entry.client))) {
+      throw new Error(`插件 ${manifest.id} 缺少前端产物 ${manifest.entry.client}，请先运行 pnpm build:plugins`);
+    }
     const pDst = path.join(pluginsDst, ent.name);
     fs.mkdirSync(pDst, { recursive: true });
-    fs.copyFileSync(path.join(pSrc, 'nova.plugin.json'), path.join(pDst, 'nova.plugin.json'));
+    fs.copyFileSync(manifestPath, path.join(pDst, 'nova.plugin.json'));
     copyDir(path.join(pSrc, 'dist'), path.join(pDst, 'dist'), (_p, e) => !e.name.endsWith('.map'));
     copyDir(path.join(pSrc, 'scripts'), path.join(pDst, 'scripts'));
   }

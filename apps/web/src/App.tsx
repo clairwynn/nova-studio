@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react';
-import { Route, Routes, useNavigate } from 'react-router-dom';
+import { Navigate, Route, Routes, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { PluginClientHost, PluginDescriptor } from '@nova/plugin-sdk';
 import { AppShell } from './components/AppShell.js';
@@ -51,12 +51,19 @@ export const App: React.FC = () => {
 
   const handleReloadPlugin = async (pluginId: string) => {
     try {
-      await apiFetch(`/api/core/plugins/${encodeURIComponent(pluginId)}/reload`, {
-        method: 'POST',
-        body: '{}',
-      });
+      const res = await apiFetch<{ plugin?: PluginDescriptor }>(
+        `/api/core/plugins/${encodeURIComponent(pluginId)}/reload`,
+        {
+          method: 'POST',
+          body: '{}',
+        },
+      );
       await queryClient.invalidateQueries({ queryKey: ['plugins'] });
-      toast('success', '插件已热重载', pluginId);
+      if (res.plugin?.status === 'error') {
+        toast('error', '插件重载后激活失败', res.plugin.lastError || pluginId);
+      } else {
+        toast('success', '插件已热重载', pluginId);
+      }
     } catch (err) {
       toast('error', '热重载失败', err instanceof Error ? err.message : String(err));
     }
@@ -74,9 +81,15 @@ export const App: React.FC = () => {
         <Route
           path="/p/:pluginId/*"
           element={
-            <PluginRoutePage plugins={plugins} host={host} onReloadPlugin={handleReloadPlugin} />
+            <PluginRoutePage
+              plugins={plugins}
+              pluginsLoading={pluginsQuery.isLoading}
+              host={host}
+              onReloadPlugin={handleReloadPlugin}
+            />
           }
         />
+        <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </AppShell>
   );

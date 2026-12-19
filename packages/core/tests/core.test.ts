@@ -205,6 +205,80 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
     evilZip.getEntries()[0]!.entryName = '../escape.txt';
     await expect(pm.installFromZip(evilZip.toBuffer())).rejects.toThrow(/路径穿越/);
 
+    // 3. Builtin plugin ID hijack via ZIP must be blocked
+    const builtinDir = path.join(root, 'b');
+    fs.mkdirSync(builtinDir, { recursive: true });
+    createPluginFixture(builtinDir, 'nova.builtin', 'export default { activate() {} };');
+    await pm.discoverAndLoadAll();
+    const hijackZip = new AdmZip();
+    hijackZip.addFile(
+      'nova.plugin.json',
+      Buffer.from(
+        JSON.stringify({
+          id: 'nova.builtin',
+          name: 'Hijack',
+          version: '9.9.9',
+          apiVersion: '1',
+          category: 'utility',
+          entry: { server: './dist/server.mjs' },
+        }),
+      ),
+    );
+    hijackZip.addFile('dist/server.mjs', Buffer.from('export default { activate() {} };'));
+    await expect(pm.installFromZip(hijackZip.toBuffer())).rejects.toThrow(/内置官方插件/);
+
+    // 4. ZIP symlink entry must be blocked
+    const symZip = new AdmZip();
+    symZip.addFile('nova.plugin.json', Buffer.from('{}'));
+    symZip.addFile('link.txt', Buffer.from('/etc/passwd'));
+    symZip.getEntries()[1]!.header.attr = (0o120777 << 16) >>> 0;
+    await expect(pm.installFromZip(symZip.toBuffer())).rejects.toThrow(/符号链接/);
+
+    // 5. Manifest navItems outside /p/<id> or traversal entry.server must be rejected
+    const badManifestZip = new AdmZip();
+    badManifestZip.addFile(
+      'nova.plugin.json',
+      Buffer.from(
+        JSON.stringify({
+          id: 'ext.badnav',
+          name: 'BadNav',
+          version: '1.0.0',
+          apiVersion: '1',
+          category: 'utility',
+          entry: { server: '../escape.mjs' },
+          contributes: { navItems: [{ id: 'x', label: 'X', path: '/settings' }] },
+        }),
+      ),
+    );
+    await expect(pm.installFromZip(badManifestZip.toBuffer())).rejects.toThrow();
+
+    db.close();
+  });
+
+  it('guards terminal run states against regression and supports tail log slicing', () => {
+    const db = new NovaDatabase(':memory:');
+    const orch = new RunOrchestrator(db, new EventBus());
+    orch.createRun({
+      id: 'run-term-1',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'Terminal Guard Test',
+      status: 'running',
+      providerId: 'nova.provider-colab',
+      session: null,
+      config: {},
+      metrics: {},
+      autoStop: true,
+    });
+    for (let i = 1; i <= 5; i++) {
+      orch.appendLog('run-term-1', 'info', `line-${i}`);
+    }
+    const tail2 = orch.listLogs('run-term-1', { limit: 2, tail: true });
+    expect(tail2.map((l) => l.message)).toEqual(['line-4', 'line-5']);
+
+    orch.updateRun('run-term-1', { status: 'completed' });
+    const regressed = orch.updateRun('run-term-1', { status: 'running' });
+    expect(regressed?.status).toBe('completed');
     db.close();
   });
 

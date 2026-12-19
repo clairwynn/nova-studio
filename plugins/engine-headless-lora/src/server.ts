@@ -118,15 +118,53 @@ export const BUILTIN_RECIPES: TrainingRecipe[] = [
   },
 ];
 
+export function shQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+export function validateRepoUrl(url: string): string {
+  const trimmed = url.trim();
+  if (!/^https:\/\/[^\s'"`\\;$|&<>()]+$/.test(trimmed)) {
+    throw new Error(`非法的训练内核仓库地址（仅支持 https:// 且不可含空白或控制字符）：${url}`);
+  }
+  return trimmed;
+}
+
+export function validateGitRef(ref: string): string {
+  const trimmed = ref.trim();
+  if (
+    !trimmed ||
+    trimmed.length > 128 ||
+    !/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(trimmed) ||
+    trimmed.includes('..') ||
+    trimmed.includes('@{') ||
+    trimmed.endsWith('.lock') ||
+    trimmed.endsWith('/')
+  ) {
+    throw new Error(`非法的 Git 引用（分支/标签/Commit）：${ref}`);
+  }
+  return trimmed;
+}
+
 export function parseHeadlessProgressLine(line: string): TrainProgressEvent | null {
-  const stepMatch = line.match(/(\d+)\s*\/\s*(\d+)/);
   const lossMatch = line.match(/loss[:=]\s*([0-9]+(?:\.[0-9]+)?(?:e[-+]?\d+)?)/i);
   const speedMatch = line.match(/([0-9]+(?:\.[0-9]+)?\s*(?:s\/it|it\/s))/i);
+  // Require training progress context (tqdm %, step keyword, speed, timing bracket, or loss)
+  // so dates (2026/12) or shard downloads (1/4) never produce bogus step metrics.
+  const hasProgressContext =
+    /%\s*\|/.test(line) ||
+    /\bstep\b/i.test(line) ||
+    Boolean(speedMatch) ||
+    Boolean(lossMatch) ||
+    /\[\d+:\d+(?::\d+)?</.test(line);
+  const stepMatch = hasProgressContext ? line.match(/(?:\bstep\s*[:=]?\s*|\|\s*)?(\d+)\s*\/\s*(\d+)/i) : null;
   if (!stepMatch && !lossMatch) return null;
+  const step = stepMatch ? Number(stepMatch[1]) : undefined;
+  const totalSteps = stepMatch ? Number(stepMatch[2]) : undefined;
   return {
-    step: stepMatch ? Number(stepMatch[1]) : undefined,
-    totalSteps: stepMatch ? Number(stepMatch[2]) : undefined,
-    loss: lossMatch ? Number(lossMatch[1]) : undefined,
+    step: step !== undefined && Number.isFinite(step) ? step : undefined,
+    totalSteps: totalSteps !== undefined && Number.isFinite(totalSteps) && totalSteps > 0 ? totalSteps : undefined,
+    loss: lossMatch && Number.isFinite(Number(lossMatch[1])) ? Number(lossMatch[1]) : undefined,
     speedText: speedMatch ? speedMatch[1] : undefined,
   };
 }
@@ -137,6 +175,10 @@ export function buildHeadlessYamlConfig(
   ctx: RemoteTrainContext,
 ): string {
   const merged = { ...recipe.defaultConfig, ...spec.extraConfig };
+  const modelNameOrPath = String(merged.modelNameOrPath || '').trim();
+  if (!modelNameOrPath) {
+    throw new Error(`配方「${recipe.name}」缺少底模名称或路径（modelNameOrPath）`);
+  }
   const doc = {
     job: 'extension',
     config: {
@@ -180,7 +222,7 @@ export function buildHeadlessYamlConfig(
             cache_text_embeddings: spec.cacheTextEmbeddings,
           },
           model: {
-            name_or_path: String(merged.modelNameOrPath || ''),
+            name_or_path: modelNameOrPath,
             arch: recipe.modelArch,
             quantize: merged.quantize !== false,
             qtype: String(merged.qtype || 'qfloat8'),
@@ -217,14 +259,19 @@ export default defineServerPlugin({
     };
 
     const saveCustomRecipes = (list: TrainingRecipe[]): void => {
-      fs.writeFileSync(customRecipesFile, JSON.stringify(list, null, 2), 'utf8');
+      const tmp = `${customRecipesFile}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(list, null, 2), 'utf8');
+      fs.renameSync(tmp, customRecipesFile);
     };
 
     const getRepoUrl = (): string =>
       ctx.settings.get<string>('repoUrl', 'https://github.com/ostris/ai-toolkit.git').trim() ||
       'https://github.com/ostris/ai-toolkit.git';
     const getPinnedRef = (): string => ctx.settings.get<string>('pinnedRef', 'main').trim() || 'main';
-    const getUvTimeout = (): number => Number(ctx.settings.get<number>('uvTimeoutSec', 300) || 300);
+    const getUvTimeout = (): number => {
+      const n = Number(ctx.settings.get<number>('uvTimeoutSec', 300) || 300);
+      return Number.isFinite(n) && n >= 10 ? Math.round(n) : 300;
+    };
 
     const engine: TrainingEngine = {
       id: ctx.pluginId,
@@ -239,17 +286,21 @@ export default defineServerPlugin({
         };
       },
       setPinnedRef: async (ref) => {
-        ctx.settings.set('pinnedRef', ref.trim() || 'main');
+        const safeRef = validateGitRef(ref || 'main');
+        ctx.settings.set('pinnedRef', safeRef);
       },
       checkUpstreamUpdate: async () => {
         const repoUrl = getRepoUrl();
         const currentRef = getPinnedRef();
-        const m = repoUrl.match(/github\.com\/([^/]+)\/([^/.]+)/i);
+        const m = repoUrl.match(/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?(?:\/|$)/i);
         if (!m) {
           return { currentRef, latestCommit: null, hasUpdate: false, message: '非 GitHub 仓库，跳过自动更新检测' };
         }
         const apiUrl = `https://api.github.com/repos/${m[1]}/${m[2]}/commits/main`;
-        const resp = await fetch(apiUrl, { headers: { 'User-Agent': 'Nova-Studio-2.0' } });
+        const resp = await fetch(apiUrl, {
+          headers: { 'User-Agent': 'Nova-Studio-2.0' },
+          signal: AbortSignal.timeout(10_000),
+        });
         if (!resp.ok) {
           return { currentRef, latestCommit: null, hasUpdate: false, message: `检查上游失败（HTTP ${resp.status}）` };
         }
@@ -282,17 +333,18 @@ export default defineServerPlugin({
         return true;
       },
       buildInstallScript: (_runCtx, _spec) => {
-        const repo = getRepoUrl().replace(/'/g, `'\\''`);
-        const ref = getPinnedRef().replace(/'/g, `'\\''`);
+        const repo = shQuote(validateRepoUrl(getRepoUrl()));
+        const ref = shQuote(validateGitRef(getPinnedRef()));
         const uvTimeout = getUvTimeout();
         return `set -euo pipefail
 export UV_HTTP_TIMEOUT=${uvTimeout}
 if [ ! -d /content/nova_trainer_kernel/.git ]; then
-  git clone --depth 1 '${repo}' /content/nova_trainer_kernel
+  git clone --depth 1 ${repo} /content/nova_trainer_kernel
 fi
 cd /content/nova_trainer_kernel
-git fetch --depth 1 origin '${ref}' || true
-git checkout '${ref}' || git checkout FETCH_HEAD
+git remote set-url origin ${repo}
+git fetch --depth 1 origin ${ref}
+git checkout ${ref} || git checkout FETCH_HEAD
 python3 - <<'PY'
 import sys
 sys.path.insert(0, '/content/nova_trainer_kernel')
@@ -308,7 +360,10 @@ PY`;
       resolveCheckpointRemoteDir: (spec, runCtx) => `${runCtx.remoteOutputDir}/${spec.jobName}`,
       buildJobFiles: (spec, runCtx): RemoteFilePayload[] => {
         const allRecipes = [...BUILTIN_RECIPES, ...loadCustomRecipes()];
-        const recipe = allRecipes.find((r) => r.id === spec.recipeId) ?? BUILTIN_RECIPES[0]!;
+        const recipe = allRecipes.find((r) => r.id === spec.recipeId);
+        if (!recipe) {
+          throw new Error(`找不到训练配方：${spec.recipeId}`);
+        }
         const yamlContent = buildHeadlessYamlConfig(spec, recipe, runCtx);
         return [
           {
@@ -318,22 +373,36 @@ PY`;
           },
         ];
       },
-      buildLaunchScript: (_spec, runCtx) => `#!/usr/bin/env bash
+      buildLaunchScript: (_spec, runCtx) => {
+        const qSecrets = shQuote(runCtx.remoteSecretsPath);
+        const qCfg = shQuote(`${runCtx.remoteRunDir}/job_config.yaml`);
+        const qExit = shQuote(`${runCtx.remoteRunDir}/train.exit`);
+        return `#!/usr/bin/env bash
 set -euo pipefail
-cleanup() { rm -f '${runCtx.remoteSecretsPath}'; }
+rc_written=0
+cleanup() {
+  local st=$?
+  rm -f ${qSecrets}
+  if [ "$rc_written" -eq 0 ]; then
+    echo "$st" > ${qExit}
+  fi
+}
 trap cleanup EXIT
-if [ -f '${runCtx.remoteSecretsPath}' ]; then
-  chmod 600 '${runCtx.remoteSecretsPath}'
+if [ -f ${qSecrets} ]; then
+  chmod 600 ${qSecrets}
   set -a
-  source '${runCtx.remoteSecretsPath}'
+  source ${qSecrets}
   set +a
+  rm -f ${qSecrets}
 fi
 cd /content/nova_trainer_kernel
 set +e
-.venv/bin/python run.py '${runCtx.remoteRunDir}/job_config.yaml'
+.venv/bin/python run.py ${qCfg}
 rc=$?
-echo "$rc" > '${runCtx.remoteRunDir}/train.exit'
-exit $rc`,
+echo "$rc" > ${qExit}
+rc_written=1
+exit $rc`;
+      },
       parseLogLine: parseHeadlessProgressLine,
     };
 
@@ -350,8 +419,12 @@ exit $rc`,
       handler: async (req) => {
         const body = (req.body ?? {}) as { ref?: string };
         if (!body.ref?.trim()) return { status: 400, body: { ok: false, error: '请填写有效的分支或 Commit' } };
-        await engine.setPinnedRef!(body.ref.trim());
-        return { body: { ok: true, versionInfo: await engine.getVersionInfo() } };
+        try {
+          await engine.setPinnedRef!(body.ref.trim());
+          return { body: { ok: true, versionInfo: await engine.getVersionInfo() } };
+        } catch (err) {
+          return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+        }
       },
     });
   },

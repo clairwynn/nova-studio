@@ -76,11 +76,11 @@ export function estimateTrainingCost(opts: {
     H100: 0.25,
   };
   const cuRates: Record<string, number> = {
-    T4: 1.17,
-    L4: 1.96,
-    G4: 2.8,
-    A100: 6.5,
-    H100: 12.0,
+    T4: 1.07,
+    L4: 1.54,
+    G4: 11.2,
+    A100: 9.59,
+    H100: 18.05,
   };
   const mult = speedMultiplier[opts.hardware] ?? 1.0;
   const rateCuPerHour = cuRates[opts.hardware] ?? 2.0;

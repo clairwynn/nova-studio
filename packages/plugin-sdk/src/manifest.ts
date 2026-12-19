@@ -25,45 +25,71 @@ export const PluginNavItemSchema = z.object({
 
 export type PluginNavItem = z.infer<typeof PluginNavItemSchema>;
 
-export const PluginManifestSchema = z.object({
-  id: z.string().regex(/^[a-z0-9][a-z0-9.-]{1,62}[a-z0-9]$/, '插件 ID 仅允许小写字母、数字、点与连字符'),
-  name: z.string().min(1).max(80),
-  version: z.string().min(1).max(32),
-  apiVersion: z.literal('1'),
-  category: z.enum([
-    'compute-provider',
-    'training-engine',
-    'workload',
-    'dataset',
-    'utility',
-  ]),
-  description: z.string().max(400).default(''),
-  author: z.string().max(80).optional(),
-  entry: z.object({
-    server: z.string().optional(),
-    client: z.string().optional(),
-  }),
-  contributes: z
-    .object({
-      navItems: z.array(PluginNavItemSchema).default([]),
-      topbarWidget: z.boolean().default(false),
-      settings: z.array(SettingsFieldSchema).default([]),
-    })
-    .default({}),
-  permissions: z
-    .array(
-      z.enum([
-        'process.exec',
-        'wsl',
-        'network.local',
-        'network.remote',
-        'fs.datasets',
-        'fs.output',
-        'fs.external',
-      ]),
-    )
-    .default([]),
-});
+const SafeRelativeEntrySchema = z
+  .string()
+  .min(1)
+  .refine(
+    (v) =>
+      !v.includes('\0') &&
+      !v.startsWith('/') &&
+      !v.startsWith('\\') &&
+      !/^[a-zA-Z]:/.test(v) &&
+      !v.split(/[\\/]/).includes('..'),
+    '插件入口路径必须为插件目录内的相对安全路径',
+  );
+
+export const PluginManifestSchema = z
+  .object({
+    id: z.string().regex(/^[a-z0-9][a-z0-9.-]{1,62}[a-z0-9]$/, '插件 ID 仅允许小写字母、数字、点与连字符'),
+    name: z.string().min(1).max(80),
+    version: z.string().min(1).max(32),
+    apiVersion: z.literal('1'),
+    category: z.enum([
+      'compute-provider',
+      'training-engine',
+      'workload',
+      'dataset',
+      'utility',
+    ]),
+    description: z.string().max(400).default(''),
+    author: z.string().max(80).optional(),
+    entry: z.object({
+      server: SafeRelativeEntrySchema.optional(),
+      client: SafeRelativeEntrySchema.optional(),
+    }),
+    contributes: z
+      .object({
+        navItems: z.array(PluginNavItemSchema).default([]),
+        topbarWidget: z.boolean().default(false),
+        settings: z.array(SettingsFieldSchema).default([]),
+      })
+      .default({}),
+    permissions: z
+      .array(
+        z.enum([
+          'process.exec',
+          'wsl',
+          'network.local',
+          'network.remote',
+          'fs.datasets',
+          'fs.output',
+          'fs.external',
+        ]),
+      )
+      .default([]),
+  })
+  .superRefine((data, ctx) => {
+    const prefix = `/p/${data.id}`;
+    data.contributes.navItems.forEach((nav, idx) => {
+      if (nav.path !== prefix && !nav.path.startsWith(`${prefix}/`)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['contributes', 'navItems', idx, 'path'],
+          message: `导航路径必须以 ${prefix} 开头`,
+        });
+      }
+    });
+  });
 
 export type PluginManifest = z.infer<typeof PluginManifestSchema>;
 

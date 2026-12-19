@@ -42,37 +42,51 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const [logs, setLogs] = useState<RunEventRecord[]>([]);
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [confirmingDrive, setConfirmingDrive] = useState(false);
+  const [launchingDesktop, setLaunchingDesktop] = useState(false);
   const [confirmRedeploy, setConfirmRedeploy] = useState(false);
 
   const loadMeta = useCallback(async () => {
     try {
       const m = await host.fetchJson<LocalComfyMeta>(`/api/plugins/${pluginId}/meta`);
       setMeta(m);
+      const validPaths = new Set(m.loras.map((l) => l.relPath));
+      setSelectedLoras((prev) => prev.filter((p) => validPaths.has(p)));
     } catch {
       // ignore
     }
   }, [host, pluginId]);
 
   useEffect(() => {
+    let cancelled = false;
     void loadMeta();
     host
       .fetchJson<{ runs: RunRecord[] }>('/api/core/runs?kind=comfyui&limit=1')
       .then((res) => {
-        if (res.runs[0]) {
-          setActiveRun(res.runs[0]);
+        if (cancelled) return;
+        const latest = res.runs[0];
+        if (latest) {
+          setActiveRun((prev) => (!prev || latest.startedAt >= prev.startedAt ? latest : prev));
           host
-            .fetchJson<{ logs: RunEventRecord[] }>(`/api/core/runs/${res.runs[0].id}/logs?limit=300`)
-            .then((l) => setLogs(l.logs))
+            .fetchJson<{ logs: RunEventRecord[] }>(`/api/core/runs/${encodeURIComponent(latest.id)}/logs?limit=300`)
+            .then((l) => {
+              if (!cancelled && (!activeRunIdRef.current || activeRunIdRef.current === latest.id)) {
+                setLogs(l.logs);
+              }
+            })
             .catch(() => {});
         }
       })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [host, loadMeta]);
 
   useEffect(() => {
     return host.subscribe((ev) => {
       if (ev.type === 'run.updated' && ev.run.pluginId === pluginId) {
-        setActiveRun(ev.run);
+        setActiveRun((prev) => (!prev || ev.run.id === prev.id || ev.run.startedAt >= prev.startedAt ? ev.run : prev));
       } else if (ev.type === 'run.log' && activeRunIdRef.current && ev.runId === activeRunIdRef.current) {
         setLogs((prev) => [...prev.slice(-299), ev.entry]);
       }
@@ -80,6 +94,11 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   }, [host, pluginId]);
 
   const executeStart = async () => {
+    const parsedPort = Number(localPort.trim());
+    if (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535 || parsedPort === 8080) {
+      host.toast('error', '本地转发端口无效', '请填写 1024~65535 之间的整数（不能为 8080）');
+      return;
+    }
     setConfirmRedeploy(false);
     setBusy(true);
     setLogs([]);
@@ -88,7 +107,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         method: 'POST',
         body: JSON.stringify({
           hardware,
-          localPort: Number(localPort) || 8188,
+          localPort: parsedPort,
           reuseSession: reuseSession.trim() || undefined,
           syncWorkflows,
           syncLoras: selectedLoras,
@@ -106,7 +125,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   };
 
   const handleStartClick = () => {
-    if (activeRun?.status === 'running' && !reuseSession.trim()) {
+    if (activeRun?.status === 'running') {
       setConfirmRedeploy(true);
       return;
     }
@@ -148,11 +167,31 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   };
 
   const handleConfirmDrive = async () => {
+    if (confirmingDrive) return;
+    setConfirmingDrive(true);
     try {
-      await host.fetchJson(`/api/plugins/${pluginId}/confirm-drive`, { method: 'POST', body: '{}' });
+      await host.fetchJson(`/api/plugins/${pluginId}/confirm-drive`, {
+        method: 'POST',
+        body: JSON.stringify({ runId: activeRun?.id }),
+      });
       host.toast('info', '已确认授权，正在继续挂载 Drive');
     } catch (err) {
       host.toast('error', '确认授权失败', err instanceof Error ? err.message : String(err));
+    } finally {
+      setConfirmingDrive(false);
+    }
+  };
+
+  const handleLaunchDesktop = async () => {
+    if (launchingDesktop) return;
+    setLaunchingDesktop(true);
+    try {
+      await host.fetchJson(`/api/plugins/${pluginId}/launch-desktop`, { method: 'POST', body: '{}' });
+      host.toast('success', '已拉起本机 Comfy Desktop');
+    } catch (err) {
+      host.toast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setTimeout(() => setLaunchingDesktop(false), 1500);
     }
   };
 
@@ -174,17 +213,9 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
             刷新本地资产
           </Button>
           {meta?.desktopExists ? (
-            <Button
-              variant="secondary"
-              onClick={() =>
-                host
-                  .fetchJson(`/api/plugins/${pluginId}/launch-desktop`, { method: 'POST', body: '{}' })
-                  .then(() => host.toast('success', '已拉起本机 Comfy Desktop'))
-                  .catch((e: Error) => host.toast('error', e.message))
-              }
-            >
+            <Button variant="secondary" disabled={launchingDesktop} onClick={() => void handleLaunchDesktop()}>
               <Monitor className="w-3.5 h-3.5" />
-              打开 Comfy Desktop
+              {launchingDesktop ? '启动中...' : '打开 Comfy Desktop'}
             </Button>
           ) : null}
           {activeRun?.status === 'running' ? (
@@ -345,9 +376,9 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                   <Button variant="secondary" size="sm" onClick={() => host.openExternal(activeRun.metrics.authUrl!)}>
                     打开授权页
                   </Button>
-                  <Button variant="primary" size="sm" onClick={handleConfirmDrive}>
+                  <Button variant="primary" size="sm" disabled={confirmingDrive} onClick={handleConfirmDrive}>
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    已完成授权
+                    {confirmingDrive ? '确认中...' : '已完成授权'}
                   </Button>
                 </div>
               </div>
@@ -363,14 +394,16 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       <Modal open={confirmRedeploy} title="确认重新部署 ComfyUI 云显卡？" onClose={() => setConfirmRedeploy(false)}>
         <div className="space-y-4">
           <p className="text-xs leading-relaxed" style={{ color: 'var(--nova-text-secondary)' }}>
-            当前已有运行中的 ComfyUI 实例（{activeRun?.title}）。重新部署新卡将先关闭现有端口转发并释放旧云卡（非复用卡），未保存到 Drive 或本机的临时生图将会丢失。
+            {reuseSession.trim()
+              ? `当前已有运行中的 ComfyUI 实例（${activeRun?.title}）。重新部署将在复用会话「${reuseSession.trim()}」上重启 ComfyUI 并重建转发隧道，请确认当前画布已保存。`
+              : `当前已有运行中的 ComfyUI 实例（${activeRun?.title}）。重新部署新卡将先关闭现有端口转发并释放旧云卡（非复用卡），未保存到 Drive 或本机的临时生图将会丢失。`}
           </p>
           <div className="flex justify-end gap-2">
             <Button variant="secondary" onClick={() => setConfirmRedeploy(false)}>
               取消
             </Button>
             <Button variant="danger" onClick={() => void executeStart()}>
-              确认释放旧卡并重部署
+              {reuseSession.trim() ? '确认重部署' : '确认释放旧卡并重部署'}
             </Button>
           </div>
         </div>

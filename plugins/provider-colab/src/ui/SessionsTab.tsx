@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Clock,
   Square,
@@ -57,6 +57,15 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [stopTarget, setStopTarget] = useState<ComputeSession | null>(null);
   const [cancelWatchTarget, setCancelWatchTarget] = useState<ComputeSession | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Local display clock for live uptime & auto-stop countdown (zero network polling)
+  useEffect(() => {
+    if (sessions.length === 0) return;
+    setNowMs(Date.now());
+    const id = setInterval(() => setNowMs(Date.now()), 15_000);
+    return () => clearInterval(id);
+  }, [sessions.length]);
 
   const act = async (key: string, endpoint: string, body: Record<string, unknown>, okTitle: string) => {
     setBusyKey(key);
@@ -144,10 +153,15 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
             </div>
 
             {items.map((s) => {
-              const sForwards = forwards.filter((f) => f.sessionName === s.name);
-              const uptime = s.startedAt ? formatDuration(Date.now() - Date.parse(s.startedAt)) : '未知';
+              const sForwards = acc.active ? forwards.filter((f) => f.sessionName === s.name) : [];
+              const startedMs = s.startedAt ? Date.parse(s.startedAt) : NaN;
+              const uptime = Number.isFinite(startedMs) ? formatDuration(nowMs - startedMs) : '未知';
               const autoStopRemain =
-                typeof s.autoStopAt === 'number' ? formatDuration(s.autoStopAt - Date.now()) : null;
+                typeof s.autoStopAt === 'number'
+                  ? s.autoStopAt <= nowMs
+                    ? '已到期（即将停卡）'
+                    : formatDuration(s.autoStopAt - nowMs)
+                  : null;
 
               return (
                 <Card key={`${s.accountId}-${s.endpoint || s.name}`} elevated>
@@ -234,7 +248,11 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
                       />
                       <StatCell
                         label="估算花费"
-                        value={typeof s.estimatedSpendCu === 'number' ? `≈ ${s.estimatedSpendCu.toFixed(2)} CU` : '—'}
+                        value={
+                          !s.unmanaged && typeof s.estimatedSpendCu === 'number'
+                            ? `≈ ${s.estimatedSpendCu.toFixed(2)} CU`
+                            : '—'
+                        }
                       />
                       <StatCell
                         label="自动停卡"

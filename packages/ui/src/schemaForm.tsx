@@ -17,12 +17,31 @@ export const SchemaForm: React.FC<SchemaFormProps> = ({
   onPickFolder,
   onPickFile,
 }) => {
+  const [hadSavedSecret, setHadSavedSecret] = React.useState<Record<string, boolean>>({});
+  const [explicitlyCleared, setExplicitlyCleared] = React.useState<Record<string, boolean>>({});
+
+  React.useEffect(() => {
+    setHadSavedSecret((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const f of fields) {
+        if ((f.secret || f.type === 'password') && values[f.key] === '__REDACTED__' && !next[f.key]) {
+          next[f.key] = true;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [fields, values]);
+
   return (
     <div className="space-y-4">
       {fields.map((field) => {
         const currentVal = values[field.key];
-        const isRedacted = Boolean(field.secret || field.type === 'password') && currentVal === '__REDACTED__';
+        const isSecret = Boolean(field.secret || field.type === 'password');
+        const isRedacted = isSecret && currentVal === '__REDACTED__';
         const raw = currentVal !== undefined ? currentVal : (field.defaultValue ?? '');
+        const strVal = raw === null || raw === undefined ? '' : String(raw);
 
         return (
           <div key={field.key} className="space-y-1.5">
@@ -38,7 +57,7 @@ export const SchemaForm: React.FC<SchemaFormProps> = ({
               </p>
             ) : null}
             {field.type === 'select' ? (
-              <Select value={String(raw)} onChange={(e) => onChange(field.key, e.target.value)}>
+              <Select value={strVal} onChange={(e) => onChange(field.key, e.target.value)}>
                 {(field.options ?? []).map((opt) => (
                   <option key={opt.value} value={opt.value}>
                     {opt.label}
@@ -48,62 +67,93 @@ export const SchemaForm: React.FC<SchemaFormProps> = ({
             ) : field.type === 'number' ? (
               <Input
                 type="number"
-                value={currentVal === undefined || currentVal === '' ? '' : String(raw)}
+                value={raw === undefined || raw === null || raw === '' ? '' : String(raw)}
                 placeholder={field.placeholder}
                 onChange={(e) => {
                   if (e.target.value === '') {
-                    onChange(field.key, undefined);
+                    onChange(field.key, null);
                   } else {
                     const n = Number(e.target.value);
-                    onChange(field.key, Number.isFinite(n) ? n : undefined);
+                    onChange(field.key, Number.isFinite(n) ? n : null);
                   }
                 }}
               />
             ) : field.type === 'textarea' ? (
               <Textarea
                 rows={4}
-                value={String(raw)}
+                value={strVal}
                 placeholder={field.placeholder}
                 className="font-mono text-xs"
                 onChange={(e) => onChange(field.key, e.target.value)}
               />
             ) : field.type === 'folder' ? (
               <PathPickerInput
-                value={String(raw)}
+                value={strVal}
                 placeholder={field.placeholder}
                 onChange={(v) => onChange(field.key, v)}
                 onPick={onPickFolder ? () => onPickFolder(field.label) : undefined}
               />
             ) : field.type === 'path' ? (
               <PathPickerInput
-                value={String(raw)}
+                value={strVal}
                 placeholder={field.placeholder}
                 onChange={(v) => onChange(field.key, v)}
                 onPick={onPickFile ? () => onPickFile(field.label) : undefined}
               />
-            ) : field.type === 'password' || field.secret ? (
+            ) : isSecret ? (
               <div className="flex items-center gap-2">
                 <Input
                   type="password"
-                  value={isRedacted ? '' : String(raw)}
-                  placeholder={isRedacted ? '已安全保存（留空保持不变）' : field.placeholder}
-                  onChange={(e) => onChange(field.key, e.target.value === '' && isRedacted ? '__REDACTED__' : e.target.value)}
+                  value={isRedacted ? '' : strVal}
+                  placeholder={
+                    isRedacted
+                      ? '已安全保存（留空保持不变）'
+                      : explicitlyCleared[field.key]
+                        ? '已标记清除（保存后生效）'
+                        : field.placeholder
+                  }
+                  onChange={(e) => {
+                    const nextText = e.target.value;
+                    if (nextText === '' && hadSavedSecret[field.key] && !explicitlyCleared[field.key]) {
+                      onChange(field.key, '__REDACTED__');
+                    } else {
+                      if (nextText !== '' && explicitlyCleared[field.key]) {
+                        setExplicitlyCleared((p) => ({ ...p, [field.key]: false }));
+                      }
+                      onChange(field.key, nextText);
+                    }
+                  }}
                 />
                 {isRedacted ? (
                   <Button
                     type="button"
                     variant="secondary"
                     size="sm"
-                    onClick={() => onChange(field.key, '')}
+                    onClick={() => {
+                      setExplicitlyCleared((p) => ({ ...p, [field.key]: true }));
+                      onChange(field.key, '');
+                    }}
                   >
                     清除
+                  </Button>
+                ) : hadSavedSecret[field.key] && explicitlyCleared[field.key] ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setExplicitlyCleared((p) => ({ ...p, [field.key]: false }));
+                      onChange(field.key, '__REDACTED__');
+                    }}
+                  >
+                    撤销清除
                   </Button>
                 ) : null}
               </div>
             ) : field.type === 'boolean' ? null : (
               <Input
                 type="text"
-                value={String(raw)}
+                value={strVal}
                 placeholder={field.placeholder}
                 onChange={(e) => onChange(field.key, e.target.value)}
               />

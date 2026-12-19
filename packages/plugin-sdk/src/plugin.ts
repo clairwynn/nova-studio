@@ -113,7 +113,7 @@ export interface RunOrchestratorPort {
   listRuns(filter?: { kind?: RunRecord['kind']; pluginId?: string; limit?: number }): RunRecord[];
   updateRun(id: string, patch: Partial<Pick<RunRecord, 'status' | 'session' | 'remoteRunDir' | 'logOffset' | 'config' | 'metrics' | 'finishedAt'>>): RunRecord | null;
   appendLog(runId: string, level: RunEventRecord['level'], message: string, metric?: { step?: number; loss?: number }): RunEventRecord;
-  listLogs(runId: string, opts?: { sinceSeq?: number; limit?: number }): RunEventRecord[];
+  listLogs(runId: string, opts?: { sinceSeq?: number; limit?: number; tail?: boolean }): RunEventRecord[];
   acquireGlobalGrabLock(ownerId: string): Disposable | null;
   registerReattachHandler(pluginId: string, handler: (run: RunRecord) => Promise<void>): Disposable;
 }

@@ -42,12 +42,39 @@ export function sanitizeDatasetName(raw: string): string {
 }
 
 export function resolveSafeChildPath(rootDir: string, name: string): string | null {
+  if (!name || name.includes('\0')) return null;
   const root = path.resolve(rootDir);
   const full = path.resolve(root, name);
   const rootCmp = process.platform === 'win32' ? root.toLowerCase() : root;
   const fullCmp = process.platform === 'win32' ? full.toLowerCase() : full;
   if (!fullCmp.startsWith(rootCmp + path.sep)) return null;
   return full;
+}
+
+export function resolveSingleSegmentChild(rootDir: string, name: string): string | null {
+  if (!name || name.includes('\0') || name.includes('/') || name.includes('\\')) return null;
+  if (name === '.' || name === '..') return null;
+  if (/[<>:"|?*\x00-\x1F]/.test(name)) return null;
+  const trimmed = name.replace(/[. ]+$/g, '');
+  if (!trimmed || WINDOWS_RESERVED.test(trimmed)) return null;
+  const root = path.resolve(rootDir);
+  const full = path.resolve(root, name);
+  const rootCmp = process.platform === 'win32' ? root.toLowerCase() : root;
+  const parentCmp = process.platform === 'win32' ? path.dirname(full).toLowerCase() : path.dirname(full);
+  if (parentCmp !== rootCmp) return null;
+  return full;
+}
+
+export function isPathContainedReal(rootDir: string, candidatePath: string): boolean {
+  try {
+    const realRoot = fs.realpathSync(rootDir);
+    const realCandidate = fs.realpathSync(candidatePath);
+    const rootCmp = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+    const candCmp = process.platform === 'win32' ? realCandidate.toLowerCase() : realCandidate;
+    return candCmp.startsWith(rootCmp + path.sep);
+  } catch {
+    return false;
+  }
 }
 
 export function isSameOrNested(a: string, b: string): boolean {
@@ -69,6 +96,9 @@ export function validateArchiveEntryPath(destRoot: string, rawName: string): str
     if (!seg || seg === '.') continue;
     if (seg === '..') {
       throw new Error(`压缩包包含越权上级目录引用，已拦截：${rawName}`);
+    }
+    if (/[<>:"|?*\x00-\x1F]/.test(seg)) {
+      throw new Error(`压缩包包含 Windows 非法字符，已拦截：${rawName}`);
     }
     const trimmed = seg.replace(/[. ]+$/g, '');
     if (!trimmed || WINDOWS_RESERVED.test(trimmed)) {

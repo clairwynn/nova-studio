@@ -71,31 +71,52 @@ export function renderCommandTemplate(template: string, vars: Record<string, str
   });
 }
 
+function compileSafeRegex(pattern: string, flags?: string): RegExp | null {
+  if (!pattern || pattern.length > 256) return null;
+  try {
+    return new RegExp(pattern, flags);
+  } catch {
+    return null;
+  }
+}
+
+export function parseWithCompiledRegex(
+  line: string,
+  stepRe: RegExp | null,
+  lossRe: RegExp | null,
+): TrainProgressEvent | null {
+  const clipped = line.length > 512 ? line.slice(0, 512) : line;
+  let step: number | undefined;
+  let totalSteps: number | undefined;
+  let loss: number | undefined;
+  if (stepRe) {
+    const sm = clipped.match(stepRe);
+    if (sm && sm[1]) {
+      const s = Number(sm[1]);
+      if (Number.isFinite(s)) step = s;
+      if (sm[2]) {
+        const t = Number(sm[2]);
+        if (Number.isFinite(t)) totalSteps = t;
+      }
+    }
+  }
+  if (lossRe) {
+    const lm = clipped.match(lossRe);
+    if (lm && lm[1]) {
+      const l = Number(lm[1]);
+      if (Number.isFinite(l)) loss = l;
+    }
+  }
+  if (step === undefined && loss === undefined) return null;
+  return { step, totalSteps, loss };
+}
+
 export function parseWithCustomRegex(
   line: string,
   stepPattern: string,
   lossPattern: string,
 ): TrainProgressEvent | null {
-  let step: number | undefined;
-  let totalSteps: number | undefined;
-  let loss: number | undefined;
-  try {
-    const sm = line.match(new RegExp(stepPattern));
-    if (sm && sm[1]) {
-      step = Number(sm[1]);
-      if (sm[2]) totalSteps = Number(sm[2]);
-    }
-  } catch {
-    // ignore invalid user regex
-  }
-  try {
-    const lm = line.match(new RegExp(lossPattern, 'i'));
-    if (lm && lm[1]) loss = Number(lm[1]);
-  } catch {
-    // ignore invalid user regex
-  }
-  if (step === undefined && loss === undefined) return null;
-  return { step, totalSteps, loss };
+  return parseWithCompiledRegex(line, compileSafeRegex(stepPattern), compileSafeRegex(lossPattern, 'i'));
 }
 
 export function buildCustomInstallScript(defaultScript: string, spec?: TrainJobSpec): string {
@@ -123,8 +144,26 @@ export default defineServerPlugin({
       }
     };
     const saveExtra = (list: TrainingRecipe[]): void => {
-      fs.writeFileSync(customRecipesFile, JSON.stringify(list, null, 2), 'utf8');
+      const tmp = `${customRecipesFile}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(list, null, 2), 'utf8');
+      fs.renameSync(tmp, customRecipesFile);
     };
+
+    let cachedStepRe = compileSafeRegex(ctx.settings.get<string>('stepRegex', '(\\d+)\\s*/\\s*(\\d+)'));
+    let cachedLossRe = compileSafeRegex(
+      ctx.settings.get<string>('lossRegex', 'loss[:=]\\s*([0-9]+(?:\\.[0-9]+)?)'),
+      'i',
+    );
+    const subSettings = ctx.events.on('settings.changed', (ev) => {
+      if (ev.scope === ctx.pluginId) {
+        cachedStepRe = compileSafeRegex(ctx.settings.get<string>('stepRegex', '(\\d+)\\s*/\\s*(\\d+)'));
+        cachedLossRe = compileSafeRegex(
+          ctx.settings.get<string>('lossRegex', 'loss[:=]\\s*([0-9]+(?:\\.[0-9]+)?)'),
+          'i',
+        );
+      }
+    });
+    ctx.subscriptions.push(subSettings);
 
     const engine: TrainingEngine = {
       id: ctx.pluginId,
@@ -153,13 +192,16 @@ export default defineServerPlugin({
         const defaultScript = ctx.settings.get<string>('installScript', 'echo "ready"');
         return buildCustomInstallScript(defaultScript, spec);
       },
-      buildJobFiles: (spec, runCtx): RemoteFilePayload[] => [
-        {
-          remotePath: `${runCtx.remoteRunDir}/job_spec.json`,
-          content: JSON.stringify(spec, null, 2),
-          mode: '0644',
-        },
-      ],
+      buildJobFiles: (spec, runCtx): RemoteFilePayload[] => {
+        const { datasetLocalPath: _omitLocal, resumeCheckpointPath: _omitCkpt, ...remoteSafeSpec } = spec;
+        return [
+          {
+            remotePath: `${runCtx.remoteRunDir}/job_spec.json`,
+            content: JSON.stringify(remoteSafeSpec, null, 2),
+            mode: '0644',
+          },
+        ];
+      },
       buildLaunchScript: (spec, runCtx) => {
         const tpl =
           (typeof spec.extraConfig.customLaunchTemplate === 'string' && spec.extraConfig.customLaunchTemplate.trim()) ||
@@ -173,33 +215,56 @@ export default defineServerPlugin({
           RANK: spec.loraRank,
           JOB_NAME: spec.jobName,
           TRIGGER: spec.triggerWord,
+          BATCH_SIZE: spec.batchSize,
+          GRAD_ACCUM: spec.gradAccum,
+          SAVE_EVERY: spec.saveEvery,
+          RESOLUTION: spec.resolution,
         });
         const qSecrets = shQuote(runCtx.remoteSecretsPath);
         const qOut = shQuote(runCtx.remoteOutputDir);
         const qExit = shQuote(`${runCtx.remoteRunDir}/train.exit`);
         return `#!/usr/bin/env bash
 set -euo pipefail
-cleanup() { rm -f ${qSecrets}; }
+rc_written=0
+cleanup() {
+  local st=$?
+  rm -f ${qSecrets}
+  if [ "$rc_written" -eq 0 ]; then
+    echo "$st" > ${qExit}
+  fi
+}
 trap cleanup EXIT
+export NOVA_DATASET_DIR=${shQuote(runCtx.remoteDatasetDir)}
+export NOVA_OUTPUT_DIR=${shQuote(runCtx.remoteOutputDir)}
+export NOVA_RUN_DIR=${shQuote(runCtx.remoteRunDir)}
+export NOVA_STEPS=${shQuote(String(spec.steps))}
+export NOVA_LR=${shQuote(String(spec.learningRate))}
+export NOVA_RANK=${shQuote(String(spec.loraRank))}
+export NOVA_JOB_NAME=${shQuote(spec.jobName)}
+export NOVA_TRIGGER=${shQuote(spec.triggerWord)}
+export NOVA_BATCH_SIZE=${shQuote(String(spec.batchSize))}
+export NOVA_GRAD_ACCUM=${shQuote(String(spec.gradAccum))}
+export NOVA_SAVE_EVERY=${shQuote(String(spec.saveEvery))}
+export NOVA_RESOLUTION=${shQuote(String(spec.resolution))}
 if [ -f ${qSecrets} ]; then
   chmod 600 ${qSecrets}
   set -a
   source ${qSecrets}
   set +a
+  rm -f ${qSecrets}
 fi
 mkdir -p ${qOut}
 set +e
-${cmd}
+(
+  set -euo pipefail
+  ${cmd}
+)
 rc=$?
 echo "$rc" > ${qExit}
+rc_written=1
 exit $rc`;
       },
-      parseLogLine: (line) =>
-        parseWithCustomRegex(
-          line,
-          ctx.settings.get<string>('stepRegex', '(\\d+)\\s*/\\s*(\\d+)'),
-          ctx.settings.get<string>('lossRegex', 'loss[:=]\\s*([0-9]+(?:\\.[0-9]+)?)'),
-        ),
+      parseLogLine: (line) => parseWithCompiledRegex(line, cachedStepRe, cachedLossRe),
     };
 
     ctx.registry.registerTrainingEngine(engine);

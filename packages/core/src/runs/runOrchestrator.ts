@@ -20,6 +20,19 @@ const ACTIVE_STATUSES: ReadonlySet<RunStatus> = new Set([
   'cancelling',
 ]);
 
+const TERMINAL_STATUSES: ReadonlySet<RunStatus> = new Set(['completed', 'stopped', 'failed']);
+const MAX_EVENTS_PER_RUN = 5000;
+const REATTACH_TIMEOUT_MS = 15_000;
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 export class RunOrchestrator implements RunOrchestratorPort {
   private globalGrabOwner: string | null = null;
   private readonly reattachHandlers = new Map<string, (run: RunRecord) => Promise<void>>();
@@ -80,7 +93,8 @@ export class RunOrchestrator implements RunOrchestratorPort {
       where.push('plugin_id = ?');
       params.push(filter.pluginId);
     }
-    const limit = Math.min(Math.max(filter?.limit ?? 50, 1), 200);
+    const rawLimit = typeof filter?.limit === 'number' && Number.isFinite(filter.limit) ? filter.limit : 50;
+    const limit = Math.min(Math.max(Math.round(rawLimit), 1), 200);
     const sql = `SELECT * FROM runs ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY started_at DESC LIMIT ?`;
     params.push(limit);
     const rows = this.storage.db.prepare(sql).all(...params) as unknown as RunRow[];
@@ -99,7 +113,12 @@ export class RunOrchestrator implements RunOrchestratorPort {
     const existing = this.getRun(id);
     if (!existing) return null;
     const now = Date.now();
-    const nextStatus = patch.status ?? existing.status;
+    // Prevent terminal runs from regressing back to an active state unless finishedAt is explicitly cleared
+    const requestedStatus = patch.status ?? existing.status;
+    const nextStatus =
+      TERMINAL_STATUSES.has(existing.status) && ACTIVE_STATUSES.has(requestedStatus) && patch.finishedAt !== null
+        ? existing.status
+        : requestedStatus;
     const nextSession = patch.session !== undefined ? patch.session : existing.session;
     const nextRemoteDir = patch.remoteRunDir !== undefined ? patch.remoteRunDir : existing.remoteRunDir;
     const nextLogOffset = patch.logOffset !== undefined ? patch.logOffset : existing.logOffset;
@@ -131,6 +150,10 @@ export class RunOrchestrator implements RunOrchestratorPort {
         id,
       );
 
+    if (TERMINAL_STATUSES.has(nextStatus)) {
+      this.seqCounter.delete(id);
+    }
+
     const updated = this.getRun(id)!;
     this.events.emit({ type: 'run.updated', run: updated });
     return updated;
@@ -142,6 +165,21 @@ export class RunOrchestrator implements RunOrchestratorPort {
     message: string,
     metric?: { step?: number; loss?: number },
   ): RunEventRecord {
+    const now = Date.now();
+    const exists = this.storage.db.prepare('SELECT 1 FROM runs WHERE id = ?').get(runId);
+    if (!exists) {
+      return {
+        id: 0,
+        runId,
+        seq: 0,
+        level,
+        message,
+        step: metric?.step ?? null,
+        loss: metric?.loss ?? null,
+        createdAt: now,
+      };
+    }
+
     let seq = this.seqCounter.get(runId);
     if (seq === undefined) {
       const row = this.storage.db
@@ -152,13 +190,19 @@ export class RunOrchestrator implements RunOrchestratorPort {
     seq += 1;
     this.seqCounter.set(runId, seq);
 
-    const now = Date.now();
     const res = this.storage.db
       .prepare(
         `INSERT INTO run_events (run_id, seq, level, message, step, loss, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(runId, seq, level, message, metric?.step ?? null, metric?.loss ?? null, now);
+
+    // Periodically prune old log events for long-running jobs so SQLite stays compact
+    if (seq > MAX_EVENTS_PER_RUN && seq % 250 === 0) {
+      this.storage.db
+        .prepare('DELETE FROM run_events WHERE run_id = ? AND seq <= ?')
+        .run(runId, seq - MAX_EVENTS_PER_RUN);
+    }
 
     const entry: RunEventRecord = {
       id: Number(res.lastInsertRowid),
@@ -174,14 +218,22 @@ export class RunOrchestrator implements RunOrchestratorPort {
     return entry;
   }
 
-  listLogs(runId: string, opts?: { sinceSeq?: number; limit?: number }): RunEventRecord[] {
-    const sinceSeq = opts?.sinceSeq ?? 0;
-    const limit = Math.min(Math.max(opts?.limit ?? 300, 1), 2000);
-    const rows = this.storage.db
-      .prepare(
-        'SELECT * FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?',
-      )
-      .all(runId, sinceSeq, limit) as unknown as RunEventRow[];
+  listLogs(runId: string, opts?: { sinceSeq?: number; limit?: number; tail?: boolean }): RunEventRecord[] {
+    const rawSince = typeof opts?.sinceSeq === 'number' && Number.isFinite(opts.sinceSeq) ? opts.sinceSeq : 0;
+    const sinceSeq = Math.max(0, Math.round(rawSince));
+    const rawLimit = typeof opts?.limit === 'number' && Number.isFinite(opts.limit) ? opts.limit : 300;
+    const limit = Math.min(Math.max(Math.round(rawLimit), 1), 2000);
+
+    const rows = opts?.tail
+      ? (
+          this.storage.db
+            .prepare('SELECT * FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq DESC LIMIT ?')
+            .all(runId, sinceSeq, limit) as unknown as RunEventRow[]
+        ).reverse()
+      : (this.storage.db
+          .prepare('SELECT * FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
+          .all(runId, sinceSeq, limit) as unknown as RunEventRow[]);
+
     return rows.map((r) => ({
       id: r.id,
       runId: r.run_id,
@@ -233,7 +285,19 @@ export class RunOrchestrator implements RunOrchestratorPort {
       const handler = this.reattachHandlers.get(run.pluginId);
       if (handler && run.session) {
         try {
-          await handler(run);
+          await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('重附着探测超时（15s）')), REATTACH_TIMEOUT_MS);
+            handler(run).then(
+              () => {
+                clearTimeout(timer);
+                resolve();
+              },
+              (err) => {
+                clearTimeout(timer);
+                reject(err);
+              },
+            );
+          });
           reattached++;
           continue;
         } catch (err) {
@@ -259,11 +323,11 @@ export class RunOrchestrator implements RunOrchestratorPort {
       status: row.status as RunStatus,
       providerId: row.provider_id,
       engineId: row.engine_id,
-      session: row.session_json ? (JSON.parse(row.session_json) as ComputeSession) : null,
+      session: safeJsonParse<ComputeSession | null>(row.session_json, null),
       remoteRunDir: row.remote_run_dir,
       logOffset: row.log_offset,
-      config: JSON.parse(row.config_json) as Record<string, unknown>,
-      metrics: JSON.parse(row.metrics_json) as RunRecord['metrics'],
+      config: safeJsonParse<Record<string, unknown>>(row.config_json, {}),
+      metrics: safeJsonParse<RunRecord['metrics']>(row.metrics_json, {}),
       autoStop: row.auto_stop === 1,
       startedAt: row.started_at,
       updatedAt: row.updated_at,

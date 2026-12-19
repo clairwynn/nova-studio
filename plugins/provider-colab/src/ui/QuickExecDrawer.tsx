@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Play, Terminal } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Play, Square, Terminal } from 'lucide-react';
 import type { ComputeSession, PluginClientHost } from '@nova/plugin-sdk';
 import { Badge, Button, InspectorDrawer, SegmentedControl, TerminalLog, Textarea } from '@nova/ui';
 
@@ -24,9 +24,32 @@ export const QuickExecDrawer: React.FC<QuickExecDrawerProps> = ({ session, onClo
   const [running, setRunning] = useState(false);
   const [exitCode, setExitCode] = useState<number | null>(null);
   const [outputLines, setOutputLines] = useState<{ seq: number; level?: string; message: string }[]>([]);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setRunning(false);
+    setExitCode(null);
+    setOutputLines([]);
+  }, [session?.name]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, []);
+
+  const handleCancel = () => {
+    abortRef.current?.abort();
+  };
 
   const handleRun = async () => {
     if (!session || !code.trim()) return;
+    abortRef.current?.abort();
+    const ac = new AbortController();
+    abortRef.current = ac;
     setRunning(true);
     setExitCode(null);
     setOutputLines([{ seq: 1, message: `[*] 正在在 ${session.name} 上执行 ${language} 命令...` }]);
@@ -35,6 +58,7 @@ export const QuickExecDrawer: React.FC<QuickExecDrawerProps> = ({ session, onClo
         `/api/plugins/${pluginId}/exec`,
         {
           method: 'POST',
+          signal: ac.signal,
           body: JSON.stringify({
             sessionName: session.name,
             accountId: session.accountId,
@@ -44,6 +68,7 @@ export const QuickExecDrawer: React.FC<QuickExecDrawerProps> = ({ session, onClo
           }),
         },
       );
+      if (abortRef.current !== ac) return;
       setExitCode(res.exitCode);
       const raw = [res.stdout, res.stderr, res.error].filter(Boolean).join('\n').trim() || '(无输出)';
       setOutputLines(
@@ -54,9 +79,20 @@ export const QuickExecDrawer: React.FC<QuickExecDrawerProps> = ({ session, onClo
         })),
       );
     } catch (err) {
-      setOutputLines([{ seq: 1, level: 'error', message: err instanceof Error ? err.message : String(err) }]);
+      if (abortRef.current !== ac) return;
+      const isAborted = ac.signal.aborted || (err instanceof Error && err.name === 'AbortError');
+      setOutputLines([
+        {
+          seq: 1,
+          level: isAborted ? 'warning' : 'error',
+          message: isAborted ? '[!] 已中止云端命令执行' : err instanceof Error ? err.message : String(err),
+        },
+      ]);
     } finally {
-      setRunning(false);
+      if (abortRef.current === ac) {
+        abortRef.current = null;
+        setRunning(false);
+      }
     }
   };
 
@@ -65,7 +101,10 @@ export const QuickExecDrawer: React.FC<QuickExecDrawerProps> = ({ session, onClo
       open={session !== null}
       title="云端快捷命令执行"
       subtitle={session ? `${session.name} · ${session.gpuName || session.hardware}` : undefined}
-      onClose={onClose}
+      onClose={() => {
+        abortRef.current?.abort();
+        onClose();
+      }}
     >
       <div className="space-y-4">
         <div className="flex items-center justify-between gap-2">
@@ -107,10 +146,18 @@ export const QuickExecDrawer: React.FC<QuickExecDrawerProps> = ({ session, onClo
           className="font-mono text-xs"
         />
 
-        <Button variant="primary" disabled={running || !code.trim()} onClick={handleRun} className="w-full">
-          {running ? <Terminal className="w-3.5 h-3.5 animate-pulse" /> : <Play className="w-3.5 h-3.5" />}
-          {running ? '云端执行中...' : '立即执行'}
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button variant="primary" disabled={running || !code.trim()} onClick={handleRun} className="flex-1">
+            {running ? <Terminal className="w-3.5 h-3.5 animate-pulse" /> : <Play className="w-3.5 h-3.5" />}
+            {running ? '云端执行中...' : '立即执行'}
+          </Button>
+          {running ? (
+            <Button variant="danger" onClick={handleCancel}>
+              <Square className="w-3 h-3" />
+              中止
+            </Button>
+          ) : null}
+        </div>
 
         <TerminalLog lines={outputLines} maxHeightClass="max-h-[340px]" />
       </div>

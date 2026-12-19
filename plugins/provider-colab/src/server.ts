@@ -6,7 +6,20 @@ import {
 } from '@nova/plugin-sdk';
 import { WslColabDriver } from './driver.js';
 import type { ColabDefaults } from './ledger.js';
+import {
+  assertAccountId,
+  assertOptionalHealthPath,
+  isValidAccountId,
+  isValidSessionName,
+  parseFiniteNumber,
+  parseValidGpuTier,
+} from './validators.js';
 import type { CliInstallMethod } from './wslHost.js';
+
+function optionalAccountId(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  return assertAccountId(raw);
+}
 
 export default defineServerPlugin({
   activate(ctx: PluginContext) {
@@ -45,7 +58,8 @@ export default defineServerPlugin({
       acquire: (req, onEvent, signal) => driver.acquire(req, onEvent, signal),
       release: (session) => driver.stopSession(session, 'user'),
       extend: async (session) => {
-        const res = await driver.extendSession(session.endpoint || session.name, session.accountId);
+        // Automated workload keepalive uses sliding window so deadlines never compound indefinitely
+        const res = await driver.extendSession(session.endpoint || session.name, session.accountId, undefined, 'sliding');
         return { ok: res.ok, message: res.message };
       },
       exec: (session, script, opts) => driver.exec(session, script, opts, 'bash'),
@@ -54,7 +68,7 @@ export default defineServerPlugin({
       packAndUploadDir: (s, l, r, t) => driver.packAndUploadDir(s, l, r, t),
       downloadAndExtractDir: (s, r, l, t) => driver.downloadAndExtractDir(s, r, l, t),
       mountStorage: (s, req, hooks) => driver.mountStorage(s, req, hooks),
-      openPortForward: (s, rp, lp) => driver.openPortForward(s, rp, lp),
+      openPortForward: (s, rp, lp, hp) => driver.openPortForward(s, rp, lp, hp),
       closePortForward: (lp) => driver.closePortForward(lp),
     };
 
@@ -75,7 +89,7 @@ export default defineServerPlugin({
           driver.getEnvironment(fresh),
           driver.getOverview(fresh),
         ]);
-        const slotStatus = environment.cliOk ? driver.getCachedSlotStatus() ?? (await driver.getSlotStatus()) : null;
+        const slotStatus = environment.cliOk ? driver.getCachedSlotStatus() ?? (await driver.getSlotStatus(fresh)) : null;
         return {
           body: {
             environment,
@@ -107,9 +121,8 @@ export default defineServerPlugin({
       path: '/install-cli',
       handler: async (req) => {
         const body = (req.body ?? {}) as { method?: CliInstallMethod };
-        const method = body.method === 'uv' || body.method === 'uv_install' || body.method === 'pip_user'
-          ? body.method
-          : 'uv';
+        const method =
+          body.method === 'uv' || body.method === 'uv_install' || body.method === 'pip_user' ? body.method : 'uv';
         return { body: { ok: true, state: await driver.startCliInstall(method) } };
       },
     });
@@ -137,8 +150,10 @@ export default defineServerPlugin({
       method: 'POST',
       path: '/accounts/oauth/submit',
       handler: async (req) => {
-        const body = (req.body ?? {}) as { code?: string };
-        if (!body.code?.trim()) return { status: 400, body: { ok: false, error: '请填写 Google 授权码' } };
+        const body = (req.body ?? {}) as { code?: unknown };
+        if (typeof body.code !== 'string' || !body.code.trim()) {
+          return { status: 400, body: { ok: false, error: '请填写 Google 授权码' } };
+        }
         return { body: { ok: true, account: await driver.submitOAuthCode(body.code) } };
       },
     });
@@ -154,18 +169,22 @@ export default defineServerPlugin({
       method: 'POST',
       path: '/accounts/switch-preview',
       handler: (req) => {
-        const body = (req.body ?? {}) as { accountId?: string };
-        if (!body.accountId) return { status: 400, body: { ok: false, error: '缺少 accountId' } };
-        return { body: { ok: true, impact: driver.previewSwitchImpact(body.accountId) } };
+        const body = (req.body ?? {}) as { accountId?: unknown };
+        if (typeof body.accountId !== 'string' || !body.accountId.trim()) {
+          return { status: 400, body: { ok: false, error: '缺少 accountId' } };
+        }
+        return { body: { ok: true, impact: driver.previewSwitchImpact(body.accountId.trim()) } };
       },
     });
     ctx.registerRoute({
       method: 'POST',
       path: '/switch-account',
       handler: async (req) => {
-        const body = (req.body ?? {}) as { accountId?: string };
-        if (!body.accountId) return { status: 400, body: { ok: false, error: '缺少 accountId' } };
-        const account = await driver.switchAccount(body.accountId);
+        const body = (req.body ?? {}) as { accountId?: unknown };
+        if (typeof body.accountId !== 'string' || !body.accountId.trim()) {
+          return { status: 400, body: { ok: false, error: '缺少 accountId' } };
+        }
+        const account = await driver.switchAccount(body.accountId.trim());
         return { body: { ok: true, account, message: `已切换至 ${account.email}` } };
       },
     });
@@ -173,8 +192,10 @@ export default defineServerPlugin({
       method: 'POST',
       path: '/accounts/remove',
       handler: async (req) => {
-        const body = (req.body ?? {}) as { accountId?: string };
-        if (!body.accountId) return { status: 400, body: { ok: false, error: '缺少 accountId' } };
+        const body = (req.body ?? {}) as { accountId?: unknown };
+        if (!isValidAccountId(body.accountId)) {
+          return { status: 400, body: { ok: false, error: '无效的 accountId' } };
+        }
         await driver.removeAccount(body.accountId);
         return { body: { ok: true } };
       },
@@ -185,11 +206,56 @@ export default defineServerPlugin({
       method: 'POST',
       path: '/sessions/start',
       handler: async (req) => {
-        const body = (req.body ?? {}) as AcquireGpuRequest;
-        if (!body.hardware) return { status: 400, body: { ok: false, error: '请选择目标显卡档位' } };
-        // Start asynchronously so UI receives live provisioning stages via SSE
+        const raw = (req.body ?? {}) as Record<string, unknown>;
+        const hardware = parseValidGpuTier(raw.hardware);
+        if (!hardware) {
+          return { status: 400, body: { ok: false, error: '无效的目标显卡档位' } };
+        }
+        let startReq: AcquireGpuRequest;
+        try {
+          const optNum = (key: string, min: number, max: number, integer: boolean, label: string): number | null | undefined => {
+            const v = raw[key];
+            if (v === undefined) return undefined;
+            if (v === null) return null;
+            return parseFiniteNumber(v, { min, max, integer, label });
+          };
+          const optInt = (key: string, min: number, max: number, label: string): number | undefined => {
+            const v = raw[key];
+            if (v === undefined || v === null) return undefined;
+            return parseFiniteNumber(v, { min, max, integer: true, label });
+          };
+          const sessionName = typeof raw.sessionName === 'string' && raw.sessionName.trim() ? raw.sessionName.trim() : undefined;
+          const reuseSession = typeof raw.reuseSession === 'string' && raw.reuseSession.trim() ? raw.reuseSession.trim() : undefined;
+          const labelPrefix = typeof raw.labelPrefix === 'string' && raw.labelPrefix.trim() ? raw.labelPrefix.trim().slice(0, 24) : undefined;
+          const onExhausted =
+            raw.onExhausted === 'keep_last' ? 'keep_last' : raw.onExhausted === 'stop_and_fail' ? 'stop_and_fail' : undefined;
+          startReq = {
+            hardware,
+            sessionName,
+            reuseSession,
+            labelPrefix,
+            highMem: typeof raw.highMem === 'boolean' ? raw.highMem : undefined,
+            autoRetry: typeof raw.autoRetry === 'boolean' ? raw.autoRetry : undefined,
+            minVramMib: optInt('minVramMib', 0, 200_000, '最小显存门槛(MiB)'),
+            maxRuntimeSec: optNum('maxRuntimeSec', 300, 86_400, true, '最大运行时长(秒)'),
+            idleTimeoutSec: optNum('idleTimeoutSec', 300, 43_200, true, '空闲自停时长(秒)'),
+            maxSpendCu: optNum('maxSpendCu', 0.1, 10_000, false, '单次 CU 上限'),
+            minBalanceCu: optNum('minBalanceCu', 0, 10_000, false, '账号保底余额'),
+            maxAttempts: optInt('maxAttempts', 1, 20, '最大重试次数'),
+            retryIntervalSec: optInt('retryIntervalSec', 5, 300, '排队重试间隔(秒)'),
+            maxWaitSec: optInt('maxWaitSec', 60, 7200, '最长等待时长(秒)'),
+            onExhausted,
+          };
+        } catch (err) {
+          return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+        }
+        const pre = await driver.validateStartRequest(startReq);
+        if (!pre.ok) {
+          return { status: pre.status, body: { ok: false, error: pre.error } };
+        }
+        // Start asynchronously after synchronous validation so UI receives live provisioning stages via SSE
         void driver
-          .acquire(body, () => {})
+          .acquire(startReq, () => {})
           .then((sess) => {
             ctx.events.emit({
               type: 'notification',
@@ -213,23 +279,30 @@ export default defineServerPlugin({
       method: 'POST',
       path: '/sessions/cancel-provision',
       handler: (req) => {
-        const body = (req.body ?? {}) as { taskId?: string };
-        if (!body.taskId) return { status: 400, body: { ok: false, error: '缺少 taskId' } };
-        return { body: { ok: driver.cancelProvision(body.taskId) } };
+        const body = (req.body ?? {}) as { taskId?: unknown };
+        if (typeof body.taskId !== 'string' || !body.taskId.trim()) {
+          return { status: 400, body: { ok: false, error: '缺少 taskId' } };
+        }
+        return { body: { ok: driver.cancelProvision(body.taskId.trim()) } };
       },
     });
     ctx.registerRoute({
       method: 'POST',
       path: '/stop',
       handler: async (req) => {
-        const body = (req.body ?? {}) as { sessionName?: string; endpoint?: string; accountId?: string };
-        if (!body.sessionName && !body.endpoint) {
+        const body = (req.body ?? {}) as { sessionName?: unknown; endpoint?: unknown; accountId?: unknown };
+        const sessionName = typeof body.sessionName === 'string' ? body.sessionName.trim() : '';
+        const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
+        if (!sessionName && !endpoint) {
           return { status: 400, body: { ok: false, error: '缺少 sessionName 或 endpoint' } };
         }
-        await driver.stopSession(
-          { name: body.sessionName || body.endpoint || '', endpoint: body.endpoint, accountId: body.accountId },
-          'user',
-        );
+        let accountId: string | undefined;
+        try {
+          accountId = optionalAccountId(body.accountId);
+        } catch (err) {
+          return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+        }
+        await driver.stopSession({ name: sessionName || endpoint, endpoint: endpoint || undefined, accountId }, 'user');
         return { body: { ok: true } };
       },
     });
@@ -237,30 +310,59 @@ export default defineServerPlugin({
       method: 'POST',
       path: '/extend',
       handler: async (req) => {
-        const body = (req.body ?? {}) as { sessionName?: string; endpoint?: string; accountId?: string; bySec?: number };
-        const key = body.endpoint || body.sessionName;
+        const body = (req.body ?? {}) as { sessionName?: unknown; endpoint?: unknown; accountId?: unknown; bySec?: unknown };
+        const key =
+          (typeof body.endpoint === 'string' && body.endpoint.trim()) ||
+          (typeof body.sessionName === 'string' && body.sessionName.trim()) ||
+          '';
         if (!key) return { status: 400, body: { ok: false, error: '缺少 sessionName' } };
-        return { body: await driver.extendSession(key, body.accountId, body.bySec) };
+        try {
+          const accountId = optionalAccountId(body.accountId);
+          const bySec =
+            body.bySec === undefined || body.bySec === null
+              ? undefined
+              : parseFiniteNumber(body.bySec, { min: 300, max: 86_400, integer: true, label: '续期时长(秒)' });
+          return { body: await driver.extendSession(key, accountId, bySec, 'additive') };
+        } catch (err) {
+          return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+        }
       },
     });
     ctx.registerRoute({
       method: 'POST',
       path: '/sessions/set-auto-stop',
       handler: async (req) => {
-        const body = (req.body ?? {}) as { sessionName?: string; endpoint?: string; accountId?: string; inSec?: number };
-        const key = body.endpoint || body.sessionName;
-        if (!key || !body.inSec) return { status: 400, body: { ok: false, error: '缺少会话或时长参数' } };
-        return { body: await driver.setAutoStop(key, body.accountId, Number(body.inSec)) };
+        const body = (req.body ?? {}) as { sessionName?: unknown; endpoint?: unknown; accountId?: unknown; inSec?: unknown };
+        const key =
+          (typeof body.endpoint === 'string' && body.endpoint.trim()) ||
+          (typeof body.sessionName === 'string' && body.sessionName.trim()) ||
+          '';
+        if (!key) return { status: 400, body: { ok: false, error: '缺少会话标识' } };
+        try {
+          const accountId = optionalAccountId(body.accountId);
+          const inSec = parseFiniteNumber(body.inSec, { min: 300, max: 86_400, integer: true, label: '自动停卡时长(秒)' });
+          return { body: await driver.setAutoStop(key, accountId, inSec) };
+        } catch (err) {
+          return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+        }
       },
     });
     ctx.registerRoute({
       method: 'POST',
       path: '/sessions/cancel-auto-stop',
       handler: async (req) => {
-        const body = (req.body ?? {}) as { sessionName?: string; endpoint?: string; accountId?: string };
-        const key = body.endpoint || body.sessionName;
+        const body = (req.body ?? {}) as { sessionName?: unknown; endpoint?: unknown; accountId?: unknown };
+        const key =
+          (typeof body.endpoint === 'string' && body.endpoint.trim()) ||
+          (typeof body.sessionName === 'string' && body.sessionName.trim()) ||
+          '';
         if (!key) return { status: 400, body: { ok: false, error: '缺少会话标识' } };
-        return { body: await driver.cancelAutoStop(key, body.accountId) };
+        try {
+          const accountId = optionalAccountId(body.accountId);
+          return { body: await driver.cancelAutoStop(key, accountId) };
+        } catch (err) {
+          return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+        }
       },
     });
 
@@ -270,37 +372,52 @@ export default defineServerPlugin({
       path: '/forward',
       handler: async (req) => {
         const body = (req.body ?? {}) as {
-          sessionName?: string;
-          accountId?: string;
-          remotePort?: number;
-          localPort?: number;
-          healthPath?: string;
+          sessionName?: unknown;
+          accountId?: unknown;
+          remotePort?: unknown;
+          localPort?: unknown;
+          healthPath?: unknown;
         };
-        if (!body.sessionName) return { status: 400, body: { ok: false, error: '缺少 sessionName' } };
-        const fwd = await driver.openPortForward(
-          {
-            id: body.sessionName,
-            name: body.sessionName,
-            providerId: ctx.pluginId,
-            accountId: body.accountId,
-            hardware: 'GPU',
-            status: 'running',
-          },
-          Number(body.remotePort),
-          Number(body.localPort ?? body.remotePort),
-          body.healthPath,
-        );
-        return { body: { ok: true, forward: fwd } };
+        if (typeof body.sessionName !== 'string' || !isValidSessionName(body.sessionName.trim())) {
+          return { status: 400, body: { ok: false, error: '无效的 sessionName' } };
+        }
+        try {
+          const accountId = optionalAccountId(body.accountId);
+          const remotePort = parseFiniteNumber(body.remotePort, { min: 1, max: 65535, integer: true, label: '云端端口' });
+          const localPort =
+            body.localPort === undefined || body.localPort === null || body.localPort === ''
+              ? remotePort
+              : parseFiniteNumber(body.localPort, { min: 1, max: 65535, integer: true, label: '本机端口' });
+          const healthPath = assertOptionalHealthPath(body.healthPath);
+          const fwd = await driver.openPortForward(
+            {
+              id: body.sessionName.trim(),
+              name: body.sessionName.trim(),
+              providerId: ctx.pluginId,
+              accountId,
+              hardware: 'GPU',
+              status: 'running',
+            },
+            remotePort,
+            localPort,
+            healthPath,
+          );
+          return { body: { ok: true, forward: fwd } };
+        } catch (err) {
+          return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+        }
       },
     });
     ctx.registerRoute({
       method: 'POST',
       path: '/close-forward',
       handler: async (req) => {
-        const body = (req.body ?? {}) as { localPort?: number };
-        const port = Number(body.localPort);
-        if (!Number.isInteger(port) || port < 1 || port > 65535) {
-          return { status: 400, body: { ok: false, error: '无效端口号' } };
+        const body = (req.body ?? {}) as { localPort?: unknown };
+        let port: number;
+        try {
+          port = parseFiniteNumber(body.localPort, { min: 1, max: 65535, integer: true, label: '本地端口' });
+        } catch (err) {
+          return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
         }
         await driver.closePortForward(port);
         return { body: { ok: true } };
@@ -313,26 +430,36 @@ export default defineServerPlugin({
       path: '/exec',
       handler: async (req) => {
         const body = (req.body ?? {}) as {
-          sessionName?: string;
-          accountId?: string;
-          language?: 'bash' | 'python';
-          code?: string;
-          timeoutSec?: number;
+          sessionName?: unknown;
+          accountId?: unknown;
+          language?: unknown;
+          code?: unknown;
+          timeoutSec?: unknown;
         };
-        if (!body.sessionName || !body.code?.trim()) {
-          return { status: 400, body: { ok: false, error: '缺少会话名或执行命令' } };
+        if (typeof body.sessionName !== 'string' || !isValidSessionName(body.sessionName.trim()) || typeof body.code !== 'string' || !body.code.trim()) {
+          return { status: 400, body: { ok: false, error: '缺少或无效的会话名或执行命令' } };
+        }
+        let accountId: string | undefined;
+        let timeoutSec = 120;
+        try {
+          accountId = optionalAccountId(body.accountId);
+          if (body.timeoutSec !== undefined && body.timeoutSec !== null && body.timeoutSec !== '') {
+            timeoutSec = parseFiniteNumber(body.timeoutSec, { min: 15, max: 600, integer: true, label: '超时秒数' });
+          }
+        } catch (err) {
+          return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
         }
         const res = await driver.exec(
           {
-            id: body.sessionName,
-            name: body.sessionName,
+            id: body.sessionName.trim(),
+            name: body.sessionName.trim(),
             providerId: ctx.pluginId,
-            accountId: body.accountId,
+            accountId,
             hardware: 'GPU',
             status: 'running',
           },
           body.code,
-          { timeoutMs: Math.min(600, Math.max(15, Number(body.timeoutSec || 120))) * 1000 },
+          { timeoutMs: timeoutSec * 1000, signal: req.signal },
           body.language === 'python' ? 'python' : 'bash',
         );
         return { body: res };
@@ -342,9 +469,11 @@ export default defineServerPlugin({
       method: 'POST',
       path: '/exec/cancel',
       handler: async (req) => {
-        const body = (req.body ?? {}) as { runId?: string };
-        if (!body.runId) return { status: 400, body: { ok: false, error: '缺少 runId' } };
-        return { body: { ok: await driver.cancelExec(body.runId) } };
+        const body = (req.body ?? {}) as { runId?: unknown };
+        if (typeof body.runId !== 'string' || !body.runId.trim()) {
+          return { status: 400, body: { ok: false, error: '缺少 runId' } };
+        }
+        return { body: { ok: await driver.cancelExec(body.runId.trim()) } };
       },
     });
 

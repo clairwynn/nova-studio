@@ -70,11 +70,33 @@ export function evaluateSessionCostGuard(opts: {
   return { warnings, shouldStop, stopReason };
 }
 
+/**
+ * Computes the next auto-stop deadline in either:
+ * - `additive` mode (manual UI/CLI `+N` button): adds `durationSec` to `max(now, currentDeadline)`
+ * - `sliding` mode (automated workload keepalive heartbeat): ensures deadline is at least `now + durationSec`
+ *   without compounding indefinitely on every tick.
+ */
+export function computeNextAutoStopDeadline(opts: {
+  nowMs: number;
+  currentAutoStopAtMs: number | null;
+  durationSec: number;
+  mode: 'additive' | 'sliding';
+}): number {
+  const safeSec = Math.max(300, Math.min(86_400, Math.round(opts.durationSec)));
+  if (opts.mode === 'sliding') {
+    const floorMs = opts.nowMs + safeSec * 1000;
+    return opts.currentAutoStopAtMs !== null ? Math.max(opts.currentAutoStopAtMs, floorMs) : floorMs;
+  }
+  const baseMs = Math.max(opts.nowMs, opts.currentAutoStopAtMs ?? opts.nowMs);
+  return baseMs + safeSec * 1000;
+}
+
 export interface CostGuardDeps {
   pluginRootDir: string;
   getDistro: () => string;
   getColabPath: () => string;
   getPythonPath: () => string;
+  getProxyUrl?: () => string;
   accounts: AccountStore;
   ledger: ColabLedgerStore;
   execRunner: ColabExecRunner;
@@ -84,37 +106,73 @@ export interface CostGuardDeps {
 }
 
 export class ColabCostGuard {
+  private readonly stoppingEndpoints = new Set<string>();
+
   constructor(private readonly deps: CostGuardDeps) {}
 
   async runGuardRound(): Promise<void> {
     const now = Date.now();
+    const stops: Promise<void>[] = [];
     for (const rec of this.deps.ledger.listManaged()) {
       const usage = this.deps.getAccountUsage(rec.accountId);
       const evalRes = evaluateSessionCostGuard({ session: rec, usage, nowMs: now });
       this.deps.ledger.patchManaged(rec.endpoint, { guardWarnings: evalRes.warnings }, rec.accountId);
 
       if (evalRes.shouldStop) {
+        const stopKey = `${rec.accountId}:${rec.endpoint}`;
+        if (this.stoppingEndpoints.has(stopKey)) continue;
+        this.stoppingEndpoints.add(stopKey);
         this.deps.onNotify('warning', `计费守卫触发停卡：${rec.name}`, evalRes.stopReason || '已达到预设安全上限');
-        try {
-          await this.stopSession(
-            { name: rec.name, endpoint: rec.endpoint, accountId: rec.accountId },
-            'cost_guard',
-          );
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.deps.ledger.patchManaged(rec.endpoint, { guardStopError: msg }, rec.accountId);
-          this.deps.onNotify('error', `计费守卫停卡失败：${rec.name}`, `云卡可能仍在计费，请手动停卡：${msg}`);
-        }
+        stops.push(
+          this.stopSession({ name: rec.name, endpoint: rec.endpoint, accountId: rec.accountId }, 'cost_guard')
+            .catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              this.deps.ledger.patchManaged(rec.endpoint, { guardStopError: msg }, rec.accountId);
+              this.deps.onNotify('error', `计费守卫停卡失败：${rec.name}`, `云卡可能仍在计费，请手动停卡：${msg}`);
+            })
+            .finally(() => {
+              this.stoppingEndpoints.delete(stopKey);
+            }),
+        );
       }
     }
+    if (stops.length > 0) await Promise.allSettled(stops);
   }
 
-  async extendSession(nameOrEp: string, accountId?: string, bySec?: number): Promise<{ ok: boolean; autoStopAtMs: number | null; message?: string }> {
+  async extendSession(
+    nameOrEp: string,
+    accountId?: string,
+    bySec?: number,
+    mode: 'additive' | 'sliding' = 'additive',
+  ): Promise<{ ok: boolean; autoStopAtMs: number | null; message?: string }> {
     const rec = this.deps.ledger.getManaged(nameOrEp, accountId);
     if (!rec) return { ok: false, autoStopAtMs: null, message: '仅已纳管会话支持自动停卡续期' };
-    const addSec = bySec ?? this.deps.ledger.getDefaults().maxRuntimeSec ?? 7200;
-    const baseMs = Math.max(Date.now(), rec.autoStopAtMs ?? Date.now());
-    const nextAutoStopAtMs = baseMs + addSec * 1000;
+
+    // Sliding keepalive must NEVER silently re-arm an explicitly unlimited session
+    if (mode === 'sliding' && rec.autoStopAtMs === null) {
+      return { ok: true, autoStopAtMs: null };
+    }
+
+    const defaultSec = this.deps.ledger.getDefaults().maxRuntimeSec ?? 7200;
+    let durationSec = defaultSec;
+    if (bySec !== undefined) {
+      if (typeof bySec !== 'number' || !Number.isFinite(bySec) || bySec <= 0) {
+        throw new Error('续期时长必须是大于 0 的有效秒数');
+      }
+      durationSec = bySec;
+    }
+
+    const nextAutoStopAtMs = computeNextAutoStopDeadline({
+      nowMs: Date.now(),
+      currentAutoStopAtMs: rec.autoStopAtMs,
+      durationSec,
+      mode,
+    });
+
+    // In sliding keepalive mode, skip unnecessary remote exec if deadline didn't actually move by >= 5 min
+    if (mode === 'sliding' && rec.autoStopAtMs !== null && rec.watchdogArmed && nextAutoStopAtMs - rec.autoStopAtMs < 300_000) {
+      return { ok: true, autoStopAtMs: rec.autoStopAtMs };
+    }
 
     let armed = rec.watchdogArmed;
     if (armed) {
@@ -122,7 +180,8 @@ export class ColabCostGuard {
         deadline_epoch: nextAutoStopAtMs / 1000,
         cancelled: false,
       });
-    } else {
+    }
+    if (!armed) {
       armed = await this.deps.execRunner.deployWatchdog(rec.name, rec.accountId, this.deps.pluginRootDir, {
         deadlineEpoch: nextAutoStopAtMs / 1000,
         idleTimeoutSec: rec.policy.idleTimeoutSec,
@@ -134,9 +193,13 @@ export class ColabCostGuard {
   }
 
   async setAutoStop(nameOrEp: string, accountId: string | undefined, inSec: number): Promise<{ ok: boolean; autoStopAtMs: number }> {
+    if (typeof inSec !== 'number' || !Number.isFinite(inSec) || inSec <= 0) {
+      throw new Error('自动停卡倒计时必须是大于 0 的有效秒数');
+    }
     const rec = this.deps.ledger.getManaged(nameOrEp, accountId);
     if (!rec) throw new Error('找不到对应的已纳管会话');
-    const nextAutoStopAtMs = Date.now() + Math.max(300, inSec) * 1000;
+    const safeSec = Math.max(300, Math.min(86_400, Math.round(inSec)));
+    const nextAutoStopAtMs = Date.now() + safeSec * 1000;
     const armed = await this.deps.execRunner.deployWatchdog(rec.name, rec.accountId, this.deps.pluginRootDir, {
       deadlineEpoch: nextAutoStopAtMs / 1000,
       idleTimeoutSec: rec.policy.idleTimeoutSec,
@@ -144,7 +207,7 @@ export class ColabCostGuard {
     });
     this.deps.ledger.patchManaged(
       rec.endpoint,
-      { autoStopAtMs: nextAutoStopAtMs, watchdogArmed: armed, policy: { ...rec.policy, maxRuntimeSec: inSec } },
+      { autoStopAtMs: nextAutoStopAtMs, watchdogArmed: armed, policy: { ...rec.policy, maxRuntimeSec: safeSec } },
       rec.accountId,
     );
     return { ok: true, autoStopAtMs: nextAutoStopAtMs };
@@ -153,12 +216,24 @@ export class ColabCostGuard {
   async cancelAutoStop(nameOrEp: string, accountId?: string): Promise<{ ok: boolean }> {
     const rec = this.deps.ledger.getManaged(nameOrEp, accountId);
     if (!rec) throw new Error('找不到对应的已纳管会话');
+    const keepIdleWatchdog = rec.policy.idleTimeoutSec !== null && rec.policy.idleTimeoutSec > 0;
     if (rec.watchdogArmed) {
-      await this.deps.execRunner.updateWatchdogConfig(rec.name, rec.accountId, { cancelled: true }).catch(() => {});
+      const updated = await this.deps.execRunner.updateWatchdogConfig(
+        rec.name,
+        rec.accountId,
+        keepIdleWatchdog ? { deadline_epoch: null, cancelled: false } : { deadline_epoch: null, cancelled: true },
+      );
+      if (!updated) {
+        throw new Error('无法更新云端 VM 看门狗配置，原定时停卡可能仍在生效，请检查连接后重试');
+      }
     }
     this.deps.ledger.patchManaged(
       rec.endpoint,
-      { autoStopAtMs: null, watchdogArmed: false, policy: { ...rec.policy, maxRuntimeSec: null } },
+      {
+        autoStopAtMs: null,
+        watchdogArmed: keepIdleWatchdog ? rec.watchdogArmed : false,
+        policy: { ...rec.policy, maxRuntimeSec: null },
+      },
       rec.accountId,
     );
     return { ok: true };
@@ -171,22 +246,28 @@ export class ColabCostGuard {
     target: Pick<ComputeSession, 'name' | 'endpoint' | 'accountId'>,
     reason: 'user' | 'cli' | 'cost_guard' = 'user',
   ): Promise<void> {
-    await this.deps.closeTunnelsForSession(target.name);
     const managed = this.deps.ledger.getManaged(target.endpoint || target.name, target.accountId);
+    await this.deps.closeTunnelsForSession(target.name);
+    if (managed?.name && managed.name !== target.name) {
+      await this.deps.closeTunnelsForSession(managed.name);
+    }
+
     const accountId = target.accountId || managed?.accountId || this.deps.accounts.getActiveAccountId();
-    const endpoint = target.endpoint || managed?.endpoint;
+    const inferredEndpoint = !target.endpoint && !managed?.endpoint && /^m-s-/i.test(target.name) ? target.name : undefined;
+    const endpoint = target.endpoint || managed?.endpoint || inferredEndpoint;
     const activeId = this.deps.accounts.getActiveAccountId();
+    const cliSessionName = managed?.name || (!inferredEndpoint ? target.name : undefined);
 
     let stopped = false;
     // 1. Try `colab stop` when session belongs to active account and has a CLI name
-    if (accountId && accountId === activeId && managed?.name) {
+    if (accountId && accountId === activeId && cliSessionName) {
       const stateExpr = buildAccountStatePathExpr(accountId);
       const r = await this.deps.accounts.slotLock.acquireRead(() =>
         runWslScript(
           this.deps.getDistro(),
-          `${buildColabResolveSnippet(this.deps.getColabPath(), this.deps.getPythonPath())}
+          `${buildColabResolveSnippet(this.deps.getColabPath(), this.deps.getPythonPath(), this.deps.getProxyUrl?.())}
 STATE=${stateExpr}
-if [ -f "$STATE" ]; then "$NOVA_COLAB" --config "$STATE" stop -s ${shellQuote(managed.name)}; else "$NOVA_COLAB" stop -s ${shellQuote(managed.name)}; fi`,
+if [ -f "$STATE" ]; then "$NOVA_COLAB" --config "$STATE" stop -s ${shellQuote(cliSessionName)}; else "$NOVA_COLAB" stop -s ${shellQuote(cliSessionName)}; fi`,
           { timeoutMs: 45_000 },
         ),
       );
@@ -207,14 +288,31 @@ if [ -f "$STATE" ]; then "$NOVA_COLAB" --config "$STATE" stop -s ${shellQuote(ma
       throw new Error(`无法定位要停止的云端会话：${target.name}`);
     }
 
-    // 3. Verify endpoint disappeared from assignments
+    // 3. Verify endpoint disappeared from assignments (with brief retry for eventual consistency)
     if (accountId && endpoint) {
-      const verify = await this.deps.accounts.callHelper<{
-        accounts?: { id: string; ok: boolean; assignments?: { endpoint: string }[] }[];
-      }>('assignments', [accountId], undefined, 25_000);
-      const list = verify.data?.accounts?.find((a) => a.id === accountId)?.assignments ?? [];
-      if (list.some((a) => a.endpoint === endpoint)) {
-        throw new Error(`停卡核验失败：实例 ${endpoint} 仍在 Google Colab 活跃列表中`);
+      let verifiedGone = false;
+      let lastVerifyErr = '';
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const verify = await this.deps.accounts.callHelper<{
+          accounts?: { id: string; ok: boolean; assignments?: { endpoint: string }[] }[];
+        }>('assignments', [accountId], undefined, 25_000);
+        const acc = verify.data?.accounts?.find((a) => a.id === accountId);
+        if (!verify.ok || !acc?.ok) {
+          lastVerifyErr = verify.error?.detail || '无法获取 Google Colab 分配列表进行核验';
+        } else {
+          const stillPresent = (acc.assignments ?? []).some((a) => a.endpoint === endpoint);
+          if (!stillPresent) {
+            verifiedGone = true;
+            break;
+          }
+          lastVerifyErr = `实例 ${endpoint} 仍在 Google Colab 活跃列表中`;
+        }
+        if (attempt < 3) {
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+      }
+      if (!verifiedGone) {
+        throw new Error(`停卡核验失败：${lastVerifyErr}`);
       }
     }
 

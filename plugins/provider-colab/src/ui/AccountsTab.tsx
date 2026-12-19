@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Plus, Trash2, Key, ExternalLink, Copy, AlertTriangle, CheckCircle2 } from 'lucide-react';
 import type { ComputeAccount, ComputeSession, PluginClientHost } from '@nova/plugin-sdk';
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, Input, Modal, StatusDot } from '@nova/ui';
@@ -39,25 +39,37 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   const [oauthLocal, setOauthLocal] = useState<PendingOAuthState | null>(pendingOAuth);
   const [authCode, setAuthCode] = useState('');
   const [removeTarget, setRemoveTarget] = useState<ComputeAccount | null>(null);
+  const wasAddOpenRef = useRef(false);
 
   const activeOAuth = oauthLocal ?? pendingOAuth;
 
-  const startOAuth = async () => {
+  const startOAuth = useCallback(async () => {
     setBusy(true);
     setAuthCode('');
+    setOauthLocal({ phase: 'starting', authUrl: null });
+    onOpenAddModal();
     try {
       const res = await host.fetchJson<{ state: PendingOAuthState }>(`/api/plugins/${pluginId}/accounts/oauth/start`, {
         method: 'POST',
         body: '{}',
       });
       setOauthLocal(res.state);
-      onOpenAddModal();
     } catch (err) {
-      host.toast('error', '启动 OAuth 登录失败', err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setOauthLocal({ phase: 'failed', authUrl: null, error: msg });
+      host.toast('error', '启动 OAuth 登录失败', msg);
     } finally {
       setBusy(false);
     }
-  };
+  }, [host, pluginId, onOpenAddModal]);
+
+  useEffect(() => {
+    const justOpened = addModalOpen && !wasAddOpenRef.current;
+    wasAddOpenRef.current = addModalOpen;
+    if (justOpened && !activeOAuth && !busy) {
+      void startOAuth();
+    }
+  }, [addModalOpen, activeOAuth, busy, startOAuth]);
 
   const submitOAuth = async () => {
     if (!authCode.trim()) return;
@@ -73,7 +85,9 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
       onCloseAddModal();
       onRefresh();
     } catch (err) {
-      host.toast('error', '授权验证失败', err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setOauthLocal({ phase: 'failed', authUrl: null, error: msg });
+      host.toast('error', '授权验证失败', msg);
     } finally {
       setBusy(false);
     }
@@ -261,7 +275,25 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
       {/* OAuth Add Account Modal */}
       <Modal open={addModalOpen} title="登录 Google Colab 账号（OAuth）" onClose={cancelOAuth}>
         <div className="space-y-4">
-          {!activeOAuth?.authUrl ? (
+          {activeOAuth?.phase === 'failed' ? (
+            <div className="space-y-3 py-2">
+              <div
+                style={{ background: 'rgba(255,59,48,0.09)', color: 'var(--nova-red)' }}
+                className="rounded-xl p-3 text-xs flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
+                <div className="break-all">{activeOAuth.error || '生成 Google OAuth 授权链接失败，请检查代理或网络配置后重试。'}</div>
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" onClick={cancelOAuth}>
+                  关闭
+                </Button>
+                <Button variant="primary" disabled={busy} onClick={() => void startOAuth()}>
+                  重试生成授权链接
+                </Button>
+              </div>
+            </div>
+          ) : !activeOAuth?.authUrl ? (
             <div className="text-xs py-4 text-center" style={{ color: 'var(--nova-text-secondary)' }}>
               正在生成 Google OAuth 授权链接...
             </div>

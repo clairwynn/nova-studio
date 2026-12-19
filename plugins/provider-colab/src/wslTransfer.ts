@@ -21,25 +21,70 @@ export function buildRemoteSha256VerifyCmd(expectedSha: string, remotePath: stri
   return `printf '%s  %s\\n' ${shellQuote(expectedSha)} ${shellQuote(remotePath)} | sha256sum -c -`;
 }
 
+export function buildColabUploadCommand(sessionName: string, wslSrc: string, remotePath: string): string {
+  return `"\${COLAB_CMD[@]}" upload -s ${shellQuote(sessionName)} ${shellQuote(wslSrc)} ${shellQuote(remotePath)}`;
+}
+
+export function buildColabDownloadCommand(sessionName: string, remotePath: string, wslDest: string): string {
+  return `"\${COLAB_CMD[@]}" download -s ${shellQuote(sessionName)} ${shellQuote(remotePath)} ${shellQuote(wslDest)}`;
+}
+
+function readExactSync(fd: number, buf: Buffer, offset: number, length: number, position: number): number {
+  let total = 0;
+  while (total < length) {
+    const n = fs.readSync(fd, buf, offset + total, length - total, position + total);
+    if (n === 0) break;
+    total += n;
+  }
+  return total;
+}
+
+function renameWithRetrySync(src: string, dst: string): void {
+  const retryable = new Set(['EPERM', 'EACCES', 'EBUSY']);
+  let lastErr: unknown = null;
+  for (let i = 0; i < 5; i++) {
+    try {
+      fs.renameSync(src, dst);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (!code || !retryable.has(code) || i === 4) break;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (i + 1));
+    }
+  }
+  throw lastErr;
+}
+
 export async function uploadFileSmart(opts: {
   distro: string;
   sessionName: string;
   accountId?: string;
+  colabPath?: string;
+  proxyUrl?: string;
   localPath: string;
   remotePath: string;
-  runRemoteBash: (script: string, timeoutMs?: number) => Promise<{ ok: boolean; error?: string }>;
+  withSlotRead?: <T>(fn: () => Promise<T>) => Promise<T>;
+  runRemoteBash: (script: string, timeoutMs?: number, ignoreCancel?: boolean) => Promise<{ ok: boolean; error?: string }>;
   transfer?: TransferOptions;
 }): Promise<void> {
   const stat = fs.statSync(opts.localPath);
   const expectedSha = await sha256File(opts.localPath);
-  const header = buildColabCmdSnippet(opts.sessionName, opts.accountId);
+  const header = buildColabCmdSnippet(opts.sessionName, opts.accountId, opts.colabPath, opts.proxyUrl);
+  const wrapSlot = <T>(fn: () => Promise<T>): Promise<T> => (opts.withSlotRead ? opts.withSlotRead(fn) : fn());
 
   if (stat.size <= CHUNK_SIZE_BYTES) {
+    if (opts.transfer?.signal?.aborted) throw new Error('上传已取消');
+    const mk = await opts.runRemoteBash(`mkdir -p "$(dirname ${shellQuote(opts.remotePath)})"`, 30_000);
+    if (!mk.ok) throw new Error(`创建远端目录失败：${mk.error || ''}`);
+
     const wslSrc = winPathToWsl(opts.localPath);
-    const up = await runWslScript(
-      opts.distro,
-      `${header}\n"\${COLAB_CMD[@]}" upload ${shellQuote(opts.sessionName)} ${shellQuote(wslSrc)} ${shellQuote(opts.remotePath)}`,
-      { timeoutMs: 300_000, signal: opts.transfer?.signal },
+    const up = await wrapSlot(() =>
+      runWslScript(
+        opts.distro,
+        `${header}\n${buildColabUploadCommand(opts.sessionName, wslSrc, opts.remotePath)}`,
+        { timeoutMs: 300_000, signal: opts.transfer?.signal },
+      ),
     );
     if (!up.ok) throw new Error(up.stderr || up.stdout || '文件上传失败');
     const verify = await opts.runRemoteBash(buildRemoteSha256VerifyCmd(expectedSha, opts.remotePath), 60_000);
@@ -57,18 +102,21 @@ export async function uploadFileSmart(opts: {
       for (let i = 0; i < totalChunks; i++) {
         if (opts.transfer?.signal?.aborted) throw new Error('上传已取消');
         const chunkLen = Math.min(CHUNK_SIZE_BYTES, stat.size - i * CHUNK_SIZE_BYTES);
-        const buf = Buffer.allocUnsafe(chunkLen);
-        fs.readSync(fd, buf, 0, chunkLen, i * CHUNK_SIZE_BYTES);
+        const buf = Buffer.alloc(chunkLen);
+        const bytesRead = readExactSync(fd, buf, 0, chunkLen, i * CHUNK_SIZE_BYTES);
         const localPart = path.join(tmpDir, `part_${String(i).padStart(4, '0')}`);
-        fs.writeFileSync(localPart, buf);
+        fs.writeFileSync(localPart, bytesRead === chunkLen ? buf : buf.subarray(0, bytesRead));
         const remotePart = `/content/_up_${transferId}_${String(i).padStart(4, '0')}`;
 
         let lastErr = '';
         for (let retry = 1; retry <= 3; retry++) {
-          const r = await runWslScript(
-            opts.distro,
-            `${header}\n"\${COLAB_CMD[@]}" upload ${shellQuote(opts.sessionName)} ${shellQuote(winPathToWsl(localPart))} ${shellQuote(remotePart)}`,
-            { timeoutMs: 300_000, signal: opts.transfer?.signal },
+          if (opts.transfer?.signal?.aborted) throw new Error('上传已取消');
+          const r = await wrapSlot(() =>
+            runWslScript(
+              opts.distro,
+              `${header}\n${buildColabUploadCommand(opts.sessionName, winPathToWsl(localPart), remotePart)}`,
+              { timeoutMs: 300_000, signal: opts.transfer?.signal },
+            ),
           );
           if (r.ok) {
             lastErr = '';
@@ -98,7 +146,7 @@ ${buildRemoteSha256VerifyCmd(expectedSha, opts.remotePath)}`,
     );
     if (!assemble.ok) throw new Error(`远端分片合并校验失败：${assemble.error || ''}`);
   } catch (err) {
-    await opts.runRemoteBash(`rm -f /content/_up_${transferId}_*`, 30_000).catch(() => {});
+    await opts.runRemoteBash(`rm -f /content/_up_${transferId}_*`, 30_000, true).catch(() => {});
     throw err;
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -109,14 +157,18 @@ export async function downloadFileSmart(opts: {
   distro: string;
   sessionName: string;
   accountId?: string;
+  colabPath?: string;
+  proxyUrl?: string;
   remotePath: string;
   localPath: string;
-  runRemoteBash: (script: string, timeoutMs?: number) => Promise<{ ok: boolean; stdout?: string; error?: string }>;
+  withSlotRead?: <T>(fn: () => Promise<T>) => Promise<T>;
+  runRemoteBash: (script: string, timeoutMs?: number, ignoreCancel?: boolean) => Promise<{ ok: boolean; stdout?: string; error?: string }>;
   transfer?: TransferOptions;
 }): Promise<void> {
   fs.mkdirSync(path.dirname(opts.localPath), { recursive: true });
-  const header = buildColabCmdSnippet(opts.sessionName, opts.accountId);
+  const header = buildColabCmdSnippet(opts.sessionName, opts.accountId, opts.colabPath, opts.proxyUrl);
   const transferId = crypto.randomBytes(4).toString('hex');
+  const wrapSlot = <T>(fn: () => Promise<T>): Promise<T> => (opts.withSlotRead ? opts.withSlotRead(fn) : fn());
 
   const prep = await opts.runRemoteBash(
     `set -euo pipefail
@@ -142,16 +194,30 @@ fi`,
   const totalParts = Number(partsMatch[1]);
 
   if (totalParts === 1) {
-    const dl = await runWslScript(
-      opts.distro,
-      `${header}\n"\${COLAB_CMD[@]}" download ${shellQuote(opts.sessionName)} ${shellQuote(opts.remotePath)} ${shellQuote(winPathToWsl(opts.localPath))}`,
-      { timeoutMs: 300_000, signal: opts.transfer?.signal },
-    );
-    if (!dl.ok) throw new Error(dl.stderr || dl.stdout || '文件下载失败');
-    const actualSha = await sha256File(opts.localPath);
-    if (actualSha !== expectedSha) throw new Error('下载文件 SHA-256 校验不匹配');
-    opts.transfer?.onProgress?.({ transferredBytes: totalBytes, totalBytes, chunkIndex: 1, totalChunks: 1 });
-    return;
+    if (opts.transfer?.signal?.aborted) throw new Error('下载已取消');
+    const tmpSingle = `${opts.localPath}.part-${transferId}`;
+    try {
+      const dl = await wrapSlot(() =>
+        runWslScript(
+          opts.distro,
+          `${header}\n${buildColabDownloadCommand(opts.sessionName, opts.remotePath, winPathToWsl(tmpSingle))}`,
+          { timeoutMs: 300_000, signal: opts.transfer?.signal },
+        ),
+      );
+      if (!dl.ok) throw new Error(dl.stderr || dl.stdout || '文件下载失败');
+      const actualSha = await sha256File(tmpSingle);
+      if (actualSha !== expectedSha) throw new Error('下载文件 SHA-256 校验不匹配');
+      renameWithRetrySync(tmpSingle, opts.localPath);
+      opts.transfer?.onProgress?.({ transferredBytes: totalBytes, totalBytes, chunkIndex: 1, totalChunks: 1 });
+      return;
+    } catch (err) {
+      try {
+        fs.rmSync(tmpSingle, { force: true });
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
   }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `nova-dl-${transferId}-`));
@@ -172,10 +238,13 @@ fi`,
 
       let lastErr = '';
       for (let retry = 1; retry <= 3; retry++) {
-        const r = await runWslScript(
-          opts.distro,
-          `${header}\n"\${COLAB_CMD[@]}" download ${shellQuote(opts.sessionName)} ${shellQuote(remotePart)} ${shellQuote(winPathToWsl(localPart))}`,
-          { timeoutMs: 300_000, signal: opts.transfer?.signal },
+        if (opts.transfer?.signal?.aborted) throw new Error('下载已取消');
+        const r = await wrapSlot(() =>
+          runWslScript(
+            opts.distro,
+            `${header}\n${buildColabDownloadCommand(opts.sessionName, remotePart, winPathToWsl(localPart))}`,
+            { timeoutMs: 300_000, signal: opts.transfer?.signal },
+          ),
         );
         if (r.ok && fs.existsSync(localPart)) {
           lastErr = '';
@@ -198,15 +267,31 @@ fi`,
 
     const actualSha = await sha256File(tmpJoined);
     if (actualSha !== expectedSha) throw new Error('分片合并后 SHA-256 校验不匹配');
-    fs.renameSync(tmpJoined, opts.localPath);
+    renameWithRetrySync(tmpJoined, opts.localPath);
   } catch (err) {
-    outStream.destroy();
-    fs.rmSync(tmpJoined, { force: true });
+    await closeStreamQuietly(outStream);
+    try {
+      fs.rmSync(tmpJoined, { force: true });
+    } catch {
+      // ignore EBUSY on Windows
+    }
     throw err;
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
-    await opts.runRemoteBash(`rm -f /content/_dl_${transferId}_*`, 30_000).catch(() => {});
+    await opts.runRemoteBash(`rm -f /content/_dl_${transferId}_*`, 30_000, true).catch(() => {});
   }
+}
+
+function closeStreamQuietly(stream: fs.WriteStream): Promise<void> {
+  return new Promise((resolve) => {
+    if (stream.closed || stream.destroyed) return resolve();
+    const timer = setTimeout(resolve, 1_500);
+    stream.once('close', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    stream.destroy();
+  });
 }
 
 function appendFileToStream(

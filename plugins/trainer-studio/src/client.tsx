@@ -77,8 +77,11 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
 
   const [logs, setLogs] = useState<RunEventRecord[]>([]);
   const [starting, setStarting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [updateMsg, setUpdateMsg] = useState('');
   const recipeFileRef = useRef<HTMLInputElement>(null);
+  const engineIdRef = useRef(engineId);
+  engineIdRef.current = engineId;
 
   const applyRecipe = useCallback((rec: TrainingRecipe) => {
     setRecipeId(rec.id);
@@ -109,12 +112,12 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       setDatasets(res.datasets);
       setProviders(res.providers ?? []);
       setProviderId((prev) => prev || res.providers?.[0]?.id || '');
-      setEngineId((prev) => {
-        if (prev && res.engines.some((e) => e.id === prev)) return prev;
+      const curEngineId = engineIdRef.current;
+      if (!curEngineId || !res.engines.some((e) => e.id === curEngineId)) {
         const first = res.engines[0];
+        setEngineId(first?.id || '');
         if (first?.recipes[0]) applyRecipe(first.recipes[0]);
-        return first?.id || '';
-      });
+      }
       setDatasetId((prev) => (prev && res.datasets.some((d) => d.id === prev) ? prev : res.datasets[0]?.id || ''));
     } catch (err) {
       host.toast('error', '加载炼丹目录失败', err instanceof Error ? err.message : String(err));
@@ -123,27 +126,36 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
 
   // Load catalog and restore latest train run ONLY ONCE on mount (never clobbering activeRun on select changes!)
   useEffect(() => {
+    let cancelled = false;
     void loadCatalog();
     host
       .fetchJson<{ runs: RunRecord[] }>('/api/core/runs?kind=train&limit=1')
       .then((res) => {
+        if (cancelled) return;
         const latest = res.runs[0];
         if (latest) {
-          setActiveRun(latest);
+          setActiveRun((prev) => (!prev || latest.startedAt >= prev.startedAt ? latest : prev));
           host
-            .fetchJson<{ logs: RunEventRecord[] }>(`/api/core/runs/${latest.id}/logs?limit=400`)
-            .then((l) => setLogs(l.logs))
+            .fetchJson<{ logs: RunEventRecord[] }>(`/api/core/runs/${encodeURIComponent(latest.id)}/logs?limit=400`)
+            .then((l) => {
+              if (!cancelled && (!activeRunIdRef.current || activeRunIdRef.current === latest.id)) {
+                setLogs(l.logs);
+              }
+            })
             .catch(() => {});
         }
       })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [host, loadCatalog]);
 
   // Stable SSE subscription using activeRunIdRef (never re-subscribes on every metric tick!)
   useEffect(() => {
     return host.subscribe((ev) => {
       if (ev.type === 'run.updated' && ev.run.pluginId === pluginId) {
-        setActiveRun(ev.run);
+        setActiveRun((prev) => (!prev || ev.run.id === prev.id || ev.run.startedAt >= prev.startedAt ? ev.run : prev));
       } else if (ev.type === 'run.log' && activeRunIdRef.current && ev.runId === activeRunIdRef.current) {
         setLogs((prev) => [...prev.slice(-399), ev.entry]);
       } else if (ev.type === 'dataset.changed') {
@@ -161,7 +173,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const estimate = useMemo(() => {
     const secPerStep = currentRecipe?.estimatedSecPerStepL4 ?? 7.5;
     const mult = hardware === 'A100' ? 0.45 : hardware === 'H100' ? 0.25 : hardware === 'T4' ? 1.8 : 1.0;
-    const rate = hardware === 'A100' ? 6.5 : hardware === 'H100' ? 12.0 : hardware === 'T4' ? 1.17 : 1.96;
+    const rate = hardware === 'A100' ? 9.59 : hardware === 'H100' ? 18.05 : hardware === 'T4' ? 1.07 : 1.54;
     const hours = (steps * secPerStep * mult) / 3600;
     return { hours: hours.toFixed(1), cu: (hours * rate).toFixed(1), rate };
   }, [currentRecipe, steps, hardware]);
@@ -214,7 +226,8 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   };
 
   const handleCancel = async (stopSession: boolean) => {
-    if (!activeRun) return;
+    if (!activeRun || cancelling) return;
+    setCancelling(true);
     try {
       await host.fetchJson(`/api/plugins/${pluginId}/cancel`, {
         method: 'POST',
@@ -223,6 +236,8 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       host.toast('info', stopSession ? '正在停止训练并释放云卡' : '正在停止训练进程（保留云卡）');
     } catch (err) {
       host.toast('error', '中止失败', err instanceof Error ? err.message : String(err));
+    } finally {
+      setCancelling(false);
     }
   };
 
@@ -363,11 +378,27 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <label className="text-xs font-medium">总步数 (Steps)</label>
-                <Input type="number" value={steps} onChange={(e) => setSteps(Number(e.target.value) || 100)} />
+                <Input
+                  type="number"
+                  min={1}
+                  value={steps}
+                  onChange={(e) => {
+                    const n = Math.round(Number(e.target.value));
+                    setSteps(Number.isFinite(n) && n >= 1 ? n : 100);
+                  }}
+                />
               </div>
               <div className="space-y-1.5">
                 <label className="text-xs font-medium">LoRA Rank</label>
-                <Input type="number" value={loraRank} onChange={(e) => setLoraRank(Number(e.target.value) || 16)} />
+                <Input
+                  type="number"
+                  min={1}
+                  value={loraRank}
+                  onChange={(e) => {
+                    const n = Math.round(Number(e.target.value));
+                    setLoraRank(Number.isFinite(n) && n >= 1 ? n : 16);
+                  }}
+                />
               </div>
             </div>
 
@@ -466,7 +497,14 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       </div>
 
       {activeRun ? (
-        <TrainerRunPanel host={host} pluginId={pluginId} activeRun={activeRun} logs={logs} onCancel={handleCancel} />
+        <TrainerRunPanel
+          host={host}
+          pluginId={pluginId}
+          activeRun={activeRun}
+          logs={logs}
+          cancelling={cancelling}
+          onCancel={handleCancel}
+        />
       ) : null}
 
       <TrainerInspector

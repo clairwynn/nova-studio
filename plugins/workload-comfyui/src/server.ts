@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -11,13 +12,32 @@ import {
   type PluginContext,
   type RunRecord,
 } from '@nova/plugin-sdk';
-import { buildRemoteLoraPath, validateForwardPort } from './helpers.js';
+import { buildRemoteLoraPath, shQuote, validateForwardPort, validateGitRef } from './helpers.js';
 
 interface ComfyControl {
   runId: string;
   abort: AbortController;
+  stopped?: boolean;
+  stopSessionRequested?: boolean;
   confirmDriveAuth?: () => void;
   extendTimer?: ReturnType<typeof setInterval>;
+}
+
+const MAX_WORKFLOW_FILES = 500;
+const MAX_WORKFLOW_BYTES = 50 * 1024 * 1024; // 50 MiB
+
+function isLocalPortInUse(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const sock = net.createConnection({ host: '127.0.0.1', port });
+    const done = (inUse: boolean) => {
+      sock.removeAllListeners();
+      sock.destroy();
+      resolve(inUse);
+    };
+    sock.setTimeout(600, () => done(false));
+    sock.once('connect', () => done(true));
+    sock.once('error', () => done(false));
+  });
 }
 
 const ACTIVE_COMFY_STATUSES = new Set([
@@ -43,14 +63,24 @@ async function probeComfyLocal(localPort: number): Promise<boolean> {
 function stageJsonWorkflows(workflowsDir: string): { tmpDir: string; count: number } {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-wf-'));
   let count = 0;
+  let totalBytes = 0;
   const walk = (dir: string, relBase: string, depth: number) => {
-    if (depth > 4) return;
+    if (depth > 4 || count >= MAX_WORKFLOW_FILES) return;
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (count >= MAX_WORKFLOW_FILES) return;
       const full = path.join(dir, ent.name);
       const rel = relBase ? path.join(relBase, ent.name) : ent.name;
       if (ent.isDirectory()) {
         walk(full, rel, depth + 1);
       } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.json')) {
+        let size = 0;
+        try {
+          size = fs.statSync(full).size;
+        } catch {
+          continue;
+        }
+        if (totalBytes + size > MAX_WORKFLOW_BYTES) continue;
+        totalBytes += size;
         const dest = path.join(tmpDir, rel);
         fs.mkdirSync(path.dirname(dest), { recursive: true });
         fs.copyFileSync(full, dest);
@@ -113,9 +143,26 @@ export default defineServerPlugin({
       }
 
       const outputRoot = getOutputRoot();
+      let realOutputRoot: string | null = null;
+      try {
+        realOutputRoot = fs.existsSync(outputRoot) ? fs.realpathSync(outputRoot) : null;
+      } catch {
+        realOutputRoot = null;
+      }
       for (const rel of opts.syncLoras) {
+        if (!realOutputRoot || typeof rel !== 'string' || !rel.toLowerCase().endsWith('.safetensors')) continue;
         const full = path.resolve(outputRoot, rel);
         if (!full.toLowerCase().startsWith(outputRoot.toLowerCase() + path.sep) || !fs.existsSync(full)) continue;
+        try {
+          const st = fs.statSync(full);
+          if (!st.isFile()) continue;
+          const realFull = fs.realpathSync(full);
+          const rootCmp = process.platform === 'win32' ? realOutputRoot.toLowerCase() : realOutputRoot;
+          const fullCmp = process.platform === 'win32' ? realFull.toLowerCase() : realFull;
+          if (!fullCmp.startsWith(rootCmp + path.sep)) continue;
+        } catch {
+          continue;
+        }
         const remoteLora = buildRemoteLoraPath(rel);
         await opts.provider.uploadFile(opts.session, full, remoteLora, { signal: opts.signal });
         loraFiles++;
@@ -199,14 +246,22 @@ export default defineServerPlugin({
       const ov = await provider.getOverview({ bypassCache: true });
       const live = ov.sessions.find((s) => s.name === run.session?.name);
       if (!live) throw new Error(`云端会话 ${run.session.name} 已停止`);
+      if (live.accountId && ov.activeAccountId && live.accountId !== ov.activeAccountId) {
+        throw new Error(`云端会话 ${live.name} 属于其他账号，请先切回原账号`);
+      }
 
       const localPort = run.metrics.localPort || 8188;
-      let alive = await probeComfyLocal(localPort);
+      const managedFwd = ov.forwards.find((f) => f.localPort === localPort && f.sessionName === live.name);
+      let alive = managedFwd ? await probeComfyLocal(localPort) : false;
       if (!alive) {
-        await provider.openPortForward(live, 8188, localPort).catch(() => {});
+        if (!managedFwd && (await isLocalPortInUse(localPort))) {
+          throw new Error(`本机端口 :${localPort} 已被其他进程占用，无法重建 ComfyUI 云端隧道`);
+        }
+        await provider.openPortForward(live, 8188, localPort, '/system_stats').catch(() => {});
         alive = await probeComfyLocal(localPort);
       }
       if (!alive) throw new Error(`ComfyUI 本地隧道 :${localPort} /system_stats 探活失败`);
+      clearActive();
       activeCtrl = { runId: run.id, abort: new AbortController() };
       startWatchdog(run.id, provider, live);
       ctx.runs.appendLog(run.id, 'info', `[+] 服务重启后已验活云端 ComfyUI（${live.name} :${localPort}）并恢复 15m 续期`);
@@ -220,8 +275,15 @@ export default defineServerPlugin({
       handler: () => {
         const exe = ctx.settings.get<string>('comfyDesktopExe', '').trim();
         if (!exe) return { status: 400, body: { ok: false, error: '尚未配置本机 Comfy Desktop 路径，请前往系统设置填写' } };
-        if (!fs.existsSync(exe)) return { status: 400, body: { ok: false, error: `找不到程序：${exe}` } };
+        let isFile = false;
+        try {
+          isFile = fs.existsSync(exe) && fs.statSync(exe).isFile();
+        } catch {
+          isFile = false;
+        }
+        if (!isFile) return { status: 400, body: { ok: false, error: `找不到有效的可执行程序：${exe}` } };
         const child = spawn(exe, [], { cwd: path.dirname(exe), detached: true, stdio: 'ignore' });
+        child.on('error', () => {});
         child.unref();
         return { body: { ok: true, message: '已拉起本机 Comfy Desktop' } };
       },
@@ -272,51 +334,88 @@ export default defineServerPlugin({
           return { status: 400, body: { ok: false, error: '未启用算力插件，请先在插件中心启用 Colab 算力引擎' } };
         }
 
-        // Guard against concurrent starts in any deploying state
-        const prev = ctx.runs.listRuns({ kind: 'comfyui', limit: 1 })[0];
-        if (prev && ACTIVE_COMFY_STATUSES.has(prev.status)) {
+        let pinnedRef: string;
+        try {
+          pinnedRef = validateGitRef(ctx.settings.get<string>('comfyPinnedRef', 'master') || 'master');
+        } catch (err) {
+          return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+        }
+
+        // Guard against concurrent starts in any deploying state across recent ComfyUI runs
+        const recentRuns = ctx.runs.listRuns({ kind: 'comfyui', limit: 20 });
+        const deploying = recentRuns.find((r) => ACTIVE_COMFY_STATUSES.has(r.status));
+        if (deploying) {
           return { status: 409, body: { ok: false, error: '已有 ComfyUI 正在部署中，请等待完成或先点击停止' } };
         }
-        if (prev && prev.status === 'running' && prev.session && !body.reuseSession?.trim()) {
-          await provider.closePortForward(prev.metrics.localPort || 8188).catch(() => {});
-          if (!prev.session.reused) {
-            await provider.release(prev.session).catch(() => {});
+        const runningRuns = recentRuns.filter((r) => r.status === 'running');
+        const reuseTarget = body.reuseSession?.trim() || '';
+        for (const prev of runningRuns) {
+          if (prev.session) {
+            await provider.closePortForward(prev.metrics.localPort || 8188).catch(() => {});
+            if (!reuseTarget && !prev.session.reused) {
+              await provider.release(prev.session).catch(() => {});
+            }
           }
           ctx.runs.updateRun(prev.id, {
             status: 'stopped',
-            metrics: { message: '重部署新卡前已自动释放旧会话', authUrl: undefined, authAccountEmail: undefined },
+            metrics: {
+              message: reuseTarget ? '已切换至新的 ComfyUI 复用会话' : '重部署新卡前已自动释放旧会话',
+              authUrl: undefined,
+              authAccountEmail: undefined,
+            },
           });
+        }
+        if (runningRuns.length > 0) {
           clearActive();
+        }
+
+        // Pre-check localPort availability BEFORE acquiring a billable cloud GPU
+        const ovBefore = await provider.getOverview().catch(() => null);
+        const alreadyManagedOnPort = Boolean(ovBefore?.forwards.some((f) => f.localPort === localPort));
+        if (!alreadyManagedOnPort && (await isLocalPortInUse(localPort))) {
+          return {
+            status: 409,
+            body: { ok: false, error: `本机端口 :${localPort} 已被其他进程占用，请更换本地端口后再启动` },
+          };
         }
 
         const runId = `comfy-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
         const grabLock = ctx.runs.acquireGlobalGrabLock(runId);
         if (!grabLock) return { status: 409, body: { ok: false, error: '当前有另一项抢卡任务正在进行，请稍候' } };
 
-        const run = ctx.runs.createRun({
-          id: runId,
-          pluginId: ctx.pluginId,
-          kind: 'comfyui',
-          title: `ComfyUI (${body.hardware || 'L4'} · :${localPort})`,
-          status: 'grabbing',
-          providerId: provider.id,
-          session: null,
-          config: body,
-          metrics: { localPort, message: '正在申请云端 GPU...' },
-          autoStop: true,
-        });
-
-        const ctrl: ComfyControl = { runId, abort: new AbortController() };
-        activeCtrl = ctrl;
+        let run: RunRecord;
+        let ctrl: ComfyControl;
+        try {
+          run = ctx.runs.createRun({
+            id: runId,
+            pluginId: ctx.pluginId,
+            kind: 'comfyui',
+            title: `ComfyUI (${body.hardware || 'L4'} · :${localPort})`,
+            status: 'grabbing',
+            providerId: provider.id,
+            session: null,
+            config: body,
+            metrics: { localPort, message: '正在申请云端 GPU...' },
+            autoStop: true,
+          });
+          clearActive();
+          ctrl = { runId, abort: new AbortController() };
+          activeCtrl = ctrl;
+        } catch (err) {
+          grabLock.dispose();
+          return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+        }
 
         void (async () => {
           let session: ComputeSession | null = null;
           let forwardOpened = false;
+          let secretsUploaded = false;
+          let comfyStarted = false;
           try {
             session = await provider.acquire(
               {
                 hardware: body.hardware || 'L4',
-                reuseSession: body.reuseSession?.trim() || undefined,
+                reuseSession: reuseTarget || undefined,
                 autoRetry: true,
                 retryIntervalSec: 15,
                 maxAttempts: 20,
@@ -347,8 +446,19 @@ export default defineServerPlugin({
                     }),
                   waitForConfirm: () =>
                     new Promise<void>((resolve, reject) => {
-                      ctrl.confirmDriveAuth = resolve;
-                      ctrl.abort.signal.addEventListener('abort', () => reject(new Error('已取消')), { once: true });
+                      if (ctrl.abort.signal.aborted) {
+                        reject(new Error('已取消'));
+                        return;
+                      }
+                      const onAbort = () => {
+                        ctrl.confirmDriveAuth = undefined;
+                        reject(new Error('已取消'));
+                      };
+                      ctrl.confirmDriveAuth = () => {
+                        ctrl.abort.signal.removeEventListener('abort', onAbort);
+                        resolve();
+                      };
+                      ctrl.abort.signal.addEventListener('abort', onAbort, { once: true });
                     }),
                 },
               );
@@ -356,12 +466,12 @@ export default defineServerPlugin({
               if (!m.ok) throw new Error(m.error || 'Drive 挂载失败');
             }
 
-            const pinnedRef = ctx.settings.get<string>('comfyPinnedRef', 'master').trim() || 'master';
             ctx.runs.updateRun(runId, {
               status: 'installing',
               metrics: { message: `正在极速部署 ComfyUI (${pinnedRef})...`, authUrl: undefined, authAccountEmail: undefined },
             });
             const driveOutDir = `/content/drive/MyDrive/${driveSubdir}/comfyui_output`;
+            const qRef = shQuote(pinnedRef);
             const installRes = await provider.exec(
               session,
               `set -euo pipefail
@@ -369,10 +479,10 @@ if [ ! -d /content/ComfyUI/.git ]; then
   git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git /content/ComfyUI
 fi
 cd /content/ComfyUI
-git fetch --depth 1 origin '${pinnedRef.replace(/'/g, `'\\''`)}' || true
-git checkout '${pinnedRef.replace(/'/g, `'\\''`)}' || git checkout FETCH_HEAD
+git fetch --depth 1 origin ${qRef}
+git checkout ${qRef} || git checkout FETCH_HEAD
 pip install -q -r requirements.txt
-mkdir -p /content/ComfyUI/user/default/workflows /content/ComfyUI/models/loras/nova${body.useDrive ? ` '${driveOutDir}'` : ''}`,
+mkdir -p /content/ComfyUI/user/default/workflows /content/ComfyUI/models/loras/nova${body.useDrive ? ` ${shQuote(driveOutDir)}` : ''}`,
               { timeoutMs: 420_000, signal: ctrl.abort.signal },
             );
             if (!installRes.ok) throw new Error(installRes.error || installRes.stderr || 'ComfyUI 部署失败');
@@ -389,16 +499,21 @@ mkdir -p /content/ComfyUI/user/default/workflows /content/ComfyUI/models/loras/n
 
             const hfToken = ctx.settings.getCore<string>('hfToken', '').trim();
             if (hfToken) {
-              const tmpSec = path.join(os.tmpdir(), `nova-comfy-sec-${Date.now()}.env`);
-              fs.writeFileSync(tmpSec, `export HF_TOKEN=${JSON.stringify(hfToken)}\n`, 'utf8');
+              const tmpSec = path.join(os.tmpdir(), `nova-comfy-sec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.env`);
+              fs.writeFileSync(tmpSec, `export HF_TOKEN=${shQuote(hfToken)}\n`, 'utf8');
               try {
                 await provider.uploadFile(session, tmpSec, '/content/comfy_secrets.env', { signal: ctrl.abort.signal });
+                secretsUploaded = true;
+                await provider.exec(session, 'chmod 600 /content/comfy_secrets.env', {
+                  timeoutMs: 15_000,
+                  signal: ctrl.abort.signal,
+                });
               } finally {
                 fs.rmSync(tmpSec, { force: true });
               }
             }
 
-            const outputArg = body.useDrive ? `--output-directory '${driveOutDir}'` : '';
+            const outputArg = body.useDrive ? `--output-directory ${shQuote(driveOutDir)}` : '';
             const startRes = await provider.exec(
               session,
               `set -euo pipefail
@@ -407,7 +522,13 @@ pkill -f 'main\\.py.*--port 8188' 2>/dev/null || true
 cat <<'SH' > /content/_start_comfy.sh
 #!/usr/bin/env bash
 trap 'rm -f /content/comfy_secrets.env' EXIT
-if [ -f /content/comfy_secrets.env ]; then chmod 600 /content/comfy_secrets.env; set -a; source /content/comfy_secrets.env; set +a; fi
+if [ -f /content/comfy_secrets.env ]; then
+  chmod 600 /content/comfy_secrets.env
+  set -a
+  source /content/comfy_secrets.env
+  set +a
+  rm -f /content/comfy_secrets.env
+fi
 cd /content/ComfyUI
 exec python3 main.py --listen 127.0.0.1 --port 8188 ${outputArg}
 SH
@@ -426,9 +547,10 @@ exit 1`,
               { timeoutMs: 180_000, signal: ctrl.abort.signal },
             );
             if (!startRes.ok) throw new Error(startRes.error || startRes.stderr || '云端 ComfyUI 启动超时');
+            comfyStarted = true;
 
             await provider.closePortForward(localPort).catch(() => {});
-            const fwd = await provider.openPortForward(session, 8188, localPort);
+            const fwd = await provider.openPortForward(session, 8188, localPort, '/system_stats');
             forwardOpened = true;
             startWatchdog(runId, provider, session);
             ctx.runs.appendLog(runId, 'info', `[+] 云端 ComfyUI 隧道已就绪：${fwd.url}`);
@@ -452,23 +574,36 @@ exit 1`,
             grabLock.dispose();
             const msg = err instanceof Error ? err.message : String(err);
             ctx.runs.appendLog(runId, 'error', `[!] ComfyUI 启动失败：${msg}`);
+            if (session && secretsUploaded && !comfyStarted) {
+              await provider
+                .exec(session, 'rm -f /content/comfy_secrets.env', { timeoutMs: 15_000, ignoreCancel: true })
+                .catch(() => {});
+            }
             if (forwardOpened) {
               await provider.closePortForward(localPort).catch(() => {});
             }
-            if (session && !session.reused) {
+            // If /stop already handled release (or explicitly requested stopSession=false), do not override or double-release
+            const shouldRelease = session
+              ? ctrl.stopped
+                ? Boolean(ctrl.stopSessionRequested)
+                : !session.reused
+              : false;
+            if (session && shouldRelease && !ctrl.stopped) {
               ctx.runs.appendLog(runId, 'warn', `[*] 启动失败，正在自动释放新抢云卡 ${session.name} 避免持续扣费...`);
               await provider.release(session).catch(() => {});
             }
-            ctx.runs.updateRun(runId, {
-              status: ctrl.abort.signal.aborted ? 'stopped' : 'failed',
-              metrics: {
-                message: msg,
-                autoStopped: Boolean(session && !session.reused),
-                authUrl: undefined,
-                authAccountEmail: undefined,
-              },
-            });
-            clearActive();
+            if (!ctrl.stopped) {
+              ctx.runs.updateRun(runId, {
+                status: ctrl.abort.signal.aborted ? 'stopped' : 'failed',
+                metrics: {
+                  message: msg,
+                  autoStopped: Boolean(session && shouldRelease),
+                  authUrl: undefined,
+                  authAccountEmail: undefined,
+                },
+              });
+            }
+            if (activeCtrl === ctrl) clearActive();
           } finally {
             grabLock.dispose();
           }
@@ -481,8 +616,11 @@ exit 1`,
     ctx.registerRoute({
       method: 'POST',
       path: '/confirm-drive',
-      handler: () => {
-        if (!activeCtrl?.confirmDriveAuth) return { status: 400, body: { ok: false, error: '当前未等待 Drive 授权' } };
+      handler: (req) => {
+        const body = (req.body ?? {}) as { runId?: string };
+        if (!activeCtrl?.confirmDriveAuth || (body.runId && activeCtrl.runId !== body.runId)) {
+          return { status: 400, body: { ok: false, error: '当前未等待 Drive 授权' } };
+        }
         const runId = activeCtrl.runId;
         activeCtrl.confirmDriveAuth();
         activeCtrl.confirmDriveAuth = undefined;
@@ -500,20 +638,32 @@ exit 1`,
       handler: async (req) => {
         const body = (req.body ?? {}) as { runId?: string; stopSession?: boolean };
         const latest = body.runId ? ctx.runs.getRun(body.runId) : ctx.runs.listRuns({ kind: 'comfyui', limit: 1 })[0];
-        activeCtrl?.abort.abort();
-        clearActive();
-        if (latest?.session) {
-          const provider = ctx.registry.getComputeProvider(latest.providerId);
-          if (provider) {
-            await provider.closePortForward(latest.metrics.localPort || 8188).catch(() => {});
-            if (body.stopSession !== false) {
-              await provider.release(latest.session).catch(() => {});
+        const stopSession = body.stopSession !== false;
+        if (activeCtrl && (!body.runId || activeCtrl.runId === body.runId)) {
+          activeCtrl.stopped = true;
+          activeCtrl.stopSessionRequested = stopSession;
+          activeCtrl.abort.abort();
+          clearActive();
+        }
+        if (latest) {
+          if (latest.session) {
+            const provider = ctx.registry.getComputeProvider(latest.providerId);
+            if (provider) {
+              await provider.closePortForward(latest.metrics.localPort || 8188).catch(() => {});
+              if (stopSession) {
+                await provider.release(latest.session).catch(() => {});
+              }
             }
           }
           ctx.runs.updateRun(latest.id, {
             status: 'stopped',
             metrics: {
-              message: body.stopSession !== false ? '已关闭隧道并释放云卡' : '已关闭隧道（保留云卡）',
+              message: latest.session
+                ? stopSession
+                  ? '已关闭隧道并释放云卡'
+                  : '已关闭隧道（保留云卡）'
+                : '已中止 ComfyUI 部署',
+              autoStopped: Boolean(latest.session && stopSession),
               authUrl: undefined,
               authAccountEmail: undefined,
             },

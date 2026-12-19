@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { apiFetch } from './api.js';
+import { useEventStream } from './eventStream.js';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
 
@@ -20,6 +21,7 @@ export function useTheme(): ThemeCtxValue {
 }
 
 export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { subscribe } = useEventStream();
   const [mode, setModeState] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem('nova.theme');
     return saved === 'dark' || saved === 'system' || saved === 'light' ? saved : 'light';
@@ -28,8 +30,8 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     typeof window !== 'undefined' ? window.matchMedia('(prefers-color-scheme: dark)').matches : false,
   );
 
-  // Hydrate theme from SQLite core settings on initial boot so topbar & Settings stay consistent
-  useEffect(() => {
+  // Hydrate theme from SQLite core settings on boot and keep synced on settings.changed
+  const syncThemeFromServer = useCallback(() => {
     apiFetch<{ scopes: { scope: string; values: Record<string, unknown> }[] }>('/api/core/settings')
       .then((res) => {
         const core = res.scopes.find((s) => s.scope === 'core');
@@ -41,6 +43,15 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       })
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    syncThemeFromServer();
+    return subscribe((ev) => {
+      if (ev.type === 'settings.changed' && ev.scope === 'core') {
+        syncThemeFromServer();
+      }
+    });
+  }, [subscribe, syncThemeFromServer]);
 
   useEffect(() => {
     const mq = window.matchMedia('(prefers-color-scheme: dark)');

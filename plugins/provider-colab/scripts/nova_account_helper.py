@@ -35,8 +35,9 @@ ENDPOINT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,256}$")
 SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 MIN_REDACT_LEN = 4
 
-_KR_LOCK = threading.Lock()
+_KR_LOCK = threading.RLock()
 _SERVE_INPUT = None
+_PROTO_OUT = sys.stdout
 
 
 class Fail(Exception):
@@ -46,8 +47,8 @@ class Fail(Exception):
 
 
 def emit(obj):
-    sys.stdout.write(MARKER + json.dumps(obj) + "\n")
-    sys.stdout.flush()
+    _PROTO_OUT.write(MARKER + json.dumps(obj) + "\n")
+    _PROTO_OUT.flush()
 
 
 def _read_op_input(max_bytes):
@@ -68,14 +69,13 @@ def _keyring():
     return keyring
 
 
-def kr_get(service, user):
+def _kr_call(op_name, fn):
     with _KR_LOCK:
-        keyring = _keyring()
         result, errors = [], []
 
         def run():
             try:
-                result.append(keyring.get_password(service, user))
+                result.append(fn())
             except BaseException as exc:
                 errors.append(exc)
 
@@ -83,41 +83,46 @@ def kr_get(service, user):
         thread.start()
         thread.join(READ_TIMEOUT_S)
         if thread.is_alive():
-            raise Fail("keyring_unavailable", "keyring read timed out (locked?)")
+            raise Fail("keyring_unavailable", "keyring %s timed out (locked?)" % op_name)
         if errors:
-            raise Fail("keyring_unavailable", "keyring read failed (%s)" % type(errors[0]).__name__)
-        return result[0]
+            if isinstance(errors[0], Fail):
+                raise errors[0]
+            raise Fail("keyring_unavailable", "keyring %s failed (%s)" % (op_name, type(errors[0]).__name__))
+        return result[0] if result else None
+
+
+def kr_get(service, user):
+    keyring = _keyring()
+    return _kr_call("read", lambda: keyring.get_password(service, user))
 
 
 def kr_set(service, user, value):
-    with _KR_LOCK:
-        keyring = _keyring()
-        try:
-            keyring.set_password(service, user, value)
-        except Exception as exc:
-            raise Fail("keyring_unavailable", "keyring write failed (%s)" % type(exc).__name__)
+    keyring = _keyring()
+    _kr_call("write", lambda: keyring.set_password(service, user, value))
 
 
 def kr_delete(service, user):
-    with _KR_LOCK:
-        keyring = _keyring()
-        try:
-            from keyring.errors import PasswordDeleteError  # noqa: PLC0415
-            ignorable = (PasswordDeleteError,)
-        except Exception:
-            ignorable = ()
+    keyring = _keyring()
+    try:
+        from keyring.errors import PasswordDeleteError  # noqa: PLC0415
+        ignorable = (PasswordDeleteError,)
+    except Exception:
+        ignorable = ()
+
+    def _do_delete():
         try:
             keyring.delete_password(service, user)
         except ignorable:
             pass
-        except Exception as exc:
-            raise Fail("keyring_unavailable", "keyring delete failed (%s)" % type(exc).__name__)
+
+    _kr_call("delete", _do_delete)
 
 
 def kr_set_verified(service, user, value):
-    kr_set(service, user, value)
-    if kr_get(service, user) != value:
-        raise Fail("keyring_unavailable", "keyring write could not be verified")
+    with _KR_LOCK:
+        kr_set(service, user, value)
+        if kr_get(service, user) != value:
+            raise Fail("keyring_unavailable", "keyring write could not be verified")
 
 
 def account_user(account_id):
@@ -269,9 +274,11 @@ def credential_for(account_id, slot_raw):
 
 def colab_client(creds):
     try:
+        os.environ.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "20")
         from colab_cli.client import Client, Prod  # noqa: PLC0415
         from google.auth.transport.requests import AuthorizedSession  # noqa: PLC0415
-        return Client(Prod(), AuthorizedSession(creds))
+        session = AuthorizedSession(creds)
+        return Client(Prod(), session), session
     except Exception as exc:
         raise Fail("unsupported_cli_version", "colab_cli.client unavailable (%s)" % type(exc).__name__)
 
@@ -344,6 +351,8 @@ def op_use(args):
     if current_id == target_id:
         token_json, email = inspect_token(original)
         kr_set_verified(VAULT_SERVICE, target_user, token_json)
+        if token_json != original:
+            kr_set_verified(COLAB_SERVICE, COLAB_USER, token_json)
         return {"email": email}
     token_json, email = inspect_token(target_raw)
     if token_json != target_raw:
@@ -376,12 +385,13 @@ def _usage_of(account_id, slot_raw):
     from google.auth.transport.requests import AuthorizedSession  # noqa: PLC0415
 
     try:
-        response = AuthorizedSession(creds).get(
-            CCU_INFO_URL,
-            headers={"Accept": "application/json", "X-Colab-Client-Agent": "colab-cli"},
-            params={"authuser": "0"},
-            timeout=15,
-        )
+        with AuthorizedSession(creds) as sess:
+            response = sess.get(
+                CCU_INFO_URL,
+                headers={"Accept": "application/json", "X-Colab-Client-Agent": "colab-cli"},
+                params={"authuser": "0"},
+                timeout=15,
+            )
     except Exception as exc:
         raise Fail("http", "usage request failed (%s)" % type(exc).__name__)
     if response.status_code != 200:
@@ -389,8 +399,13 @@ def _usage_of(account_id, slot_raw):
     text = response.text[len(XSSI_PREFIX):] if response.text.startswith(XSSI_PREFIX) else response.text
     try:
         v = json.loads(text)
+        raw_balance = v.get("currentBalance")
+        if raw_balance is None:
+            raw_balance = v.get("paidComputeUnitsBalance")
+        if raw_balance is None:
+            raise ValueError("missing balance")
         return {
-            "balance": float(v.get("currentBalance", v.get("paidComputeUnitsBalance"))),
+            "balance": float(raw_balance),
             "rate": float(v["consumptionRateHourly"]),
             "assignments": int(v["assignmentsCount"]),
         }
@@ -403,26 +418,32 @@ def op_usage(args):
 
 
 def _assignments_of(account_id, slot_raw):
-    client = colab_client(credential_for(account_id, slot_raw))
+    client, session = colab_client(credential_for(account_id, slot_raw))
     try:
-        listed = client.list_assignments()
-    except Exception as exc:
-        status = _status_of(exc)
-        if status is not None:
-            raise Fail("http", "listing runtimes returned HTTP %s" % status)
-        if type(exc).__name__ in ("ValidationError", "AttributeError", "TypeError"):
+        try:
+            listed = client.list_assignments()
+        except Exception as exc:
+            status = _status_of(exc)
+            if status is not None:
+                raise Fail("http", "listing runtimes returned HTTP %s" % status)
+            if type(exc).__name__ in ("ValidationError", "AttributeError", "TypeError"):
+                raise Fail("unsupported_cli_version", "unexpected assignment shape (%s)" % type(exc).__name__)
+            raise Fail("http", "listing runtimes failed (%s)" % type(exc).__name__)
+        try:
+            return {"assignments": [{
+                "endpoint": str(a.endpoint),
+                "accelerator": _name(a.accelerator),
+                "variant": _name(a.variant),
+                "shape": _name(a.machine_shape),
+                "proxy_host": _proxy_host(a),
+            } for a in listed]}
+        except Exception as exc:
             raise Fail("unsupported_cli_version", "unexpected assignment shape (%s)" % type(exc).__name__)
-        raise Fail("http", "listing runtimes failed (%s)" % type(exc).__name__)
-    try:
-        return {"assignments": [{
-            "endpoint": str(a.endpoint),
-            "accelerator": _name(a.accelerator),
-            "variant": _name(a.variant),
-            "shape": _name(a.machine_shape),
-            "proxy_host": _proxy_host(a),
-        } for a in listed]}
-    except Exception as exc:
-        raise Fail("unsupported_cli_version", "unexpected assignment shape (%s)" % type(exc).__name__)
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
 
 
 def op_assignments(args):
@@ -435,20 +456,26 @@ def op_unassign(args):
     account_id, endpoint = args
     if not ENDPOINT_RE.match(endpoint):
         raise Fail("invalid_input", "invalid endpoint", field="endpoint")
-    client = colab_client(credential_for(account_id, read_slot()))
-    unassign = getattr(client, "unassign", None)
-    if unassign is None:
-        raise Fail("unsupported_cli_version", "Client.unassign missing")
+    client, session = colab_client(credential_for(account_id, read_slot()))
     try:
-        unassign(endpoint)
-    except Exception as exc:
-        status = _status_of(exc)
-        if status == 404:
-            raise Fail("session_gone", "runtime not found")
-        if status is not None:
-            raise Fail("http", "unassign returned HTTP %s" % status)
-        raise Fail("http", "unassign failed (%s)" % type(exc).__name__)
-    return {"endpoint": endpoint}
+        unassign = getattr(client, "unassign", None)
+        if unassign is None:
+            raise Fail("unsupported_cli_version", "Client.unassign missing")
+        try:
+            unassign(endpoint)
+        except Exception as exc:
+            status = _status_of(exc)
+            if status == 404:
+                raise Fail("session_gone", "runtime not found")
+            if status is not None:
+                raise Fail("http", "unassign returned HTTP %s" % status)
+            raise Fail("http", "unassign failed (%s)" % type(exc).__name__)
+        return {"endpoint": endpoint}
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
 
 
 def _replace_all(text, needles):
@@ -471,9 +498,10 @@ def op_history_redact(args):
     if len(args) != 1 or not SESSION_RE.match(args[0]):
         raise Fail("invalid_input", "history-redact <session>", field="session")
     try:
-        secrets = json.loads(_read_op_input(1 << 20).decode("utf-8") or "[]")
+        raw_parsed = json.loads(_read_op_input(1 << 20).decode("utf-8") or "[]")
     except (UnicodeDecodeError, ValueError):
         raise Fail("invalid_input", "secrets must be a JSON list of strings", field="secrets")
+    secrets = raw_parsed.get("secrets") if isinstance(raw_parsed, dict) else raw_parsed
     if not isinstance(secrets, list) or not all(isinstance(s, str) for s in secrets):
         raise Fail("invalid_input", "secrets must be a JSON list of strings", field="secrets")
     decoded = set()
@@ -545,21 +573,28 @@ def _created_epoch(name, endpoint):
 
 def op_cli_sessions(args):
     wanted = {e for e in args if ENDPOINT_RE.match(e)}
+    match_all = len(args) == 0
     try:
         with open(os.path.expanduser(CLI_STATE_PATH), encoding="utf-8") as fh:
             records = json.load(fh)
     except (OSError, ValueError):
         records = None
     sessions = []
+    seen_eps = set()
     for name, record in records.items() if isinstance(records, dict) else ():
         endpoint = record.get("endpoint") if isinstance(record, dict) else None
-        if not isinstance(endpoint, str) or endpoint not in wanted or not name or "/" in name or "\0" in name:
+        if not isinstance(endpoint, str) or not name or "/" in name or "\0" in name:
             continue
-        wanted.discard(endpoint)
+        if not match_all and endpoint not in wanted:
+            continue
+        if endpoint in seen_eps:
+            continue
+        seen_eps.add(endpoint)
         item = {"endpoint": endpoint, "name": name}
         created = _created_epoch(name, endpoint)
         if created is not None:
             item["created_epoch"] = created
+            item["created_at"] = datetime.datetime.fromtimestamp(created, tz=datetime.timezone.utc).isoformat()
         sessions.append(item)
     return {"sessions": sessions}
 
@@ -652,6 +687,8 @@ def _dispatch(op, args, payload=None):
 
 
 def serve_loop():
+    # Redirect stray library prints away from the JSON-RPC protocol stdout stream
+    sys.stdout = sys.stderr
     while True:
         raw = sys.stdin.buffer.readline()
         if not raw:

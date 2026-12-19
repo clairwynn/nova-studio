@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { VALID_GPU_TIERS, type GpuTier } from '@nova/plugin-sdk';
+import { atomicWriteJson } from './atomicFs.js';
 
 export interface ColabDefaults {
   maxRuntimeSec: number | null;
@@ -65,7 +66,7 @@ export function parseColabDefaults(raw: unknown): ColabDefaults {
     minBalanceCu: clampNullableNum(obj.minBalanceCu, DEFAULT_COLAB_SETTINGS.minBalanceCu, 0, 10_000, false),
     idleTimeoutSec: clampNullableNum(obj.idleTimeoutSec, DEFAULT_COLAB_SETTINGS.idleTimeoutSec, 300, 43_200, true),
     maxConcurrentSessions: clampInt(obj.maxConcurrentSessions, DEFAULT_COLAB_SETTINGS.maxConcurrentSessions, 1, 8),
-    maxAttempts: clampInt(obj.maxAttempts, DEFAULT_COLAB_SETTINGS.maxAttempts, 1, 8),
+    maxAttempts: clampInt(obj.maxAttempts, DEFAULT_COLAB_SETTINGS.maxAttempts, 1, 20),
     retryDelaySec: clampInt(obj.retryDelaySec, DEFAULT_COLAB_SETTINGS.retryDelaySec, 5, 300),
     maxWaitSec: clampInt(obj.maxWaitSec, DEFAULT_COLAB_SETTINGS.maxWaitSec, 60, 7200),
     onExhausted,
@@ -129,13 +130,6 @@ interface LedgerDiskShape {
   managed: ManagedSessionRecord[];
   recentlyEnded: StoppedSessionRecord[];
   measuredRates: MeasuredHardwareRate[];
-}
-
-function atomicWriteJson(filePath: string, data: unknown): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmp, filePath);
 }
 
 export function hardwareRateKey(hardware: string, highMem: boolean, vramMib?: number): string {

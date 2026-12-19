@@ -20,6 +20,8 @@ export const PUBLISHED_RATES_CU_PER_HOUR: Record<string, number> = {
 export const USAGE_STALE_AFTER_MS = 5 * 60 * 1000;
 const MEASURE_HOLD_MS = 120_000;
 const HISTORY_CAPACITY = 120;
+const VANISH_GRACE_MS = 15_000;
+const MAX_SPEND_TICK_HOURS = 24;
 
 export interface AccountUsageSnapshot {
   accountId: string;
@@ -40,9 +42,14 @@ export interface RemoteAssignment {
   proxyHost: string | null;
 }
 
+export interface CliSessionEntry {
+  name: string;
+  endpoint: string;
+  createdAt?: string;
+}
+
 export function extractRegionFromProxyHost(proxyHost?: string | null): string | undefined {
   if (!proxyHost) return undefined;
-  // Example: 8080-m-s-abc123-b.us-west1.prod.r.colab.dev -> us-west1
   const m = proxyHost.match(/\.([a-z]+-[a-z0-9]+\d)\.prod\./i);
   return m ? m[1] : undefined;
 }
@@ -79,9 +86,6 @@ export interface RateAttributionInput {
   getMeasured: (key: string) => number | null;
 }
 
-/**
- * Attributes account-level total burn rate across running sessions using measured/published weights.
- */
 export function attributeSessionRates(input: RateAttributionInput): Map<string, number> {
   const out = new Map<string, number>();
   if (input.sessions.length === 0) return out;
@@ -102,11 +106,40 @@ export function attributeSessionRates(input: RateAttributionInput): Map<string, 
   return out;
 }
 
+/**
+ * Pure spend accumulator step: advances `estimatedSpendCu` and ALWAYS advances `lastSpendTickMs`,
+ * even across gaps > 1 hour (capped at MAX_SPEND_TICK_HOURS so cost guards never freeze).
+ */
+export function advanceManagedSpend(opts: {
+  estimatedSpendCu: number;
+  lastSpendTickMs: number;
+  rateCuPerHour: number;
+  nowMs: number;
+}): { estimatedSpendCu: number; lastSpendTickMs: number; changed: boolean } {
+  const dtHours = Math.max(0, (opts.nowMs - opts.lastSpendTickMs) / 3_600_000);
+  if (dtHours <= 0 || opts.rateCuPerHour <= 0) {
+    return {
+      estimatedSpendCu: opts.estimatedSpendCu,
+      lastSpendTickMs: opts.lastSpendTickMs,
+      changed: false,
+    };
+  }
+  const boundedHours = Math.min(dtHours, MAX_SPEND_TICK_HOURS);
+  const nextSpend = Math.round((opts.estimatedSpendCu + boundedHours * opts.rateCuPerHour) * 1000) / 1000;
+  return {
+    estimatedSpendCu: nextSpend,
+    lastSpendTickMs: opts.nowMs,
+    changed: true,
+  };
+}
+
 export class UsageTracker {
   private readonly usageByAccount = new Map<string, AccountUsageSnapshot>();
   private readonly assignmentsByAccount = new Map<string, RemoteAssignment[]>();
+  private readonly cliSessionsByEndpoint = new Map<string, CliSessionEntry>();
   private readonly steadyMeasure = new Map<string, { rate: number; sinceMs: number }>();
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private inflightRefresh: Promise<{ accounts: ComputeAccount[]; sessions: ComputeSession[] }> | null = null;
   private disposed = false;
 
   constructor(
@@ -129,6 +162,11 @@ export class UsageTracker {
     }
   }
 
+  purgeAccount(accountId: string): void {
+    this.usageByAccount.delete(accountId);
+    this.assignmentsByAccount.delete(accountId);
+  }
+
   getAccountUsage(accountId: string): AccountUsageSnapshot | null {
     const snap = this.usageByAccount.get(accountId);
     if (!snap) return null;
@@ -141,12 +179,26 @@ export class UsageTracker {
   }
 
   async refreshAll(): Promise<{ accounts: ComputeAccount[]; sessions: ComputeSession[] }> {
+    if (this.inflightRefresh) return this.inflightRefresh;
+    const task = this.refreshAllImpl().finally(() => {
+      if (this.inflightRefresh === task) this.inflightRefresh = null;
+    });
+    this.inflightRefresh = task;
+    return task;
+  }
+
+  private async refreshAllImpl(): Promise<{ accounts: ComputeAccount[]; sessions: ComputeSession[] }> {
+    if (!this.accounts.getActiveAccountId() && this.accounts.listSaved().length > 0) {
+      await this.accounts.syncSlotStatus().catch(() => {});
+    }
     const saved = this.accounts.listSaved();
     if (saved.length === 0) {
+      this.scheduleNext();
       return { accounts: [], sessions: [] };
     }
     const ids = saved.map((a) => a.id);
-    const [usageRes, assignRes] = await Promise.all([
+    const queryStartMs = Date.now();
+    const [usageRes, assignRes, cliSessRes] = await Promise.all([
       this.accounts.callHelper<{
         accounts?: { id: string; ok: boolean; balance?: number; rate?: number; assignments?: number }[];
       }>('usage', ids, undefined, 30_000),
@@ -163,9 +215,35 @@ export class UsageTracker {
           }[];
         }[];
       }>('assignments', ids, undefined, 30_000),
+      this.accounts
+        .callHelper<{ sessions?: { name?: string; endpoint?: string; created_at?: string; created_epoch?: number }[] }>(
+          'cli-sessions',
+          [],
+          undefined,
+          10_000,
+        )
+        .catch(() => ({ ok: false as const })),
     ]);
 
     const now = Date.now();
+    if (cliSessRes.ok && Array.isArray(cliSessRes.data?.sessions)) {
+      this.cliSessionsByEndpoint.clear();
+      for (const s of cliSessRes.data.sessions) {
+        if (s.endpoint && s.name) {
+          const createdAt =
+            s.created_at ??
+            (typeof s.created_epoch === 'number' && Number.isFinite(s.created_epoch)
+              ? new Date(s.created_epoch * 1000).toISOString()
+              : undefined);
+          this.cliSessionsByEndpoint.set(s.endpoint, {
+            name: s.name,
+            endpoint: s.endpoint,
+            createdAt,
+          });
+        }
+      }
+    }
+
     if (usageRes.ok && Array.isArray(usageRes.data?.accounts)) {
       for (const item of usageRes.data.accounts) {
         const prev = this.usageByAccount.get(item.id);
@@ -208,23 +286,110 @@ export class UsageTracker {
       }
     }
 
-    // Reconcile vanished ledger records only for accounts whose assignment query succeeded
+    // Reconcile vanished ledger records only for accounts whose assignment query succeeded,
+    // ignoring brand-new sessions created concurrently with this poll.
     const queriedOkAccounts = new Set(
       (assignRes.data?.accounts ?? []).filter((a) => a.ok).map((a) => a.id),
     );
     for (const m of this.ledger.listManaged()) {
-      if (queriedOkAccounts.has(m.accountId) && !liveEndpoints.has(`${m.accountId}:${m.endpoint}`)) {
+      if (
+        queriedOkAccounts.has(m.accountId) &&
+        m.startedAtMs < queryStartMs - VANISH_GRACE_MS &&
+        !liveEndpoints.has(`${m.accountId}:${m.endpoint}`)
+      ) {
         this.ledger.markEnded(m.endpoint, 'vanished', m.accountId);
       }
     }
 
-    const built = this.buildAccountsAndSessions(now);
+    this.tickSpendAndRates(now);
+    if (this.disposed) {
+      return this.buildAccountsAndSessions();
+    }
     this.scheduleNext();
     await this.onRefreshed();
-    return built;
+    return this.buildAccountsAndSessions();
   }
 
-  buildAccountsAndSessions(now = Date.now()): { accounts: ComputeAccount[]; sessions: ComputeSession[] } {
+  /**
+   * Mutates ledger spend accumulation & steady-state measured rates once per refresh tick
+   * (never called during read-only view construction).
+   */
+  private tickSpendAndRates(now: number): void {
+    const saved = this.accounts.listSaved();
+    const managedAll = this.ledger.listManaged();
+
+    for (const acc of saved) {
+      const snap = this.getAccountUsage(acc.id);
+      const assignments = this.assignmentsByAccount.get(acc.id) ?? [];
+      const managedForAcc = managedAll.filter((m) => m.accountId === acc.id);
+      const managedByEp = new Map<string, ManagedSessionRecord>(managedForAcc.map((m) => [m.endpoint, m]));
+
+      const rawList = assignments.map((a) => {
+        const m = managedByEp.get(a.endpoint);
+        const highMem = m ? m.highMem : a.shape.toUpperCase().includes('HIGH');
+        return {
+          assignment: a,
+          managed: m ?? null,
+          id: m ? m.name : a.endpoint,
+          hardware: m ? m.hardware : a.accelerator,
+          highMem,
+          vramMib: m?.vramMib,
+          unmanaged: !m,
+        };
+      });
+
+      if (rawList.length === 1 && rawList[0]!.managed && snap && !snap.stale && (snap.burnRateCuPerHour ?? 0) > 0.05) {
+        const only = rawList[0]!;
+        const key = hardwareRateKey(only.hardware, only.highMem, only.vramMib);
+        const curRate = snap.burnRateCuPerHour!;
+        const prevSteady = this.steadyMeasure.get(key);
+        if (prevSteady && Math.abs(prevSteady.rate - curRate) < 0.05) {
+          if (now - prevSteady.sinceMs >= MEASURE_HOLD_MS) {
+            this.ledger.setMeasuredRate(key, curRate);
+          }
+        } else {
+          this.steadyMeasure.set(key, { rate: curRate, sinceMs: now });
+        }
+      } else if (rawList.length !== 1) {
+        this.steadyMeasure.clear();
+      }
+
+      const rateMap = attributeSessionRates({
+        accountRateCuPerHour: snap && !snap.stale ? snap.burnRateCuPerHour : null,
+        sessions: rawList.map((r) => ({
+          id: r.id,
+          hardware: r.hardware,
+          highMem: r.highMem,
+          vramMib: r.vramMib,
+          unmanaged: r.unmanaged,
+        })),
+        getMeasured: (k) => this.ledger.getMeasuredRate(k),
+      });
+
+      for (const item of rawList) {
+        if (!item.managed) continue;
+        const rate = rateMap.get(item.id) ?? 0;
+        const next = advanceManagedSpend({
+          estimatedSpendCu: item.managed.estimatedSpendCu,
+          lastSpendTickMs: item.managed.lastSpendTickMs,
+          rateCuPerHour: rate,
+          nowMs: now,
+        });
+        if (next.changed) {
+          this.ledger.patchManaged(
+            item.managed.endpoint,
+            { estimatedSpendCu: next.estimatedSpendCu, lastSpendTickMs: next.lastSpendTickMs },
+            acc.id,
+          );
+        }
+      }
+    }
+  }
+
+  /**
+   * Pure read-only snapshot builder (performs zero disk writes).
+   */
+  buildAccountsAndSessions(): { accounts: ComputeAccount[]; sessions: ComputeSession[] } {
     const saved = this.accounts.listSaved();
     const activeId = this.accounts.getActiveAccountId();
     const managedAll = this.ledger.listManaged();
@@ -254,32 +419,19 @@ export class UsageTracker {
 
       const rawList = assignments.map((a) => {
         const m = managedByEp.get(a.endpoint);
+        const cli = !m ? this.cliSessionsByEndpoint.get(a.endpoint) : undefined;
         const highMem = m ? m.highMem : a.shape.toUpperCase().includes('HIGH');
         return {
           assignment: a,
           managed: m ?? null,
-          id: m ? m.name : a.endpoint,
+          cli,
+          id: m ? m.name : cli ? cli.name : a.endpoint,
           hardware: m ? m.hardware : a.accelerator,
           highMem,
           vramMib: m?.vramMib,
           unmanaged: !m,
         };
       });
-
-      // Auto-measure steady-state hardware rate when single managed session runs alone
-      if (rawList.length === 1 && rawList[0]!.managed && snap && !snap.stale && (snap.burnRateCuPerHour ?? 0) > 0.05) {
-        const only = rawList[0]!;
-        const key = hardwareRateKey(only.hardware, only.highMem, only.vramMib);
-        const curRate = snap.burnRateCuPerHour!;
-        const prevSteady = this.steadyMeasure.get(key);
-        if (prevSteady && Math.abs(prevSteady.rate - curRate) < 0.05) {
-          if (now - prevSteady.sinceMs >= MEASURE_HOLD_MS) {
-            this.ledger.setMeasuredRate(key, curRate);
-          }
-        } else {
-          this.steadyMeasure.set(key, { rate: curRate, sinceMs: now });
-        }
-      }
 
       const rateMap = attributeSessionRates({
         accountRateCuPerHour: snap && !snap.stale ? snap.burnRateCuPerHour : null,
@@ -295,21 +447,10 @@ export class UsageTracker {
 
       for (const item of rawList) {
         const rate = rateMap.get(item.id) ?? null;
-        let spendCu = item.managed?.estimatedSpendCu ?? 0;
-        if (item.managed && rate !== null && rate > 0) {
-          const dtHours = Math.max(0, (now - item.managed.lastSpendTickMs) / 3_600_000);
-          if (dtHours > 0 && dtHours < 1) {
-            spendCu = Math.round((spendCu + dtHours * rate) * 1000) / 1000;
-            this.ledger.patchManaged(
-              item.managed.endpoint,
-              { estimatedSpendCu: spendCu, lastSpendTickMs: now },
-              acc.id,
-            );
-          }
-        }
+        const spendCu = item.managed ? Math.round(item.managed.estimatedSpendCu * 100) / 100 : undefined;
         sessions.push({
           id: item.id,
-          name: item.managed ? item.managed.name : item.assignment.endpoint,
+          name: item.managed ? item.managed.name : item.cli ? item.cli.name : item.assignment.endpoint,
           providerId: this.providerId,
           accountId: acc.id,
           accountEmail: acc.email,
@@ -322,9 +463,9 @@ export class UsageTracker {
           driveMounted: item.managed?.driveMounted ?? false,
           status: 'running',
           endpoint: item.assignment.endpoint,
-          startedAt: item.managed ? new Date(item.managed.startedAtMs).toISOString() : undefined,
+          startedAt: item.managed ? new Date(item.managed.startedAtMs).toISOString() : item.cli?.createdAt,
           estimatedRateCuPerHour: rate,
-          estimatedSpendCu: Math.round(spendCu * 100) / 100,
+          estimatedSpendCu: spendCu,
           autoStopAt: item.managed?.autoStopAtMs ?? null,
           watchdogArmed: item.managed?.watchdogArmed ?? false,
           guardWarnings: item.managed?.guardWarnings ?? [],
@@ -339,7 +480,8 @@ export class UsageTracker {
     if (this.disposed) return;
     if (this.pollTimer) clearTimeout(this.pollTimer);
     const defs = this.ledger.getDefaults();
-    const hasLive = this.ledger.listManaged().length > 0;
+    const hasUnmanaged = Array.from(this.assignmentsByAccount.values()).some((list) => list.length > 0);
+    const hasLive = this.ledger.listManaged().length > 0 || hasUnmanaged;
     const delayMs = overrideMs ?? (hasLive ? defs.usagePollActiveSec * 1000 : defs.usagePollIdleSec * 1000);
     this.pollTimer = setTimeout(() => {
       void this.refreshAll().catch(() => {

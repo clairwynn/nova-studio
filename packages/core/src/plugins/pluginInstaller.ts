@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import AdmZip from 'adm-zip';
@@ -5,6 +6,7 @@ import { PluginManifestSchema, type PluginManifest } from '@nova/plugin-sdk';
 
 const MAX_ZIP_ENTRIES = 2000;
 const MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024; // 100 MiB safety ceiling
+const ZIP_SYMLINK_MODE = 0o120000;
 
 export function validatePluginDir(dirPath: string): PluginManifest {
   const manifestPath = path.join(dirPath, 'nova.plugin.json');
@@ -20,15 +22,60 @@ export function validatePluginDir(dirPath: string): PluginManifest {
   return parsed.data;
 }
 
+function assertNoSymlinks(rootDir: string, currentDir = rootDir, depth = 0): void {
+  if (depth > 20) throw new Error('插件目录层级过深（超过 20 层）');
+  for (const ent of fs.readdirSync(currentDir, { withFileTypes: true })) {
+    const full = path.join(currentDir, ent.name);
+    const st = fs.lstatSync(full);
+    if (st.isSymbolicLink()) {
+      throw new Error(`安全拒绝：插件目录不允许包含符号链接（${path.relative(rootDir, full)}）`);
+    }
+    if (st.isDirectory()) {
+      assertNoSymlinks(rootDir, full, depth + 1);
+    }
+  }
+}
+
+function swapDirAtomically(srcDir: string, installDir: string): void {
+  const backupDir = `${installDir}.bak-${crypto.randomUUID()}`;
+  const hadExisting = fs.existsSync(installDir);
+  if (hadExisting) {
+    fs.renameSync(installDir, backupDir);
+  }
+  try {
+    fs.renameSync(srcDir, installDir);
+  } catch (err) {
+    // Fallback copy if cross-device, else rollback existing plugin
+    try {
+      fs.cpSync(srcDir, installDir, { recursive: true });
+    } catch {
+      if (hadExisting && fs.existsSync(backupDir)) {
+        fs.rmSync(installDir, { recursive: true, force: true });
+        fs.renameSync(backupDir, installDir);
+      }
+      throw err;
+    }
+  }
+  if (hadExisting && fs.existsSync(backupDir)) {
+    fs.rmSync(backupDir, { recursive: true, force: true });
+  }
+}
+
 export function installPluginFromFolder(
   sourceDir: string,
   userPluginsRoot: string,
+  builtinIds?: ReadonlySet<string>,
 ): { manifest: PluginManifest; installDir: string } {
   const resolvedSrc = path.resolve(sourceDir);
   if (!fs.existsSync(resolvedSrc) || !fs.statSync(resolvedSrc).isDirectory()) {
     throw new Error(`找不到插件目录：${resolvedSrc}`);
   }
+  assertNoSymlinks(resolvedSrc);
   const manifest = validatePluginDir(resolvedSrc);
+  if (builtinIds?.has(manifest.id)) {
+    throw new Error(`插件 ID「${manifest.id}」与内置官方插件冲突，禁止覆盖安装`);
+  }
+
   fs.mkdirSync(userPluginsRoot, { recursive: true });
   const installDir = path.join(userPluginsRoot, manifest.id);
 
@@ -36,13 +83,10 @@ export function installPluginFromFolder(
     return { manifest, installDir };
   }
 
-  const tmpDir = path.join(userPluginsRoot, `.tmp-${manifest.id}-${Date.now()}`);
+  const tmpDir = path.join(userPluginsRoot, `.tmp-${manifest.id}-${crypto.randomUUID()}`);
   try {
     fs.cpSync(resolvedSrc, tmpDir, { recursive: true });
-    if (fs.existsSync(installDir)) {
-      fs.rmSync(installDir, { recursive: true, force: true });
-    }
-    fs.renameSync(tmpDir, installDir);
+    swapDirAtomically(tmpDir, installDir);
   } catch (err) {
     fs.rmSync(tmpDir, { recursive: true, force: true });
     throw err;
@@ -53,9 +97,10 @@ export function installPluginFromFolder(
 export function installPluginFromZipBuffer(
   zipBuffer: Buffer,
   userPluginsRoot: string,
+  builtinIds?: ReadonlySet<string>,
 ): { manifest: PluginManifest; installDir: string } {
   fs.mkdirSync(userPluginsRoot, { recursive: true });
-  const stagingDir = path.join(userPluginsRoot, `.zip-stage-${Date.now()}`);
+  const stagingDir = path.join(userPluginsRoot, `.zip-stage-${crypto.randomUUID()}`);
   fs.mkdirSync(stagingDir, { recursive: true });
 
   try {
@@ -66,6 +111,22 @@ export function installPluginFromZipBuffer(
     }
     if (entries.length > MAX_ZIP_ENTRIES) {
       throw new Error(`插件压缩包文件数超出安全上限（${MAX_ZIP_ENTRIES}）`);
+    }
+
+    let declaredTotalBytes = 0;
+    for (const entry of entries) {
+      // Reject UNIX symlink entries encoded in external attributes
+      const unixMode = (entry.header.attr >>> 16) & 0o170000;
+      if (unixMode === ZIP_SYMLINK_MODE) {
+        throw new Error(`安全拒绝：插件压缩包不允许包含符号链接（${entry.entryName}）`);
+      }
+      if (!entry.isDirectory) {
+        const declared = Math.max(0, Number(entry.header.size) || 0);
+        declaredTotalBytes += declared;
+        if (declared > MAX_ZIP_UNCOMPRESSED_BYTES || declaredTotalBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
+          throw new Error('插件压缩包声明解压体积超过 100 MiB 安全限制');
+        }
+      }
     }
 
     let totalBytes = 0;
@@ -108,11 +169,11 @@ export function installPluginFromZipBuffer(
     }
 
     const manifest = validatePluginDir(pluginRoot);
-    const installDir = path.join(userPluginsRoot, manifest.id);
-    if (fs.existsSync(installDir)) {
-      fs.rmSync(installDir, { recursive: true, force: true });
+    if (builtinIds?.has(manifest.id)) {
+      throw new Error(`插件 ID「${manifest.id}」与内置官方插件冲突，禁止覆盖安装`);
     }
-    fs.cpSync(pluginRoot, installDir, { recursive: true });
+    const installDir = path.join(userPluginsRoot, manifest.id);
+    swapDirAtomically(pluginRoot, installDir);
     return { manifest, installDir };
   } finally {
     fs.rmSync(stagingDir, { recursive: true, force: true });

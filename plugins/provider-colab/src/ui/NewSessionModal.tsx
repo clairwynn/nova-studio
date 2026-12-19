@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Play } from 'lucide-react';
 import type { GpuTier, PluginClientHost } from '@nova/plugin-sdk';
 import { Button, Input, Modal, SegmentedControl, Select, Switch } from '@nova/ui';
@@ -32,9 +32,12 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [maxAttempts, setMaxAttempts] = useState(String(defaults.maxAttempts));
   const [retryDelaySec, setRetryDelaySec] = useState(String(defaults.retryDelaySec));
   const [busy, setBusy] = useState(false);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!justOpened) return;
     setSessionName('');
     setHardware(defaults.accelerator);
     setHighMem(defaults.highMem);
@@ -45,9 +48,48 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     setRetryDelaySec(String(defaults.retryDelaySec));
   }, [open, defaults]);
 
+  const vramOptions = useMemo(() => {
+    const base = [0, 22, 40, 70];
+    if (!base.includes(minVramGb) && minVramGb > 0) {
+      base.push(minVramGb);
+      base.sort((a, b) => a - b);
+    }
+    return base.map((gb) => ({ value: String(gb), label: gb === 0 ? '不限' : `${gb} GB` }));
+  }, [minVramGb]);
+
   const hwMeta = HARDWARE_CHOICES.find((h) => h.value === hardware) ?? HARDWARE_CHOICES[0]!;
+  const isGpuTier = hardware !== 'CPU' && hardware !== 'V5E1' && hardware !== 'V6E1';
 
   const handleSubmit = async () => {
+    let maxRuntimeSec: number | null = null;
+    if (maxRuntimeMin.trim()) {
+      const runtimeVal = Number(maxRuntimeMin.trim());
+      if (!Number.isFinite(runtimeVal) || runtimeVal <= 0) {
+        host.toast('error', '自动停卡时长无效', '请输入大于 0 的分钟数，或留空表示不限时');
+        return;
+      }
+      maxRuntimeSec = Math.max(300, Math.round(runtimeVal * 60));
+    }
+    let maxSpendVal: number | null = null;
+    if (maxSpendCu.trim()) {
+      const spendVal = Number(maxSpendCu.trim());
+      if (!Number.isFinite(spendVal) || spendVal <= 0) {
+        host.toast('error', 'CU 消费上限无效', '请输入大于 0 的 CU 数值，或留空表示不设单次上限');
+        return;
+      }
+      maxSpendVal = spendVal;
+    }
+    const attemptsVal = Number(maxAttempts.trim());
+    if (!Number.isInteger(attemptsVal) || attemptsVal < 1 || attemptsVal > 20) {
+      host.toast('error', '最大重试次数无效', '请输入 1~20 之间的整数');
+      return;
+    }
+    const delayVal = Number(retryDelaySec.trim());
+    if (!Number.isFinite(delayVal) || delayVal < 5 || delayVal > 300) {
+      host.toast('error', '排队重试间隔无效', '请输入 5~300 秒之间的数值');
+      return;
+    }
+
     setBusy(true);
     try {
       await host.fetchJson(`/api/plugins/${pluginId}/sessions/start`, {
@@ -56,11 +98,11 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
           sessionName: sessionName.trim() || undefined,
           hardware,
           highMem: hwMeta.supportsHighMem ? highMem : false,
-          minVramMib: minVramGb * 1024,
-          maxRuntimeSec: maxRuntimeMin.trim() ? Math.max(300, Number(maxRuntimeMin) * 60) : null,
-          maxSpendCu: maxSpendCu.trim() ? Number(maxSpendCu) : null,
-          maxAttempts: Math.max(1, Math.min(8, Number(maxAttempts) || 3)),
-          retryIntervalSec: Math.max(5, Math.min(300, Number(retryDelaySec) || 20)),
+          minVramMib: isGpuTier ? minVramGb * 1024 : 0,
+          maxRuntimeSec,
+          maxSpendCu: maxSpendVal,
+          maxAttempts: attemptsVal,
+          retryIntervalSec: Math.round(delayVal),
         }),
       });
       host.toast('success', '已提交云端开卡请求', `目标：${hardware}`);
@@ -107,19 +149,16 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
             />
           </div>
 
-          <div className="space-y-1.5 sm:col-span-2">
-            <label className="text-xs font-medium">最小显存门槛（猎卡模式，如 A100 选 70 GB 专挑 80G 卡）</label>
-            <SegmentedControl
-              value={String(minVramGb)}
-              onChange={(v) => setMinVramGb(Number(v))}
-              options={[
-                { value: '0', label: '不限' },
-                { value: '22', label: '22 GB' },
-                { value: '40', label: '40 GB' },
-                { value: '70', label: '70 GB' },
-              ]}
-            />
-          </div>
+          {isGpuTier ? (
+            <div className="space-y-1.5 sm:col-span-2">
+              <label className="text-xs font-medium">最小显存门槛（猎卡模式，如 A100 选 70 GB 专挑 80G 卡）</label>
+              <SegmentedControl
+                value={String(minVramGb)}
+                onChange={(v) => setMinVramGb(Number(v))}
+                options={vramOptions}
+              />
+            </div>
+          ) : null}
 
           <div className="space-y-1.5">
             <label className="text-xs font-medium">自动停卡时长（分钟，留空不限时）</label>
@@ -144,8 +183,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
           </div>
 
           <div className="space-y-1.5">
-            <label className="text-xs font-medium">最大重试次数（1-8）</label>
-            <Input type="number" min={1} max={8} value={maxAttempts} onChange={(e) => setMaxAttempts(e.target.value)} />
+            <label className="text-xs font-medium">最大重试次数（1-20）</label>
+            <Input type="number" min={1} max={20} value={maxAttempts} onChange={(e) => setMaxAttempts(e.target.value)} />
           </div>
 
           <div className="space-y-1.5">

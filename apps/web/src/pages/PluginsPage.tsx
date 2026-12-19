@@ -30,18 +30,25 @@ export const PluginsPage: React.FC<{
   const runAction = async (pluginId: string, action: 'enable' | 'disable' | 'reload' | 'uninstall') => {
     setBusyId(pluginId);
     try {
-      await apiFetch(`/api/core/plugins/${encodeURIComponent(pluginId)}/${action}`, { method: 'POST', body: '{}' });
-      toast(
-        'success',
-        action === 'enable'
-          ? '插件已热启用'
-          : action === 'disable'
-            ? '插件已停用并回收资源'
-            : action === 'reload'
-              ? '插件已热重载'
-              : '外部插件已卸载',
-        pluginId,
+      const res = await apiFetch<{ plugin?: PluginDescriptor }>(
+        `/api/core/plugins/${encodeURIComponent(pluginId)}/${action}`,
+        { method: 'POST', body: '{}' },
       );
+      if (res.plugin?.status === 'error') {
+        toast('error', action === 'reload' ? '插件重载后激活失败' : '插件启用后激活失败', res.plugin.lastError || pluginId);
+      } else {
+        toast(
+          'success',
+          action === 'enable'
+            ? '插件已热启用'
+            : action === 'disable'
+              ? '插件已停用并回收资源'
+              : action === 'reload'
+                ? '插件已热重载'
+                : '外部插件已卸载',
+          pluginId,
+        );
+      }
       onRefresh();
     } catch (err) {
       toast('error', '插件操作失败', err instanceof Error ? err.message : String(err));
@@ -75,7 +82,11 @@ export const PluginsPage: React.FC<{
         method: 'POST',
         body: JSON.stringify({ folderPath }),
       });
-      toast('success', '文件夹插件热安装成功', `${res.plugin.manifest.name} (${res.plugin.manifest.id})`);
+      if (res.plugin.status === 'error') {
+        toast('error', '插件已安装但激活失败', res.plugin.lastError || res.plugin.manifest.id);
+      } else {
+        toast('success', '文件夹插件热安装成功', `${res.plugin.manifest.name} (${res.plugin.manifest.id})`);
+      }
       onRefresh();
     } catch (err) {
       toast('error', '安装插件失败', err instanceof Error ? err.message : String(err));
@@ -96,7 +107,11 @@ export const PluginsPage: React.FC<{
         headers: { 'Content-Type': 'application/zip' },
         body: buf,
       });
-      toast('success', 'ZIP 插件热安装成功', `${res.plugin.manifest.name} v${res.plugin.manifest.version}`);
+      if (res.plugin.status === 'error') {
+        toast('error', 'ZIP 插件已解压但激活失败', res.plugin.lastError || res.plugin.manifest.id);
+      } else {
+        toast('success', 'ZIP 插件热安装成功', `${res.plugin.manifest.name} v${res.plugin.manifest.version}`);
+      }
       onRefresh();
     } catch (err) {
       toast('error', 'ZIP 安装失败', err instanceof Error ? err.message : String(err));
@@ -139,7 +154,7 @@ export const PluginsPage: React.FC<{
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {filtered.map((p) => {
-          const isBusy = busyId === p.manifest.id;
+          const isAnyBusy = busyId !== null;
           const tone = p.status === 'active' ? 'active' : p.status === 'error' ? 'error' : 'idle';
           return (
             <Card key={p.manifest.id} elevated>
@@ -160,7 +175,7 @@ export const PluginsPage: React.FC<{
                   </div>
                   <Switch
                     checked={p.enabled}
-                    disabled={isBusy}
+                    disabled={isAnyBusy}
                     onChange={(next) => runAction(p.manifest.id, next ? 'enable' : 'disable')}
                   />
                 </div>
@@ -191,7 +206,7 @@ export const PluginsPage: React.FC<{
                     <Button
                       variant="ghost"
                       size="sm"
-                      disabled={isBusy || !p.enabled}
+                      disabled={isAnyBusy || !p.enabled}
                       onClick={() => runAction(p.manifest.id, 'reload')}
                     >
                       <RotateCw className="w-3.5 h-3.5" />
@@ -201,7 +216,7 @@ export const PluginsPage: React.FC<{
                       <Button
                         variant="ghost"
                         size="sm"
-                        disabled={isBusy}
+                        disabled={isAnyBusy}
                         onClick={() => setUninstallTarget(p)}
                       >
                         <Trash2 className="w-3.5 h-3.5" />

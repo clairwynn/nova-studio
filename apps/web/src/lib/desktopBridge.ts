@@ -86,12 +86,16 @@ export async function pickFile(opts?: { title?: string; extensions?: string[] })
 }
 
 export async function openExternalUrl(url: string): Promise<void> {
+  const trimmed = (url || '').trim();
+  if (!/^https?:\/\//i.test(trimmed)) {
+    throw new Error('仅允许打开 http:// 或 https:// 外部链接');
+  }
   if (isTauriDesktop()) {
     const { open } = await import('@tauri-apps/plugin-shell');
-    await open(url);
+    await open(trimmed);
     return;
   }
-  window.open(url, '_blank', 'noopener,noreferrer');
+  window.open(trimmed, '_blank', 'noopener,noreferrer');
 }
 
 export async function sendDesktopNotification(title: string, body?: string): Promise<void> {

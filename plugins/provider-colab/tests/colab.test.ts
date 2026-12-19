@@ -3,17 +3,26 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { SlotLock } from '../src/accountStore.js';
-import { evaluateSessionCostGuard } from '../src/costGuard.js';
+import { computeNextAutoStopDeadline, evaluateSessionCostGuard } from '../src/costGuard.js';
 import { ColabLedgerStore, DEFAULT_COLAB_SETTINGS, hardwareRateKey, type ManagedSessionRecord } from '../src/ledger.js';
-import { buildColabNewArgs, diffNewEndpoints, validateSessionName } from '../src/provisioner.js';
+import { buildColabNewArgs, diffNewEndpoints, isCapacityQueueError, validateSessionName } from '../src/provisioner.js';
 import { buildSshTunnelScript, validateTunnelPorts } from '../src/tunnelManager.js';
 import {
+  advanceManagedSpend,
   attributeSessionRates,
   extractRegionFromProxyHost,
   PUBLISHED_RATES_CU_PER_HOUR,
 } from '../src/usageTracker.js';
-import { isCliVersionSupported } from '../src/wslHost.js';
-import { buildColabCmdSnippet, buildRemoteSha256VerifyCmd, formatDriveMountError, shellQuote } from '../src/wslTransport.js';
+import { assertAccountId, assertOptionalHealthPath } from '../src/validators.js';
+import { buildAccountStatePathExpr, isCliVersionSupported } from '../src/wslHost.js';
+import { buildColabDownloadCommand, buildColabUploadCommand } from '../src/wslTransfer.js';
+import {
+  buildColabCmdSnippet,
+  buildRemoteSha256VerifyCmd,
+  formatDriveMountError,
+  shellQuote,
+  winPathToWsl,
+} from '../src/wslTransport.js';
 
 const tmpDirs: string[] = [];
 afterEach(() => {
@@ -29,9 +38,33 @@ describe('provider-colab native standalone engine invariants', () => {
     expect(isCliVersionSupported('0.8.0')).toBe(false);
     expect(isCliVersionSupported(null)).toBe(false);
 
-    const snippet = buildColabCmdSnippet('nova-l4-1', 'a1234567890');
+    const snippet = buildColabCmdSnippet('nova-l4-1', 'a1234567890', '/usr/local/bin/colab', 'http://127.0.0.1:7890');
     expect(snippet).toContain('nova-studio/accounts/a1234567890/sessions.json');
+    expect(snippet).toContain("HTTP_PROXY=\"$NOVA_PROXY\"");
+    expect(snippet).toContain("all_proxy=\"$NOVA_PROXY\"");
     expect(snippet).not.toContain('colab-playground');
+  });
+
+  it('passes -s <sessionName> on colab upload & download commands', () => {
+    const up = buildColabUploadCommand('nova-l4-1', '/mnt/d/data.tar', '/content/data.tar');
+    const dl = buildColabDownloadCommand('nova-l4-1', '/content/out.tar', '/mnt/d/out.tar');
+    expect(up).toContain("upload -s 'nova-l4-1' '/mnt/d/data.tar' '/content/data.tar'");
+    expect(dl).toContain("download -s 'nova-l4-1' '/content/out.tar' '/mnt/d/out.tar'");
+  });
+
+  it('blocks shell injection / path traversal in accountId and SSRF in healthPath', () => {
+    expect(assertAccountId('a1234567890')).toBe('a1234567890');
+    expect(() => assertAccountId('../etc')).toThrow();
+    expect(() => assertAccountId('a1$(whoami)')).toThrow();
+    expect(() => assertAccountId('a1";id;"')).toThrow();
+    expect(() => buildAccountStatePathExpr('a1`id`')).toThrow();
+    expect(() => buildColabCmdSnippet('s1', '../bad')).toThrow();
+
+    expect(assertOptionalHealthPath('/system_stats')).toBe('/system_stats');
+    expect(assertOptionalHealthPath('')).toBeUndefined();
+    expect(() => assertOptionalHealthPath('@169.254.169.254/latest')).toThrow();
+    expect(() => assertOptionalHealthPath('//evil.com/x')).toThrow();
+    expect(() => assertOptionalHealthPath('/bad path')).toThrow();
   });
 
   it('persists ledger, measured rates, and all 15 guard defaults atomically', () => {
@@ -52,7 +85,7 @@ describe('provider-colab native standalone engine invariants', () => {
     expect(reopened.resetDefaults().maxRuntimeSec).toBe(7200);
   });
 
-  it('attributes CU burn rates across sessions and extracts GCP region from proxy host', () => {
+  it('attributes CU burn rates and never freezes estimatedSpendCu across >= 1h gaps', () => {
     expect(extractRegionFromProxyHost('8080-m-s-xyz-b.us-west1.prod.r.colab.dev')).toBe('us-west1');
     expect(PUBLISHED_RATES_CU_PER_HOUR['L4']).toBeCloseTo(1.54);
     expect(hardwareRateKey('A100', false, 81920)).toBe('A100:80G');
@@ -67,6 +100,19 @@ describe('provider-colab native standalone engine invariants', () => {
     });
     expect(map.get('s1')).toBeCloseTo(5.0);
     expect(map.get('s2')).toBeCloseTo(5.0);
+
+    // Gap of 2.5 hours must accumulate spend AND advance lastSpendTickMs instead of freezing forever
+    const t0 = 1_700_000_000_000;
+    const t1 = t0 + 2.5 * 3_600_000;
+    const step1 = advanceManagedSpend({
+      estimatedSpendCu: 1.0,
+      lastSpendTickMs: t0,
+      rateCuPerHour: 2.0,
+      nowMs: t1,
+    });
+    expect(step1.changed).toBe(true);
+    expect(step1.estimatedSpendCu).toBeCloseTo(6.0);
+    expect(step1.lastSpendTickMs).toBe(t1);
   });
 
   it('evaluates Layer-2 Cost Guard warnings (80%) and hard stop triggers (100%)', () => {
@@ -116,7 +162,34 @@ describe('provider-colab native standalone engine invariants', () => {
     expect(stopFloor.shouldStop).toBe(true);
   });
 
-  it('validates provisioning args (--high-mem guard, TPU flags) and orphan endpoint diffs', () => {
+  it('prevents sliding workload keepalive from compounding +2h infinitely across 15m ticks', () => {
+    const start = 1_700_000_000_000;
+    let deadline = start + 7200_000;
+    // Simulate 16 ticks (4 hours of training, every 15 minutes)
+    for (let tick = 1; tick <= 16; tick++) {
+      const now = start + tick * 15 * 60_000;
+      deadline = computeNextAutoStopDeadline({
+        nowMs: now,
+        currentAutoStopAtMs: deadline,
+        durationSec: 7200,
+        mode: 'sliding',
+      });
+    }
+    const endNow = start + 4 * 3_600_000;
+    // Must stay ~2h ahead of endNow, NEVER 34h ahead
+    expect(deadline - endNow).toBe(7200_000);
+
+    // Additive manual extend still adds +2h onto current deadline
+    const manual = computeNextAutoStopDeadline({
+      nowMs: endNow,
+      currentAutoStopAtMs: deadline,
+      durationSec: 7200,
+      mode: 'additive',
+    });
+    expect(manual - endNow).toBe(14_400_000);
+  });
+
+  it('validates provisioning args (uppercase TPU, --high-mem), 503 vs 412 detection, and orphan diffs', () => {
     expect(validateSessionName('nova-l4_01.dev')).toBe(true);
     expect(validateSessionName('../bad')).toBe(false);
     expect(buildColabNewArgs({ sessionName: 's1', hardware: 'L4', highMem: true })).toEqual(['new', '-s', 's1', '--gpu', 'L4']);
@@ -128,7 +201,15 @@ describe('provider-colab native standalone engine invariants', () => {
       'A100',
       '--high-mem',
     ]);
-    expect(buildColabNewArgs({ sessionName: 's3', hardware: 'V6E1' })).toEqual(['new', '-s', 's3', '--tpu', 'v6e1']);
+    expect(buildColabNewArgs({ sessionName: 's3', hardware: 'V6E1' })).toEqual(['new', '-s', 's3', '--tpu', 'V6E1']);
+    expect(buildColabNewArgs({ sessionName: 's4', hardware: 'V5E1' })).toEqual(['new', '-s', 's4', '--tpu', 'V5E1']);
+
+    // HTTP 412 TooManyAssignmentsError contains the word "capacity" and must NOT be treated as 503 queue!
+    expect(
+      isCapacityQueueError('TooManyAssignmentsError: too many active sessions, or a temporary usage or capacity limit'),
+    ).toBe(false);
+    expect(isCapacityQueueError('HTTP 412 Precondition Failed: capacity')).toBe(false);
+    expect(isCapacityQueueError('HTTP 503 Service Unavailable: cannot connect to GPU')).toBe(true);
 
     const diff = diffNewEndpoints(
       [{ endpoint: 'ep-1', accelerator: 'L4', variant: 'GPU', shape: 'STD', proxyHost: null }],
@@ -140,7 +221,7 @@ describe('provider-colab native standalone engine invariants', () => {
     expect(diff.map((d) => d.endpoint)).toEqual(['ep-orphan']);
   });
 
-  it('blocks reserved Colab port 8080 and embeds nova_proxy_guard + FD-3 orphan killer in OpenSSH tunnels', () => {
+  it('blocks reserved Colab port 8080 and embeds FD-3 orphan guard + POSIX-quoted ProxyCommand in OpenSSH tunnels', () => {
     expect(validateTunnelPorts(8188, 8080).ok).toBe(false);
     expect(validateTunnelPorts(8188, 8188).ok).toBe(true);
 
@@ -149,27 +230,70 @@ describe('provider-colab native standalone engine invariants', () => {
       accountId: 'a1',
       localPort: 8188,
       remotePort: 8188,
-      proxyGuardWslPath: '/mnt/d/nova/scripts/nova_proxy_guard.py',
+      proxyGuardWslPath: '/mnt/d/云端/scripts/nova_proxy_guard.py',
+      proxyUrl: 'http://127.0.0.1:7890',
+      forceSshSlot: true,
     });
     expect(script).toContain('-F /dev/null');
     expect(script).toContain('nova_proxy_guard.py');
-    expect(script).toContain('MON_PID=$!');
+    expect(script).toContain('exec 3<&0');
+    expect(script).toContain('cat <&3');
+    expect(script).toContain('</dev/null &');
+    expect(script).toContain('wait "$SSH_PID" || RC=$?');
+    // Must use POSIX single-quoting (never bash ${VAR@Q} which breaks /bin/sh on non-ASCII paths!)
+    expect(script).not.toContain('@Q}');
+    expect(script).toContain('sq()');
+    expect(script).toContain('%%');
+    expect(script).toContain('--force');
+    expect(script).toContain('HTTP_PROXY="$NOVA_PROXY"');
     expect(script).not.toContain('colab-playground');
   });
 
-  it('serializes SlotLock exclusive writer after active readers', async () => {
+  it('normalizes Windows verbatim \\\\?\\ paths cleanly in winPathToWsl', () => {
+    expect(winPathToWsl('\\\\?\\D:\\云端\\data\\out.tar')).toBe('/mnt/d/云端/data/out.tar');
+    expect(winPathToWsl('C:\\Users\\demo\\a.txt')).toBe('/mnt/c/Users/demo/a.txt');
+  });
+
+  it('enforces strict SlotLock mutual exclusion (zero microtask overlap) and unblocks readers on writer timeout', async () => {
     const lock = new SlotLock();
-    const order: string[] = [];
-    const r = lock.acquireRead(async () => {
-      order.push('r-start');
-      await new Promise((res) => setTimeout(res, 25));
-      order.push('r-end');
+    let activeReaders = 0;
+    let writerActive = false;
+    let violation = false;
+
+    const r1 = lock.acquireRead(async () => {
+      activeReaders++;
+      if (writerActive) violation = true;
+      await new Promise((res) => setTimeout(res, 30));
+      activeReaders--;
     });
     const w = lock.acquireWrite(async () => {
-      order.push('w');
+      writerActive = true;
+      if (activeReaders > 0) violation = true;
+      await new Promise((res) => setTimeout(res, 25));
+      writerActive = false;
     });
-    await Promise.all([r, w]);
-    expect(order).toEqual(['r-start', 'r-end', 'w']);
+    // Newly arriving reader right when r1 finishes must NEVER overlap with woken writer w
+    const r2 = (async () => {
+      await new Promise((res) => setTimeout(res, 30));
+      await lock.acquireRead(async () => {
+        activeReaders++;
+        if (writerActive) violation = true;
+        await new Promise((res) => setTimeout(res, 10));
+        activeReaders--;
+      });
+    })();
+    await Promise.all([r1, w, r2]);
+    expect(violation).toBe(false);
+
+    // Writer timeout must call drain() so readers queued behind it proceed immediately
+    let holdDone!: () => void;
+    const hold = lock.acquireRead(() => new Promise<void>((res) => { holdDone = res; }));
+    const timedOutWrite = lock.acquireWrite(async () => {}, 25).catch(() => 'timeout');
+    const queuedRead = lock.acquireRead(async () => 'reader-ok');
+    expect(await timedOutWrite).toBe('timeout');
+    expect(await queuedRead).toBe('reader-ok');
+    holdDone();
+    await hold;
   });
 
   it('prevents shell injection in SHA-256 verification and strips ANSI in Drive errors', () => {

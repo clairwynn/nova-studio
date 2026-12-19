@@ -19,7 +19,6 @@ const HOST_EXTERNALS = {
   'react/jsx-dev-runtime': 'jsxRuntime',
   'react-dom': 'ReactDOM',
   '@nova/ui': 'ui',
-  '@nova/plugin-sdk/client': 'sdkClient',
   'lucide-react': 'icons',
 };
 
@@ -40,19 +39,25 @@ const hostExternalsPlugin = {
       if (!prop) return null;
       if (args.path === 'react') {
         return {
-          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod; export const { useState, useEffect, useMemo, useCallback, useRef, useContext, createContext, Fragment, memo, forwardRef } = mod;`,
+          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod; export const { useState, useEffect, useMemo, useCallback, useRef, useContext, createContext, Fragment, memo, forwardRef, useReducer, useLayoutEffect, useId, Suspense, createElement } = mod;`,
+          loader: 'js',
+        };
+      }
+      if (args.path === 'react-dom') {
+        return {
+          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod; export const { createPortal, flushSync } = mod;`,
           loader: 'js',
         };
       }
       if (args.path === 'react/jsx-runtime' || args.path === 'react/jsx-dev-runtime') {
         return {
-          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export const { jsx, jsxs, Fragment, jsxDEV } = mod; export default mod;`,
+          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export const jsx = mod.jsx; export const jsxs = mod.jsxs; export const Fragment = mod.Fragment; export const jsxDEV = mod.jsxDEV || mod.jsx; export default mod;`,
           loader: 'js',
         };
       }
       if (args.path === '@nova/ui') {
         return {
-          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod; export const { Button, Card, CardHeader, CardTitle, CardContent, Badge, StatusDot, Input, Textarea, Select, Switch, SegmentedControl, Tabs, InspectorDrawer, Modal, EmptyState, TerminalLog, MetricCard, SchemaForm, ProgressBar, cn } = mod;`,
+          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod; export const { Button, Card, CardHeader, CardTitle, CardContent, Badge, StatusDot, Input, PathPickerInput, Textarea, Select, Switch, SegmentedControl, Tabs, InspectorDrawer, Modal, EmptyState, TerminalLog, MetricCard, SchemaForm, ProgressBar, cn } = mod;`,
           loader: 'js',
         };
       }

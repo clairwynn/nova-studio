@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, AlertTriangle, XCircle, Info, X } from 'lucide-react';
 
 export type ToastLevel = 'info' | 'success' | 'warning' | 'error';
@@ -24,14 +24,46 @@ let seq = 1;
 
 export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [items, setItems] = useState<ToastItem[]>([]);
+  const timersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
 
-  const toast = useCallback((level: ToastLevel, title: string, detail?: string) => {
-    const id = seq++;
-    setItems((prev) => [...prev.slice(-3), { id, level, title, detail }]);
-    setTimeout(() => {
-      setItems((prev) => prev.filter((x) => x.id !== id));
-    }, 4200);
+  const dismiss = useCallback((id: number) => {
+    const t = timersRef.current.get(id);
+    if (t) {
+      clearTimeout(t);
+      timersRef.current.delete(id);
+    }
+    setItems((prev) => prev.filter((x) => x.id !== id));
   }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const t of timersRef.current.values()) clearTimeout(t);
+      timersRef.current.clear();
+    };
+  }, []);
+
+  const toast = useCallback(
+    (level: ToastLevel, title: string, detail?: string) => {
+      const id = seq++;
+      setItems((prev) => {
+        const next = [...prev.slice(-3), { id, level, title, detail }];
+        const kept = new Set(next.map((x) => x.id));
+        for (const [tid, handle] of timersRef.current.entries()) {
+          if (!kept.has(tid)) {
+            clearTimeout(handle);
+            timersRef.current.delete(tid);
+          }
+        }
+        return next;
+      });
+      const timer = setTimeout(() => {
+        timersRef.current.delete(id);
+        setItems((prev) => prev.filter((x) => x.id !== id));
+      }, 4200);
+      timersRef.current.set(id, timer);
+    },
+    [],
+  );
 
   return (
     <ToastCtx.Provider value={{ toast }}>
@@ -75,7 +107,8 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               </div>
               <button
                 type="button"
-                onClick={() => setItems((prev) => prev.filter((x) => x.id !== item.id))}
+                aria-label="关闭通知"
+                onClick={() => dismiss(item.id)}
                 className="opacity-50 hover:opacity-100 p-0.5"
               >
                 <X className="w-3.5 h-3.5" />
