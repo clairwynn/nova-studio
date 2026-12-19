@@ -4,6 +4,30 @@ import path from 'node:path';
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
 export const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif']);
 
+export function getImageMime(ext: string): string {
+  switch (ext.toLowerCase()) {
+    case '.png':
+      return 'image/png';
+    case '.webp':
+      return 'image/webp';
+    case '.gif':
+      return 'image/gif';
+    case '.bmp':
+      return 'image/bmp';
+    default:
+      return 'image/jpeg';
+  }
+}
+
+export function pathExistsOrSymlink(targetPath: string): boolean {
+  try {
+    fs.lstatSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function sanitizeDatasetName(raw: string): string {
   const cleaned = raw
     .trim()
@@ -105,6 +129,41 @@ export function scanDatasetStats(dirPath: string): { fileCount: number; imageCou
   };
   walk(dirPath, 0);
   return { fileCount, imageCount, totalBytes };
+}
+
+export function scanDatasetItems(dirPath: string): { filename: string; caption: string; size: number }[] {
+  const items: { filename: string; caption: string; size: number }[] = [];
+  const walk = (cur: string, relPrefix: string, depth: number) => {
+    if (depth > 4) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(cur, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.name.startsWith('.')) continue;
+      const full = path.join(cur, ent.name);
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        walk(full, rel, depth + 1);
+      } else if (ent.isFile()) {
+        const ext = path.extname(ent.name).toLowerCase();
+        if (!IMAGE_EXTS.has(ext)) continue;
+        const capFile = path.join(cur, `${path.basename(ent.name, ext)}.txt`);
+        const caption = fs.existsSync(capFile) ? fs.readFileSync(capFile, 'utf8') : '';
+        let size = 0;
+        try {
+          size = fs.statSync(full).size;
+        } catch {
+          // ignore
+        }
+        items.push({ filename: rel, caption, size });
+      }
+    }
+  };
+  walk(dirPath, '', 0);
+  return items.sort((a, b) => a.filename.localeCompare(b.filename));
 }
 
 export function safeDeleteDatasetDir(targetPath: string): 'unlinked' | 'deleted' {

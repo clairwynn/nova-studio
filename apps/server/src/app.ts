@@ -102,7 +102,11 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
     const list = plugins.listPlugins();
     const activeRuns = runs
       .listRuns({ limit: 50 })
-      .filter((r) => ['grabbing', 'mounting', 'awaiting_auth', 'uploading', 'installing', 'running', 'finishing'].includes(r.status));
+      .filter((r) =>
+        ['grabbing', 'mounting', 'awaiting_auth', 'uploading', 'installing', 'running', 'finishing', 'cancelling'].includes(
+          r.status,
+        ),
+      );
     return {
       ok: true,
       name: 'Nova Studio',

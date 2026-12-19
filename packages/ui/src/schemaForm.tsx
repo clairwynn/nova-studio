@@ -1,6 +1,6 @@
 import React from 'react';
 import type { SettingsField } from '@nova/plugin-sdk';
-import { Input, PathPickerInput, Select, Switch } from './components.js';
+import { Button, Input, PathPickerInput, Select, Switch, Textarea } from './components.js';
 
 export interface SchemaFormProps {
   fields: SettingsField[];
@@ -20,7 +20,10 @@ export const SchemaForm: React.FC<SchemaFormProps> = ({
   return (
     <div className="space-y-4">
       {fields.map((field) => {
-        const raw = values[field.key] ?? field.defaultValue ?? '';
+        const currentVal = values[field.key];
+        const isRedacted = Boolean(field.secret || field.type === 'password') && currentVal === '__REDACTED__';
+        const raw = currentVal !== undefined ? currentVal : (field.defaultValue ?? '');
+
         return (
           <div key={field.key} className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
@@ -45,9 +48,24 @@ export const SchemaForm: React.FC<SchemaFormProps> = ({
             ) : field.type === 'number' ? (
               <Input
                 type="number"
+                value={currentVal === undefined || currentVal === '' ? '' : String(raw)}
+                placeholder={field.placeholder}
+                onChange={(e) => {
+                  if (e.target.value === '') {
+                    onChange(field.key, undefined);
+                  } else {
+                    const n = Number(e.target.value);
+                    onChange(field.key, Number.isFinite(n) ? n : undefined);
+                  }
+                }}
+              />
+            ) : field.type === 'textarea' ? (
+              <Textarea
+                rows={4}
                 value={String(raw)}
                 placeholder={field.placeholder}
-                onChange={(e) => onChange(field.key, e.target.value === '' ? '' : Number(e.target.value))}
+                className="font-mono text-xs"
+                onChange={(e) => onChange(field.key, e.target.value)}
               />
             ) : field.type === 'folder' ? (
               <PathPickerInput
@@ -63,9 +81,28 @@ export const SchemaForm: React.FC<SchemaFormProps> = ({
                 onChange={(v) => onChange(field.key, v)}
                 onPick={onPickFile ? () => onPickFile(field.label) : undefined}
               />
+            ) : field.type === 'password' || field.secret ? (
+              <div className="flex items-center gap-2">
+                <Input
+                  type="password"
+                  value={isRedacted ? '' : String(raw)}
+                  placeholder={isRedacted ? '已安全保存（留空保持不变）' : field.placeholder}
+                  onChange={(e) => onChange(field.key, e.target.value === '' && isRedacted ? '__REDACTED__' : e.target.value)}
+                />
+                {isRedacted ? (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => onChange(field.key, '')}
+                  >
+                    清除
+                  </Button>
+                ) : null}
+              </div>
             ) : field.type === 'boolean' ? null : (
               <Input
-                type={field.type === 'password' ? 'password' : 'text'}
+                type="text"
                 value={String(raw)}
                 placeholder={field.placeholder}
                 onChange={(e) => onChange(field.key, e.target.value)}

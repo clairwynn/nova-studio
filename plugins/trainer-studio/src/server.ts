@@ -5,25 +5,14 @@ import path from 'node:path';
 import {
   defineServerPlugin,
   TrainingRecipeSchema,
-  type ComputeProvider,
   type ComputeSession,
   type GpuTier,
   type PluginContext,
   type RemoteTrainContext,
-  type RunRecord,
-  type TrainingEngine,
   type TrainJobSpec,
 } from '@nova/plugin-sdk';
-import { shouldAutoStopAfterFinish } from './policy.js';
-
-interface ActiveRunControl {
-  runId: string;
-  abort: AbortController;
-  cancelled: boolean;
-  stopSessionRequested: boolean;
-  confirmDriveAuth?: () => void;
-  extendTimer?: ReturnType<typeof setInterval>;
-}
+import { monitorRemoteAndFinish, type ActiveRunControl } from './monitor.js';
+import { resolveSafeLocalOutputDir, sanitizeJobName, shQuote } from './policy.js';
 
 interface StartTrainPayload {
   jobName: string;
@@ -61,6 +50,7 @@ export default defineServerPlugin({
     const cleanupControl = (runId: string) => {
       const ctrl = controls.get(runId);
       if (ctrl?.extendTimer) clearInterval(ctrl.extendTimer);
+      if (ctrl?.driveBackupTimer) clearInterval(ctrl.driveBackupTimer);
       controls.delete(runId);
     };
 
@@ -68,6 +58,7 @@ export default defineServerPlugin({
       dispose: () => {
         for (const ctrl of controls.values()) {
           if (ctrl.extendTimer) clearInterval(ctrl.extendTimer);
+          if (ctrl.driveBackupTimer) clearInterval(ctrl.driveBackupTimer);
           ctrl.abort.abort();
         }
         controls.clear();
@@ -81,238 +72,11 @@ export default defineServerPlugin({
       return dir;
     };
 
-    const monitorRemoteAndFinish = async (opts: {
-      run: RunRecord;
-      ctrl: ActiveRunControl;
-      provider: ComputeProvider;
-      engine: TrainingEngine;
-      session: ComputeSession;
-      remoteRunDir: string;
-      remoteOutputDir: string;
-      useDrive: boolean;
-      driveOutputDir?: string;
-      localOutputDir: string;
-    }) => {
-      const { run, ctrl, provider, engine, session, remoteRunDir, remoteOutputDir } = opts;
-
-      // 15-minute watchdog auto-extend
-      ctrl.extendTimer = setInterval(() => {
-        provider.extend(session).then((r) => {
-          if (r.ok) ctx.runs.appendLog(run.id, 'info', '[*] 15m 看门狗自动续期成功');
-        }).catch(() => {});
-      }, 15 * 60 * 1000);
-
-      let logOffset = run.logOffset || 0;
-      let consecutivePollErrs = 0;
-      const maxPollErrs = 20;
-      let exitCode: number | null = null;
-
-      while (true) {
-        if (ctrl.cancelled) {
-          ctx.runs.appendLog(run.id, 'warn', '[*] 正在优雅终止云端训练进程组 (kill -TERM)...');
-          // CRITICAL: ignoreCancel=true so cancel flag never kills our own kill -TERM command!
-          await provider.exec(
-            session,
-            `if [ -f '${remoteRunDir}/train.pid' ]; then P=$(cat '${remoteRunDir}/train.pid'); kill -TERM -- -"$P" 2>/dev/null || kill -TERM "$P" 2>/dev/null || true; fi`,
-            { timeoutMs: 15_000, ignoreCancel: true },
-          );
-          break;
-        }
-
-        const pollScript = `python3 - <<'PY'
-import json, os
-log_p = '${remoteRunDir}/train.log'
-pid_p = '${remoteRunDir}/train.pid'
-exit_p = '${remoteRunDir}/train.exit'
-off = ${logOffset}
-chunk = ''
-new_off = off
-if os.path.exists(log_p):
-    sz = os.path.getsize(log_p)
-    if off < sz:
-        with open(log_p, 'rb') as f:
-            f.seek(off)
-            raw = f.read(65536)
-            new_off = off + len(raw)
-            chunk = raw.decode('utf-8', errors='replace')
-alive = False
-if os.path.exists(pid_p):
-    try:
-        pid = int(open(pid_p).read().strip())
-        os.kill(pid, 0)
-        alive = True
-    except Exception:
-        alive = False
-rc = None
-if os.path.exists(exit_p):
-    try:
-        rc = int(open(exit_p).read().strip())
-    except Exception:
-        rc = 1
-print("NOVA_POLL:" + json.dumps({"offset": new_off, "alive": alive, "rc": rc, "chunk": chunk}))
-PY`;
-
-        const pollRes = await provider.exec(session, pollScript, { timeoutMs: 45_000 });
-        if (!pollRes.ok) {
-          consecutivePollErrs++;
-          ctx.runs.appendLog(
-            run.id,
-            'warn',
-            `[!] 远端日志轮询网络抖动（${consecutivePollErrs}/${maxPollErrs}，云端训练进程不受影响）：${pollRes.error || ''}`,
-          );
-          if (consecutivePollErrs >= maxPollErrs) {
-            throw new Error(`连续 ${maxPollErrs} 次无法连接云端训练会话`);
-          }
-          await sleep(Math.min(20_000, 3000 * consecutivePollErrs));
-          continue;
-        }
-        consecutivePollErrs = 0;
-
-        const m = pollRes.stdout.match(/NOVA_POLL:(\{.*\})/);
-        if (m) {
-          const parsed = JSON.parse(m[1]!) as { offset: number; alive: boolean; rc: number | null; chunk: string };
-          logOffset = parsed.offset;
-          ctx.runs.updateRun(run.id, { logOffset });
-          if (parsed.chunk) {
-            for (const rawLine of parsed.chunk.split(/\r|\n/)) {
-              const line = rawLine.trim();
-              if (!line) continue;
-              const metric = engine.parseLogLine(line);
-              if (metric) {
-                ctx.runs.updateRun(run.id, {
-                  metrics: {
-                    step: metric.step,
-                    totalSteps: metric.totalSteps,
-                    loss: metric.loss,
-                    speedText: metric.speedText,
-                    message: `训练中：${metric.step ?? '?'}/${metric.totalSteps ?? '?'}${metric.speedText ? ` (${metric.speedText})` : ''}`,
-                  },
-                });
-                ctx.runs.appendLog(run.id, 'metric', line, { step: metric.step, loss: metric.loss });
-              } else {
-                ctx.runs.appendLog(run.id, 'info', line);
-              }
-            }
-          }
-          if (!parsed.alive && parsed.rc !== null) {
-            exitCode = parsed.rc;
-            break;
-          }
-        }
-        await sleep(12_000);
-      }
-
-      if (ctrl.extendTimer) {
-        clearInterval(ctrl.extendTimer);
-        ctrl.extendTimer = undefined;
-      }
-
-      if (ctrl.cancelled) {
-        const stopCard = shouldAutoStopAfterFinish({
-          autoStop: run.autoStop,
-          reused: Boolean(session.reused),
-          downloadedLocal: false,
-          syncedDrive: false,
-          cancelledByUser: true,
-          stopSessionOnCancel: ctrl.stopSessionRequested,
-        });
-        if (stopCard) {
-          await provider.release(session);
-        }
-        ctx.runs.updateRun(run.id, {
-          status: 'stopped',
-          metrics: { message: stopCard ? '已停止训练并释放云卡' : '已停止训练进程（保留云卡）', autoStopped: stopCard },
-        });
-        return;
-      }
-
-      if (exitCode !== 0) {
-        throw new Error(`云端训练异常退出（退出码 ${exitCode}）`);
-      }
-
-      // Step F: Decoupled artifact recovery + zero-data-loss auto-stop guard
-      ctx.runs.updateRun(run.id, { status: 'finishing', metrics: { message: '训练完成，正在安全回传产物...' } });
-      let downloadedLocal = false;
-      let syncedDrive = false;
-
-      if (opts.useDrive && opts.driveOutputDir) {
-        const syncRes = await provider.exec(
-          session,
-          `set -euo pipefail
-mkdir -p '${opts.driveOutputDir}'
-cp -ru '${remoteOutputDir}/.' '${opts.driveOutputDir}/'
-sync
-python3 - <<'PY'
-try:
-    from google.colab import drive
-    drive.flush_and_unmount()
-    print('[+] Drive flush_and_unmount 完成')
-except Exception as e:
-    print('[!] Drive flush 提示（cp + sync 已完成）:', e)
-PY`,
-          { timeoutMs: 300_000 },
-        );
-        syncedDrive = syncRes.ok;
-        ctx.runs.appendLog(run.id, syncedDrive ? 'info' : 'warn', syncedDrive ? '[+] 产物已同步至 Google Drive' : `[!] Drive 同步失败：${syncRes.error || ''}`);
-      }
-
-      if (provider.downloadAndExtractDir) {
-        try {
-          const dl = await provider.downloadAndExtractDir(session, remoteOutputDir, opts.localOutputDir, {
-            onProgress: (p) => {
-              ctx.runs.updateRun(run.id, {
-                metrics: {
-                  message: `正在分片下载产物：${(p.transferredBytes / (1024 * 1024)).toFixed(1)} / ${(p.totalBytes / (1024 * 1024)).toFixed(1)} MB`,
-                },
-              });
-            },
-          });
-          downloadedLocal = dl.downloadedBytes > 0;
-          ctx.runs.appendLog(run.id, 'info', `[+] 产物已安全下载并 SHA-256 校验通过：${opts.localOutputDir}`);
-        } catch (err) {
-          ctx.runs.appendLog(run.id, 'error', `[!] 本地分片下载失败：${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
-
-      const canAutoStop = shouldAutoStopAfterFinish({
-        autoStop: run.autoStop,
-        reused: Boolean(session.reused),
-        downloadedLocal,
-        syncedDrive,
-        cancelledByUser: false,
-        stopSessionOnCancel: false,
-      });
-
-      if (canAutoStop) {
-        await provider.release(session);
-        ctx.runs.appendLog(run.id, 'info', '[+] 产物已确认落盘，自动停卡释放计费完成');
-      } else if (run.autoStop && !session.reused && !downloadedLocal && !syncedDrive) {
-        ctx.runs.appendLog(
-          run.id,
-          'error',
-          `[!] 零丢数据守卫生效：双路回传均未成功，已强制保留云卡 ${session.name}（产物位于 ${remoteOutputDir}）`,
-        );
-      }
-
-      ctx.runs.updateRun(run.id, {
-        status: 'completed',
-        metrics: {
-          message: downloadedLocal ? '训练完成，产物已回传本机' : syncedDrive ? '训练完成，产物已存 Drive' : '训练完成但回传失败（已保留云卡）',
-          localOutputPath: downloadedLocal ? opts.localOutputDir : undefined,
-          driveOutputPath: syncedDrive ? opts.driveOutputDir : undefined,
-          autoStopped: canAutoStop,
-        },
-      });
-      ctx.events.emit({
-        type: 'notification',
-        level: 'success',
-        title: `训练完成：${run.title}`,
-        body: downloadedLocal ? `产物已保存至 ${opts.localOutputDir}` : '请前往工坊查看结果',
-      });
-    };
-
-    // Register automatic restart reattach handler!
+    // Register automatic restart reattach handler (ONLY for already-launched running tasks!)
     ctx.runs.registerReattachHandler(ctx.pluginId, async (run) => {
+      if (run.status !== 'running') {
+        throw new Error(`任务在启动前阶段（${run.status}）中断，无法自动续接监控`);
+      }
       const provider = ctx.registry.getComputeProvider(run.providerId);
       const engine = run.engineId ? ctx.registry.getTrainingEngine(run.engineId) : null;
       if (!provider || !engine || !run.session || !run.remoteRunDir) {
@@ -322,6 +86,16 @@ PY`,
       const live = ov.sessions.find((s) => s.name === run.session?.name);
       if (!live) throw new Error(`云端会话 ${run.session.name} 已不存在`);
 
+      // Verify remote train.pid or train.exit actually exists so we never spin in an infinite loop
+      const probe = await provider.exec(
+        live,
+        `test -f ${shQuote(`${run.remoteRunDir}/train.pid`)} || test -f ${shQuote(`${run.remoteRunDir}/train.exit`)}`,
+        { timeoutMs: 25_000 },
+      );
+      if (!probe.ok) {
+        throw new Error('云端未检测到 train.pid 或 train.exit，无法确认训练已启动');
+      }
+
       const ctrl: ActiveRunControl = {
         runId: run.id,
         abort: new AbortController(),
@@ -330,8 +104,10 @@ PY`,
       };
       controls.set(run.id, ctrl);
       ctx.runs.appendLog(run.id, 'info', `[+] 服务重启后已自动重附着云端会话 ${live.name}，继续监控与 15m 自动续期`);
-      const localOutputDir = path.join(getLocalOutputRoot(), String(run.config.jobName || run.id));
+      const safeName = sanitizeJobName(String(run.config.jobName || ''), run.id);
+      const localOutputDir = resolveSafeLocalOutputDir(getLocalOutputRoot(), safeName);
       void monitorRemoteAndFinish({
+        ctx,
         run,
         ctrl,
         provider,
@@ -346,7 +122,11 @@ PY`,
         .catch((err) => {
           ctx.runs.updateRun(run.id, {
             status: 'failed',
-            metrics: { message: err instanceof Error ? err.message : String(err) },
+            metrics: {
+              message: err instanceof Error ? err.message : String(err),
+              authUrl: undefined,
+              authAccountEmail: undefined,
+            },
           });
         })
         .finally(() => cleanupControl(run.id));
@@ -383,8 +163,12 @@ PY`,
         }
         const engine = ctx.registry.getTrainingEngine(parsed.data.engineId);
         if (!engine) return { status: 404, body: { ok: false, error: `找不到训练器引擎：${parsed.data.engineId}` } };
-        const saved = await engine.importRecipe(parsed.data);
-        return { body: { ok: true, recipe: saved } };
+        try {
+          const saved = await engine.importRecipe(parsed.data);
+          return { body: { ok: true, recipe: saved } };
+        } catch (err) {
+          return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+        }
       },
     });
 
@@ -394,12 +178,19 @@ PY`,
       handler: async (req) => {
         const body = (req.body ?? {}) as StartTrainPayload;
         const provider = ctx.registry.getComputeProvider(body.providerId);
-        if (!provider) return { status: 400, body: { ok: false, error: '未启用任何算力插件，请先在插件中心启用 Colab 算力引擎' } };
+        if (!provider) {
+          return { status: 400, body: { ok: false, error: '未启用任何算力插件，请先在插件中心启用 Colab 算力引擎' } };
+        }
         const engine = ctx.registry.getTrainingEngine(body.engineId);
         if (!engine) return { status: 400, body: { ok: false, error: `找不到训练器引擎：${body.engineId}` } };
         const dsProv = ctx.registry.getDatasetProvider();
         const dataset = dsProv ? await dsProv.getDataset(body.datasetId) : null;
         if (!dataset) return { status: 400, body: { ok: false, error: `找不到数据集：${body.datasetId}` } };
+
+        const resumePath = body.resumeCheckpointPath?.trim();
+        if (resumePath && !fs.existsSync(resumePath)) {
+          return { status: 400, body: { ok: false, error: `找不到断点续训检查点文件：${resumePath}` } };
+        }
 
         const runId = `train-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
         const grabLock = ctx.runs.acquireGlobalGrabLock(runId);
@@ -407,25 +198,26 @@ PY`,
           return { status: 409, body: { ok: false, error: '当前已有另一项云卡抢占任务正在进行中，请稍候' } };
         }
 
+        const safeJobName = sanitizeJobName(body.jobName, `${dataset.name}_lora`);
         const remoteRunDir = `/content/runs/${runId}`;
         const remoteDatasetDir = `${remoteRunDir}/dataset`;
         const remoteOutputDir = `${remoteRunDir}/output`;
         const remoteSecretsPath = `${remoteRunDir}/secrets.env`;
         const driveSubdir = (body.driveSubdir || 'ai-toolkit').replace(/[^a-zA-Z0-9_-]/g, '_');
-        const driveOutputDir = body.useDrive ? `/content/drive/MyDrive/${driveSubdir}/output/${body.jobName}` : undefined;
-        const localOutputDir = path.join(getLocalOutputRoot(), body.jobName || runId);
+        const driveOutputDir = body.useDrive ? `/content/drive/MyDrive/${driveSubdir}/output/${safeJobName}` : undefined;
+        const localOutputDir = resolveSafeLocalOutputDir(getLocalOutputRoot(), safeJobName);
 
         const run = ctx.runs.createRun({
           id: runId,
           pluginId: ctx.pluginId,
           kind: 'train',
-          title: body.jobName || `${dataset.name}_lora`,
+          title: safeJobName,
           status: 'grabbing',
           providerId: provider.id,
           engineId: engine.id,
           session: null,
           remoteRunDir,
-          config: { ...body, driveOutputDir },
+          config: { ...body, jobName: safeJobName, driveOutputDir },
           metrics: { message: '正在抢占/连接云端 GPU...' },
           autoStop: body.autoStopOnFinish !== false,
         });
@@ -438,16 +230,16 @@ PY`,
         };
         controls.set(runId, ctrl);
 
-        // Execute pipeline asynchronously
         void (async () => {
           let session: ComputeSession | null = null;
+          let trainingLaunched = false;
           try {
             // Step A: Acquire GPU
             session = await provider.acquire(
               {
                 hardware: body.hardware || 'L4',
                 minVramMib: body.minVramMib || 0,
-                reuseSession: body.reuseSession,
+                reuseSession: body.reuseSession?.trim() || undefined,
                 autoRetry: body.autoRetry !== false,
                 retryIntervalSec: body.retryIntervalSec ?? 15,
                 maxAttempts: body.maxAttempts ?? 20,
@@ -474,7 +266,11 @@ PY`,
                   onAuthUrl: (url, email) => {
                     ctx.runs.updateRun(runId, {
                       status: 'awaiting_auth',
-                      metrics: { message: '请在浏览器完成 Google Drive 授权后点击确认', authUrl: url, authAccountEmail: email },
+                      metrics: {
+                        message: '请在浏览器完成 Google Drive 授权后点击确认',
+                        authUrl: url,
+                        authAccountEmail: email,
+                      },
                     });
                   },
                   waitForConfirm: () =>
@@ -484,31 +280,15 @@ PY`,
                     }),
                 },
               );
+              ctx.runs.updateRun(runId, { metrics: { authUrl: undefined, authAccountEmail: undefined } });
               if (!mRes.ok) throw new Error(mRes.error || 'Drive 挂载失败');
             }
 
             // Step C: Upload dataset, optional resume checkpoint & job files
-            ctx.runs.updateRun(runId, { status: 'uploading', metrics: { message: '正在分片上传数据集与配置...' } });
-            await provider.exec(
-              session,
-              `mkdir -p '${remoteRunDir}' '${remoteDatasetDir}' '${remoteOutputDir}'`,
-              { timeoutMs: 30_000, signal: ctrl.abort.signal },
-            );
-            if (provider.packAndUploadDir) {
-              const up = await provider.packAndUploadDir(session, dataset.localPath, remoteDatasetDir, {
-                signal: ctrl.abort.signal,
-              });
-              ctx.runs.appendLog(runId, 'info', `[+] 数据集已上传并校验（${up.fileCount} 文件，${(up.archiveBytes / (1024 * 1024)).toFixed(1)} MB）`);
-            }
-
-            if (body.resumeCheckpointPath && fs.existsSync(body.resumeCheckpointPath)) {
-              const ckptName = path.basename(body.resumeCheckpointPath);
-              ctx.runs.appendLog(runId, 'info', `[*] 正在上传断点续训检查点：${ckptName}`);
-              await provider.uploadFile(session, body.resumeCheckpointPath, `${remoteOutputDir}/${ckptName}`, {
-                signal: ctrl.abort.signal,
-              });
-            }
-
+            ctx.runs.updateRun(runId, {
+              status: 'uploading',
+              metrics: { message: '正在分片上传数据集与配置...', authUrl: undefined, authAccountEmail: undefined },
+            });
             const hfToken = ctx.settings.getCore<string>('hfToken', '').trim();
             const runCtx: RemoteTrainContext = {
               runId,
@@ -519,10 +299,9 @@ PY`,
               hfToken: hfToken || undefined,
               driveOutputDir,
             };
-
             const spec: TrainJobSpec = {
               runId,
-              jobName: body.jobName || run.title,
+              jobName: safeJobName,
               engineId: engine.id,
               recipeId: body.recipeId,
               datasetId: dataset.id,
@@ -539,9 +318,33 @@ PY`,
               resolution: body.resolution ?? 1024,
               disableSampling: body.disableSampling !== false,
               cacheTextEmbeddings: Boolean(body.cacheTextEmbeddings),
-              resumeCheckpointPath: body.resumeCheckpointPath,
+              resumeCheckpointPath: resumePath,
               extraConfig: body.extraConfig ?? {},
             };
+
+            const ckptRemoteDir = engine.resolveCheckpointRemoteDir?.(spec, runCtx) ?? remoteOutputDir;
+            await provider.exec(
+              session,
+              `mkdir -p ${shQuote(remoteRunDir)} ${shQuote(remoteDatasetDir)} ${shQuote(remoteOutputDir)} ${shQuote(ckptRemoteDir)}`,
+              { timeoutMs: 30_000, signal: ctrl.abort.signal },
+            );
+            if (provider.packAndUploadDir) {
+              const up = await provider.packAndUploadDir(session, dataset.localPath, remoteDatasetDir, {
+                signal: ctrl.abort.signal,
+              });
+              ctx.runs.appendLog(
+                runId,
+                'info',
+                `[+] 数据集已上传并校验（${up.fileCount} 文件，${(up.archiveBytes / (1024 * 1024)).toFixed(1)} MB）`,
+              );
+            }
+
+            if (resumePath) {
+              const ckptName = path.basename(resumePath);
+              const remoteCkptPath = `${ckptRemoteDir}/${ckptName}`;
+              ctx.runs.appendLog(runId, 'info', `[*] 正在上传断点续训检查点至 ${remoteCkptPath}`);
+              await provider.uploadFile(session, resumePath, remoteCkptPath, { signal: ctrl.abort.signal });
+            }
 
             const files = engine.buildJobFiles(spec, runCtx);
             const launchScript = engine.buildLaunchScript(spec, runCtx);
@@ -560,16 +363,19 @@ PY`,
               try {
                 await provider.uploadFile(session, tmp, f.remotePath, { signal: ctrl.abort.signal });
                 if (f.mode) {
-                  await provider.exec(session, `chmod ${f.mode} '${f.remotePath}'`, { timeoutMs: 20_000 });
+                  await provider.exec(session, `chmod ${f.mode} ${shQuote(f.remotePath)}`, { timeoutMs: 20_000 });
                 }
               } finally {
                 fs.rmSync(tmp, { force: true });
               }
             }
 
-            // Step D: Headless Engine Install
-            ctx.runs.updateRun(runId, { status: 'installing', metrics: { message: `正在云端部署训练器引擎（${engine.displayName}）...` } });
-            const installRes = await provider.exec(session, engine.buildInstallScript(runCtx), {
+            // Step D: Headless Engine Install (pass spec so customInstallScript works!)
+            ctx.runs.updateRun(runId, {
+              status: 'installing',
+              metrics: { message: `正在云端部署训练器引擎（${engine.displayName}）...` },
+            });
+            const installRes = await provider.exec(session, engine.buildInstallScript(runCtx, spec), {
               timeoutMs: 900_000,
               signal: ctrl.abort.signal,
             });
@@ -580,15 +386,17 @@ PY`,
             ctx.runs.updateRun(runId, { status: 'running', metrics: { message: '训练已脱钩启动，正在采集实时进度...' } });
             const launchRes = await provider.exec(
               session,
-              `rm -f '${remoteRunDir}/train.pid' '${remoteRunDir}/train.exit' '${remoteRunDir}/train.log'
-: > '${remoteRunDir}/train.log'
-setsid bash '${remoteRunDir}/_run_train.sh' >> '${remoteRunDir}/train.log' 2>&1 < /dev/null &
-echo $! > '${remoteRunDir}/train.pid'`,
+              `rm -f ${shQuote(`${remoteRunDir}/train.pid`)} ${shQuote(`${remoteRunDir}/train.exit`)} ${shQuote(`${remoteRunDir}/train.log`)}
+: > ${shQuote(`${remoteRunDir}/train.log`)}
+setsid bash ${shQuote(`${remoteRunDir}/_run_train.sh`)} >> ${shQuote(`${remoteRunDir}/train.log`)} 2>&1 < /dev/null &
+echo $! > ${shQuote(`${remoteRunDir}/train.pid`)}`,
               { timeoutMs: 30_000, signal: ctrl.abort.signal },
             );
             if (!launchRes.ok) throw new Error(launchRes.error || '启动远端训练进程失败');
+            trainingLaunched = true;
 
             await monitorRemoteAndFinish({
+              ctx,
               run: ctx.runs.getRun(runId)!,
               ctrl,
               provider,
@@ -604,12 +412,21 @@ echo $! > '${remoteRunDir}/train.pid'`,
             grabLock.dispose();
             const msg = err instanceof Error ? err.message : String(err);
             ctx.runs.appendLog(runId, 'error', `[!] 任务中止：${msg}`);
-            if (session && !session.reused && ctrl.stopSessionRequested) {
+            const shouldReleaseOnFail =
+              Boolean(session && !session.reused) &&
+              (ctrl.stopSessionRequested || (!ctrl.cancelled && !trainingLaunched && run.autoStop));
+            if (session && shouldReleaseOnFail) {
+              ctx.runs.appendLog(runId, 'warn', `[*] 正在自动回收新抢云卡 ${session.name} 避免空转计费...`);
               await provider.release(session).catch(() => {});
             }
             ctx.runs.updateRun(runId, {
               status: ctrl.cancelled ? 'stopped' : 'failed',
-              metrics: { message: msg },
+              metrics: {
+                message: msg,
+                autoStopped: shouldReleaseOnFail,
+                authUrl: undefined,
+                authAccountEmail: undefined,
+              },
             });
           } finally {
             grabLock.dispose();
@@ -626,10 +443,18 @@ echo $! > '${remoteRunDir}/train.pid'`,
       path: '/confirm-drive',
       handler: (req) => {
         const body = (req.body ?? {}) as { runId?: string };
-        const ctrl = body.runId ? controls.get(body.runId) : Array.from(controls.values()).find((c) => c.confirmDriveAuth);
-        if (!ctrl?.confirmDriveAuth) return { status: 400, body: { ok: false, error: '当前无等待 Drive 授权的训练任务' } };
+        const ctrl = body.runId
+          ? controls.get(body.runId)
+          : Array.from(controls.values()).find((c) => c.confirmDriveAuth);
+        if (!ctrl?.confirmDriveAuth) {
+          return { status: 400, body: { ok: false, error: '当前无等待 Drive 授权的训练任务' } };
+        }
         ctrl.confirmDriveAuth();
         ctrl.confirmDriveAuth = undefined;
+        ctx.runs.updateRun(ctrl.runId, {
+          status: 'mounting',
+          metrics: { message: '已确认授权，正在完成 Google Drive 挂载...', authUrl: undefined, authAccountEmail: undefined },
+        });
         return { body: { ok: true } };
       },
     });
@@ -645,7 +470,10 @@ echo $! > '${remoteRunDir}/train.pid'`,
           ctrl.cancelled = true;
           ctrl.stopSessionRequested = Boolean(body.stopSession);
           ctrl.abort.abort();
-          ctx.runs.updateRun(body.runId, { status: 'cancelling', metrics: { message: '正在安全中止训练...' } });
+          ctx.runs.updateRun(body.runId, {
+            status: 'cancelling',
+            metrics: { message: '正在安全中止训练...', authUrl: undefined, authAccountEmail: undefined },
+          });
           return { body: { ok: true } };
         }
         return { status: 404, body: { ok: false, error: '未找到活跃中的该训练任务' } };
@@ -653,7 +481,3 @@ echo $! > '${remoteRunDir}/train.pid'`,
     });
   },
 });
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
-}

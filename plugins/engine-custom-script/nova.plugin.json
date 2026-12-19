@@ -17,14 +17,14 @@
         "key": "installScript",
         "label": "默认云端环境安装脚本",
         "description": "支持 Bash，在抢卡后、训练前自动执行",
-        "type": "text",
+        "type": "textarea",
         "defaultValue": "pip install -q accelerate safetensors"
       },
       {
         "key": "launchTemplate",
         "label": "默认训练启动命令模板",
-        "description": "可用变量：{{DATASET_DIR}}、{{OUTPUT_DIR}}、{{STEPS}}、{{LR}}、{{RANK}}、{{JOB_NAME}}",
-        "type": "text",
+        "description": "可用变量：{{DATASET_DIR}}、{{OUTPUT_DIR}}、{{STEPS}}、{{LR}}、{{RANK}}、{{JOB_NAME}}、{{TRIGGER}}",
+        "type": "textarea",
         "defaultValue": "python3 train.py --data {{DATASET_DIR}} --out {{OUTPUT_DIR}} --steps {{STEPS}} --lr {{LR}}"
       },
       {

@@ -1,4 +1,6 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import AdmZip from 'adm-zip';
 import {
@@ -9,17 +11,55 @@ import {
 } from '@nova/plugin-sdk';
 import {
   decodeZipEntryName,
-  IMAGE_EXTS,
+  getImageMime,
   isSameOrNested,
+  pathExistsOrSymlink,
   resolveSafeChildPath,
   safeDeleteDatasetDir,
   sanitizeDatasetName,
+  scanDatasetItems,
   scanDatasetStats,
   validateArchiveEntryPath,
 } from './utils.js';
 
 const MAX_ARCHIVE_FILES = 20_000;
 const MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+
+function runTar(args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile('tar', args, { timeout: 180_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+      resolve({ ok: !err, stdout: stdout || '', stderr: stderr || (err?.message ?? '') });
+    });
+  });
+}
+
+async function extractTarArchiveSafely(buf: Buffer, filename: string, dst: string): Promise<number> {
+  const tmpFile = path.join(os.tmpdir(), `nova-ds-${Date.now()}-${Math.random().toString(36).slice(2, 6)}${path.extname(filename) || '.tar'}`);
+  fs.writeFileSync(tmpFile, buf);
+  try {
+    const listRes = await runTar(['-tf', tmpFile]);
+    if (!listRes.ok) throw new Error(`读取 tar 压缩包失败：${listRes.stderr}`);
+    const entries = listRes.stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (entries.length > MAX_ARCHIVE_FILES) {
+      throw new Error(`压缩包条目数超出上限（${MAX_ARCHIVE_FILES}）`);
+    }
+    for (const entry of entries) {
+      validateArchiveEntryPath(dst, entry);
+    }
+    const extRes = await runTar(['-xf', tmpFile, '-C', dst]);
+    if (!extRes.ok) throw new Error(`解压 tar 压缩包失败：${extRes.stderr}`);
+    const stats = scanDatasetStats(dst);
+    if (stats.totalBytes > MAX_ARCHIVE_BYTES) {
+      throw new Error('压缩包解压体积超过 2 GiB 安全限制');
+    }
+    return stats.fileCount;
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
+  }
+}
 
 export default defineServerPlugin({
   activate(ctx: PluginContext) {
@@ -105,7 +145,7 @@ export default defineServerPlugin({
         if (isSameOrNested(src, root) || isSameOrNested(src, dst)) {
           return { status: 400, body: { ok: false, error: '源文件夹不能与数据集根目录重叠或互相嵌套' } };
         }
-        if (fs.existsSync(dst)) {
+        if (pathExistsOrSymlink(dst)) {
           return { status: 409, body: { ok: false, error: `数据集「${name}」已存在` } };
         }
 
@@ -125,41 +165,46 @@ export default defineServerPlugin({
       path: '/import-zip',
       handler: async (req) => {
         if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
-          return { status: 400, body: { ok: false, error: '请上传有效的 .zip 压缩包' } };
+          return { status: 400, body: { ok: false, error: '请上传有效的 .zip / .tar / .tar.gz 压缩包' } };
         }
-        const rawName = req.query.datasetName || (req.query.filename || 'dataset').replace(/\.zip$/i, '');
+        const filename = req.query.filename || 'dataset.zip';
+        const rawName = req.query.datasetName || filename.replace(/\.(zip|tar\.gz|tgz|tar)$/i, '');
         const name = sanitizeDatasetName(rawName);
         if (!name) return { status: 400, body: { ok: false, error: '数据集名称无效' } };
         const root = getRoot();
         const dst = resolveSafeChildPath(root, name);
         if (!dst) return { status: 400, body: { ok: false, error: '非法路径' } };
-        if (fs.existsSync(dst)) return { status: 409, body: { ok: false, error: `数据集「${name}」已存在` } };
+        if (pathExistsOrSymlink(dst)) return { status: 409, body: { ok: false, error: `数据集「${name}」已存在` } };
 
         fs.mkdirSync(dst, { recursive: true });
         try {
-          const zip = new AdmZip(req.body);
-          const entries = zip.getEntries();
-          if (entries.length > MAX_ARCHIVE_FILES) {
-            throw new Error(`压缩包条目数超出上限（${MAX_ARCHIVE_FILES}）`);
-          }
-          let totalBytes = 0;
           let extracted = 0;
-          for (const entry of entries) {
-            const isUtf8 = (entry.header.flags & 0x800) !== 0;
-            const entryName = decodeZipEntryName(entry.rawEntryName, isUtf8);
-            const target = validateArchiveEntryPath(dst, entryName);
-            if (!target) continue;
-            if (entry.isDirectory) {
-              fs.mkdirSync(target, { recursive: true });
-            } else {
-              const data = entry.getData();
-              totalBytes += data.length;
-              if (totalBytes > MAX_ARCHIVE_BYTES) {
-                throw new Error('压缩包解压体积超过 2 GiB 安全限制');
+          if (/\.(tar\.gz|tgz|tar)$/i.test(filename)) {
+            extracted = await extractTarArchiveSafely(req.body, filename, dst);
+          } else {
+            const zip = new AdmZip(req.body);
+            const entries = zip.getEntries();
+            if (entries.length > MAX_ARCHIVE_FILES) {
+              throw new Error(`压缩包条目数超出上限（${MAX_ARCHIVE_FILES}）`);
+            }
+            let totalBytes = 0;
+            for (const entry of entries) {
+              const isUtf8 = (entry.header.flags & 0x800) !== 0;
+              const entryName = decodeZipEntryName(entry.rawEntryName, isUtf8);
+              const target = validateArchiveEntryPath(dst, entryName);
+              if (!target) continue;
+              if (entry.isDirectory) {
+                fs.mkdirSync(target, { recursive: true });
+              } else {
+                const data = entry.getData();
+                totalBytes += data.length;
+                if (totalBytes > MAX_ARCHIVE_BYTES) {
+                  throw new Error('压缩包解压体积超过 2 GiB 安全限制');
+                }
+                fs.mkdirSync(path.dirname(target), { recursive: true });
+                fs.writeFileSync(target, data);
+                extracted++;
               }
-              fs.mkdirSync(path.dirname(target), { recursive: true });
-              fs.writeFileSync(target, data);
-              extracted++;
             }
           }
           ctx.events.emit({ type: 'dataset.changed' });
@@ -176,7 +221,7 @@ export default defineServerPlugin({
       path: '/:name',
       handler: async (req) => {
         const dst = resolveSafeChildPath(getRoot(), req.params.name || '');
-        if (!dst || !fs.existsSync(dst)) {
+        if (!dst || !pathExistsOrSymlink(dst)) {
           return { status: 404, body: { ok: false, error: '数据集不存在' } };
         }
         const action = safeDeleteDatasetDir(dst);
@@ -191,16 +236,7 @@ export default defineServerPlugin({
       handler: async (req) => {
         const dir = resolveSafeChildPath(getRoot(), req.params.name || '');
         if (!dir || !fs.existsSync(dir)) return { status: 404, body: { ok: false, error: '数据集不存在' } };
-        const items: { filename: string; caption: string; size: number }[] = [];
-        for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-          if (!ent.isFile()) continue;
-          const ext = path.extname(ent.name).toLowerCase();
-          if (!IMAGE_EXTS.has(ext)) continue;
-          const full = path.join(dir, ent.name);
-          const capFile = path.join(dir, `${path.basename(ent.name, ext)}.txt`);
-          const caption = fs.existsSync(capFile) ? fs.readFileSync(capFile, 'utf8') : '';
-          items.push({ filename: ent.name, caption, size: fs.statSync(full).size });
-        }
+        const items = scanDatasetItems(dir);
         return { body: { name: req.params.name, items } };
       },
     });
@@ -221,23 +257,36 @@ export default defineServerPlugin({
       },
     });
 
+    const serveImage = (datasetName: string, relFile: string) => {
+      const dir = resolveSafeChildPath(getRoot(), datasetName);
+      if (!dir) return { status: 400, body: { error: '非法数据集' } };
+      const img = resolveSafeChildPath(dir, relFile);
+      if (!img || !fs.existsSync(img)) return { status: 404, body: { error: '图片不存在' } };
+      try {
+        if (!fs.statSync(img).isFile()) return { status: 404, body: { error: '目标不是图片文件' } };
+      } catch {
+        return { status: 404, body: { error: '图片不可读取' } };
+      }
+      const mime = getImageMime(path.extname(img));
+      return {
+        status: 200,
+        headers: { 'Content-Type': mime, 'Cache-Control': 'public, max-age=60' },
+        body: fs.readFileSync(img),
+      };
+    };
+
+    // Supports nested relative paths like ?file=sub/img01.png
+    ctx.registerRoute({
+      method: 'GET',
+      path: '/:name/image',
+      handler: async (req) => serveImage(req.params.name || '', req.query.file || ''),
+    });
+
+    // Legacy single-segment image route kept for compatibility
     ctx.registerRoute({
       method: 'GET',
       path: '/:name/image/:filename',
-      handler: async (req) => {
-        const dir = resolveSafeChildPath(getRoot(), req.params.name || '');
-        if (!dir) return { status: 400, body: { error: '非法数据集' } };
-        const img = resolveSafeChildPath(dir, req.params.filename || '');
-        if (!img || !fs.existsSync(img)) return { status: 404, body: { error: '图片不存在' } };
-        const ext = path.extname(img).toLowerCase();
-        const mime =
-          ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : ext === '.gif' ? 'image/gif' : 'image/jpeg';
-        return {
-          status: 200,
-          headers: { 'Content-Type': mime, 'Cache-Control': 'public, max-age=60' },
-          body: fs.readFileSync(img),
-        };
-      },
+      handler: async (req) => serveImage(req.params.name || '', req.params.filename || ''),
     });
   },
 });

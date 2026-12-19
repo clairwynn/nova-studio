@@ -1,15 +1,38 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { ArrowRight, Puzzle, Play, RefreshCw } from 'lucide-react';
-import type { PluginDescriptor, RunRecord } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, MetricCard, StatusDot } from '@nova/ui';
+import type { PluginDescriptor, RunEventRecord, RunRecord } from '@nova/plugin-sdk';
+import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+  EmptyState,
+  InspectorDrawer,
+  MetricCard,
+  StatusDot,
+  TerminalLog,
+} from '@nova/ui';
 import { apiFetch } from '../lib/api.js';
 
-const ACTIVE_SET = new Set(['grabbing', 'mounting', 'awaiting_auth', 'uploading', 'installing', 'running', 'finishing']);
+const ACTIVE_SET = new Set([
+  'grabbing',
+  'mounting',
+  'awaiting_auth',
+  'uploading',
+  'installing',
+  'running',
+  'finishing',
+  'cancelling',
+]);
 
 export const DashboardPage: React.FC<{ plugins: PluginDescriptor[] }> = ({ plugins }) => {
   const navigate = useNavigate();
+  const [inspectRunId, setInspectRunId] = useState<string | null>(null);
+
   const runsQuery = useQuery({
     queryKey: ['runs'],
     queryFn: () => apiFetch<{ runs: RunRecord[] }>('/api/core/runs?limit=20'),
@@ -23,10 +46,16 @@ export const DashboardPage: React.FC<{ plugins: PluginDescriptor[] }> = ({ plugi
         hasDatasetProvider: boolean;
       }>('/api/core/capabilities'),
   });
+  const detailQuery = useQuery({
+    queryKey: ['run-detail', inspectRunId],
+    enabled: Boolean(inspectRunId),
+    queryFn: () => apiFetch<{ run: RunRecord; logs: RunEventRecord[] }>(`/api/core/runs/${encodeURIComponent(inspectRunId!)}`),
+  });
 
   const runs = runsQuery.data?.runs ?? [];
   const activeRuns = runs.filter((r) => ACTIVE_SET.has(r.status));
   const activePlugins = plugins.filter((p) => p.status === 'active');
+  const trainerActive = activePlugins.some((p) => p.manifest.id === 'nova.trainer-studio');
 
   return (
     <div className="max-w-6xl mx-auto px-7 py-7 space-y-7">
@@ -42,10 +71,12 @@ export const DashboardPage: React.FC<{ plugins: PluginDescriptor[] }> = ({ plugi
             <RefreshCw className="w-3.5 h-3.5" />
             刷新
           </Button>
-          <Button variant="primary" onClick={() => navigate('/p/nova.trainer-studio')}>
-            <Play className="w-3.5 h-3.5" />
-            开始云端炼丹
-          </Button>
+          {trainerActive ? (
+            <Button variant="primary" onClick={() => navigate('/p/nova.trainer-studio')}>
+              <Play className="w-3.5 h-3.5" />
+              开始云端炼丹
+            </Button>
+          ) : null}
         </div>
       </div>
 
@@ -123,7 +154,7 @@ export const DashboardPage: React.FC<{ plugins: PluginDescriptor[] }> = ({ plugi
         <CardHeader>
           <CardTitle>最近云端任务记录</CardTitle>
           <span className="text-xs" style={{ color: 'var(--nova-text-muted)' }}>
-            持久化于本地 SQLite · 客户端重启自动重附着活跃任务
+            点击任意记录查看完整日志与产物路径
           </span>
         </CardHeader>
         <CardContent className="p-0">
@@ -151,9 +182,11 @@ export const DashboardPage: React.FC<{ plugins: PluginDescriptor[] }> = ({ plugi
                         ? 'warning'
                         : 'idle';
                 return (
-                  <div
+                  <button
                     key={run.id}
-                    className="px-5 py-3 flex items-center justify-between gap-4 hover:bg-[var(--nova-surface-hover)] transition-colors"
+                    type="button"
+                    onClick={() => setInspectRunId(run.id)}
+                    className="w-full text-left px-5 py-3 flex items-center justify-between gap-4 hover:bg-[var(--nova-surface-hover)] transition-colors cursor-pointer"
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2.5">
@@ -174,13 +207,53 @@ export const DashboardPage: React.FC<{ plugins: PluginDescriptor[] }> = ({ plugi
                         {new Date(run.startedAt).toLocaleString('zh-CN', { hour12: false })}
                       </div>
                     </div>
-                  </div>
+                  </button>
                 );
               })}
             </div>
           )}
         </CardContent>
       </Card>
+
+      <InspectorDrawer
+        open={inspectRunId !== null}
+        title={detailQuery.data?.run.title || '任务运行详情'}
+        subtitle={detailQuery.data?.run.id}
+        onClose={() => setInspectRunId(null)}
+      >
+        {detailQuery.isLoading ? (
+          <div className="text-xs py-8 text-center" style={{ color: 'var(--nova-text-muted)' }}>
+            正在加载运行日志...
+          </div>
+        ) : detailQuery.data ? (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge tone="neutral">{detailQuery.data.run.status}</Badge>
+              <Badge tone="accent">{detailQuery.data.run.kind}</Badge>
+              {detailQuery.data.run.session?.name ? (
+                <Badge tone="neutral">{detailQuery.data.run.session.name}</Badge>
+              ) : null}
+            </div>
+            <div
+              style={{ background: 'var(--nova-surface)', border: '1px solid var(--nova-border)' }}
+              className="rounded-xl p-3 text-xs space-y-1.5"
+            >
+              <div>{detailQuery.data.run.metrics.message || '无状态摘要'}</div>
+              {detailQuery.data.run.metrics.localOutputPath ? (
+                <div className="font-mono text-[11px] break-all" style={{ color: 'var(--nova-text-secondary)' }}>
+                  本机产物：{detailQuery.data.run.metrics.localOutputPath}
+                </div>
+              ) : null}
+              {detailQuery.data.run.metrics.driveOutputPath ? (
+                <div className="font-mono text-[11px] break-all" style={{ color: 'var(--nova-text-secondary)' }}>
+                  Drive 产物：{detailQuery.data.run.metrics.driveOutputPath}
+                </div>
+              ) : null}
+            </div>
+            <TerminalLog lines={detailQuery.data.logs} maxHeightClass="max-h-[420px]" />
+          </div>
+        ) : null}
+      </InspectorDrawer>
     </div>
   );
 };

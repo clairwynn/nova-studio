@@ -79,29 +79,6 @@ CREATE TABLE IF NOT EXISTS plugins (
   updated_at INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS datasets (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE,
-  local_path TEXT NOT NULL,
-  import_mode TEXT NOT NULL,
-  source_path TEXT,
-  file_count INTEGER NOT NULL DEFAULT 0,
-  total_bytes INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS recipes (
-  id TEXT PRIMARY KEY,
-  engine_id TEXT NOT NULL,
-  name TEXT NOT NULL,
-  model_arch TEXT NOT NULL,
-  schema_version INTEGER NOT NULL DEFAULT 1,
-  config_json TEXT NOT NULL,
-  is_builtin INTEGER NOT NULL DEFAULT 0,
-  updated_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_recipes_engine ON recipes(engine_id);
-
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
   plugin_id TEXT NOT NULL,
@@ -195,6 +172,10 @@ export class NovaDatabase {
            updated_at = excluded.updated_at`,
       )
       .run(scope, key, JSON.stringify(value), isSecret ? 1 : 0, now);
+  }
+
+  deleteScopeSettings(scope: string): void {
+    this.db.prepare('DELETE FROM settings WHERE scope = ?').run(scope);
   }
 
   // --- Plugins ---

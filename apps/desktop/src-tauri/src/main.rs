@@ -4,7 +4,8 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WindowEvent};
@@ -14,62 +15,103 @@ use std::os::windows::process::CommandExt;
 
 struct MicrokernelProcess(Mutex<Option<Child>>);
 
-fn is_kernel_listening() -> bool {
+fn is_tcp_open(addr: &str, timeout_ms: u64) -> bool {
     TcpStream::connect_timeout(
-        &"127.0.0.1:8675".parse().expect("valid loopback addr"),
-        Duration::from_millis(180),
+        &addr.parse().expect("valid loopback addr"),
+        Duration::from_millis(timeout_ms),
     )
     .is_ok()
 }
 
-fn find_workspace_root() -> Option<PathBuf> {
+fn is_kernel_listening() -> bool {
+    is_tcp_open("127.0.0.1:8675", 120)
+}
+
+fn has_server_entry(dir: &PathBuf) -> bool {
+    dir.join("apps").join("server").join("dist").join("index.js").exists()
+}
+
+fn find_runtime_root(app: &tauri::App) -> Option<(PathBuf, Option<PathBuf>)> {
     if let Ok(env_root) = std::env::var("NOVA_ROOT_DIR") {
         let p = PathBuf::from(env_root);
-        if p.join("apps").join("server").join("dist").join("index.js").exists() {
-            return Some(p);
+        if has_server_entry(&p) {
+            return Some((p, None));
         }
     }
+
+    // Check dev workspace ancestors first (distinguished by presence of `packages/`)
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.clone());
-        if let Some(p1) = cwd.parent() {
-            candidates.push(p1.to_path_buf());
-            if let Some(p2) = p1.parent() {
-                candidates.push(p2.to_path_buf());
-                if let Some(p3) = p2.parent() {
-                    candidates.push(p3.to_path_buf());
-                }
+        let mut cur = Some(cwd.as_path());
+        for _ in 0..5 {
+            if let Some(d) = cur {
+                candidates.push(d.to_path_buf());
+                cur = d.parent();
             }
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         let mut cur = exe.parent();
         for _ in 0..6 {
-            if let Some(dir) = cur {
-                candidates.push(dir.to_path_buf());
-                cur = dir.parent();
+            if let Some(d) = cur {
+                candidates.push(d.to_path_buf());
+                cur = d.parent();
             }
         }
     }
+    for dir in &candidates {
+        if has_server_entry(dir) && dir.join("packages").exists() {
+            return Some((dir.clone(), None));
+        }
+    }
+
+    // Packaged NSIS/standalone runtime inside Tauri resource_dir -> writable %LOCALAPPDATA%\NovaStudio\data
+    if let Ok(res_dir) = app.path().resource_dir() {
+        let runtime = res_dir.join("runtime");
+        if has_server_entry(&runtime) {
+            let writable_data = std::env::var("LOCALAPPDATA")
+                .map(|base| PathBuf::from(base).join("NovaStudio").join("data"))
+                .ok()
+                .or_else(|| app.path().app_local_data_dir().ok().map(|d| d.join("data")));
+            return Some((runtime, writable_data));
+        }
+    }
+
+    // Fallback: sibling runtime folder next to portable exe
     for dir in candidates {
-        if dir.join("apps").join("server").join("dist").join("index.js").exists() {
-            return Some(dir);
+        if has_server_entry(&dir) {
+            return Some((dir, None));
         }
     }
     None
 }
 
-fn spawn_microkernel_if_needed() -> Option<Child> {
+fn spawn_microkernel_if_needed(app: &tauri::App) -> Option<Child> {
     if is_kernel_listening() {
         return None;
     }
-    let root = find_workspace_root()?;
+    let (root, data_dir) = find_runtime_root(app)?;
     let entry = root.join("apps").join("server").join("dist").join("index.js");
     let mut cmd = Command::new("node");
     cmd.arg(entry)
         .current_dir(&root)
         .env("NOVA_ROOT_DIR", &root)
         .env("NOVA_PORT", "8675");
+
+    if let Some(data) = data_dir {
+        cmd.env("NOVA_DATA_DIR", data);
+    }
+
+    // Auto-inject local Clash/Mihomo proxy (127.0.0.1:7890) if listening and unset
+    if std::env::var("HTTP_PROXY").is_err()
+        && std::env::var("HTTPS_PROXY").is_err()
+        && is_tcp_open("127.0.0.1:7890", 80)
+    {
+        cmd.env("HTTP_PROXY", "http://127.0.0.1:7890")
+            .env("HTTPS_PROXY", "http://127.0.0.1:7890")
+            .env("ALL_PROXY", "http://127.0.0.1:7890")
+            .env("NO_PROXY", "127.0.0.1,localhost");
+    }
 
     #[cfg(target_os = "windows")]
     {
@@ -78,6 +120,16 @@ fn spawn_microkernel_if_needed() -> Option<Child> {
     }
 
     cmd.spawn().ok()
+}
+
+fn wait_for_kernel_ready(max_wait: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < max_wait {
+        if is_kernel_listening() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn stop_microkernel(state: &MicrokernelProcess) {
@@ -90,14 +142,22 @@ fn stop_microkernel(state: &MicrokernelProcess) {
 }
 
 fn main() {
-    let spawned = spawn_microkernel_if_needed();
-
     tauri::Builder::default()
-        .manage(MicrokernelProcess(Mutex::new(spawned)))
+        .manage(MicrokernelProcess(Mutex::new(None)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_shell::init())
         .setup(|app| {
+            let spawned = spawn_microkernel_if_needed(app);
+            if let Some(child) = spawned {
+                if let Some(state) = app.try_state::<MicrokernelProcess>() {
+                    if let Ok(mut guard) = state.0.lock() {
+                        *guard = Some(child);
+                    }
+                }
+                wait_for_kernel_ready(Duration::from_secs(5));
+            }
+
             let show_item = MenuItem::with_id(app, "show", "显示星枢 Nova Studio", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出星枢（停止本地内核）", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
@@ -140,11 +200,15 @@ fn main() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
             tray_builder.build(app)?;
+
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                // Hide to system tray so active cloud jobs remain monitored
                 api.prevent_close();
                 let _ = window.hide();
             }

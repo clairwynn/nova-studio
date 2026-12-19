@@ -76,8 +76,22 @@ esac
       displayName: 'Google Colab (Colab Playground)',
       getOverview: (o) => ctl.getOverview(Boolean(o?.bypassCache)),
       switchAccount: async (accountId) => {
-        const res = await ctl.runCtl(['switch-account', '--', accountId], 20_000);
-        if (res.ok) ctx.events.emit({ type: 'compute.changed', providerId: ctx.pluginId });
+        // Put --yes BEFORE `--` so `--` terminates flags properly
+        const res = await ctl.runCtl<{ id?: string; operation_id?: string }>(
+          ['switch-account', '--yes', '--', accountId],
+          20_000,
+        );
+        if (res.ok) {
+          const opId = String(res.data?.id ?? res.data?.operation_id ?? '');
+          if (opId) {
+            const done = await ctl.waitOperation(opId, { getTimeoutMs: () => 30_000 });
+            if (!done.ok) {
+              return { ok: false, message: done.error?.message || '切换账号失败' };
+            }
+          }
+          ctl.invalidateCache();
+          ctx.events.emit({ type: 'compute.changed', providerId: ctx.pluginId });
+        }
         return { ok: res.ok, message: res.ok ? `已切换至账号 ${accountId}` : res.error?.message || '切换账号失败' };
       },
       launchClient: () => ctl.launchClient(),
@@ -119,9 +133,16 @@ esac
         ctx.events.emit({ type: 'compute.changed', providerId: ctx.pluginId });
       },
       extend: async (session) => {
-        const args = ['extend', session.name];
+        const args = ['extend', session.name, '--yes'];
         if (session.accountId) args.push('--account', session.accountId);
-        const res = await ctl.runCtl(args, 20_000);
+        const res = await ctl.runCtl<{ id?: string; operation_id?: string }>(args, 20_000);
+        if (res.ok) {
+          const opId = String(res.data?.id ?? res.data?.operation_id ?? '');
+          if (opId) {
+            const done = await ctl.waitOperation(opId, { getTimeoutMs: () => 30_000 });
+            if (!done.ok) return { ok: false, message: done.error?.message || '续期失败' };
+          }
+        }
         return { ok: res.ok, message: res.error?.message };
       },
       exec: (session, script, opts) =>
@@ -184,9 +205,9 @@ esac
           if (!pack.ok) throw new Error(pack.error || '远端打包产物失败');
           await provider.downloadFile(session, remoteTar, tmpTar, transfer);
           const downloadedBytes = fs.statSync(tmpTar).size;
-          await extractPaxTarToDir(getDistro(), tmpTar, localDir);
+          const { fileCount } = await extractPaxTarToDir(getDistro(), tmpTar, localDir);
           await provider.exec(session, `rm -f ${shellQuote(remoteTar)}`, { timeoutMs: 30_000 }).catch(() => {});
-          return { downloadedBytes };
+          return { downloadedBytes, fileCount };
         } finally {
           fs.rmSync(tmpTar, { force: true });
         }
@@ -219,15 +240,31 @@ esac
         return { ok: false, mountPath: '/content/drive', error: lastErr };
       },
       openPortForward: async (session, remotePort, localPort) => {
-        const args = ['forward', session.name, '--remote-port', String(remotePort), '--local-port', String(localPort)];
+        const args = ['forward', session.name, '--port', String(remotePort), '--local-port', String(localPort), '--yes'];
         if (session.accountId) args.push('--account', session.accountId);
-        const res = await ctl.runCtl(args, 25_000);
+        const res = await ctl.runCtl<{ id?: string; operation_id?: string }>(args, 25_000);
         if (!res.ok) throw new Error(res.error?.message || `开启端口转发 ${localPort} 失败`);
+        const opId = String(res.data?.id ?? res.data?.operation_id ?? '');
+        if (opId) {
+          const done = await ctl.waitOperation(opId, { getTimeoutMs: () => 45_000 });
+          if (!done.ok) throw new Error(done.error?.message || `端口转发 ${localPort} 建立失败`);
+        }
+        ctl.invalidateCache();
         ctx.events.emit({ type: 'compute.changed', providerId: ctx.pluginId });
         return { localPort, remotePort, sessionName: session.name, url: `http://127.0.0.1:${localPort}` };
       },
       closePortForward: async (localPort) => {
-        await ctl.runCtl(['close-forward', String(localPort)], 15_000);
+        const res = await ctl.runCtl<{ id?: string; operation_id?: string }>(
+          ['close-forward', String(localPort), '--yes'],
+          15_000,
+        );
+        if (res.ok) {
+          const opId = String(res.data?.id ?? res.data?.operation_id ?? '');
+          if (opId) {
+            await ctl.waitOperation(opId, { getTimeoutMs: () => 20_000 });
+          }
+        }
+        ctl.invalidateCache();
         ctx.events.emit({ type: 'compute.changed', providerId: ctx.pluginId });
       },
     };

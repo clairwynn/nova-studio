@@ -1,5 +1,5 @@
 import type { AcquireGpuRequest, ComputeSession, ProvisionEvent } from '@nova/plugin-sdk';
-import type { ColabCtlClient } from './ctlClient.js';
+import { parseProvisionProgressEvent, type ColabCtlClient } from './ctlClient.js';
 
 export interface GrabTimeoutContext {
   elapsedMs: number;
@@ -75,8 +75,8 @@ export async function grabColabRuntime(
       message: `第 ${attempt}/${maxAttempts} 次申请 ${req.hardware} 云卡（会话 ${sessionName}）...`,
     });
 
-    const startRes = await ctl.runCtl<{ operation_id?: string; id?: string }>(
-      ['start', '--accelerator', req.hardware, '--name', sessionName],
+    const startRes = await ctl.runCtl<{ id?: string; operation_id?: string }>(
+      ['start', '--hardware', req.hardware, '--name', sessionName, '--yes'],
       25_000,
     );
     if (!startRes.ok) {
@@ -88,7 +88,7 @@ export async function grabColabRuntime(
       throw new Error(startRes.error?.message || '抢卡失败');
     }
 
-    const opId = String(startRes.data?.operation_id ?? startRes.data?.id ?? '');
+    const opId = String(startRes.data?.id ?? startRes.data?.operation_id ?? '');
     let hasAllocated = false;
     let allocatedAtElapsedMs: number | null = null;
     let seenCapacityQueue = false;
@@ -97,6 +97,7 @@ export async function grabColabRuntime(
 
     const waitRes = await ctl.waitOperation(opId, {
       signal,
+      cancelSettleMs: 120_000,
       getTimeoutMs: ({ elapsedMs, idleMs }) =>
         computeGrabDynamicTimeoutMs({
           elapsedMs,
@@ -107,7 +108,8 @@ export async function grabColabRuntime(
           lastStage,
         }),
       onProgress: (ev) => {
-        const kind = String(ev.kind ?? ev.stage ?? '');
+        const parsed = parseProvisionProgressEvent(ev);
+        const kind = parsed.event;
         lastStage = kind;
         if (kind === 'waiting_for_capacity' || kind === 'retrying') {
           seenCapacityQueue = true;
@@ -119,15 +121,23 @@ export async function grabColabRuntime(
           }
           onEvent({
             stage: kind === 'probed' ? 'probing' : 'allocated',
-            gpuName: typeof ev.gpu_name === 'string' ? ev.gpu_name : undefined,
-            vramMib: typeof ev.vram_mib === 'number' ? ev.vram_mib : undefined,
-            message: kind === 'probed' ? `已探测到 GPU：${String(ev.gpu_name ?? req.hardware)}` : '已分配云端 VM，正在初始化环境...',
+            gpuName: parsed.gpuName,
+            vramMib: parsed.vramMib,
+            message:
+              kind === 'probed'
+                ? `已探测到 GPU：${parsed.gpuName ?? req.hardware}`
+                : '已分配云端 VM，正在初始化环境...',
           });
         }
       },
     });
 
     if (!waitRes.ok) {
+      // If start succeeded right as we cancelled/timed out, reclaim the newly allocated VM!
+      if (waitRes.lateSucceeded || hasAllocated) {
+        onEvent({ stage: 'warning', message: `检测到取消/超时期间已分配会话 ${sessionName}，正在回收避免计费...` });
+        await ctl.stopRuntimeAndWait(sessionName).catch(() => {});
+      }
       if (signal.aborted) throw new Error('抢卡已取消');
       onEvent({ stage: 'retrying', attempt, maxAttempts, message: waitRes.error?.message || '本次抢卡未成功' });
       if (attempt < maxAttempts) {
@@ -137,8 +147,16 @@ export async function grabColabRuntime(
       throw new Error(waitRes.error?.message || '已达最大抢卡次数仍未分配到可用显卡');
     }
 
-    // Wait until listed in sessions
-    const session = await waitUntilListed(ctl, sessionName, 45_000, signal);
+    // Wait until listed in sessions; if aborted/timed out here, clean up the allocated session
+    let session: ComputeSession;
+    try {
+      session = await waitUntilListed(ctl, sessionName, 45_000, signal);
+    } catch (err) {
+      onEvent({ stage: 'warning', message: `等待会话 ${sessionName} 上线中断，正在尝试回收...` });
+      await ctl.stopRuntimeAndWait(sessionName).catch(() => {});
+      throw err;
+    }
+
     if (req.minVramMib && req.minVramMib > 0 && session.vramMib && session.vramMib < req.minVramMib) {
       onEvent({
         stage: 'warning',
@@ -179,7 +197,7 @@ async function waitUntilListed(
     if (found) return found;
     if (!refreshed && deadline - Date.now() < timeoutMs - 5_000) {
       refreshed = true;
-      await ctl.runCtl(['refresh'], 10_000);
+      await ctl.runCtl(['refresh', '--yes'], 10_000);
     }
     await sleepAbortable(1500, signal);
   }

@@ -19,6 +19,7 @@
         "minHeight": 680,
         "center": true,
         "decorations": false,
+        "visible": false,
         "resizable": true
       }
     ],
@@ -29,6 +30,9 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "resources": {
+      "resources/runtime/**/*": "runtime/"
+    },
     "icon": [
       "icons/icon.ico",
       "icons/icon.png"

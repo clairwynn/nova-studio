@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Play, Square, Sliders, Upload, RefreshCw, AlertTriangle, ExternalLink, CheckCircle2, FolderOpen } from 'lucide-react';
+import { Play, Sliders, Upload, RefreshCw, AlertTriangle } from 'lucide-react';
 import type { DatasetRecord, PluginClientHost, RunEventRecord, RunRecord, TrainingRecipe } from '@nova/plugin-sdk';
 import {
   Badge,
@@ -9,15 +9,12 @@ import {
   CardHeader,
   CardTitle,
   Input,
-  InspectorDrawer,
-  ProgressBar,
-  SchemaForm,
   SegmentedControl,
   Select,
-  StatusDot,
   Switch,
-  TerminalLog,
 } from '@nova/ui';
+import { TrainerInspector, type TrainerAdvancedState } from './TrainerInspector.js';
+import { ACTIVE_TRAIN_STATUSES, TrainerRunPanel } from './TrainerRunPanel.js';
 
 interface EngineCatalogItem {
   id: string;
@@ -25,6 +22,11 @@ interface EngineCatalogItem {
   description: string;
   versionInfo: { repoUrl?: string; pinnedRef: string; mode: string };
   recipes: TrainingRecipe[];
+}
+
+interface ProviderCatalogItem {
+  id: string;
+  displayName: string;
 }
 
 const GPU_OPTIONS = [
@@ -37,73 +39,91 @@ const GPU_OPTIONS = [
 const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pluginId }) => {
   const [engines, setEngines] = useState<EngineCatalogItem[]>([]);
   const [datasets, setDatasets] = useState<DatasetRecord[]>([]);
+  const [providers, setProviders] = useState<ProviderCatalogItem[]>([]);
+  const [providerId, setProviderId] = useState('');
   const [engineId, setEngineId] = useState('');
   const [recipeId, setRecipeId] = useState('');
   const [datasetId, setDatasetId] = useState('');
   const [jobName, setJobName] = useState('nova_lora_v1');
   const [triggerWord, setTriggerWord] = useState('');
   const [steps, setSteps] = useState(2000);
-  const [learningRate, setLearningRate] = useState(0.0001);
   const [loraRank, setLoraRank] = useState(32);
-  const [batchSize, setBatchSize] = useState(1);
-  const [gradAccum, setGradAccum] = useState(4);
-  const [saveEvery, setSaveEvery] = useState(250);
-  const [resolution, setResolution] = useState(1024);
-  const [disableSampling, setDisableSampling] = useState(true);
-  const [cacheTextEmbeddings, setCacheTextEmbeddings] = useState(false);
-  const [resumeCheckpointPath, setResumeCheckpointPath] = useState('');
-  const [extraConfig, setExtraConfig] = useState<Record<string, unknown>>({});
+
+  const [adv, setAdv] = useState<TrainerAdvancedState>({
+    learningRate: 0.0001,
+    resolution: 1024,
+    batchSize: 1,
+    gradAccum: 4,
+    saveEvery: 250,
+    disableSampling: true,
+    cacheTextEmbeddings: false,
+    resumeCheckpointPath: '',
+    driveSubdir: 'ai-toolkit',
+    retryIntervalSec: 15,
+    maxAttempts: 20,
+    extraConfig: {},
+  });
 
   const [hardware, setHardware] = useState('L4');
   const [minVramGb, setMinVramGb] = useState(0);
+  const [reuseSession, setReuseSession] = useState('');
   const [useDrive, setUseDrive] = useState(false);
   const [autoStopOnFinish, setAutoStopOnFinish] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(false);
 
   const [activeRun, setActiveRun] = useState<RunRecord | null>(null);
+  const activeRunIdRef = useRef<string | null>(null);
+  activeRunIdRef.current = activeRun?.id ?? null;
+
   const [logs, setLogs] = useState<RunEventRecord[]>([]);
   const [starting, setStarting] = useState(false);
   const [updateMsg, setUpdateMsg] = useState('');
   const recipeFileRef = useRef<HTMLInputElement>(null);
 
-  const loadCatalog = useCallback(async () => {
-    try {
-      const res = await host.fetchJson<{ engines: EngineCatalogItem[]; datasets: DatasetRecord[] }>(
-        `/api/plugins/${pluginId}/catalog`,
-      );
-      setEngines(res.engines);
-      setDatasets(res.datasets);
-      if (!engineId && res.engines[0]) {
-        setEngineId(res.engines[0].id);
-        const firstRec = res.engines[0].recipes[0];
-        if (firstRec) applyRecipe(firstRec);
-      }
-      if (!datasetId && res.datasets[0]) {
-        setDatasetId(res.datasets[0].id);
-      }
-    } catch (err) {
-      host.toast('error', '加载炼丹目录失败', err instanceof Error ? err.message : String(err));
-    }
-  }, [host, pluginId, engineId, datasetId]);
-
-  const applyRecipe = (rec: TrainingRecipe) => {
+  const applyRecipe = useCallback((rec: TrainingRecipe) => {
     setRecipeId(rec.id);
     const c = rec.defaultConfig;
     if (typeof c.steps === 'number') setSteps(c.steps);
-    if (typeof c.learningRate === 'number') setLearningRate(c.learningRate);
     if (typeof c.loraRank === 'number') setLoraRank(c.loraRank);
-    if (typeof c.batchSize === 'number') setBatchSize(c.batchSize);
-    if (typeof c.gradAccum === 'number') setGradAccum(c.gradAccum);
-    if (typeof c.saveEvery === 'number') setSaveEvery(c.saveEvery);
-    if (typeof c.resolution === 'number') setResolution(c.resolution);
-    if (typeof c.disableSampling === 'boolean') setDisableSampling(c.disableSampling);
-    if (typeof c.cacheTextEmbeddings === 'boolean') setCacheTextEmbeddings(c.cacheTextEmbeddings);
-    setExtraConfig({ ...c });
-  };
+    setAdv((prev) => ({
+      ...prev,
+      learningRate: typeof c.learningRate === 'number' ? c.learningRate : prev.learningRate,
+      batchSize: typeof c.batchSize === 'number' ? c.batchSize : prev.batchSize,
+      gradAccum: typeof c.gradAccum === 'number' ? c.gradAccum : prev.gradAccum,
+      saveEvery: typeof c.saveEvery === 'number' ? c.saveEvery : prev.saveEvery,
+      resolution: typeof c.resolution === 'number' ? c.resolution : prev.resolution,
+      disableSampling: typeof c.disableSampling === 'boolean' ? c.disableSampling : prev.disableSampling,
+      cacheTextEmbeddings: typeof c.cacheTextEmbeddings === 'boolean' ? c.cacheTextEmbeddings : prev.cacheTextEmbeddings,
+      extraConfig: { ...c },
+    }));
+  }, []);
 
+  const loadCatalog = useCallback(async () => {
+    try {
+      const res = await host.fetchJson<{
+        engines: EngineCatalogItem[];
+        datasets: DatasetRecord[];
+        providers: ProviderCatalogItem[];
+      }>(`/api/plugins/${pluginId}/catalog`);
+      setEngines(res.engines);
+      setDatasets(res.datasets);
+      setProviders(res.providers ?? []);
+      setProviderId((prev) => prev || res.providers?.[0]?.id || '');
+      setEngineId((prev) => {
+        if (prev && res.engines.some((e) => e.id === prev)) return prev;
+        const first = res.engines[0];
+        if (first?.recipes[0]) applyRecipe(first.recipes[0]);
+        return first?.id || '';
+      });
+      setDatasetId((prev) => (prev && res.datasets.some((d) => d.id === prev) ? prev : res.datasets[0]?.id || ''));
+    } catch (err) {
+      host.toast('error', '加载炼丹目录失败', err instanceof Error ? err.message : String(err));
+    }
+  }, [host, pluginId, applyRecipe]);
+
+  // Load catalog and restore latest train run ONLY ONCE on mount (never clobbering activeRun on select changes!)
   useEffect(() => {
     void loadCatalog();
-    // Restore latest active train run if exists
     host
       .fetchJson<{ runs: RunRecord[] }>('/api/core/runs?kind=train&limit=1')
       .then((res) => {
@@ -119,17 +139,18 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       .catch(() => {});
   }, [host, loadCatalog]);
 
+  // Stable SSE subscription using activeRunIdRef (never re-subscribes on every metric tick!)
   useEffect(() => {
     return host.subscribe((ev) => {
       if (ev.type === 'run.updated' && ev.run.pluginId === pluginId) {
         setActiveRun(ev.run);
-      } else if (ev.type === 'run.log' && activeRun && ev.runId === activeRun.id) {
+      } else if (ev.type === 'run.log' && activeRunIdRef.current && ev.runId === activeRunIdRef.current) {
         setLogs((prev) => [...prev.slice(-399), ev.entry]);
       } else if (ev.type === 'dataset.changed') {
         void loadCatalog();
       }
     });
-  }, [host, pluginId, activeRun, loadCatalog]);
+  }, [host, pluginId, loadCatalog]);
 
   const currentEngine = useMemo(() => engines.find((e) => e.id === engineId) ?? null, [engines, engineId]);
   const currentRecipe = useMemo(
@@ -157,25 +178,30 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         method: 'POST',
         body: JSON.stringify({
           jobName,
+          providerId: providerId || undefined,
           engineId,
           recipeId: currentRecipe?.id || recipeId,
           datasetId,
           hardware,
           minVramMib: Math.round(minVramGb * 1024),
+          reuseSession: reuseSession.trim() || undefined,
+          retryIntervalSec: adv.retryIntervalSec,
+          maxAttempts: adv.maxAttempts,
           useDrive,
+          driveSubdir: adv.driveSubdir.trim() || 'ai-toolkit',
           autoStopOnFinish,
           triggerWord,
           steps,
-          learningRate,
+          learningRate: adv.learningRate,
           loraRank,
-          batchSize,
-          gradAccum,
-          saveEvery,
-          resolution,
-          disableSampling,
-          cacheTextEmbeddings,
-          resumeCheckpointPath: resumeCheckpointPath.trim() || undefined,
-          extraConfig,
+          batchSize: adv.batchSize,
+          gradAccum: adv.gradAccum,
+          saveEvery: adv.saveEvery,
+          resolution: adv.resolution,
+          disableSampling: adv.disableSampling,
+          cacheTextEmbeddings: adv.cacheTextEmbeddings,
+          resumeCheckpointPath: adv.resumeCheckpointPath.trim() || undefined,
+          extraConfig: adv.extraConfig,
         }),
       });
       setActiveRun(res.run);
@@ -228,9 +254,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     }
   };
 
-  const isRunning = Boolean(
-    activeRun && ['grabbing', 'mounting', 'awaiting_auth', 'uploading', 'installing', 'running', 'finishing'].includes(activeRun.status),
-  );
+  const isRunning = Boolean(activeRun && ACTIVE_TRAIN_STATUSES.includes(activeRun.status));
 
   return (
     <div className="max-w-6xl mx-auto px-7 py-7 space-y-6">
@@ -258,7 +282,6 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         </div>
       </div>
 
-      {/* Core Minimalist Configuration Grid (6 essential controls on primary surface) */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <Card elevated className="lg:col-span-2">
           <CardHeader>
@@ -367,12 +390,24 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           </CardContent>
         </Card>
 
-        {/* Cloud GPU & Pre-flight Estimator Card */}
         <Card elevated>
           <CardHeader>
             <CardTitle>云端算力与预估</CardTitle>
           </CardHeader>
-          <CardContent className="space-y-4">
+          <CardContent className="space-y-3.5">
+            {providers.length > 1 ? (
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium">算力引擎</label>
+                <Select value={providerId} onChange={(e) => setProviderId(e.target.value)}>
+                  {providers.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.displayName}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+            ) : null}
+
             <div className="space-y-1.5">
               <label className="text-xs font-medium">目标显卡</label>
               <Select value={hardware} onChange={(e) => setHardware(e.target.value)}>
@@ -382,6 +417,16 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                   </option>
                 ))}
               </Select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium">复用已有会话（留空则自动抢新卡）</label>
+              <Input
+                value={reuseSession}
+                onChange={(e) => setReuseSession(e.target.value)}
+                placeholder="选填：已有会话名（复用时不自动停卡）"
+                className="font-mono"
+              />
             </div>
 
             <div className="space-y-1.5">
@@ -420,163 +465,18 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         </Card>
       </div>
 
-      {/* Live SSE Training Monitor */}
       {activeRun ? (
-        <Card elevated>
-          <CardHeader>
-            <div className="flex items-center gap-2.5">
-              <StatusDot
-                tone={
-                  activeRun.status === 'completed'
-                    ? 'active'
-                    : activeRun.status === 'failed'
-                      ? 'error'
-                      : isRunning
-                        ? 'warning'
-                        : 'idle'
-                }
-                pulse={isRunning}
-              />
-              <CardTitle>{activeRun.title}</CardTitle>
-              <Badge tone="neutral">{activeRun.status}</Badge>
-              {activeRun.session?.name ? <Badge tone="accent">{activeRun.session.name}</Badge> : null}
-            </div>
-            {isRunning ? (
-              <div className="flex items-center gap-2">
-                <Button variant="secondary" size="sm" onClick={() => handleCancel(false)}>
-                  <Square className="w-3 h-3" />
-                  仅停训练（留卡）
-                </Button>
-                <Button variant="danger" size="sm" onClick={() => handleCancel(true)}>
-                  <Square className="w-3 h-3" />
-                  停训并释放云卡
-                </Button>
-              </div>
-            ) : null}
-          </CardHeader>
-          <CardContent className="space-y-4">
-            {activeRun.metrics.authUrl ? (
-              <div
-                style={{ background: 'rgba(255,149,0,0.1)', border: '1px solid rgba(255,149,0,0.3)' }}
-                className="rounded-xl p-4 flex flex-wrap items-center justify-between gap-3"
-              >
-                <div className="text-xs space-y-1">
-                  <div className="font-semibold">需要完成 Google Drive 浏览器授权</div>
-                  <div style={{ color: 'var(--nova-text-secondary)' }}>
-                    请确保使用同一账号（{activeRun.metrics.authAccountEmail || '当前 Colab 账号'}）打开授权页完成后点击确认。
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Button variant="secondary" size="sm" onClick={() => host.openExternal(activeRun.metrics.authUrl!)}>
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    打开授权链接
-                  </Button>
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    onClick={() =>
-                      host.fetchJson(`/api/plugins/${pluginId}/confirm-drive`, {
-                        method: 'POST',
-                        body: JSON.stringify({ runId: activeRun.id }),
-                      })
-                    }
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    我已完成授权，继续挂载
-                  </Button>
-                </div>
-              </div>
-            ) : null}
-
-            <div className="space-y-1.5">
-              <div className="flex justify-between text-xs tabular-nums">
-                <span style={{ color: 'var(--nova-text-secondary)' }}>{activeRun.metrics.message || activeRun.status}</span>
-                {activeRun.metrics.totalSteps ? (
-                  <span className="font-medium">
-                    {activeRun.metrics.step ?? 0} / {activeRun.metrics.totalSteps}
-                    {typeof activeRun.metrics.loss === 'number' ? ` · loss ${activeRun.metrics.loss.toFixed(4)}` : ''}
-                  </span>
-                ) : null}
-              </div>
-              {activeRun.metrics.totalSteps ? (
-                <ProgressBar value={activeRun.metrics.step ?? 0} max={activeRun.metrics.totalSteps} />
-              ) : null}
-            </div>
-
-            <TerminalLog lines={logs} />
-          </CardContent>
-        </Card>
+        <TrainerRunPanel host={host} pluginId={pluginId} activeRun={activeRun} logs={logs} onCancel={handleCancel} />
       ) : null}
 
-      {/* Apple Right-side Inspector Drawer for Progressive Disclosure */}
-      <InspectorDrawer
+      <TrainerInspector
         open={inspectorOpen}
-        title="高级训练参数 (Inspector)"
-        subtitle={currentRecipe?.name}
         onClose={() => setInspectorOpen(false)}
-      >
-        <div className="space-y-4">
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <label className="text-xs font-medium">学习率 (LR)</label>
-              <Input type="number" step="0.00001" value={learningRate} onChange={(e) => setLearningRate(Number(e.target.value))} />
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium">分辨率</label>
-              <Input type="number" value={resolution} onChange={(e) => setResolution(Number(e.target.value) || 1024)} />
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium">Batch Size</label>
-              <Input type="number" value={batchSize} onChange={(e) => setBatchSize(Number(e.target.value) || 1)} />
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium">梯度累积</label>
-              <Input type="number" value={gradAccum} onChange={(e) => setGradAccum(Number(e.target.value) || 1)} />
-            </div>
-            <div className="space-y-1 col-span-2">
-              <label className="text-xs font-medium">保存间隔 (Save Every Steps)</label>
-              <Input type="number" value={saveEvery} onChange={(e) => setSaveEvery(Number(e.target.value) || 250)} />
-            </div>
-          </div>
-
-          <div className="space-y-2.5 pt-1">
-            <Switch checked={disableSampling} onChange={setDisableSampling} label="关闭中途采样图 (disable_sampling)" />
-            <Switch checked={cacheTextEmbeddings} onChange={setCacheTextEmbeddings} label="缓存文本嵌入防 OOM (cache_text_embeddings)" />
-          </div>
-
-          <div className="space-y-1.5 pt-2" style={{ borderTop: '1px solid var(--nova-border)' }}>
-            <label className="text-xs font-medium">断点续训检查点（选填 `.safetensors`）</label>
-            <div className="flex gap-2">
-              <Input
-                value={resumeCheckpointPath}
-                onChange={(e) => setResumeCheckpointPath(e.target.value)}
-                placeholder="选填本机检查点文件路径"
-                className="font-mono"
-              />
-              <Button
-                variant="secondary"
-                onClick={async () => {
-                  const f = await host.pickFile({ title: '选择续训检查点', extensions: ['safetensors', 'pt'] });
-                  if (f) setResumeCheckpointPath(f);
-                }}
-              >
-                <FolderOpen className="w-3.5 h-3.5" />
-              </Button>
-            </div>
-          </div>
-
-          {currentRecipe?.advancedFields.length ? (
-            <div className="pt-2" style={{ borderTop: '1px solid var(--nova-border)' }}>
-              <div className="text-xs font-semibold mb-3">引擎专属扩展参数</div>
-              <SchemaForm
-                fields={currentRecipe.advancedFields}
-                values={extraConfig}
-                onChange={(k, v) => setExtraConfig((prev) => ({ ...prev, [k]: v }))}
-              />
-            </div>
-          ) : null}
-        </div>
-      </InspectorDrawer>
+        host={host}
+        recipe={currentRecipe}
+        state={adv}
+        onChange={(k, v) => setAdv((prev) => ({ ...prev, [k]: v }))}
+      />
     </div>
   );
 };

@@ -4,7 +4,7 @@ export const SettingsFieldSchema = z.object({
   key: z.string().min(1),
   label: z.string().min(1),
   description: z.string().optional(),
-  type: z.enum(['text', 'password', 'number', 'boolean', 'select', 'path', 'folder']),
+  type: z.enum(['text', 'textarea', 'password', 'number', 'boolean', 'select', 'path', 'folder']),
   defaultValue: z.union([z.string(), z.number(), z.boolean()]).optional(),
   placeholder: z.string().optional(),
   secret: z.boolean().optional(),

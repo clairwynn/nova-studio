@@ -1,7 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { FolderPlus, Upload, RefreshCw, RotateCw, Trash2, AlertTriangle } from 'lucide-react';
 import type { PluginDescriptor } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, SegmentedControl, StatusDot, Switch } from '@nova/ui';
+import { Badge, Button, Card, CardContent, Modal, SegmentedControl, StatusDot, Switch } from '@nova/ui';
 import { apiFetch } from '../lib/api.js';
 import { pickDirectory } from '../lib/desktopBridge.js';
 import { useToast } from '../lib/toast.js';
@@ -22,6 +22,7 @@ export const PluginsPage: React.FC<{
   const { toast } = useToast();
   const [filter, setFilter] = useState('all');
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [uninstallTarget, setUninstallTarget] = useState<PluginDescriptor | null>(null);
   const zipInputRef = useRef<HTMLInputElement>(null);
 
   const filtered = plugins.filter((p) => filter === 'all' || p.manifest.category === filter);
@@ -180,7 +181,7 @@ export const PluginsPage: React.FC<{
 
                 <div className="flex items-center justify-between pt-2" style={{ borderTop: '1px solid var(--nova-border)' }}>
                   <div className="flex items-center gap-1 flex-wrap">
-                    {p.manifest.permissions.slice(0, 3).map((perm) => (
+                    {p.manifest.permissions.map((perm) => (
                       <Badge key={perm} tone="neutral">
                         {perm}
                       </Badge>
@@ -201,7 +202,7 @@ export const PluginsPage: React.FC<{
                         variant="ghost"
                         size="sm"
                         disabled={isBusy}
-                        onClick={() => runAction(p.manifest.id, 'uninstall')}
+                        onClick={() => setUninstallTarget(p)}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                         卸载
@@ -214,6 +215,32 @@ export const PluginsPage: React.FC<{
           );
         })}
       </div>
+
+      <Modal open={uninstallTarget !== null} title="确认卸载外部插件？" onClose={() => setUninstallTarget(null)}>
+        {uninstallTarget ? (
+          <div className="space-y-4">
+            <p className="text-xs leading-relaxed" style={{ color: 'var(--nova-text-secondary)' }}>
+              卸载「{uninstallTarget.manifest.name}」（{uninstallTarget.manifest.id}）将立即停用其路由与能力，并永久清理该插件的安装目录、配置项与私有数据目录。
+            </p>
+            <div className="flex justify-end gap-2">
+              <Button variant="secondary" onClick={() => setUninstallTarget(null)}>
+                取消
+              </Button>
+              <Button
+                variant="danger"
+                disabled={busyId !== null}
+                onClick={async () => {
+                  const id = uninstallTarget.manifest.id;
+                  setUninstallTarget(null);
+                  await runAction(id, 'uninstall');
+                }}
+              >
+                确认卸载
+              </Button>
+            </div>
+          </div>
+        ) : null}
+      </Modal>
     </div>
   );
 };

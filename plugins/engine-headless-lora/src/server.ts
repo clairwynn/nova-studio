@@ -266,6 +266,9 @@ export default defineServerPlugin({
       listRecipes: async () => [...BUILTIN_RECIPES, ...loadCustomRecipes()],
       importRecipe: async (recipe) => {
         const parsed = TrainingRecipeSchema.parse({ ...recipe, engineId: ctx.pluginId, isBuiltin: false });
+        if (BUILTIN_RECIPES.some((b) => b.id === parsed.id)) {
+          throw new Error(`配方 ID "${parsed.id}" 与官方内置配方冲突，请更换 ID 后重试`);
+        }
         const list = loadCustomRecipes().filter((r) => r.id !== parsed.id);
         list.push(parsed);
         saveCustomRecipes(list);
@@ -278,7 +281,7 @@ export default defineServerPlugin({
         saveCustomRecipes(next);
         return true;
       },
-      buildInstallScript: () => {
+      buildInstallScript: (_runCtx, _spec) => {
         const repo = getRepoUrl().replace(/'/g, `'\\''`);
         const ref = getPinnedRef().replace(/'/g, `'\\''`);
         const uvTimeout = getUvTimeout();
@@ -302,6 +305,7 @@ ffmpeg.ensure_ffmpeg()
 print('[+] 无头训练内核安装完成 (manager.spec.build_spec)')
 PY`;
       },
+      resolveCheckpointRemoteDir: (spec, runCtx) => `${runCtx.remoteOutputDir}/${spec.jobName}`,
       buildJobFiles: (spec, runCtx): RemoteFilePayload[] => {
         const allRecipes = [...BUILTIN_RECIPES, ...loadCustomRecipes()];
         const recipe = allRecipes.find((r) => r.id === spec.recipeId) ?? BUILTIN_RECIPES[0]!;

@@ -12,6 +12,10 @@ import {
   type TrainProgressEvent,
 } from '@nova/plugin-sdk';
 
+export function shQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
 const DEFAULT_CUSTOM_RECIPE: TrainingRecipe = {
   id: 'custom-script-default',
   engineId: 'nova.engine-custom-script',
@@ -38,23 +42,33 @@ const DEFAULT_CUSTOM_RECIPE: TrainingRecipe = {
     {
       key: 'customInstallScript',
       label: '本次任务覆盖安装脚本（选填）',
-      type: 'text',
-      placeholder: '留空使用引擎默认安装脚本',
+      type: 'textarea',
+      placeholder: '留空使用引擎默认安装脚本（支持多行 Bash）',
     },
     {
       key: 'customLaunchTemplate',
       label: '本次任务覆盖启动命令（选填）',
-      type: 'text',
-      placeholder: '可用变量：{{DATASET_DIR}} {{OUTPUT_DIR}} {{STEPS}} {{LR}} {{RANK}} {{JOB_NAME}}',
+      type: 'textarea',
+      placeholder: '可用变量：{{DATASET_DIR}} {{OUTPUT_DIR}} {{STEPS}} {{LR}} {{RANK}} {{JOB_NAME}} {{TRIGGER}}',
     },
   ],
   warnings: ['请确保自定义脚本将权重输出写入 {{OUTPUT_DIR}}，以便结束时自动打包并分片回传本机。'],
 };
 
+/**
+ * Safely renders a shell command template:
+ * - Numeric variables are interpolated as plain numbers.
+ * - String variables are strictly POSIX single-quoted so spaces and metacharacters cannot split tokens or inject commands.
+ */
 export function renderCommandTemplate(template: string, vars: Record<string, string | number>): string {
-  return template.replace(/\{\{([A-Z0-9_]+)\}\}/g, (_m, key: string) =>
-    key in vars ? String(vars[key]) : '',
-  );
+  return template.replace(/\{\{([A-Z0-9_]+)\}\}/g, (_m, key: string) => {
+    if (!(key in vars)) return '';
+    const v = vars[key];
+    if (typeof v === 'number') {
+      return Number.isFinite(v) ? String(v) : '0';
+    }
+    return shQuote(String(v ?? ''));
+  });
 }
 
 export function parseWithCustomRegex(
@@ -84,6 +98,15 @@ export function parseWithCustomRegex(
   return { step, totalSteps, loss };
 }
 
+export function buildCustomInstallScript(defaultScript: string, spec?: TrainJobSpec): string {
+  const override =
+    typeof spec?.extraConfig?.customInstallScript === 'string' && spec.extraConfig.customInstallScript.trim()
+      ? spec.extraConfig.customInstallScript.trim()
+      : '';
+  const body = override || defaultScript || 'echo "ready"';
+  return `set -euo pipefail\n${body}`;
+}
+
 export default defineServerPlugin({
   activate(ctx: PluginContext) {
     const customRecipesFile = path.join(ctx.dataDir, 'recipes.json');
@@ -99,6 +122,9 @@ export default defineServerPlugin({
         return [];
       }
     };
+    const saveExtra = (list: TrainingRecipe[]): void => {
+      fs.writeFileSync(customRecipesFile, JSON.stringify(list, null, 2), 'utf8');
+    };
 
     const engine: TrainingEngine = {
       id: ctx.pluginId,
@@ -108,14 +134,24 @@ export default defineServerPlugin({
       listRecipes: async () => [DEFAULT_CUSTOM_RECIPE, ...loadExtra()],
       importRecipe: async (recipe) => {
         const parsed = TrainingRecipeSchema.parse({ ...recipe, engineId: ctx.pluginId, isBuiltin: false });
+        if (parsed.id === DEFAULT_CUSTOM_RECIPE.id) {
+          throw new Error(`配方 ID "${parsed.id}" 与内置模板冲突，请更换 ID 后重试`);
+        }
         const list = loadExtra().filter((r) => r.id !== parsed.id);
         list.push(parsed);
-        fs.writeFileSync(customRecipesFile, JSON.stringify(list, null, 2), 'utf8');
+        saveExtra(list);
         return parsed;
       },
-      buildInstallScript: () => {
-        const script = ctx.settings.get<string>('installScript', 'echo "ready"');
-        return `set -euo pipefail\n${script}`;
+      deleteRecipe: async (recipeId) => {
+        const prev = loadExtra();
+        const next = prev.filter((r) => r.id !== recipeId);
+        if (next.length === prev.length) return false;
+        saveExtra(next);
+        return true;
+      },
+      buildInstallScript: (_runCtx, spec) => {
+        const defaultScript = ctx.settings.get<string>('installScript', 'echo "ready"');
+        return buildCustomInstallScript(defaultScript, spec);
       },
       buildJobFiles: (spec, runCtx): RemoteFilePayload[] => [
         {
@@ -138,21 +174,24 @@ export default defineServerPlugin({
           JOB_NAME: spec.jobName,
           TRIGGER: spec.triggerWord,
         });
+        const qSecrets = shQuote(runCtx.remoteSecretsPath);
+        const qOut = shQuote(runCtx.remoteOutputDir);
+        const qExit = shQuote(`${runCtx.remoteRunDir}/train.exit`);
         return `#!/usr/bin/env bash
 set -euo pipefail
-cleanup() { rm -f '${runCtx.remoteSecretsPath}'; }
+cleanup() { rm -f ${qSecrets}; }
 trap cleanup EXIT
-if [ -f '${runCtx.remoteSecretsPath}' ]; then
-  chmod 600 '${runCtx.remoteSecretsPath}'
+if [ -f ${qSecrets} ]; then
+  chmod 600 ${qSecrets}
   set -a
-  source '${runCtx.remoteSecretsPath}'
+  source ${qSecrets}
   set +a
 fi
-mkdir -p '${runCtx.remoteOutputDir}'
+mkdir -p ${qOut}
 set +e
 ${cmd}
 rc=$?
-echo "$rc" > '${runCtx.remoteRunDir}/train.exit'
+echo "$rc" > ${qExit}
 exit $rc`;
       },
       parseLogLine: (line) =>

@@ -320,9 +320,24 @@ export const InspectorDrawer: React.FC<{
   onClose: () => void;
   children: React.ReactNode;
 }> = ({ open, title, subtitle, onClose, children }) => {
+  React.useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/20 backdrop-blur-[2px]" onClick={onClose}>
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+      className="fixed inset-0 z-50 flex justify-end bg-black/20 backdrop-blur-[2px]"
+      onClick={onClose}
+    >
       <aside
         style={{
           background: 'var(--nova-surface-elevated)',
@@ -361,9 +376,21 @@ export const Modal: React.FC<{
   children: React.ReactNode;
   maxWidthClass?: string;
 }> = ({ open, title, onClose, children, maxWidthClass = 'max-w-lg' }) => {
+  React.useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/25 backdrop-blur-[3px]"
       onClick={onClose}
     >
@@ -412,9 +439,10 @@ export const TerminalLog: React.FC<{
   maxHeightClass?: string;
 }> = ({ lines, maxHeightClass = 'max-h-[360px]' }) => {
   const ref = React.useRef<HTMLDivElement>(null);
+  const lastSeq = lines[lines.length - 1]?.seq;
   React.useEffect(() => {
     if (ref.current) ref.current.scrollTop = ref.current.scrollHeight;
-  }, [lines.length]);
+  }, [lines.length, lastSeq]);
 
   return (
     <div

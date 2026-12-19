@@ -1,11 +1,12 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { apiFetch } from './api.js';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
 
 interface ThemeCtxValue {
   mode: ThemeMode;
   resolved: 'light' | 'dark';
-  setMode: (m: ThemeMode) => void;
+  setMode: (m: ThemeMode, persistToServer?: boolean) => void;
 }
 
 const ThemeCtx = createContext<ThemeCtxValue>({
@@ -27,6 +28,20 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     typeof window !== 'undefined' ? window.matchMedia('(prefers-color-scheme: dark)').matches : false,
   );
 
+  // Hydrate theme from SQLite core settings on initial boot so topbar & Settings stay consistent
+  useEffect(() => {
+    apiFetch<{ scopes: { scope: string; values: Record<string, unknown> }[] }>('/api/core/settings')
+      .then((res) => {
+        const core = res.scopes.find((s) => s.scope === 'core');
+        const serverTheme = core?.values?.theme;
+        if (serverTheme === 'light' || serverTheme === 'dark' || serverTheme === 'system') {
+          setModeState(serverTheme);
+          localStorage.setItem('nova.theme', serverTheme);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const handler = (e: MediaQueryListEvent) => setSystemDark(e.matches);
@@ -45,10 +60,16 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, [resolved]);
 
-  const setMode = (m: ThemeMode) => {
+  const setMode = useCallback((m: ThemeMode, persistToServer = true) => {
     setModeState(m);
     localStorage.setItem('nova.theme', m);
-  };
+    if (persistToServer) {
+      apiFetch('/api/core/settings/core', {
+        method: 'PUT',
+        body: JSON.stringify({ theme: m }),
+      }).catch(() => {});
+    }
+  }, []);
 
   return <ThemeCtx.Provider value={{ mode, resolved, setMode }}>{children}</ThemeCtx.Provider>;
 };

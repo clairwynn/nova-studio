@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Play, Square, ExternalLink, RefreshCw, Sparkles, CheckCircle2, Monitor } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Play, Square, ExternalLink, RefreshCw, Sparkles, CheckCircle2, Monitor, UploadCloud } from 'lucide-react';
 import type { PluginClientHost, RunEventRecord, RunRecord } from '@nova/plugin-sdk';
 import {
   Badge,
@@ -9,6 +9,7 @@ import {
   CardHeader,
   CardTitle,
   Input,
+  Modal,
   Select,
   StatusDot,
   Switch,
@@ -23,16 +24,25 @@ interface LocalComfyMeta {
   loras: { relPath: string; sizeMb: number }[];
 }
 
+const ACTIVE_STATUSES = ['grabbing', 'mounting', 'awaiting_auth', 'installing', 'uploading', 'running', 'cancelling'];
+
 const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pluginId }) => {
   const [meta, setMeta] = useState<LocalComfyMeta | null>(null);
   const [hardware, setHardware] = useState('L4');
   const [localPort, setLocalPort] = useState('8188');
+  const [reuseSession, setReuseSession] = useState('');
+  const [driveSubdir, setDriveSubdir] = useState('ai-toolkit');
   const [syncWorkflows, setSyncWorkflows] = useState(true);
   const [useDrive, setUseDrive] = useState(false);
   const [selectedLoras, setSelectedLoras] = useState<string[]>([]);
   const [activeRun, setActiveRun] = useState<RunRecord | null>(null);
+  const activeRunIdRef = useRef<string | null>(null);
+  activeRunIdRef.current = activeRun?.id ?? null;
+
   const [logs, setLogs] = useState<RunEventRecord[]>([]);
   const [busy, setBusy] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [confirmRedeploy, setConfirmRedeploy] = useState(false);
 
   const loadMeta = useCallback(async () => {
     try {
@@ -63,13 +73,14 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     return host.subscribe((ev) => {
       if (ev.type === 'run.updated' && ev.run.pluginId === pluginId) {
         setActiveRun(ev.run);
-      } else if (ev.type === 'run.log' && activeRun && ev.runId === activeRun.id) {
+      } else if (ev.type === 'run.log' && activeRunIdRef.current && ev.runId === activeRunIdRef.current) {
         setLogs((prev) => [...prev.slice(-299), ev.entry]);
       }
     });
-  }, [host, pluginId, activeRun]);
+  }, [host, pluginId]);
 
-  const handleStart = async () => {
+  const executeStart = async () => {
+    setConfirmRedeploy(false);
     setBusy(true);
     setLogs([]);
     try {
@@ -78,9 +89,11 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         body: JSON.stringify({
           hardware,
           localPort: Number(localPort) || 8188,
+          reuseSession: reuseSession.trim() || undefined,
           syncWorkflows,
           syncLoras: selectedLoras,
           useDrive,
+          driveSubdir: driveSubdir.trim() || 'ai-toolkit',
         }),
       });
       setActiveRun(res.run);
@@ -89,6 +102,33 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       host.toast('error', '启动失败', err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleStartClick = () => {
+    if (activeRun?.status === 'running' && !reuseSession.trim()) {
+      setConfirmRedeploy(true);
+      return;
+    }
+    void executeStart();
+  };
+
+  const handleSyncAssets = async () => {
+    if (!activeRun) return;
+    setSyncing(true);
+    try {
+      const res = await host.fetchJson<{ workflowFiles: number; loraFiles: number }>(
+        `/api/plugins/${pluginId}/sync-assets`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ runId: activeRun.id, syncWorkflows, syncLoras: selectedLoras }),
+        },
+      );
+      host.toast('success', '资产同步完成', `已同步 ${res.workflowFiles} 个工作流与 ${res.loraFiles} 个 LoRA`);
+    } catch (err) {
+      host.toast('error', '同步资产失败', err instanceof Error ? err.message : String(err));
+    } finally {
+      setSyncing(false);
     }
   };
 
@@ -107,9 +147,17 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     }
   };
 
-  const isRunning = Boolean(
-    activeRun && ['grabbing', 'mounting', 'awaiting_auth', 'installing', 'uploading', 'running'].includes(activeRun.status),
-  );
+  const handleConfirmDrive = async () => {
+    try {
+      await host.fetchJson(`/api/plugins/${pluginId}/confirm-drive`, { method: 'POST', body: '{}' });
+      host.toast('info', '已确认授权，正在继续挂载 Drive');
+    } catch (err) {
+      host.toast('error', '确认授权失败', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const isRunning = Boolean(activeRun && ACTIVE_STATUSES.includes(activeRun.status));
+  const showAuthBanner = activeRun?.status === 'awaiting_auth' && Boolean(activeRun.metrics.authUrl);
 
   return (
     <div className="max-w-5xl mx-auto px-7 py-7 space-y-6">
@@ -120,7 +168,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
             轻量隧道模式：外部浏览器直连或拉起本机 Comfy Desktop（绝不修改本机 installations.json）
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button variant="secondary" onClick={() => loadMeta()}>
             <RefreshCw className="w-3.5 h-3.5" />
             刷新本地资产
@@ -139,13 +187,24 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
               打开 Comfy Desktop
             </Button>
           ) : null}
-          {activeRun?.status === 'running' && activeRun.metrics.forwardUrl ? (
-            <Button variant="primary" onClick={() => host.openExternal(activeRun.metrics.forwardUrl!)}>
-              <ExternalLink className="w-3.5 h-3.5" />
-              在浏览器打开 ComfyUI
-            </Button>
+          {activeRun?.status === 'running' ? (
+            <>
+              <Button variant="secondary" disabled={syncing} onClick={handleSyncAssets}>
+                <UploadCloud className="w-3.5 h-3.5" />
+                {syncing ? '同步中...' : '同步工作流/LoRA'}
+              </Button>
+              {activeRun.metrics.forwardUrl ? (
+                <Button variant="primary" onClick={() => host.openExternal(activeRun.metrics.forwardUrl!)}>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  在浏览器打开 ComfyUI
+                </Button>
+              ) : null}
+              <Button variant="secondary" disabled={busy} onClick={handleStartClick}>
+                重新部署
+              </Button>
+            </>
           ) : (
-            <Button variant="primary" disabled={busy || isRunning} onClick={handleStart}>
+            <Button variant="primary" disabled={busy || isRunning} onClick={handleStartClick}>
               <Play className="w-3.5 h-3.5" />
               一键启动云端 ComfyUI
             </Button>
@@ -158,7 +217,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           <CardHeader>
             <CardTitle>显卡与转发配置</CardTitle>
           </CardHeader>
-          <CardContent className="space-y-4">
+          <CardContent className="space-y-3.5">
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <label className="text-xs font-medium">云端显卡</label>
@@ -166,6 +225,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                   <option value="L4">L4 · 22.5 GB（推荐）</option>
                   <option value="T4">T4 · 15 GB</option>
                   <option value="A100">A100 · 40 / 80 GB</option>
+                  <option value="H100">H100 · 80 GB（旗舰）</option>
                 </Select>
               </div>
               <div className="space-y-1.5">
@@ -173,7 +233,22 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                 <Input value={localPort} onChange={(e) => setLocalPort(e.target.value)} className="font-mono" />
               </div>
             </div>
-            <div className="space-y-2.5">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium">复用已有会话（选填）</label>
+                <Input
+                  value={reuseSession}
+                  onChange={(e) => setReuseSession(e.target.value)}
+                  placeholder="留空自动抢新卡"
+                  className="font-mono"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium">Drive 输出子目录</label>
+                <Input value={driveSubdir} onChange={(e) => setDriveSubdir(e.target.value)} placeholder="ai-toolkit" />
+              </div>
+            </div>
+            <div className="space-y-2.5 pt-1">
               <Switch
                 checked={syncWorkflows}
                 onChange={setSyncWorkflows}
@@ -195,7 +270,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                 本地产物目录暂无 `.safetensors` LoRA 文件
               </div>
             ) : (
-              <div className="max-h-36 overflow-y-auto space-y-1.5">
+              <div className="max-h-44 overflow-y-auto space-y-1.5">
                 {meta.loras.map((l) => {
                   const checked = selectedLoras.includes(l.relPath);
                   return (
@@ -232,7 +307,15 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           <CardHeader>
             <div className="flex items-center gap-2">
               <StatusDot
-                tone={activeRun.status === 'running' ? 'active' : activeRun.status === 'failed' ? 'error' : isRunning ? 'warning' : 'idle'}
+                tone={
+                  activeRun.status === 'running'
+                    ? 'active'
+                    : activeRun.status === 'failed'
+                      ? 'error'
+                      : isRunning
+                        ? 'warning'
+                        : 'idle'
+                }
                 pulse={isRunning}
               />
               <Sparkles className="w-4 h-4" />
@@ -252,7 +335,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
             ) : null}
           </CardHeader>
           <CardContent className="space-y-4">
-            {activeRun.metrics.authUrl ? (
+            {showAuthBanner ? (
               <div
                 style={{ background: 'rgba(255,149,0,0.1)', border: '1px solid rgba(255,149,0,0.3)' }}
                 className="rounded-xl p-3.5 flex items-center justify-between gap-3"
@@ -262,13 +345,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                   <Button variant="secondary" size="sm" onClick={() => host.openExternal(activeRun.metrics.authUrl!)}>
                     打开授权页
                   </Button>
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    onClick={() =>
-                      host.fetchJson(`/api/plugins/${pluginId}/confirm-drive`, { method: 'POST', body: '{}' })
-                    }
-                  >
+                  <Button variant="primary" size="sm" onClick={handleConfirmDrive}>
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     已完成授权
                   </Button>
@@ -282,6 +359,22 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           </CardContent>
         </Card>
       ) : null}
+
+      <Modal open={confirmRedeploy} title="确认重新部署 ComfyUI 云显卡？" onClose={() => setConfirmRedeploy(false)}>
+        <div className="space-y-4">
+          <p className="text-xs leading-relaxed" style={{ color: 'var(--nova-text-secondary)' }}>
+            当前已有运行中的 ComfyUI 实例（{activeRun?.title}）。重新部署新卡将先关闭现有端口转发并释放旧云卡（非复用卡），未保存到 Drive 或本机的临时生图将会丢失。
+          </p>
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" onClick={() => setConfirmRedeploy(false)}>
+              取消
+            </Button>
+            <Button variant="danger" onClick={() => void executeStart()}>
+              确认释放旧卡并重部署
+            </Button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 };

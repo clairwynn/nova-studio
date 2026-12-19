@@ -185,6 +185,11 @@ export class PluginManager {
     await this.deactivateEntry(entry);
     this.entries.delete(pluginId);
     this.storage.deletePluginState(pluginId);
+    this.storage.deleteScopeSettings(pluginId);
+    const pluginDataDir = path.join(this.opts.appDataRoot, 'plugin-data', pluginId);
+    if (fs.existsSync(pluginDataDir)) {
+      fs.rmSync(pluginDataDir, { recursive: true, force: true });
+    }
     if (fs.existsSync(entry.descriptor.sourcePath)) {
       fs.rmSync(entry.descriptor.sourcePath, { recursive: true, force: true });
     }
@@ -342,9 +347,20 @@ export class PluginManager {
       },
       events: this.events.createScoped(subs),
       settings: {
-        getAll: () => this.storage.getScopeSettings(manifest.id, false),
-        get: <T = unknown>(key: string, fallback?: T): T =>
-          this.storage.getSetting<T>(manifest.id, key, fallback),
+        getAll: () => {
+          const defaults: Record<string, unknown> = {};
+          for (const field of manifest.contributes.settings) {
+            if (field.defaultValue !== undefined) {
+              defaults[field.key] = field.defaultValue;
+            }
+          }
+          return { ...defaults, ...this.storage.getScopeSettings(manifest.id, false) };
+        },
+        get: <T = unknown>(key: string, fallback?: T): T => {
+          const manifestDefault = manifest.contributes.settings.find((f) => f.key === key)?.defaultValue;
+          const resolvedFallback = (fallback !== undefined ? fallback : manifestDefault) as T;
+          return this.storage.getSetting<T>(manifest.id, key, resolvedFallback);
+        },
         set: (key, value, opts) => {
           this.storage.setSetting(manifest.id, key, value, Boolean(opts?.secret));
           this.events.emit({ type: 'settings.changed', scope: manifest.id });

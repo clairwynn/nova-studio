@@ -75,7 +75,8 @@ export interface TrainingEngine {
   listRecipes(): Promise<TrainingRecipe[]>;
   importRecipe(recipe: TrainingRecipe): Promise<TrainingRecipe>;
   deleteRecipe?(recipeId: string): Promise<boolean>;
-  buildInstallScript(ctx: RemoteTrainContext): string;
+  buildInstallScript(ctx: RemoteTrainContext, spec?: TrainJobSpec): string;
+  resolveCheckpointRemoteDir?(spec: TrainJobSpec, ctx: RemoteTrainContext): string;
   buildJobFiles(spec: TrainJobSpec, ctx: RemoteTrainContext): RemoteFilePayload[];
   buildLaunchScript(spec: TrainJobSpec, ctx: RemoteTrainContext): string;
   parseLogLine(line: string): TrainProgressEvent | null;

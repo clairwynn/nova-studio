@@ -116,7 +116,7 @@ export interface ComputeProvider {
   uploadFile(session: ComputeSession, localPath: string, remotePath: string, opts?: TransferOptions): Promise<void>;
   downloadFile(session: ComputeSession, remotePath: string, localPath: string, opts?: TransferOptions): Promise<void>;
   packAndUploadDir?(session: ComputeSession, localDir: string, remoteDir: string, opts?: TransferOptions): Promise<{ fileCount: number; archiveBytes: number }>;
-  downloadAndExtractDir?(session: ComputeSession, remoteDir: string, localDir: string, opts?: TransferOptions): Promise<{ downloadedBytes: number }>;
+  downloadAndExtractDir?(session: ComputeSession, remoteDir: string, localDir: string, opts?: TransferOptions): Promise<{ downloadedBytes: number; fileCount: number }>;
   mountStorage?(session: ComputeSession, req: MountStorageRequest, hooks: InteractiveAuthHooks): Promise<MountStorageResult>;
   openPortForward(session: ComputeSession, remotePort: number, localPort: number): Promise<PortForwardInfo>;
   closePortForward(localPort: number): Promise<void>;

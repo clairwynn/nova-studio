@@ -1,10 +1,25 @@
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { parseWithCustomRegex, renderCommandTemplate } from '../../engine-custom-script/src/server.js';
+import {
+  buildCustomInstallScript,
+  parseWithCustomRegex,
+  renderCommandTemplate,
+} from '../../engine-custom-script/src/server.js';
 import { BUILTIN_RECIPES, parseHeadlessProgressLine } from '../../engine-headless-lora/src/server.js';
-import { estimateTrainingCost, shouldAutoStopAfterFinish } from '../src/policy.js';
+import {
+  estimateTrainingCost,
+  isDownloadNonEmpty,
+  resolveSafeLocalOutputDir,
+  sanitizeJobName,
+  shouldAutoStopAfterFinish,
+} from '../src/policy.js';
 
 describe('trainer-studio & pluggable engines invariants', () => {
   it('enforces zero-data-loss auto-stop guard across all completion/cancel cases', () => {
+    // Empty 10KB PAX tar (fileCount === 0) must NEVER count as downloadedLocal!
+    expect(isDownloadNonEmpty({ downloadedBytes: 10240, fileCount: 0 })).toBe(false);
+    expect(isDownloadNonEmpty({ downloadedBytes: 10240, fileCount: 2 })).toBe(true);
+
     // Normal finish: must NOT stop if both local download & Drive sync failed
     expect(
       shouldAutoStopAfterFinish({
@@ -54,6 +69,18 @@ describe('trainer-studio & pluggable engines invariants', () => {
     ).toBe(false);
   });
 
+  it('sanitizes jobName against path traversal and shell single-quote injection', () => {
+    const safe = sanitizeJobName("../../evil'; rm -rf /", 'fallback_job');
+    expect(safe).not.toContain('..');
+    expect(safe).not.toContain('/');
+    expect(safe).not.toContain("'");
+    expect(safe).not.toContain(';');
+
+    const root = path.resolve('data/output');
+    const out = resolveSafeLocalOutputDir(root, safe);
+    expect(out.startsWith(root + path.sep)).toBe(true);
+  });
+
   it('provides verified Anima & MOSS-Image L4 recipes and parses tqdm progress', () => {
     const anima = BUILTIN_RECIPES.find((r) => r.modelArch === 'anima');
     const moss = BUILTIN_RECIPES.find((r) => r.modelArch === 'moss_image');
@@ -67,14 +94,47 @@ describe('trainer-studio & pluggable engines invariants', () => {
     expect(parsed?.speedText).toBe('7.47s/it');
   });
 
-  it('renders custom-script command templates and parses custom regex metrics', () => {
-    const cmd = renderCommandTemplate('python train.py --data {{DATASET_DIR}} --steps {{STEPS}}', {
-      DATASET_DIR: '/content/runs/r1/dataset',
-      STEPS: 1500,
-    });
-    expect(cmd).toBe('python train.py --data /content/runs/r1/dataset --steps 1500');
+  it('shell-quotes custom-script string vars, wires customInstallScript, and parses regex metrics', () => {
+    const cmd = renderCommandTemplate(
+      'python train.py --data {{DATASET_DIR}} --trigger {{TRIGGER}} --steps {{STEPS}}',
+      {
+        DATASET_DIR: '/content/runs/r1/dataset',
+        TRIGGER: "ohwx style'; rm -rf /",
+        STEPS: 1500,
+      },
+    );
+    expect(cmd).toBe(
+      `python train.py --data '/content/runs/r1/dataset' --trigger 'ohwx style'\\''; rm -rf /' --steps 1500`,
+    );
 
-    const metric = parseWithCustomRegex('epoch 2 | step 320/1500 | loss=0.0891', '(\\d+)\\s*/\\s*(\\d+)', 'loss[:=]\\s*([0-9.]+)');
+    const script = buildCustomInstallScript('pip install default', {
+      runId: 'r1',
+      jobName: 'j1',
+      engineId: 'nova.engine-custom-script',
+      recipeId: 'custom-script-default',
+      datasetId: 'ds1',
+      datasetName: 'ds1',
+      datasetRemotePath: '/content/ds',
+      triggerWord: '',
+      steps: 100,
+      learningRate: 0.0001,
+      loraRank: 16,
+      batchSize: 1,
+      gradAccum: 1,
+      saveEvery: 50,
+      resolution: 1024,
+      disableSampling: true,
+      cacheTextEmbeddings: false,
+      extraConfig: { customInstallScript: 'pip install kohya' },
+    });
+    expect(script).toContain('pip install kohya');
+    expect(script).not.toContain('pip install default');
+
+    const metric = parseWithCustomRegex(
+      'epoch 2 | step 320/1500 | loss=0.0891',
+      '(\\d+)\\s*/\\s*(\\d+)',
+      'loss[:=]\\s*([0-9.]+)',
+    );
     expect(metric?.step).toBe(320);
     expect(metric?.totalSteps).toBe(1500);
     expect(metric?.loss).toBeCloseTo(0.0891);

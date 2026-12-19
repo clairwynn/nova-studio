@@ -1,3 +1,5 @@
+import path from 'node:path';
+
 export interface AutoStopDecisionInput {
   autoStop: boolean;
   reused: boolean;
@@ -19,6 +21,46 @@ export function shouldAutoStopAfterFinish(input: AutoStopDecisionInput): boolean
   }
   if (!input.autoStop || input.reused) return false;
   return input.downloadedLocal || input.syncedDrive;
+}
+
+/**
+ * Prevents empty 10KB PAX tar archives from bypassing the zero-data-loss guard.
+ * Requires at least one real extracted file (`fileCount > 0`).
+ */
+export function isDownloadNonEmpty(result: { downloadedBytes: number; fileCount: number }): boolean {
+  return result.fileCount > 0 && result.downloadedBytes > 0;
+}
+
+/**
+ * Strictly sanitizes a user-supplied jobName so it is safe for both local paths
+ * and remote POSIX paths / shell arguments (no traversal, no quotes, no slashes).
+ */
+export function sanitizeJobName(raw: string | undefined, fallback: string): string {
+  const cleaned = (raw ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/^\.+/, '')
+    .replace(/\.{2,}/g, '_')
+    .slice(0, 64);
+  if (cleaned) return cleaned;
+  return fallback.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64) || 'nova_run';
+}
+
+/**
+ * Confines localOutputDir strictly inside outputRoot (blocks path traversal).
+ */
+export function resolveSafeLocalOutputDir(outputRoot: string, safeJobName: string): string {
+  const root = path.resolve(outputRoot);
+  const candidate = path.resolve(root, safeJobName);
+  const rel = path.relative(root, candidate);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`非法本地输出目录名：${safeJobName}`);
+  }
+  return candidate;
+}
+
+export function shQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 export function estimateTrainingCost(opts: {

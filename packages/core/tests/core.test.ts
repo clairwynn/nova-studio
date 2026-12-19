@@ -162,21 +162,42 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
           apiVersion: '1',
           category: 'utility',
           entry: { server: './dist/server.mjs' },
+          contributes: {
+            settings: [{ key: 'greeting', label: 'Greeting', type: 'text', defaultValue: 'ni-hao' }],
+          },
         }),
       ),
     );
     zip.addFile(
       'dist/server.mjs',
-      Buffer.from(`export default { activate(ctx) { ctx.registerRoute({ method: 'GET', path: '/hi', handler: () => ({ body: { hi: true } }) }); } };`),
+      Buffer.from(
+        `export default { activate(ctx) { ctx.settings.set('savedKey', 'val'); ctx.registerRoute({ method: 'GET', path: '/hi', handler: () => ({ body: { hi: true, greeting: ctx.settings.get('greeting') } }) }); } };`,
+      ),
     );
 
     const installed = await pm.installFromZip(zip.toBuffer());
     expect(installed.status).toBe('active');
     expect(installed.sourceType).toBe('user');
-    expect(pm.matchRoute('ext.hello', 'GET', '/hi')).not.toBeNull();
+    const matched = pm.matchRoute('ext.hello', 'GET', '/hi');
+    expect(matched).not.toBeNull();
+    const res = await matched!.route.handler({
+      method: 'GET',
+      path: '/hi',
+      query: {},
+      params: {},
+      body: undefined,
+      headers: {},
+      rawRequest: {},
+      rawReply: {},
+      signal: new AbortController().signal,
+    });
+    expect(res.body).toEqual({ hi: true, greeting: 'ni-hao' });
+    expect(fs.existsSync(path.join(root, 'plugin-data', 'ext.hello'))).toBe(true);
 
     await pm.uninstallPlugin('ext.hello');
     expect(pm.getPlugin('ext.hello')).toBeNull();
+    expect(fs.existsSync(path.join(root, 'plugin-data', 'ext.hello'))).toBe(false);
+    expect(db.getScopeSettings('ext.hello')).toEqual({});
 
     // 2. Malicious Zip-Slip must be blocked (set raw entryName directly because AdmZip.addFile strips ../)
     const evilZip = new AdmZip();

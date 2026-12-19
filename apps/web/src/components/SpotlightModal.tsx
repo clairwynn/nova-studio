@@ -92,12 +92,13 @@ export const SpotlightModal: React.FC<{
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
-        setIndex((i) => Math.min(items.length - 1, i + 1));
+        if (items.length > 0) setIndex((i) => Math.min(items.length - 1, i + 1));
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         setIndex((i) => Math.max(0, i - 1));

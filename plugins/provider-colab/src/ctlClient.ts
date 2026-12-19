@@ -2,91 +2,72 @@ import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { ComputeAccount, ComputeOverview, ComputeSession, PortForwardInfo } from '@nova/plugin-sdk';
+import type { ComputeOverview } from '@nova/plugin-sdk';
+import {
+  isCanMutateProbeAllowed,
+  parseAccountsAndUsage,
+  parseCtlStdout,
+  parseExecOperationData,
+  parseSessionsAndForwards,
+  TRANSIENT_CTL_CODES,
+  translateCtlError,
+  type CtlResponse,
+} from './ctlProtocol.js';
 
-export interface CtlResponse<T = unknown> {
-  ok: boolean;
-  data?: T;
-  error?: { code: string; message: string };
-}
+export {
+  BENIGN_CAN_MUTATE_CODES,
+  isCanMutateProbeAllowed,
+  parseAccountsAndUsage,
+  parseCtlStdout,
+  parseExecOperationData,
+  parseProvisionProgressEvent,
+  parseSessionsAndForwards,
+  TRANSIENT_CTL_CODES,
+  translateCtlError,
+  type CtlResponse,
+} from './ctlProtocol.js';
 
-const ERROR_ZH: Record<string, string> = {
-  not_running: 'Colab Playground 未启动，请先启动客户端',
-  connection_failed: '无法连接到 Colab Playground 本地 IPC',
-  timeout: '等待 Colab Playground 响应超时',
-  auth_required: 'Google 账号登录已过期，请在 Colab Playground 重新登录',
-  no_active_account: '当前未激活 Google 账号，请在 Colab Playground 登录',
-  capacity_refused: 'Google Colab 当前所选显卡暂无空闲算力',
-  allocation_timeout: '云端分配 GPU 超时',
-  start_under_way: '已有另一项开卡操作正在进行中',
-  code_limit_reached: '云端并发执行槽位已满（上限 4），将自动退避重试',
-  no_such_runtime: '找不到对应的云端会话（可能已被释放）',
-  session_gone: '云端会话已断开或过期',
-  already_refreshing: 'Colab 正在自动刷新会话列表',
-};
-
-export const TRANSIENT_CTL_CODES = new Set([
-  'timeout',
-  'connection_failed',
-  'exec_failed',
-  'bad_response',
-  'code_limit_reached',
-  'already_refreshing',
-]);
-
-export const BENIGN_CAN_MUTATE_CODES = new Set([
-  'already_refreshing',
-  'not_ready',
-  'account_changing',
-]);
-
-export function isCanMutateProbeAllowed(probe: CtlResponse<unknown>): boolean {
-  if (probe.ok) return true;
-  const code = probe.error?.code ?? '';
-  return BENIGN_CAN_MUTATE_CODES.has(code);
-}
-
-export function translateCtlError(code: string, raw?: string): { code: string; message: string } {
-  return { code, message: ERROR_ZH[code] ?? raw ?? `Colab IPC 错误（${code}）` };
-}
+export type CtlRunner = <T = unknown>(args: string[], timeoutMs?: number) => Promise<CtlResponse<T>>;
 
 export class ColabCtlClient {
   private overviewCache: { ts: number; data: ComputeOverview } | null = null;
   private inflightOverview: Promise<ComputeOverview> | null = null;
 
-  constructor(private readonly getExePath: () => string) {}
+  constructor(
+    private readonly getExePath: () => string,
+    private readonly customRunner?: CtlRunner,
+  ) {}
 
   resolveExePath(): string {
     return this.getExePath();
   }
 
+  invalidateCache(): void {
+    this.overviewCache = null;
+  }
+
   async runCtl<T = unknown>(args: string[], timeoutMs = 60_000): Promise<CtlResponse<T>> {
+    if (this.customRunner) {
+      return this.customRunner<T>(args, timeoutMs);
+    }
     const exe = this.getExePath();
     if (!exe || !fs.existsSync(exe)) {
-      return { ok: false, error: { code: 'exe_missing', message: `找不到 Colab Playground 程序：${exe || '(未配置)'}` } };
+      return {
+        ok: false,
+        error: { code: 'exe_missing', message: `找不到 Colab Playground 程序：${exe || '(未配置)'}` },
+      };
     }
     return new Promise((resolve) => {
+      // colab-playground ctl outputs one-line JSON by default; never pass --json
       execFile(
         exe,
-        ['ctl', ...args, '--json'],
+        ['ctl', ...args],
         { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, windowsHide: true },
         (err, stdout, stderr) => {
-          const text = (stdout || '').trim();
-          if (text) {
-            try {
-              const parsed = JSON.parse(text) as { ok?: boolean; data?: T; error?: { code?: string; message?: string } };
-              if (parsed.ok === false) {
-                resolve({
-                  ok: false,
-                  error: translateCtlError(parsed.error?.code || 'ctl_error', parsed.error?.message),
-                });
-                return;
-              }
-              resolve({ ok: true, data: (parsed.data !== undefined ? parsed.data : (parsed as unknown as T)) });
-              return;
-            } catch {
-              // fall through
-            }
+          const parsed = parseCtlStdout<T>(stdout || '');
+          if (parsed) {
+            resolve(parsed);
+            return;
           }
           if (err) {
             const killed = (err as { killed?: boolean }).killed;
@@ -151,59 +132,24 @@ export class ColabCtlClient {
       };
     }
 
-    const [accRes, sessRes, fwdRes, probeRes] = await Promise.all([
-      this.runCtl<{ accounts?: Record<string, unknown>[] }>(['accounts'], 12_000),
-      this.runCtl<{ runtimes?: Record<string, unknown>[] }>(['sessions'], 12_000),
-      this.runCtl<{ forwards?: Record<string, unknown>[] }>(['forwards'], 12_000),
+    // Dry-run `ctl refresh` (WITHOUT --yes) probes allows_cli_changes without mutating anything.
+    // `ctl sessions` already includes active `tunnels[]` per runtime (there is no `ctl forwards`).
+    const [accRes, usageRes, sessRes, probeRes] = await Promise.all([
+      this.runCtl<Record<string, unknown>>(['accounts'], 12_000),
+      this.runCtl<Record<string, unknown>>(['usage'], 12_000),
+      this.runCtl<Record<string, unknown>>(['sessions'], 12_000),
       this.runCtl(['refresh'], 10_000),
     ]);
 
-    const rawAccounts = accRes.data?.accounts ?? [];
-    const accounts: ComputeAccount[] = rawAccounts.map((a) => ({
-      id: String(a.id ?? a.account_id ?? ''),
-      label: String(a.label ?? a.email ?? a.id ?? ''),
-      email: typeof a.email === 'string' ? a.email : undefined,
-      active: Boolean(a.active),
-      balanceCu: typeof a.balance === 'number' ? a.balance : typeof a.balance_cu === 'number' ? a.balance_cu : null,
-      tier: typeof a.tier === 'string' ? a.tier : undefined,
-    }));
-    const activeAcc = accounts.find((a) => a.active);
-
-    const rawRuntimes = sessRes.data?.runtimes ?? [];
-    const sessions: ComputeSession[] = rawRuntimes.map((r) => {
-      const idObj = (r.id ?? {}) as Record<string, unknown>;
-      const name = String(idObj.name ?? r.name ?? '');
-      return {
-        id: name || String(r.endpoint ?? ''),
-        name,
-        providerId: 'nova.provider-colab',
-        accountId: typeof r.account === 'string' ? r.account : activeAcc?.id,
-        accountEmail: activeAcc?.email,
-        hardware: String(r.accelerator ?? r.hardware ?? 'GPU'),
-        gpuName: typeof r.gpu_name === 'string' ? r.gpu_name : undefined,
-        vramMib: typeof r.vram_mib === 'number' ? r.vram_mib : undefined,
-        status: r.stopping ? 'stopping' : 'running',
-        endpoint: typeof r.endpoint === 'string' ? r.endpoint : undefined,
-        startedAt: typeof r.started_at === 'string' ? r.started_at : undefined,
-        estimatedRateCuPerHour:
-          typeof r.estimated_rate_cu_per_hour === 'number' ? r.estimated_rate_cu_per_hour : null,
-      };
-    });
-
-    const rawFwds = fwdRes.data?.forwards ?? [];
-    const forwards: PortForwardInfo[] = rawFwds.map((f) => ({
-      localPort: Number(f.local_port ?? f.localPort ?? 0),
-      remotePort: Number(f.remote_port ?? f.remotePort ?? 0),
-      sessionName: String(f.runtime ?? f.session ?? ''),
-      url: `http://127.0.0.1:${Number(f.local_port ?? f.localPort ?? 0)}`,
-    }));
+    const { accounts, activeAccount } = parseAccountsAndUsage(accRes.data, usageRes.data);
+    const { sessions, forwards } = parseSessionsAndForwards(sessRes.data, accounts, activeAccount);
 
     return {
       providerId: 'nova.provider-colab',
       connected: true,
       canMutate: isCanMutateProbeAllowed(probeRes),
-      activeAccountId: activeAcc?.id,
-      activeAccountEmail: activeAcc?.email,
+      activeAccountId: activeAccount?.id,
+      activeAccountEmail: activeAccount?.email,
       accounts,
       sessions,
       forwards,
@@ -212,7 +158,7 @@ export class ColabCtlClient {
 
   async cancelOperationWithRetry(opId: string): Promise<boolean> {
     for (let i = 1; i <= 3; i++) {
-      const res = await this.runCtl(['cancel', opId], 15_000);
+      const res = await this.runCtl(['cancel', opId, '--yes'], 15_000);
       if (res.ok || res.error?.code === 'no_such_operation') return true;
       await sleep(1000 * i);
     }
@@ -225,24 +171,43 @@ export class ColabCtlClient {
       getTimeoutMs: (ctx: { elapsedMs: number; idleMs: number }) => number;
       signal?: AbortSignal;
       onProgress?: (ev: Record<string, unknown>) => void;
+      cancelSettleMs?: number;
     },
-  ): Promise<{ ok: boolean; data?: Record<string, unknown>; error?: { code: string; message: string } }> {
+  ): Promise<{
+    ok: boolean;
+    lateSucceeded?: boolean;
+    data?: Record<string, unknown>;
+    error?: { code: string; message: string };
+  }> {
     const start = Date.now();
     let lastProgressAt = start;
     let cursor = 0;
     let consecutiveTransient = 0;
-    let cancelSent = false;
+    let cancelSentAt: number | null = null;
+    let cancelReason: 'aborted' | 'timeout' | null = null;
+    const cancelSettleMs = opts.cancelSettleMs ?? 15_000;
 
     while (true) {
       const elapsedMs = Date.now() - start;
       const idleMs = Date.now() - lastProgressAt;
       const limitMs = opts.getTimeoutMs({ elapsedMs, idleMs });
 
-      if ((opts.signal?.aborted || elapsedMs > limitMs) && !cancelSent) {
-        cancelSent = await this.cancelOperationWithRetry(opId);
-        if (!opts.signal?.aborted && elapsedMs > limitMs) {
-          return { ok: false, error: translateCtlError('timeout', `操作超时（已等待 ${Math.round(elapsedMs / 1000)}s）`) };
-        }
+      if (cancelSentAt === null && (opts.signal?.aborted || elapsedMs > limitMs)) {
+        cancelReason = opts.signal?.aborted ? 'aborted' : 'timeout';
+        await this.cancelOperationWithRetry(opId);
+        cancelSentAt = Date.now();
+      }
+
+      if (cancelSentAt !== null && Date.now() - cancelSentAt > cancelSettleMs) {
+        return {
+          ok: false,
+          error: translateCtlError(
+            cancelReason === 'aborted' ? 'cancelled' : 'timeout',
+            cancelReason === 'aborted'
+              ? '操作已取消（等待服务端确认终态超时）'
+              : `操作超时（已等待 ${Math.round(elapsedMs / 1000)}s）`,
+          ),
+        };
       }
 
       const res = await this.runCtl<Record<string, unknown>>(['operation', opId], 20_000);
@@ -257,7 +222,7 @@ export class ColabCtlClient {
       consecutiveTransient = 0;
       const op = res.data ?? {};
       const progress = Array.isArray(op.progress) ? (op.progress as Record<string, unknown>[]) : [];
-      if (progress.length < cursor) cursor = 0; // handle push_step shrink
+      if (progress.length < cursor) cursor = 0;
       while (cursor < progress.length) {
         lastProgressAt = Date.now();
         opts.onProgress?.(progress[cursor]!);
@@ -266,6 +231,17 @@ export class ColabCtlClient {
 
       const state = String(op.state ?? op.status ?? '');
       if (state === 'completed' || state === 'succeeded') {
+        if (cancelSentAt !== null) {
+          return {
+            ok: false,
+            lateSucceeded: true,
+            data: op,
+            error: translateCtlError(
+              cancelReason === 'aborted' ? 'cancelled' : 'timeout',
+              '操作在取消前已完成分配，正在自动回收',
+            ),
+          };
+        }
         return { ok: true, data: op };
       }
       if (state === 'failed' || state === 'cancelled') {
@@ -273,7 +249,10 @@ export class ColabCtlClient {
         return {
           ok: false,
           data: op,
-          error: translateCtlError(String(errObj.kind ?? errObj.code ?? state), String(errObj.message ?? '')),
+          error: translateCtlError(
+            String(errObj.kind ?? errObj.code ?? (cancelReason === 'timeout' ? 'timeout' : state)),
+            String(errObj.message ?? ''),
+          ),
         };
       }
       await sleep(1200);
@@ -288,10 +267,10 @@ export class ColabCtlClient {
     const tmpFile = path.join(os.tmpdir(), `nova-exec-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.sh`);
     fs.writeFileSync(tmpFile, script.replace(/\r\n/g, '\n'), 'utf8');
     try {
-      const args = ['exec', sessionName, '--file', tmpFile, '--shell', 'bash'];
+      const args = ['exec', sessionName, '--file', tmpFile, '--bash', '--yes'];
       if (opts?.accountId) args.push('--account', opts.accountId);
 
-      let startRes: CtlResponse<{ operation_id?: string; id?: string }> | null = null;
+      let startRes: CtlResponse<{ id?: string; operation_id?: string }> | null = null;
       for (let attempt = 1; attempt <= 4; attempt++) {
         startRes = await this.runCtl(args, 20_000);
         if (startRes.ok) break;
@@ -304,24 +283,22 @@ export class ColabCtlClient {
       if (!startRes?.ok) {
         return { ok: false, exitCode: null, stdout: '', stderr: '', error: startRes?.error?.message };
       }
-      const opId = String(startRes.data?.operation_id ?? startRes.data?.id ?? '');
+      const opId = String(startRes.data?.id ?? startRes.data?.operation_id ?? '');
       if (!opId) {
-        return { ok: true, exitCode: 0, stdout: '', stderr: '' };
+        const direct = parseExecOperationData(startRes.data as Record<string, unknown>, true);
+        return { ok: direct.exitCode === 0, ...direct };
       }
       const timeoutMs = opts?.timeoutMs ?? 600_000;
       const done = await this.waitOperation(opId, {
         getTimeoutMs: () => timeoutMs,
         signal: opts?.ignoreCancel ? undefined : opts?.signal,
       });
-      const result = (done.data?.result ?? done.data ?? {}) as Record<string, unknown>;
-      const stdout = String(result.stdout ?? result.output ?? '');
-      const stderr = String(result.stderr ?? '');
-      const exitCode = typeof result.exit_code === 'number' ? result.exit_code : done.ok ? 0 : 1;
+      const parsed = parseExecOperationData(done.data, done.ok);
       return {
-        ok: done.ok && exitCode === 0,
-        exitCode,
-        stdout,
-        stderr,
+        ok: done.ok && parsed.exitCode === 0,
+        exitCode: parsed.exitCode,
+        stdout: parsed.stdout,
+        stderr: parsed.stderr,
         error: done.error?.message,
       };
     } finally {
@@ -330,17 +307,16 @@ export class ColabCtlClient {
   }
 
   async stopRuntimeAndWait(sessionName: string, accountId?: string): Promise<void> {
-    const args = ['stop', sessionName];
+    const args = ['stop', sessionName, '--yes'];
     if (accountId) args.push('--account', accountId);
-    const res = await this.runCtl<{ operation_id?: string; id?: string }>(args, 20_000);
+    const res = await this.runCtl<{ id?: string; operation_id?: string }>(args, 20_000);
     if (res.ok) {
-      const opId = String(res.data?.operation_id ?? res.data?.id ?? '');
+      const opId = String(res.data?.id ?? res.data?.operation_id ?? '');
       if (opId) {
         await this.waitOperation(opId, { getTimeoutMs: () => 90_000 });
       }
     } else if (res.error?.code === 'no_such_runtime') {
-      // Refresh and verify session is truly gone before concluding stopped
-      await this.runCtl(['refresh'], 12_000);
+      await this.runCtl(['refresh', '--yes'], 12_000);
       for (let i = 0; i < 6; i++) {
         const ov = await this.getOverview(true);
         const stillThere = ov.sessions.find(
@@ -350,7 +326,7 @@ export class ColabCtlClient {
         await sleep(2000);
       }
       throw new Error(`停卡校验失败：会话 ${sessionName} 在刷新后仍处于活跃列表`);
-    } else if (!res.ok) {
+    } else {
       throw new Error(res.error?.message || `停卡失败：${sessionName}`);
     }
     this.overviewCache = null;

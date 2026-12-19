@@ -109,19 +109,21 @@ export const AppShell: React.FC<{
           >
             {collapsed ? <PanelLeft className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
           </button>
-          <div data-tauri-drag-region className="flex items-center gap-2 pointer-events-none">
+          <div data-tauri-drag-region className="flex items-center gap-2">
             <span
               style={{ background: 'var(--nova-ink)', color: 'var(--nova-ink-fg)' }}
-              className="w-5 h-5 rounded-[6px] text-[11px] font-bold inline-flex items-center justify-center"
+              className="w-5 h-5 rounded-[6px] text-[11px] font-bold inline-flex items-center justify-center pointer-events-none"
             >
               星
             </span>
-            <span className="text-[13px] font-semibold tracking-tight">星枢</span>
-            <span className="text-[11px]" style={{ color: 'var(--nova-text-muted)' }}>
+            <span className="text-[13px] font-semibold tracking-tight pointer-events-none">星枢</span>
+            <span className="text-[11px] pointer-events-none" style={{ color: 'var(--nova-text-muted)' }}>
               Nova Studio
             </span>
           </div>
         </div>
+
+        <div data-tauri-drag-region className="flex-1 h-full min-w-[16px]" />
 
         {/* Center Spotlight Search Trigger */}
         <button
@@ -138,6 +140,8 @@ export const AppShell: React.FC<{
           <span className="flex-1 text-left truncate">搜索功能与插件...</span>
           <kbd className="text-[10px] opacity-60 font-mono">Ctrl K</kbd>
         </button>
+
+        <div data-tauri-drag-region className="flex-1 h-full min-w-[16px]" />
 
         {/* Right Controls: Plugin Topbar Widgets + Connection + Theme + Native Window Buttons */}
         <div className="flex items-center gap-2">

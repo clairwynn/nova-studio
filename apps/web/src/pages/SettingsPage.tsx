@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Save, ShieldCheck, CheckCircle2, XCircle, RefreshCw } from 'lucide-react';
 import type { SettingsField } from '@nova/plugin-sdk';
-import { Button, Card, CardContent, CardHeader, CardTitle, SchemaForm } from '@nova/ui';
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, SchemaForm } from '@nova/ui';
 import { apiFetch } from '../lib/api.js';
 import { pickDirectory, pickFile } from '../lib/desktopBridge.js';
 import { useTheme, type ThemeMode } from '../lib/theme.js';
@@ -32,29 +32,46 @@ export const SettingsPage: React.FC = () => {
   });
 
   const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({});
+  const [dirtyScopes, setDirtyScopes] = useState<Set<string>>(new Set());
   const [savingScope, setSavingScope] = useState<string | null>(null);
   const [healthChecks, setHealthChecks] = useState<HealthItem[] | null>(null);
   const [checking, setChecking] = useState(false);
 
+  // Merge fresh server values ONLY for non-dirty scopes so SSE settings.changed never wipes unsaved edits
   useEffect(() => {
     if (!query.data) return;
-    const next: Record<string, Record<string, unknown>> = {};
-    for (const s of query.data.scopes) {
-      next[s.scope] = { ...s.values };
-    }
-    setDrafts(next);
-  }, [query.data]);
+    setDrafts((prev) => {
+      const next: Record<string, Record<string, unknown>> = { ...prev };
+      for (const s of query.data.scopes) {
+        if (!dirtyScopes.has(s.scope)) {
+          next[s.scope] = { ...s.values };
+        }
+      }
+      return next;
+    });
+  }, [query.data, dirtyScopes]);
 
   const handleSave = async (scope: string) => {
     setSavingScope(scope);
     try {
       const payload = drafts[scope] ?? {};
-      await apiFetch(`/api/core/settings/${encodeURIComponent(scope)}`, {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      });
+      const res = await apiFetch<{ values?: Record<string, unknown> }>(
+        `/api/core/settings/${encodeURIComponent(scope)}`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        },
+      );
       if (scope === 'core' && typeof payload.theme === 'string') {
-        setMode(payload.theme as ThemeMode);
+        setMode(payload.theme as ThemeMode, false);
+      }
+      setDirtyScopes((prev) => {
+        const next = new Set(prev);
+        next.delete(scope);
+        return next;
+      });
+      if (res.values) {
+        setDrafts((prev) => ({ ...prev, [scope]: { ...res.values } }));
       }
       toast('success', '设置已保存', `作用域：${scope}`);
     } catch (err) {
@@ -68,21 +85,66 @@ export const SettingsPage: React.FC = () => {
     setChecking(true);
     try {
       const checks: HealthItem[] = [];
-      const core = await apiFetch<{ ok: boolean; pluginsActive: number; version: string }>('/api/core/health');
+      const [core, caps] = await Promise.all([
+        apiFetch<{ ok: boolean; pluginsActive: number; version: string }>('/api/core/health'),
+        apiFetch<{
+          computeProviders: { id: string; displayName: string }[];
+          hasDatasetProvider: boolean;
+        }>('/api/core/capabilities'),
+      ]);
       checks.push({
         id: 'core',
         label: 'Nova Studio 微内核服务',
         ok: core.ok,
         detail: `v${core.version} · ${core.pluginsActive} 个插件活跃`,
       });
-      try {
-        const colab = await apiFetch<{ ok: boolean; checks: HealthItem[] }>(
-          '/api/plugins/nova.provider-colab/health',
-        );
-        checks.push(...colab.checks);
-      } catch {
-        checks.push({ id: 'colab', label: 'Colab 算力插件', ok: false, detail: '插件未启用或未响应' });
+
+      // Dynamically probe every registered compute provider
+      if (caps.computeProviders.length === 0) {
+        checks.push({ id: 'compute', label: '云端算力插件', ok: false, detail: '未启用任何算力插件' });
+      } else {
+        for (const cp of caps.computeProviders) {
+          try {
+            const res = await apiFetch<{ ok: boolean; checks: HealthItem[] }>(
+              `/api/plugins/${encodeURIComponent(cp.id)}/health`,
+            );
+            checks.push(...res.checks.map((c) => ({ ...c, id: `${cp.id}:${c.id}` })));
+          } catch {
+            checks.push({ id: cp.id, label: cp.displayName, ok: false, detail: '健康检查路由未响应' });
+          }
+        }
       }
+
+      // Probe Dataset root
+      try {
+        const ds = await apiFetch<{ root: string; datasets: unknown[] }>('/api/plugins/nova.dataset-studio/list');
+        checks.push({
+          id: 'datasets',
+          label: '数据集目录',
+          ok: Boolean(ds.root),
+          detail: `${ds.root}（${ds.datasets.length} 个数据集）`,
+        });
+      } catch {
+        checks.push({ id: 'datasets', label: '数据集插件', ok: false, detail: '未启用或不可用' });
+      }
+
+      // Probe ComfyUI metadata (read-only, never touches installations.json)
+      try {
+        const comfy = await apiFetch<{ desktopExists: boolean; workflowsDir: string; workflowCount: number }>(
+          '/api/plugins/nova.workload-comfyui/meta',
+        );
+        checks.push({
+          id: 'comfyui',
+          label: 'ComfyUI 本地资产与工作流',
+          ok: Boolean(comfy.workflowsDir) || comfy.desktopExists,
+          detail: comfy.workflowsDir
+            ? `已扫描 ${comfy.workflowCount} 个工作流 · Desktop ${comfy.desktopExists ? '就绪' : '未配置'}`
+            : '可选：可在下方配置本机工作流与 Comfy Desktop 路径',
+        });
+      } catch {
+        // ComfyUI plugin may be disabled
+      }
+
       setHealthChecks(checks);
       const allOk = checks.every((c) => c.ok);
       toast(allOk ? 'success' : 'warning', allOk ? '全部环境联通自检通过' : '自检完成，部分项需配置');
@@ -140,41 +202,48 @@ export const SettingsPage: React.FC = () => {
         </Card>
       ) : null}
 
-      {(query.data?.scopes ?? []).map((scope) => (
-        <Card key={scope.scope} elevated>
-          <CardHeader>
-            <div>
-              <CardTitle>{scope.title}</CardTitle>
-              <p className="text-xs mt-0.5" style={{ color: 'var(--nova-text-secondary)' }}>
-                {scope.description}
-              </p>
-            </div>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={savingScope === scope.scope}
-              onClick={() => handleSave(scope.scope)}
-            >
-              <Save className="w-3.5 h-3.5" />
-              {savingScope === scope.scope ? '保存中...' : '保存'}
-            </Button>
-          </CardHeader>
-          <CardContent>
-            <SchemaForm
-              fields={scope.fields}
-              values={drafts[scope.scope] ?? {}}
-              onChange={(key, value) =>
-                setDrafts((prev) => ({
-                  ...prev,
-                  [scope.scope]: { ...(prev[scope.scope] ?? {}), [key]: value },
-                }))
-              }
-              onPickFolder={(title) => pickDirectory(title)}
-              onPickFile={(title) => pickFile({ title })}
-            />
-          </CardContent>
-        </Card>
-      ))}
+      {(query.data?.scopes ?? []).map((scope) => {
+        const isDirty = dirtyScopes.has(scope.scope);
+        return (
+          <Card key={scope.scope} elevated>
+            <CardHeader>
+              <div>
+                <div className="flex items-center gap-2">
+                  <CardTitle>{scope.title}</CardTitle>
+                  {isDirty ? <Badge tone="warning">未保存</Badge> : null}
+                </div>
+                <p className="text-xs mt-0.5" style={{ color: 'var(--nova-text-secondary)' }}>
+                  {scope.description}
+                </p>
+              </div>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={savingScope === scope.scope}
+                onClick={() => handleSave(scope.scope)}
+              >
+                <Save className="w-3.5 h-3.5" />
+                {savingScope === scope.scope ? '保存中...' : '保存'}
+              </Button>
+            </CardHeader>
+            <CardContent>
+              <SchemaForm
+                fields={scope.fields}
+                values={drafts[scope.scope] ?? {}}
+                onChange={(key, value) => {
+                  setDirtyScopes((prev) => new Set(prev).add(scope.scope));
+                  setDrafts((prev) => ({
+                    ...prev,
+                    [scope.scope]: { ...(prev[scope.scope] ?? {}), [key]: value },
+                  }));
+                }}
+                onPickFolder={(title) => pickDirectory(title)}
+                onPickFile={(title) => pickFile({ title })}
+              />
+            </CardContent>
+          </Card>
+        );
+      })}
     </div>
   );
 };

@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { FolderOpen, Upload, Trash2, Link2, Check, RefreshCw, Image as ImageIcon } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FolderOpen, Upload, Trash2, Link2, Check, RefreshCw, Image as ImageIcon, ChevronLeft, ChevronRight } from 'lucide-react';
 import type { DatasetRecord, PluginClientHost } from '@nova/plugin-sdk';
 import {
   Badge,
@@ -22,10 +22,13 @@ interface GalleryItem {
   size: number;
 }
 
+const PAGE_SIZE = 24;
+
 const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pluginId }) => {
   const [datasets, setDatasets] = useState<DatasetWithImages[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [items, setItems] = useState<GalleryItem[]>([]);
+  const [page, setPage] = useState(1);
   const [editingItem, setEditingItem] = useState<GalleryItem | null>(null);
   const [captionDraft, setCaptionDraft] = useState('');
   const [importOpen, setImportOpen] = useState(false);
@@ -33,6 +36,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const [sourcePath, setSourcePath] = useState('');
   const [datasetName, setDatasetName] = useState('');
   const [folderMode, setFolderMode] = useState<'link' | 'copy'>('link');
+  const [deletingTarget, setDeletingTarget] = useState<DatasetWithImages | null>(null);
   const [busy, setBusy] = useState(false);
   const zipRef = useRef<HTMLInputElement>(null);
 
@@ -48,6 +52,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const loadGallery = useCallback(
     async (name: string) => {
       setSelected(name);
+      setPage(1);
       try {
         const res = await host.fetchJson<{ items: GalleryItem[] }>(
           `/api/plugins/${pluginId}/${encodeURIComponent(name)}/items`,
@@ -66,6 +71,15 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       if (ev.type === 'dataset.changed') void loadList();
     });
   }, [host, loadList]);
+
+  const totalPages = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
+  const pagedItems = useMemo(() => {
+    const start = (page - 1) * PAGE_SIZE;
+    return items.slice(start, start + PAGE_SIZE);
+  }, [items, page]);
+
+  const imageUrl = (dsName: string, relFile: string) =>
+    `${host.apiBase}/api/plugins/${pluginId}/${encodeURIComponent(dsName)}/image?file=${encodeURIComponent(relFile)}`;
 
   const handleImportFolder = async () => {
     setBusy(true);
@@ -87,7 +101,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     }
   };
 
-  const handleZipUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleArchiveUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
@@ -97,7 +111,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       const q = new URLSearchParams({ filename: file.name, datasetName: datasetName.trim() });
       const res = await host.fetchJson<{ name: string; extractedFiles: number }>(
         `/api/plugins/${pluginId}/import-zip?${q.toString()}`,
-        { method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: buf },
+        { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: buf },
       );
       host.toast('success', '压缩包安全解压完成', `${res.name} · 共 ${res.extractedFiles} 个文件`);
       setImportOpen(false);
@@ -111,7 +125,10 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     }
   };
 
-  const handleDelete = async (name: string) => {
+  const confirmDelete = async () => {
+    if (!deletingTarget) return;
+    const name = deletingTarget.name;
+    setBusy(true);
     try {
       const res = await host.fetchJson<{ action: string }>(
         `/api/plugins/${pluginId}/${encodeURIComponent(name)}`,
@@ -122,9 +139,12 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         setSelected(null);
         setItems([]);
       }
+      setDeletingTarget(null);
       await loadList();
     } catch (err) {
       host.toast('error', '删除失败', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -154,7 +174,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight">数据集工作台</h1>
           <p className="text-[13px] mt-1" style={{ color: 'var(--nova-text-secondary)' }}>
-            支持本机文件夹零拷贝联接、GB18030 防乱码压缩包解压与图文标注编辑
+            支持本机文件夹零拷贝联接、多级子目录预览、.zip/.tar/.tar.gz 安全解压与图文标注编辑
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -173,7 +193,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         <Card elevated>
           <EmptyState
             title="还没有任何数据集"
-            description="点击右上角「导入数据集」，可通过零拷贝目录联接瞬间接入本机素材目录，或直接上传 .zip 压缩包。"
+            description="点击右上角「导入数据集」，可通过零拷贝目录联接瞬间接入本机素材目录，或上传 .zip / .tar.gz 压缩包。"
             action={
               <Button variant="primary" onClick={() => setImportOpen(true)}>
                 立即导入数据集
@@ -204,9 +224,10 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                     <Button
                       variant="ghost"
                       size="sm"
+                      aria-label={`删除数据集 ${ds.name}`}
                       onClick={(e) => {
                         e.stopPropagation();
-                        void handleDelete(ds.name);
+                        setDeletingTarget(ds);
                       }}
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -234,21 +255,40 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
 
       {selected ? (
         <div className="space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-[15px] font-semibold">
               {selected} · 图库与标注（{items.length} 张）
             </h2>
-            <span className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
-              点击任意图片打开右侧 Inspector 编辑标注
-            </span>
+            {totalPages > 1 ? (
+              <div className="flex items-center gap-2 text-xs tabular-nums">
+                <Button variant="secondary" size="sm" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </Button>
+                <span>
+                  第 {page} / {totalPages} 页
+                </span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={page >= totalPages}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </Button>
+              </div>
+            ) : (
+              <span className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
+                点击任意图片打开右侧 Inspector 编辑标注
+              </span>
+            )}
           </div>
           {items.length === 0 ? (
             <Card>
-              <EmptyState title="该目录暂无支持的图片" description="支持 PNG / JPG / WEBP / BMP / GIF 格式。" />
+              <EmptyState title="该目录暂无支持的图片" description="支持 PNG / JPG / WEBP / BMP / GIF 格式（含子目录）。" />
             </Card>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
-              {items.slice(0, 60).map((it) => (
+              {pagedItems.map((it) => (
                 <button
                   key={it.filename}
                   type="button"
@@ -264,14 +304,16 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                 >
                   <div className="aspect-square bg-black/5 overflow-hidden flex items-center justify-center">
                     <img
-                      src={`${host.apiBase}/api/plugins/${pluginId}/${encodeURIComponent(selected)}/image/${encodeURIComponent(it.filename)}`}
+                      src={imageUrl(selected, it.filename)}
                       alt={it.filename}
                       loading="lazy"
                       className="w-full h-full object-cover"
                     />
                   </div>
                   <div className="p-2">
-                    <div className="text-[11px] font-medium truncate">{it.filename}</div>
+                    <div className="text-[11px] font-medium truncate" title={it.filename}>
+                      {it.filename}
+                    </div>
                     <div className="text-[10px] truncate mt-0.5" style={{ color: 'var(--nova-text-muted)' }}>
                       {it.caption ? it.caption : '无标注'}
                     </div>
@@ -290,7 +332,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
             onChange={setImportTab}
             options={[
               { value: 'folder', label: '本机文件夹（推荐）' },
-              { value: 'zip', label: '上传 .zip 压缩包' },
+              { value: 'zip', label: '上传压缩包 (.zip/.tar.gz)' },
             ]}
           />
           <div className="space-y-1.5">
@@ -345,23 +387,49 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
             </>
           ) : (
             <div className="space-y-3">
-              <input ref={zipRef} type="file" accept=".zip" className="hidden" onChange={handleZipUpload} />
+              <input
+                ref={zipRef}
+                type="file"
+                accept=".zip,.tar,.tgz,.tar.gz"
+                className="hidden"
+                onChange={handleArchiveUpload}
+              />
               <div
                 style={{ border: '1px dashed var(--nova-border-strong)', background: 'var(--nova-surface)' }}
                 className="rounded-xl p-6 text-center space-y-2"
               >
                 <ImageIcon className="w-6 h-6 mx-auto opacity-50" />
                 <div className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
-                  自动还原 Windows GB18030 中文文件名并拦截 Zip-Slip 路径穿越
+                  支持 .zip / .tar / .tar.gz / .tgz，自动还原 GB18030 中文文件名并拦截路径穿越
                 </div>
                 <Button variant="primary" disabled={busy} onClick={() => zipRef.current?.click()}>
                   <Upload className="w-3.5 h-3.5" />
-                  {busy ? '解压中...' : '选择 .zip 文件'}
+                  {busy ? '解压中...' : '选择压缩包文件'}
                 </Button>
               </div>
             </div>
           )}
         </div>
+      </Modal>
+
+      <Modal open={deletingTarget !== null} title="确认移除数据集？" onClose={() => setDeletingTarget(null)}>
+        {deletingTarget ? (
+          <div className="space-y-4">
+            <p className="text-xs leading-relaxed" style={{ color: 'var(--nova-text-secondary)' }}>
+              {deletingTarget.importMode === 'junction'
+                ? `「${deletingTarget.name}」为 NTFS 零拷贝目录联接：移除操作只会解除联接，绝不会删除或改动你的原始素材文件夹。`
+                : `「${deletingTarget.name}」为本地独立目录（${deletingTarget.fileCount} 个文件），删除后将从 Nova Studio 数据目录永久移除。`}
+            </p>
+            <div className="flex justify-end gap-2">
+              <Button variant="secondary" onClick={() => setDeletingTarget(null)}>
+                取消
+              </Button>
+              <Button variant="danger" disabled={busy} onClick={confirmDelete}>
+                {deletingTarget.importMode === 'junction' ? '解除联接' : '确认删除'}
+              </Button>
+            </div>
+          </div>
+        ) : null}
       </Modal>
 
       <InspectorDrawer
@@ -373,7 +441,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         {editingItem && selected ? (
           <div className="space-y-4">
             <img
-              src={`${host.apiBase}/api/plugins/${pluginId}/${encodeURIComponent(selected)}/image/${encodeURIComponent(editingItem.filename)}`}
+              src={imageUrl(selected, editingItem.filename)}
               alt={editingItem.filename}
               className="w-full rounded-xl object-contain max-h-60 bg-black/5"
             />
