@@ -474,12 +474,7 @@ if os.path.exists(pid_p):
         os.kill(int(open(pid_p).read().strip()), 0)
         alive = True
     except Exception:
-        try:
-    with open(os.path.join(base, "heartbeat"), "a"):
-        os.utime(os.path.join(base, "heartbeat"), None)
-except OSError:
-    pass
-alive = False
+        alive = False
 print("NOVA_WATCHDOG_UPDATED" if (alive or patch.get("cancelled")) else "NOVA_WATCHDOG_DEAD")
 `;
     const r = await this.runDirectPython(sessionName, accountId, py, { timeoutSec: 30 });

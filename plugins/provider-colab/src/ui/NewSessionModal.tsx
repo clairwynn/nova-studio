@@ -60,21 +60,30 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const hwMeta = HARDWARE_CHOICES.find((h) => h.value === hardware) ?? HARDWARE_CHOICES[0]!;
   const isGpuTier = hardware !== 'CPU' && hardware !== 'V5E1' && hardware !== 'V6E1';
 
+  const presetToMib = (gb: number): number => {
+    if (gb <= 0) return 0;
+    // Account for real nvidia-smi reporting (e.g. A100-40GB reports 40536 MiB, L4 reports 23034 MiB)
+    if (gb === 22) return 22_000;
+    if (gb === 40) return 39_000;
+    if (gb === 70) return 70_000;
+    return gb * 1024;
+  };
+
   const handleSubmit = async () => {
     let maxRuntimeSec: number | null = null;
     if (maxRuntimeMin.trim()) {
       const runtimeVal = Number(maxRuntimeMin.trim());
-      if (!Number.isFinite(runtimeVal) || runtimeVal <= 0) {
-        host.toast('error', '自动停卡时长无效', '请输入大于 0 的分钟数，或留空表示不限时');
+      if (!Number.isFinite(runtimeVal) || runtimeVal < 5 || runtimeVal > 1440) {
+        host.toast('error', '自动停卡时长无效', '请输入 5~1440 之间的分钟数，或留空表示不限时');
         return;
       }
-      maxRuntimeSec = Math.max(300, Math.round(runtimeVal * 60));
+      maxRuntimeSec = Math.round(runtimeVal * 60);
     }
     let maxSpendVal: number | null = null;
     if (maxSpendCu.trim()) {
       const spendVal = Number(maxSpendCu.trim());
-      if (!Number.isFinite(spendVal) || spendVal <= 0) {
-        host.toast('error', 'CU 消费上限无效', '请输入大于 0 的 CU 数值，或留空表示不设单次上限');
+      if (!Number.isFinite(spendVal) || spendVal < 0.1 || spendVal > 10_000) {
+        host.toast('error', 'CU 消费上限无效', '请输入 0.1~10000 之间的 CU 数值，或留空表示不设单次上限');
         return;
       }
       maxSpendVal = spendVal;
@@ -98,7 +107,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
           sessionName: sessionName.trim() || undefined,
           hardware,
           highMem: hwMeta.supportsHighMem ? highMem : false,
-          minVramMib: isGpuTier ? minVramGb * 1024 : 0,
+          minVramMib: isGpuTier ? presetToMib(minVramGb) : 0,
           maxRuntimeSec,
           maxSpendCu: maxSpendVal,
           maxAttempts: attemptsVal,

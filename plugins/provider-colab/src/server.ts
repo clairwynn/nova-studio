@@ -41,6 +41,13 @@ export default defineServerPlugin({
     });
 
     ctx.subscriptions.push({ dispose: () => driver.dispose() });
+    ctx.subscriptions.push(
+      ctx.events.on('settings.changed', (ev) => {
+        if (ev.scope === ctx.pluginId) {
+          driver.onSettingsChanged();
+        }
+      }),
+    );
 
     const provider: ComputeProvider = {
       id: ctx.pluginId,
@@ -85,10 +92,9 @@ export default defineServerPlugin({
       path: '/state',
       handler: async (req) => {
         const fresh = req.query.fresh === '1';
-        const [environment, overview] = await Promise.all([
-          driver.getEnvironment(fresh),
-          driver.getOverview(fresh),
-        ]);
+        // Warm environment & proxy bridge first so overview + slotStatus share the same bridged network
+        const environment = await driver.getEnvironment(fresh);
+        const overview = await driver.getOverview(fresh);
         const slotStatus = environment.cliOk ? driver.getCachedSlotStatus() ?? (await driver.getSlotStatus(fresh)) : null;
         return {
           body: {
@@ -134,6 +140,11 @@ export default defineServerPlugin({
         return { body: { ok: true } };
       },
     });
+    ctx.registerRoute({
+      method: 'POST',
+      path: '/apply-patches',
+      handler: async () => ({ body: await driver.reapplyPatches() }),
+    });
 
     // --- Accounts & OAuth ---
     ctx.registerRoute({
@@ -143,8 +154,24 @@ export default defineServerPlugin({
     });
     ctx.registerRoute({
       method: 'POST',
+      path: '/accounts/clear-legacy',
+      handler: async () => {
+        await driver.clearLegacyToken();
+        return { body: { ok: true } };
+      },
+    });
+    ctx.registerRoute({
+      method: 'POST',
       path: '/accounts/oauth/start',
-      handler: async () => ({ body: { ok: true, state: await driver.startOAuthLogin() } }),
+      handler: async (req) => {
+        const body = (req.body ?? {}) as { forceReplaceUnadopted?: boolean };
+        return {
+          body: {
+            ok: true,
+            state: await driver.startOAuthLogin({ forceReplaceUnadopted: Boolean(body.forceReplaceUnadopted) }),
+          },
+        };
+      },
     });
     ctx.registerRoute({
       method: 'POST',

@@ -32,11 +32,12 @@ if [ -z "$NOVA_PY" ]; then
   echo "[nova-studio] colab python not found" >&2
   exit 1
 fi
+export PYTHONSAFEPATH=1
 STATE=${stateExpr}
 if [ -f "$STATE" ]; then
-  exec "$NOVA_PY" -u -P ${shellQuote(scriptWsl)} --config "$STATE" drivemount -s ${shellQuote(opts.sessionName)}
+  exec "$NOVA_PY" -u ${shellQuote(scriptWsl)} --config "$STATE" drivemount -s ${shellQuote(opts.sessionName)}
 else
-  exec "$NOVA_PY" -u -P ${shellQuote(scriptWsl)} drivemount -s ${shellQuote(opts.sessionName)}
+  exec "$NOVA_PY" -u ${shellQuote(scriptWsl)} drivemount -s ${shellQuote(opts.sessionName)}
 fi`;
   const b64 = Buffer.from(cmd, 'utf8').toString('base64');
   const maxWaitMs = opts.timeoutMs ?? 600_000;

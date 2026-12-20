@@ -102,6 +102,7 @@ export interface CostGuardDeps {
   execRunner: ColabExecRunner;
   getAccountUsage: (accountId: string) => AccountUsageSnapshot | null;
   closeTunnelsForSession: (sessionName: string) => Promise<void>;
+  onEndpointStopped?: (accountId: string, endpoint: string) => void;
   onNotify: (level: 'info' | 'warning' | 'error', title: string, body: string) => void;
 }
 
@@ -192,7 +193,11 @@ export class ColabCostGuard {
     return { ok: true, autoStopAtMs: nextAutoStopAtMs };
   }
 
-  async setAutoStop(nameOrEp: string, accountId: string | undefined, inSec: number): Promise<{ ok: boolean; autoStopAtMs: number }> {
+  async setAutoStop(
+    nameOrEp: string,
+    accountId: string | undefined,
+    inSec: number,
+  ): Promise<{ ok: boolean; autoStopAtMs: number; watchdogArmed: boolean }> {
     if (typeof inSec !== 'number' || !Number.isFinite(inSec) || inSec <= 0) {
       throw new Error('自动停卡倒计时必须是大于 0 的有效秒数');
     }
@@ -210,7 +215,7 @@ export class ColabCostGuard {
       { autoStopAtMs: nextAutoStopAtMs, watchdogArmed: armed, policy: { ...rec.policy, maxRuntimeSec: safeSec } },
       rec.accountId,
     );
-    return { ok: true, autoStopAtMs: nextAutoStopAtMs };
+    return { ok: true, autoStopAtMs: nextAutoStopAtMs, watchdogArmed: armed };
   }
 
   async cancelAutoStop(nameOrEp: string, accountId?: string): Promise<{ ok: boolean }> {
@@ -316,6 +321,9 @@ if [ -f "$STATE" ]; then "$NOVA_COLAB" --config "$STATE" stop -s ${shellQuote(cl
       }
     }
 
+    if (accountId && endpoint) {
+      this.deps.onEndpointStopped?.(accountId, endpoint);
+    }
     this.deps.ledger.markEnded(endpoint || target.name, reason, accountId || undefined);
   }
 }

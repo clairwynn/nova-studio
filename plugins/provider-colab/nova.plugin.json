@@ -48,10 +48,10 @@
       },
       {
         "key": "proxyUrl",
-        "label": "WSL 访问 Google 代理地址（选填）",
-        "description": "如本机 WSL2 需通过代理访问 Google Colab，可填写如 http://127.0.0.1:7890",
+        "label": "WSL 访问 Google 代理地址（选填，留空自动桥接本机代理）",
+        "description": "留空将自动检测直连或自动桥接 Windows 系统代理（含 WSL2 NAT 下仅监听 127.0.0.1 的 Clash/v2rayN）；如需强制指定也可填写如 http://127.0.0.1:7890",
         "type": "text",
-        "placeholder": "http://127.0.0.1:7890"
+        "placeholder": "留空自动桥接 Windows 系统代理"
       }
     ]
   },

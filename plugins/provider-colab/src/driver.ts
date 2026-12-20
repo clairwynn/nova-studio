@@ -26,10 +26,12 @@ import { UsageTracker } from './usageTracker.js';
 import {
   installColabCliInWsl,
   probeWslEnvironment,
+  runPatchScript,
   WslHostKeepalive,
   type CliInstallMethod,
   type EnvironmentReport,
 } from './wslHost.js';
+import { WslProxyBridge } from './wslProxyBridge.js';
 import {
   downloadFileSmart,
   extractPaxTarToDir,
@@ -55,13 +57,16 @@ export interface SwitchImpactPreview {
 
 export interface ColabDriver {
   getEnvironment(force?: boolean): Promise<EnvironmentReport>;
+  reapplyPatches(): Promise<{ ok: boolean; degraded: boolean; summary: string }>;
+  onSettingsChanged(): void;
   startCliInstall(method: CliInstallMethod): Promise<CliInstallState>;
   cancelCliInstall(): void;
   getCliInstallState(): CliInstallState;
   getSlotStatus(force?: boolean): Promise<KeyringSlotStatus>;
   getPendingOAuth(): PendingOAuthState | null;
   adoptCliAccount(): Promise<SavedAccountMeta>;
-  startOAuthLogin(): Promise<PendingOAuthState>;
+  clearLegacyToken(): Promise<void>;
+  startOAuthLogin(opts?: { forceReplaceUnadopted?: boolean }): Promise<PendingOAuthState>;
   submitOAuthCode(code: string): Promise<SavedAccountMeta>;
   cancelOAuthLogin(): Promise<void>;
   previewSwitchImpact(targetId: string): SwitchImpactPreview;
@@ -79,7 +84,11 @@ export interface ColabDriver {
     bySec?: number,
     mode?: 'additive' | 'sliding',
   ): Promise<{ ok: boolean; autoStopAtMs: number | null; message?: string }>;
-  setAutoStop(nameOrEp: string, accountId: string | undefined, inSec: number): Promise<{ ok: boolean; autoStopAtMs: number }>;
+  setAutoStop(
+    nameOrEp: string,
+    accountId: string | undefined,
+    inSec: number,
+  ): Promise<{ ok: boolean; autoStopAtMs: number; watchdogArmed: boolean }>;
   cancelAutoStop(nameOrEp: string, accountId?: string): Promise<{ ok: boolean }>;
   openPortForward(session: ComputeSession, remotePort: number, localPort: number, healthPath?: string): Promise<PortForwardInfo>;
   closePortForward(localPort: number): Promise<void>;
@@ -114,6 +123,7 @@ const SLOT_STATUS_CACHE_MS = 15_000;
 
 export class WslColabDriver implements ColabDriver {
   private readonly keepalive = new WslHostKeepalive();
+  private readonly proxyBridge = new WslProxyBridge();
   private readonly accounts: AccountStore;
   private readonly ledger: ColabLedgerStore;
   private readonly execRunner: ColabExecRunner;
@@ -123,6 +133,7 @@ export class WslColabDriver implements ColabDriver {
   private readonly provisioner: ColabProvisioner;
 
   private envCache: { ts: number; sig: string; data: EnvironmentReport } | null = null;
+  private inflightEnv: Promise<EnvironmentReport> | null = null;
   private overviewCache: { ts: number; data: ComputeOverview } | null = null;
   private inflightOverview: Promise<ComputeOverview> | null = null;
   private lastSlotStatus: { ts: number; data: KeyringSlotStatus } | null = null;
@@ -131,21 +142,27 @@ export class WslColabDriver implements ColabDriver {
   private cliInstallState: CliInstallState = { running: false, method: null, logs: [], logSeq: 0, ok: null };
 
   constructor(private readonly opts: WslColabDriverOpts) {
+    const getEffectiveProxyUrl = (): string => this.proxyBridge.getCachedEffectiveProxyUrl(opts.getProxyUrl?.());
     this.accounts = new AccountStore({
       dataDir: opts.dataDir,
       pluginRootDir: opts.pluginRootDir,
       getDistro: opts.getDistro,
       getColabPath: opts.getColabPath,
       getPythonPath: opts.getPythonPath,
-      getProxyUrl: opts.getProxyUrl,
+      getProxyUrl: getEffectiveProxyUrl,
       keepalive: this.keepalive,
+      onOAuthChanged: () => {
+        this.lastSlotStatus = null;
+        this.overviewCache = null;
+        this.opts.onChanged();
+      },
     });
     this.ledger = new ColabLedgerStore(opts.dataDir);
     this.execRunner = new ColabExecRunner({
       getDistro: opts.getDistro,
       getColabPath: opts.getColabPath,
       getPythonPath: opts.getPythonPath,
-      getProxyUrl: opts.getProxyUrl,
+      getProxyUrl: getEffectiveProxyUrl,
       keepalive: this.keepalive,
       accounts: this.accounts,
     });
@@ -154,7 +171,7 @@ export class WslColabDriver implements ColabDriver {
       getDistro: opts.getDistro,
       getColabPath: opts.getColabPath,
       getPythonPath: opts.getPythonPath,
-      getProxyUrl: opts.getProxyUrl,
+      getProxyUrl: getEffectiveProxyUrl,
       slotLock: this.accounts.slotLock,
       keepalive: this.keepalive,
       onChange: () => {
@@ -172,12 +189,13 @@ export class WslColabDriver implements ColabDriver {
       getDistro: opts.getDistro,
       getColabPath: opts.getColabPath,
       getPythonPath: opts.getPythonPath,
-      getProxyUrl: opts.getProxyUrl,
+      getProxyUrl: getEffectiveProxyUrl,
       accounts: this.accounts,
       ledger: this.ledger,
       execRunner: this.execRunner,
       getAccountUsage: (id) => this.usage.getAccountUsage(id),
       closeTunnelsForSession: (s) => this.tunnels.closeForSession(s),
+      onEndpointStopped: (accId, ep) => this.usage.removeEndpoint(accId, ep),
       onNotify: opts.onNotify,
     });
     this.provisioner = new ColabProvisioner({
@@ -186,7 +204,7 @@ export class WslColabDriver implements ColabDriver {
       getDistro: opts.getDistro,
       getColabPath: opts.getColabPath,
       getPythonPath: opts.getPythonPath,
-      getProxyUrl: opts.getProxyUrl,
+      getProxyUrl: getEffectiveProxyUrl,
       keepalive: this.keepalive,
       accounts: this.accounts,
       ledger: this.ledger,
@@ -209,7 +227,21 @@ export class WslColabDriver implements ColabDriver {
     this.cliInstallAbort?.abort();
     await this.tunnels.closeAll();
     this.accounts.dispose();
+    this.proxyBridge.stop();
     this.keepalive.stop();
+  }
+
+  onSettingsChanged(): void {
+    this.envCache = null;
+    this.overviewCache = null;
+    this.lastSlotStatus = null;
+    this.proxyBridge.stop();
+    this.accounts.stopHelper();
+    this.opts.onChanged();
+    void this.getEnvironment(true)
+      .then(() => this.usage.refreshAll())
+      .catch(() => {})
+      .finally(() => this.opts.onChanged());
   }
 
   private assertActiveAccountForCli(sessionAccountId?: string): string {
@@ -226,18 +258,43 @@ export class WslColabDriver implements ColabDriver {
   }
 
   async getEnvironment(force = false): Promise<EnvironmentReport> {
-    const sig = `${this.opts.getDistro()}|${this.opts.getColabPath()}|${this.opts.getPythonPath()}`;
+    const sig = `${this.opts.getDistro()}|${this.opts.getColabPath()}|${this.opts.getPythonPath()}|${this.opts.getProxyUrl?.() ?? ''}`;
     if (!force && this.envCache && this.envCache.sig === sig && Date.now() - this.envCache.ts < 30_000) {
       return this.envCache.data;
     }
-    const data = await probeWslEnvironment({
+    if (!force && this.inflightEnv) return this.inflightEnv;
+
+    const task = probeWslEnvironment({
       distro: this.opts.getDistro(),
       pluginRootDir: this.opts.pluginRootDir,
       colabPath: this.opts.getColabPath(),
       pythonPath: this.opts.getPythonPath(),
-    });
-    this.envCache = { ts: Date.now(), sig, data };
-    return data;
+      configuredProxyUrl: this.opts.getProxyUrl?.(),
+      proxyBridge: this.proxyBridge,
+      forceNetworkProbe: force,
+    })
+      .then((data) => {
+        this.envCache = { ts: Date.now(), sig, data };
+        return data;
+      })
+      .finally(() => {
+        if (this.inflightEnv === task) this.inflightEnv = null;
+      });
+    this.inflightEnv = task;
+    return task;
+  }
+
+  async reapplyPatches(): Promise<{ ok: boolean; degraded: boolean; summary: string }> {
+    const res = await runPatchScript(
+      this.opts.getDistro(),
+      this.opts.pluginRootDir,
+      this.opts.getColabPath(),
+      this.opts.getPythonPath(),
+    );
+    this.envCache = null;
+    await this.getEnvironment(true).catch(() => {});
+    this.opts.onChanged();
+    return res;
   }
 
   getCliInstallState(): CliInstallState {
@@ -265,10 +322,19 @@ export class WslColabDriver implements ColabDriver {
     };
     this.opts.onChanged();
 
+    // Warm up proxy bridge before CLI install so uv/pip work transparently in WSL2 NAT mode
+    await this.proxyBridge
+      .resolveEffectiveProxy({
+        distro: this.opts.getDistro(),
+        pluginRootDir: this.opts.pluginRootDir,
+        configuredProxyUrl: this.opts.getProxyUrl?.(),
+      })
+      .catch(() => {});
+
     void installColabCliInWsl({
       distro: this.opts.getDistro(),
       method,
-      proxyUrl: this.opts.getProxyUrl?.(),
+      proxyUrl: this.proxyBridge.getCachedEffectiveProxyUrl(this.opts.getProxyUrl?.()),
       signal: abort.signal,
       onLog: (line) => {
         this.cliInstallState.logs = [...this.cliInstallState.logs.slice(-199), line];
@@ -311,6 +377,7 @@ export class WslColabDriver implements ColabDriver {
   }
 
   async adoptCliAccount(): Promise<SavedAccountMeta> {
+    await this.getEnvironment(false).catch(() => {});
     const acc = await this.accounts.adoptCliAccount();
     this.lastSlotStatus = null;
     this.overviewCache = null;
@@ -319,8 +386,16 @@ export class WslColabDriver implements ColabDriver {
     return acc;
   }
 
-  async startOAuthLogin(): Promise<PendingOAuthState> {
-    const st = await this.accounts.startOAuthLogin(() => this.tunnels.closeAll());
+  async clearLegacyToken(): Promise<void> {
+    await this.accounts.clearLegacyToken();
+    this.lastSlotStatus = null;
+    this.overviewCache = null;
+    this.opts.onChanged();
+  }
+
+  async startOAuthLogin(opts?: { forceReplaceUnadopted?: boolean }): Promise<PendingOAuthState> {
+    await this.getEnvironment(false).catch(() => {});
+    const st = await this.accounts.startOAuthLogin(() => this.tunnels.closeAll(), opts);
     this.lastSlotStatus = null;
     this.opts.onChanged();
     return st;
@@ -394,7 +469,7 @@ export class WslColabDriver implements ColabDriver {
   }
 
   private async fetchOverviewFresh(forceRefresh: boolean): Promise<ComputeOverview> {
-    const env = await this.getEnvironment(false);
+    const env = await this.getEnvironment(forceRefresh);
     if (!env.wslOk || !env.cliOk) {
       return {
         providerId: this.opts.providerId,
@@ -411,7 +486,7 @@ export class WslColabDriver implements ColabDriver {
     }
 
     const slot = await this.getSlotStatus(forceRefresh);
-    if (!slot.keyringAvailable) {
+    if (!slot.ok || !slot.keyringAvailable) {
       return {
         providerId: this.opts.providerId,
         connected: false,
@@ -419,7 +494,10 @@ export class WslColabDriver implements ColabDriver {
         accounts: [],
         sessions: [],
         forwards: this.tunnels.list(),
-        error: { code: 'keyring_unavailable', message: slot.error || 'WSL 系统密钥环不可用或已锁定' },
+        error: {
+          code: !slot.keyringAvailable ? 'keyring_unavailable' : 'helper_error',
+          message: slot.error || 'WSL 系统密钥环不可用或账号助手异常',
+        },
       };
     }
 
@@ -524,7 +602,7 @@ export class WslColabDriver implements ColabDriver {
       sessionName: session.name,
       accountId: accId,
       colabPath: this.opts.getColabPath(),
-      proxyUrl: this.opts.getProxyUrl?.(),
+      proxyUrl: this.proxyBridge.getCachedEffectiveProxyUrl(this.opts.getProxyUrl?.()),
       localPath,
       remotePath,
       transfer,
@@ -542,7 +620,7 @@ export class WslColabDriver implements ColabDriver {
       sessionName: session.name,
       accountId: accId,
       colabPath: this.opts.getColabPath(),
-      proxyUrl: this.opts.getProxyUrl?.(),
+      proxyUrl: this.proxyBridge.getCachedEffectiveProxyUrl(this.opts.getProxyUrl?.()),
       remotePath,
       localPath,
       transfer,
@@ -635,7 +713,7 @@ export class WslColabDriver implements ColabDriver {
         accountEmail: session.accountEmail,
         colabPath: this.opts.getColabPath(),
         pythonPath: this.opts.getPythonPath(),
-        proxyUrl: this.opts.getProxyUrl?.(),
+        proxyUrl: this.proxyBridge.getCachedEffectiveProxyUrl(this.opts.getProxyUrl?.()),
         slotLock: this.accounts.slotLock,
         keepalive: this.keepalive,
         execRunner: this.execRunner,
@@ -659,12 +737,14 @@ export class WslColabDriver implements ColabDriver {
 
   updateDefaults(patch: Partial<ColabDefaults>): ColabDefaults {
     const next = this.ledger.updateDefaults(patch);
+    this.usage.reschedule();
     this.opts.onChanged();
     return next;
   }
 
   resetDefaults(): ColabDefaults {
     const next = this.ledger.resetDefaults();
+    this.usage.reschedule();
     this.opts.onChanged();
     return next;
   }
@@ -683,13 +763,14 @@ export class WslColabDriver implements ColabDriver {
     const checks = [
       { id: 'wsl', label: `WSL2 (${env.wslDistro})`, ok: env.wslOk, detail: env.wslOk ? `可用发行版：${env.distros.join(', ')}` : env.shellToolsDetail },
       { id: 'tools', label: 'SSH / Bash 基础工具', ok: env.shellToolsOk, detail: env.shellToolsDetail },
+      { id: 'network', label: 'Google 网络与代理桥接', ok: env.networkOk, detail: env.networkDetail },
       {
         id: 'cli',
         label: 'google-colab-cli (>= 0.8.1)',
         ok: env.cliOk,
         detail: env.cliOk ? `${env.cliVersion} (${env.cliPath})` : env.cliVersion ? `版本过低：${env.cliVersion}` : '未安装，可在云端算力页一键安装',
       },
-      { id: 'patch', label: 'WSL 3 项热修复补丁', ok: env.patchOk, detail: env.patchSummary },
+      { id: 'patch', label: 'WSL 3 项热修复补丁', ok: env.patchOk || env.patchDegraded, detail: env.patchSummary },
       {
         id: 'auth',
         label: 'Google 账号与 Keyring',

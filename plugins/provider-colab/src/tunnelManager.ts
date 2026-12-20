@@ -64,7 +64,7 @@ if [ ! -f "$HOME/.ssh/id_ed25519.pub" ] && [ ! -f "$HOME/.ssh/id_ecdsa.pub" ]; t
 fi
 # POSIX single-quote helper (avoids bash-only $'...' on non-ASCII paths like D:\\云端 for /bin/sh ProxyCommand)
 sq() { printf "'%s'" "\${1//\\'/\\'\\\\\\'\\'}"; }
-RAW_PROXY="$(sq "$NOVA_PY") -P $(sq "$GUARD_PY") --config $(sq "$STATE") ssh --proxy-mode${forceFlag} -s $(sq "$SESS_NAME")"
+RAW_PROXY="PYTHONSAFEPATH=1 $(sq "$NOVA_PY") $(sq "$GUARD_PY") --config $(sq "$STATE") ssh --proxy-mode${forceFlag} -s $(sq "$SESS_NAME")"
 # OpenSSH expands % tokens inside ProxyCommand; escape literal % to %%
 PROXY_CMD="\${RAW_PROXY//%/%%}"
 # Duplicate stdin to FD 3 so the background orphan guard inherits the real parent pipe.
@@ -108,6 +108,7 @@ interface ManagedTunnel {
   info: PortForwardInfo;
   child: ChildProcess | null;
   closed: boolean;
+  hasConnectedOnce: boolean;
   healthTimer?: ReturnType<typeof setInterval>;
   reconnectTimer?: ReturnType<typeof setTimeout>;
   busy429Count: number;
@@ -177,6 +178,7 @@ export class ColabTunnelManager {
         info,
         child: null,
         closed: false,
+        hasConnectedOnce: false,
         busy429Count: 0,
         quickFailCount: 0,
         attempt: 0,
@@ -196,6 +198,7 @@ export class ColabTunnelManager {
             throw new Error(msg);
           }
           if (await isLocalTcpOpen(opts.localPort, 300)) {
+            entry.hasConnectedOnce = true;
             entry.info.state = 'up';
             entry.info.error = undefined;
             this.startHealthProbe(entry);
@@ -282,11 +285,20 @@ export class ColabTunnelManager {
         this.deps.onChange();
         return;
       }
-      if (/429|too many|busy/i.test(stderrBuf)) {
+      const is429 = /429|too many|busy/i.test(stderrBuf);
+      if (is429) {
         entry.busy429Count++;
         entry.forceNext429 = true;
       } else {
         entry.busy429Count = 0;
+      }
+
+      // If initial handshake has never succeeded and this is not a transient 429 retry, fail fast with real SSH error
+      if (!entry.hasConnectedOnce && (!is429 || entry.busy429Count > 2)) {
+        entry.info.state = 'error';
+        entry.info.error = stderrBuf.trim().slice(-240) || `SSH 隧道建立失败（code ${code}）`;
+        this.deps.onChange();
+        return;
       }
 
       if (aliveMs < 10_000) entry.quickFailCount++;
@@ -361,10 +373,11 @@ export class ColabTunnelManager {
     entry.closed = true;
     if (entry.healthTimer) clearInterval(entry.healthTimer);
     if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
-    if (entry.child) {
+    const child = entry.child;
+    if (child) {
       try {
-        entry.child.stdin?.end();
-        entry.child.kill();
+        child.stdin?.end();
+        child.kill();
       } catch {
         // ignore
       }
@@ -372,6 +385,12 @@ export class ColabTunnelManager {
     }
     this.tunnels.delete(localPort);
     this.deps.onChange();
+    // Wait briefly for WSL's background ssh process (FD-3 monitor) to release the local port
+    const releaseDeadline = Date.now() + 1_500;
+    while (Date.now() < releaseDeadline) {
+      if (!(await isLocalTcpOpen(localPort, 120))) break;
+      await new Promise((r) => setTimeout(r, 120));
+    }
   }
 
   async closeForSession(sessionName: string): Promise<void> {

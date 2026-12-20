@@ -55,6 +55,17 @@ def _read_op_input(max_bytes):
     return _SERVE_INPUT[:max_bytes] if _SERVE_INPUT is not None else sys.stdin.buffer.read(max_bytes)
 
 
+def _is_unusable_backend(backend):
+    mod = type(backend).__module__ or ""
+    name = type(backend).__name__ or ""
+    if mod.endswith(".fail") or mod.endswith(".null") or name in ("FailKeyring", "NullKeyring"):
+        return True
+    if name == "ChainerBackend":
+        inner = getattr(backend, "backends", None) or []
+        return not any(not _is_unusable_backend(b) for b in inner)
+    return False
+
+
 def _keyring():
     try:
         import keyring  # noqa: PLC0415
@@ -64,8 +75,8 @@ def _keyring():
         backend = keyring.get_keyring()
     except Exception as exc:
         raise Fail("keyring_unavailable", "no keyring backend (%s)" % type(exc).__name__)
-    if (type(backend).__module__ or "").endswith(".fail") or type(backend).__name__ == "FailKeyring":
-        raise Fail("keyring_unavailable", "no usable keyring backend")
+    if _is_unusable_backend(backend):
+        raise Fail("keyring_unavailable", "no usable keyring backend (%s)" % type(backend).__name__)
     return keyring
 
 
@@ -178,6 +189,28 @@ def _timeout_session(timeout_s=12):
     return _TimeoutSession()
 
 
+def _is_network_exception(exc):
+    name = type(exc).__name__
+    if name in (
+        "TransportError",
+        "ConnectionError",
+        "ConnectTimeout",
+        "ReadTimeout",
+        "ProxyError",
+        "SSLError",
+        "Timeout",
+        "TimeoutError",
+        "RequestException",
+        "MaxRetryError",
+        "NewConnectionError",
+    ):
+        return True
+    if isinstance(exc, (OSError, TimeoutError)):
+        return True
+    cause = getattr(exc, "__cause__", None) or getattr(exc, "__context__", None)
+    return bool(cause and cause is not exc and _is_network_exception(cause))
+
+
 def refreshed(raw, timeout_s=12):
     from google.oauth2.credentials import Credentials  # noqa: PLC0415
 
@@ -187,7 +220,9 @@ def refreshed(raw, timeout_s=12):
         try:
             creds.refresh(Request(session=_timeout_session(timeout_s)))
         except Exception as exc:
-            raise Fail("login_verification_failed", "token refresh failed (%s)" % type(exc).__name__)
+            if _is_network_exception(exc):
+                raise Fail("network_error", "无法连接 Google 认证服务器，请检查网络或代理 (%s)" % type(exc).__name__)
+            raise Fail("auth_expired", "Google OAuth 凭据已过期或被吊销 (%s)" % type(exc).__name__)
         return creds, creds.to_json()
     return creds, raw
 
@@ -197,13 +232,15 @@ def inspect_token(raw, timeout_s=10):
 
     creds, token_json = refreshed(raw, timeout_s=timeout_s)
     if not creds.token:
-        raise Fail("login_verification_failed", "no access token after refresh")
+        raise Fail("auth_expired", "no access token after refresh")
     try:
         response = requests.get(TOKENINFO_URL, params={"access_token": creds.token}, timeout=timeout_s)
     except Exception as exc:
-        raise Fail("http", "tokeninfo request failed (%s)" % type(exc).__name__)
+        raise Fail("network_error", "无法连接 Google TokenInfo 服务 (%s)" % type(exc).__name__)
+    if response.status_code in (400, 401):
+        raise Fail("auth_expired", "Google OAuth 凭据校验失败 (HTTP %d)" % response.status_code)
     if response.status_code != 200:
-        raise Fail("login_verification_failed", "tokeninfo returned HTTP %d" % response.status_code)
+        raise Fail("http", "tokeninfo returned HTTP %d" % response.status_code)
     try:
         email = response.json().get("email")
     except Exception:
@@ -305,18 +342,27 @@ def _proxy_host(assignment):
 
 def op_status(args):
     raw = read_slot()
+    matched = match_known(raw, args)
     result = {
         "has_token": bool(raw),
         "email": None,
-        "matches": match_known(raw, args),
+        "matches": matched,
         "pending_add": pending_backup() is not None,
         "legacy_token": os.path.exists(LEGACY_TOKEN_PATH),
     }
     if raw:
         try:
-            _, result["email"] = inspect_token(raw, timeout_s=4)
+            token_json, result["email"] = inspect_token(raw, timeout_s=6)
+            if token_json != raw:
+                try:
+                    kr_set_verified(COLAB_SERVICE, COLAB_USER, token_json)
+                    if matched:
+                        kr_set_verified(VAULT_SERVICE, account_user(matched), token_json)
+                except Fail:
+                    pass
         except Fail as exc:
             result["email_error"] = exc.kind
+            result["email_error_detail"] = exc.detail
     return result
 
 
@@ -399,15 +445,18 @@ def _usage_of(account_id, slot_raw):
     text = response.text[len(XSSI_PREFIX):] if response.text.startswith(XSSI_PREFIX) else response.text
     try:
         v = json.loads(text)
+        if not isinstance(v, dict):
+            raise ValueError("usage response is not a dict")
         raw_balance = v.get("currentBalance")
         if raw_balance is None:
             raw_balance = v.get("paidComputeUnitsBalance")
-        if raw_balance is None:
-            raise ValueError("missing balance")
+        balance = float(raw_balance) if raw_balance is not None else 0.0
+        rate = float(v.get("consumptionRateHourly") or 0.0)
+        assignments = int(v.get("assignmentsCount") or 0)
         return {
-            "balance": float(raw_balance),
-            "rate": float(v["consumptionRateHourly"]),
-            "assignments": int(v["assignmentsCount"]),
+            "balance": balance,
+            "rate": rate,
+            "assignments": assignments,
         }
     except Exception:
         raise Fail("parse", "unexpected usage response")
@@ -574,42 +623,74 @@ def _created_epoch(name, endpoint):
 def op_cli_sessions(args):
     wanted = {e for e in args if ENDPOINT_RE.match(e)}
     match_all = len(args) == 0
+    state_paths = [os.path.expanduser(CLI_STATE_PATH)]
+    xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    accounts_dir = os.path.join(xdg_data, "nova-studio", "accounts")
     try:
-        with open(os.path.expanduser(CLI_STATE_PATH), encoding="utf-8") as fh:
-            records = json.load(fh)
-    except (OSError, ValueError):
-        records = None
+        if os.path.isdir(accounts_dir):
+            for entry in sorted(os.listdir(accounts_dir)):
+                p = os.path.join(accounts_dir, entry, "sessions.json")
+                if os.path.isfile(p):
+                    state_paths.append(p)
+    except OSError:
+        pass
     sessions = []
     seen_eps = set()
-    for name, record in records.items() if isinstance(records, dict) else ():
-        endpoint = record.get("endpoint") if isinstance(record, dict) else None
-        if not isinstance(endpoint, str) or not name or "/" in name or "\0" in name:
+    for state_path in state_paths:
+        try:
+            with open(state_path, encoding="utf-8") as fh:
+                records = json.load(fh)
+        except (OSError, ValueError):
             continue
-        if not match_all and endpoint not in wanted:
+        if not isinstance(records, dict):
             continue
-        if endpoint in seen_eps:
-            continue
-        seen_eps.add(endpoint)
-        item = {"endpoint": endpoint, "name": name}
-        created = _created_epoch(name, endpoint)
-        if created is not None:
-            item["created_epoch"] = created
-            item["created_at"] = datetime.datetime.fromtimestamp(created, tz=datetime.timezone.utc).isoformat()
-        sessions.append(item)
+        mapping = records.get("sessions") if isinstance(records.get("sessions"), dict) else records
+        for name, record in mapping.items():
+            endpoint = record.get("endpoint") if isinstance(record, dict) else None
+            if not isinstance(endpoint, str) or not name or "/" in name or "\0" in name:
+                continue
+            if not match_all and endpoint not in wanted:
+                continue
+            if endpoint in seen_eps:
+                continue
+            seen_eps.add(endpoint)
+            item = {"endpoint": endpoint, "name": name}
+            created = _created_epoch(name, endpoint)
+            if created is not None:
+                item["created_epoch"] = created
+                item["created_at"] = datetime.datetime.fromtimestamp(created, tz=datetime.timezone.utc).isoformat()
+            sessions.append(item)
     return {"sessions": sessions}
 
 
+def op_clear_legacy(_args):
+    removed = False
+    try:
+        if os.path.exists(LEGACY_TOKEN_PATH):
+            os.remove(LEGACY_TOKEN_PATH)
+            removed = True
+    except OSError as exc:
+        raise Fail("io", "cannot remove legacy token (%s)" % type(exc).__name__)
+    return {"removed": removed}
+
+
 def op_begin_add(args):
+    force_replace = False
+    known = list(args)
+    if known and known[0] == "--force":
+        force_replace = True
+        known = known[1:]
     if pending_backup() is not None:
         raise Fail("add_in_progress", "an add-account flow is already pending")
     if os.path.exists(LEGACY_TOKEN_PATH):
         raise Fail("legacy_token_present", "~/.config/colab-cli/token.json exists")
     original = read_slot()
     if original:
-        current_id = match_known(original, args)
-        if current_id is None:
+        current_id = match_known(original, known)
+        if current_id is None and not force_replace:
             raise Fail("active_account_not_adopted", "save the current credential first")
-        kr_set_verified(VAULT_SERVICE, account_user(current_id), original)
+        if current_id is not None:
+            kr_set_verified(VAULT_SERVICE, account_user(current_id), original)
         kr_set_verified(VAULT_SERVICE, PENDING_USER, original)
     else:
         kr_set_verified(VAULT_SERVICE, PENDING_USER, NO_TOKEN_SENTINEL)
@@ -648,6 +729,57 @@ def op_rollback_add(_args):
     return {"restored": True}
 
 
+def run_oauth_login():
+    """Standalone auth-only OAuth2 flow (never depends on `colab usage` / ccu-info)."""
+    try:
+        from importlib import resources  # noqa: PLC0415
+        from colab_cli import auth as colab_auth  # noqa: PLC0415
+        from google_auth_oauthlib.flow import InstalledAppFlow  # noqa: PLC0415
+
+        custom_cfg = os.path.expanduser("~/.colab-cli-oauth-config.json")
+        if os.path.isfile(custom_cfg):
+            with open(custom_cfg, encoding="utf-8") as fh:
+                client_config = json.load(fh)
+        else:
+            cfg_file = resources.files("colab_cli").joinpath("oauth_config.json")
+            client_config = json.loads(cfg_file.read_text(encoding="utf-8"))
+
+        scopes = list(getattr(colab_auth, "PUBLIC_SCOPES", []))
+        redirect_uri = getattr(
+            colab_auth,
+            "REMOTE_REDIRECT_URI",
+            "https://sdk.cloud.google.com/applicationdefaultauthcode.html",
+        )
+        flow = InstalledAppFlow.from_client_config(client_config, scopes)
+        flow.redirect_uri = redirect_uri
+        auth_url, _ = flow.authorization_url(prompt="consent", token_usage="remote")
+
+        _PROTO_OUT.write("__NOVA_AUTH_URL__ " + auth_url + "\n")
+        _PROTO_OUT.flush()
+
+        code = sys.stdin.readline().strip()
+        if not code:
+            raise Fail("login_cancelled", "未收到 Google 授权码")
+
+        flow.oauth2session.scope = None
+        try:
+            token = flow.fetch_token(code=code)
+        except Exception as exc:
+            if _is_network_exception(exc):
+                raise Fail("network_error", "交换 OAuth 授权码时无法连接 Google，请检查代理 (%s)" % type(exc).__name__)
+            raise Fail("login_verification_failed", "Google 授权码无效或已过期 (%s)" % type(exc).__name__)
+        flow.oauth2session.scope = token.get("scope")
+        kr_set_verified(COLAB_SERVICE, COLAB_USER, flow.credentials.to_json())
+        emit({"ok": True})
+        return 0
+    except Fail as exc:
+        emit({"ok": False, "error": {"kind": exc.kind, "detail": exc.detail}})
+        return 1
+    except Exception as exc:
+        emit({"ok": False, "error": {"kind": "other", "detail": "%s: %s" % (type(exc).__name__, str(exc)[:180])}})
+        return 1
+
+
 OPS = {
     "status": op_status,
     "list": op_list,
@@ -659,6 +791,7 @@ OPS = {
     "unassign": op_unassign,
     "history-redact": op_history_redact,
     "cli-sessions": op_cli_sessions,
+    "clear-legacy": op_clear_legacy,
     "begin-add": op_begin_add,
     "finish-add": op_finish_add,
     "rollback-add": op_rollback_add,
@@ -712,6 +845,8 @@ def main(argv):
     op = argv[0] if argv else ""
     if op == "serve":
         return serve_loop()
+    if op == "oauth-login":
+        return run_oauth_login()
     _dispatch(op, argv[1:], None)
     return 0
 

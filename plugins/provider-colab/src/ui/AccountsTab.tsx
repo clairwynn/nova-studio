@@ -14,7 +14,8 @@ interface AccountsTabProps {
   slotStatus: KeyringSlotStatus | null;
   pendingOAuth: PendingOAuthState | null;
   addModalOpen: boolean;
-  onOpenAddModal: () => void;
+  forceReplaceOAuth?: boolean;
+  onOpenAddModal: (forceReplace?: boolean) => void;
   onCloseAddModal: () => void;
   onRefresh: () => void;
   onRequestSwitch: (accountId: string) => void;
@@ -30,6 +31,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   slotStatus,
   pendingOAuth,
   addModalOpen,
+  forceReplaceOAuth = false,
   onOpenAddModal,
   onCloseAddModal,
   onRefresh,
@@ -40,46 +42,69 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   const [authCode, setAuthCode] = useState('');
   const [removeTarget, setRemoveTarget] = useState<ComputeAccount | null>(null);
   const wasAddOpenRef = useRef(false);
+  const oauthSeqRef = useRef(0);
+
+  // Sync server-driven OAuth transitions (e.g. background exit -> failed or cleared)
+  useEffect(() => {
+    if (!addModalOpen) {
+      setOauthLocal(null);
+      return;
+    }
+    if (pendingOAuth?.phase === 'failed') {
+      setOauthLocal(pendingOAuth);
+    }
+  }, [pendingOAuth, addModalOpen]);
 
   const activeOAuth = oauthLocal ?? pendingOAuth;
 
-  const startOAuth = useCallback(async () => {
-    setBusy(true);
-    setAuthCode('');
-    setOauthLocal({ phase: 'starting', authUrl: null });
-    onOpenAddModal();
-    try {
-      const res = await host.fetchJson<{ state: PendingOAuthState }>(`/api/plugins/${pluginId}/accounts/oauth/start`, {
-        method: 'POST',
-        body: '{}',
-      });
-      setOauthLocal(res.state);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setOauthLocal({ phase: 'failed', authUrl: null, error: msg });
-      host.toast('error', '启动 OAuth 登录失败', msg);
-    } finally {
-      setBusy(false);
-    }
-  }, [host, pluginId, onOpenAddModal]);
+  const startOAuth = useCallback(
+    async (forceReplace = forceReplaceOAuth) => {
+      const seq = ++oauthSeqRef.current;
+      setBusy(true);
+      setAuthCode('');
+      setOauthLocal({ phase: 'starting', authUrl: null });
+      onOpenAddModal(forceReplace);
+      try {
+        const res = await host.fetchJson<{ state: PendingOAuthState }>(`/api/plugins/${pluginId}/accounts/oauth/start`, {
+          method: 'POST',
+          body: JSON.stringify({ forceReplaceUnadopted: forceReplace }),
+        });
+        if (oauthSeqRef.current === seq) {
+          setOauthLocal(res.state);
+        }
+      } catch (err) {
+        if (oauthSeqRef.current !== seq) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setOauthLocal({ phase: 'failed', authUrl: null, error: msg });
+        host.toast('error', '启动 OAuth 登录失败', msg);
+      } finally {
+        if (oauthSeqRef.current === seq) {
+          setBusy(false);
+        }
+      }
+    },
+    [host, pluginId, onOpenAddModal, forceReplaceOAuth],
+  );
 
   useEffect(() => {
     const justOpened = addModalOpen && !wasAddOpenRef.current;
     wasAddOpenRef.current = addModalOpen;
-    if (justOpened && !activeOAuth && !busy) {
-      void startOAuth();
+    if (justOpened && !busy && (!pendingOAuth || pendingOAuth.phase === 'failed')) {
+      void startOAuth(forceReplaceOAuth);
     }
-  }, [addModalOpen, activeOAuth, busy, startOAuth]);
+  }, [addModalOpen, pendingOAuth, busy, startOAuth, forceReplaceOAuth]);
 
   const submitOAuth = async () => {
     if (!authCode.trim()) return;
     setBusy(true);
+    setOauthLocal((prev) => (prev ? { ...prev, phase: 'verifying' } : { phase: 'verifying', authUrl: null }));
     try {
       const res = await host.fetchJson<{ account: { email: string } }>(`/api/plugins/${pluginId}/accounts/oauth/submit`, {
         method: 'POST',
         body: JSON.stringify({ code: authCode.trim() }),
       });
       host.toast('success', 'Google 账号登录成功', res.account.email);
+      oauthSeqRef.current++;
       setOauthLocal(null);
       setAuthCode('');
       onCloseAddModal();
@@ -94,10 +119,26 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   };
 
   const cancelOAuth = async () => {
+    if (activeOAuth?.phase === 'verifying' && busy) return;
+    oauthSeqRef.current++;
     await host.fetchJson(`/api/plugins/${pluginId}/accounts/oauth/cancel`, { method: 'POST', body: '{}' }).catch(() => {});
     setOauthLocal(null);
     setAuthCode('');
+    setBusy(false);
     onCloseAddModal();
+  };
+
+  const clearLegacyToken = async () => {
+    setBusy(true);
+    try {
+      await host.fetchJson(`/api/plugins/${pluginId}/accounts/clear-legacy`, { method: 'POST', body: '{}' });
+      host.toast('success', '已清理旧版 token.json');
+      onRefresh();
+    } catch (err) {
+      host.toast('error', '清理失败', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const adoptCli = async () => {
@@ -146,19 +187,44 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
         </div>
       ) : null}
 
+      {slotStatus?.legacyTokenPresent ? (
+        <div
+          style={{ background: 'rgba(255,149,0,0.09)', color: 'var(--nova-amber)' }}
+          className="rounded-xl p-3.5 text-xs flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
+            <span>
+              检测到旧版明文令牌 <code className="font-mono">~/.config/colab-cli/token.json</code>，清理后方可添加多账号 OAuth 凭证。
+            </span>
+          </div>
+          <Button variant="secondary" size="sm" disabled={busy} onClick={clearLegacyToken}>
+            清理旧版令牌
+          </Button>
+        </div>
+      ) : null}
+
       {slotStatus?.unadoptedEmail ? (
         <div
           style={{ background: 'var(--nova-accent-soft)', border: '1px solid var(--nova-border)' }}
           className="rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3"
         >
           <div className="text-xs">
-            检测到 WSL 标准 <code className="font-mono">google-colab-cli</code> 已登录账号{' '}
-            <strong>{slotStatus.unadoptedEmail}</strong>，可一键认领纳入 Nova Studio 独立凭证库。
+            检测到 WSL 标准 <code className="font-mono">google-colab-cli</code> 已有账号凭据{' '}
+            <strong>{slotStatus.unadoptedEmail}</strong>
+            {slotStatus.emailErrorDetail ? `（状态：${slotStatus.emailErrorDetail}）` : '，可一键认领纳入 Nova Studio 独立凭证库。'}
           </div>
-          <Button variant="primary" size="sm" disabled={busy} onClick={adoptCli}>
-            <CheckCircle2 className="w-3.5 h-3.5" />
-            认领此账号
-          </Button>
+          <div className="flex items-center gap-2">
+            {slotStatus.emailError !== 'auth_expired' ? (
+              <Button variant="primary" size="sm" disabled={busy} onClick={adoptCli}>
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                认领此账号
+              </Button>
+            ) : null}
+            <Button variant="secondary" size="sm" disabled={busy} onClick={() => void startOAuth(true)}>
+              跳过旧凭据重新登录
+            </Button>
+          </div>
         </div>
       ) : null}
 
@@ -189,7 +255,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
               <div className="text-xl font-semibold">{accounts.length}</div>
             </div>
           </div>
-          <Button variant="primary" disabled={busy} onClick={startOAuth}>
+          <Button variant="primary" disabled={busy} onClick={() => void startOAuth(false)}>
             <Plus className="w-3.5 h-3.5" />
             添加 Google 账号
           </Button>
@@ -202,7 +268,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
             title="尚未添加任何 Google Colab 账号"
             description="所有 OAuth 凭证均安全存储于 WSL 系统 Keyring 的独立 `nova-studio` 空间，明文令牌永不落盘。"
             action={
-              <Button variant="primary" disabled={busy} onClick={startOAuth}>
+              <Button variant="primary" disabled={busy} onClick={() => void startOAuth(false)}>
                 <Key className="w-3.5 h-3.5" />
                 立即登录首个账号
               </Button>
@@ -288,7 +354,10 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
                 <Button variant="secondary" onClick={cancelOAuth}>
                   关闭
                 </Button>
-                <Button variant="primary" disabled={busy} onClick={() => void startOAuth()}>
+                <Button variant="secondary" disabled={busy} onClick={() => void startOAuth(true)}>
+                  跳过旧凭据强制重试
+                </Button>
+                <Button variant="primary" disabled={busy} onClick={() => void startOAuth(false)}>
                   重试生成授权链接
                 </Button>
               </div>
@@ -329,7 +398,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
                 />
               </div>
               <div className="flex justify-end gap-2 pt-1">
-                <Button variant="secondary" onClick={cancelOAuth}>
+                <Button variant="secondary" disabled={busy} onClick={cancelOAuth}>
                   取消并回滚
                 </Button>
                 <Button variant="primary" disabled={busy || !authCode.trim()} onClick={submitOAuth}>

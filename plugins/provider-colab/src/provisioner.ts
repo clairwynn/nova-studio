@@ -45,6 +45,12 @@ export function isCapacityQueueError(combinedOutput: string): boolean {
   return /\b503\b|unavailable|capacity|cannot connect to gpu|no backend/i.test(combinedOutput);
 }
 
+export function isNonRetryableAllocationError(combinedOutput: string): boolean {
+  return /TooManyAssignmentsError|too many active sessions|precondition failed|\b412\b|\b401\b|\b403\b|unauthorized|invalid_grant|RefreshError|auth_required/i.test(
+    combinedOutput,
+  );
+}
+
 export interface ActiveProvisionTask {
   id: string;
   sessionName: string;
@@ -334,8 +340,10 @@ export COLAB_CLI_ASSIGN_RETRIES=0
           if (!res.ok) {
             const combined = stripAnsi(`${res.stdout}\n${res.stderr}`);
             const is503 = isCapacityQueueError(combined);
+            const fatalNoRetry = isNonRetryableAllocationError(combined);
             // Only reap orphans when we have a trustworthy baseline (`before.ok`)!
             if (!is503 && before.ok) {
+              emit({ stage: 'warning', attempt, maxAttempts, message: '开卡未完成，正在核查并清理残留云端实例（约 10s）...' });
               await sleep(10_000);
               const after = await this.fetchAssignments(activeId).catch(() => ({ ok: false, list: [] as RemoteAssignment[] }));
               if (after.ok) {
@@ -344,7 +352,7 @@ export COLAB_CLI_ASSIGN_RETRIES=0
                 }
               }
             }
-            return { ok: false as const, is503, error: combined.slice(-300) || 'colab new 执行失败' };
+            return { ok: false as const, is503, fatalNoRetry, error: combined.slice(-300) || 'colab new 执行失败' };
           }
 
           const after = await this.fetchAssignments(activeId);

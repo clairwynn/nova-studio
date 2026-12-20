@@ -118,6 +118,70 @@ describe('Server security, CORS, DNS rebinding, 503 propagation, token lifecycle
       });
       expect(blockedCsrf.statusCode).toBe(403);
 
+      // Untrusted Origin (including unrelated localhost ports) with Sec-Fetch-Site: cross-site MUST be blocked
+      for (const evilOrigin of ['https://evil.example.com', 'http://localhost:3000']) {
+        const res = await ctx.app.inject({
+          method: 'POST',
+          url: '/api/core/plugins/scan',
+          headers: { host: '127.0.0.1:8675', origin: evilOrigin, 'sec-fetch-site': 'cross-site' },
+          payload: {},
+        });
+        expect(res.statusCode).toBe(403);
+      }
+
+      // Trusted Tauri Desktop & Vite dev origins with Sec-Fetch-Site: cross-site MUST be allowed for POST/PUT/DELETE
+      for (const appOrigin of [
+        'http://tauri.localhost',
+        'https://tauri.localhost',
+        'tauri://localhost',
+        'http://localhost:5173',
+      ]) {
+        const postRes = await ctx.app.inject({
+          method: 'POST',
+          url: '/api/core/plugins/scan',
+          headers: { host: '127.0.0.1:8675', origin: appOrigin, 'sec-fetch-site': 'cross-site' },
+          payload: {},
+        });
+        expect(postRes.statusCode).toBe(200);
+        expect(postRes.headers['access-control-allow-origin']).toBe(appOrigin);
+
+        const putRes = await ctx.app.inject({
+          method: 'PUT',
+          url: '/api/core/settings/core',
+          headers: { host: '127.0.0.1:8675', origin: appOrigin, 'sec-fetch-site': 'cross-site' },
+          payload: { theme: 'light' },
+        });
+        expect(putRes.statusCode).toBe(200);
+      }
+
+      // Private Network Access preflight for Tauri WebView2
+      const pnaPreflight = await ctx.app.inject({
+        method: 'OPTIONS',
+        url: '/api/core/plugins/scan',
+        headers: {
+          host: '127.0.0.1:8675',
+          origin: 'https://tauri.localhost',
+          'access-control-request-method': 'POST',
+          'access-control-request-private-network': 'true',
+        },
+      });
+      expect(pnaPreflight.statusCode).toBe(204);
+      expect(pnaPreflight.headers['access-control-allow-private-network']).toBe('true');
+
+      // application/x-zip-compressed MIME type accepted (fails validation on empty/non-zip buffer, not 415 Unsupported Media Type)
+      const winZipRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/core/plugins/install-zip',
+        headers: {
+          host: '127.0.0.1:8675',
+          origin: 'http://tauri.localhost',
+          'sec-fetch-site': 'cross-site',
+          'content-type': 'application/x-zip-compressed',
+        },
+        payload: Buffer.from('not-a-real-zip'),
+      });
+      expect(winZipRes.statusCode).toBe(400);
+
       const allowedCors = await ctx.app.inject({
         method: 'GET',
         url: '/api/core/health',

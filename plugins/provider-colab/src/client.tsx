@@ -32,7 +32,10 @@ const TopbarWidget: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ 
   useEffect(() => {
     void load();
     const unsub = host.subscribe((ev) => {
-      if (ev.type !== 'compute.changed' || ev.providerId !== pluginId) return;
+      const relevant =
+        (ev.type === 'compute.changed' && ev.providerId === pluginId) ||
+        (ev.type === 'settings.changed' && ev.scope === pluginId);
+      if (!relevant) return;
       if (sseTimerRef.current) clearTimeout(sseTimerRef.current);
       sseTimerRef.current = setTimeout(() => {
         sseTimerRef.current = null;
@@ -43,7 +46,7 @@ const TopbarWidget: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ 
       unsub();
       if (sseTimerRef.current) clearTimeout(sseTimerRef.current);
     };
-  }, [host, load]);
+  }, [host, load, pluginId]);
 
   useEffect(() => {
     if (!open) return;
@@ -62,14 +65,16 @@ const TopbarWidget: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ 
   }, [open]);
 
   const activeAcc = ov?.accounts.find((a) => a.active);
-  const tone = !ov?.connected ? 'idle' : ov.sessions.length > 0 ? 'active' : activeAcc ? 'warning' : 'idle';
-  const label = !ov?.connected
-    ? 'Colab 待引导'
-    : !activeAcc
-      ? 'Colab 未登录'
-      : `${ov.sessions.length > 0 ? `${ov.sessions.length} 卡运行` : 'Colab 就绪'}${
-          typeof activeAcc.balanceCu === 'number' ? ` · ${activeAcc.balanceCu.toFixed(1)} CU` : ''
-        }`;
+  const tone = !ov ? 'idle' : !ov.connected ? 'warning' : ov.sessions.length > 0 || activeAcc ? 'active' : 'idle';
+  const label = !ov
+    ? 'Colab 检测中...'
+    : !ov.connected
+      ? 'Colab 待引导'
+      : !activeAcc
+        ? 'Colab 未登录'
+        : `${ov.sessions.length > 0 ? `${ov.sessions.length} 卡运行` : 'Colab 就绪'}${
+            typeof activeAcc.balanceCu === 'number' ? ` · ${activeAcc.balanceCu.toFixed(1)} CU` : ''
+          }`;
 
   const quickSwitch = async (accountId: string) => {
     const outgoingLive = ov?.sessions.filter((s) => s.accountId === ov.activeAccountId) ?? [];
@@ -181,10 +186,12 @@ const TopbarWidget: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ 
 
 const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pluginId }) => {
   const [state, setState] = useState<ColabWorkspaceState | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [tab, setTab] = useState<'sessions' | 'accounts' | 'tunnels' | 'guard'>('sessions');
   const [newSessOpen, setNewSessOpen] = useState(false);
   const [addAccOpen, setAddAccOpen] = useState(false);
+  const [forceReplaceOAuth, setForceReplaceOAuth] = useState(false);
   const [execSession, setExecSession] = useState<ComputeSession | null>(null);
   const [fwdModal, setFwdModal] = useState<{ open: boolean; session: ComputeSession | null }>({ open: false, session: null });
   const [switchImpact, setSwitchImpact] = useState<SwitchImpactView | null>(null);
@@ -202,10 +209,15 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         );
         if (seq === reqSeqRef.current) {
           setState(data);
+          setLoadError(null);
         }
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (seq === reqSeqRef.current) {
+          setLoadError(msg);
+        }
         if (showSpinner) {
-          host.toast('error', '加载算力工作台失败', err instanceof Error ? err.message : String(err));
+          host.toast('error', '加载算力工作台失败', msg);
         }
       } finally {
         if (showSpinner && seq === reqSeqRef.current) {
@@ -219,7 +231,10 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   useEffect(() => {
     void load(false, true);
     const unsub = host.subscribe((ev) => {
-      if (ev.type !== 'compute.changed' || ev.providerId !== pluginId) return;
+      const relevant =
+        (ev.type === 'compute.changed' && ev.providerId === pluginId) ||
+        (ev.type === 'settings.changed' && ev.scope === pluginId);
+      if (!relevant) return;
       if (sseTimerRef.current) clearTimeout(sseTimerRef.current);
       sseTimerRef.current = setTimeout(() => {
         sseTimerRef.current = null;
@@ -230,7 +245,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       unsub();
       if (sseTimerRef.current) clearTimeout(sseTimerRef.current);
     };
-  }, [host, load]);
+  }, [host, load, pluginId]);
 
   const requestSwitchAccount = async (accountId: string) => {
     try {
@@ -265,7 +280,9 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const env = state?.environment;
   const ov = state?.overview;
   const hasAccount = Boolean(ov && ov.accounts.length > 0 && ov.activeAccountId);
-  const setupReady = Boolean(env?.wslOk && env.shellToolsOk && env.cliOk && env.patchOk && hasAccount);
+  const patchAcceptable = Boolean(env?.patchOk || env?.patchDegraded);
+  const setupReady = Boolean(env?.wslOk && env.shellToolsOk && env.cliOk && patchAcceptable && hasAccount);
+  const showChecklist = Boolean(state && (!setupReady || env?.networkOk === false || !env?.patchOk));
 
   return (
     <div className="max-w-6xl mx-auto px-7 py-7 space-y-6">
@@ -273,7 +290,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight">云端算力中心 · Google Colab</h1>
           <p className="text-[13px] mt-1" style={{ color: 'var(--nova-text-secondary)' }}>
-            星枢原生驱动 · 多账号独立 Keyring · 双层防烧卡看门狗 · 原生 OpenSSH 隧道
+            星枢原生驱动 · 多账号独立 Keyring · 自动代理桥接 · 双层防烧卡看门狗 · 原生 OpenSSH 隧道
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -288,7 +305,32 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         </div>
       </div>
 
-      {state && !setupReady ? (
+      {!state ? (
+        <div
+          style={{ background: 'var(--nova-surface-elevated)', border: '1px solid var(--nova-border)' }}
+          className="rounded-2xl p-8 text-center space-y-3"
+        >
+          {loadError ? (
+            <>
+              <div className="text-sm font-semibold" style={{ color: 'var(--nova-red)' }}>
+                加载云端算力中心失败
+              </div>
+              <div className="text-xs break-all" style={{ color: 'var(--nova-text-secondary)' }}>
+                {loadError}
+              </div>
+              <Button variant="primary" size="sm" onClick={() => void load(true, true)}>
+                重新加载
+              </Button>
+            </>
+          ) : (
+            <div className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
+              正在探测 WSL2 环境、代理连通性与 Google Colab 账号状态...
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {state && showChecklist ? (
         <SetupChecklist
           host={host}
           pluginId={pluginId}
@@ -296,8 +338,9 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           slotStatus={state.slotStatus}
           cliInstall={state.cliInstall}
           hasAccount={hasAccount}
-          onRefresh={() => load(true)}
-          onOpenAddAccount={() => {
+          onRefresh={() => load(true, true)}
+          onOpenAddAccount={(forceReplace = false) => {
+            setForceReplaceOAuth(forceReplace);
             setTab('accounts');
             setAddAccOpen(true);
           }}
@@ -305,7 +348,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
             try {
               await host.fetchJson(`/api/plugins/${pluginId}/accounts/adopt`, { method: 'POST', body: '{}' });
               host.toast('success', '已认领当前标准 CLI 账号');
-              await load(true);
+              await load(true, true);
             } catch (err) {
               host.toast('error', '认领失败', err instanceof Error ? err.message : String(err));
             }
@@ -329,6 +372,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           <SessionsTab
             host={host}
             pluginId={pluginId}
+            setupReady={setupReady}
             accounts={state.overview.accounts}
             sessions={state.overview.sessions}
             forwards={state.overview.forwards}
@@ -352,9 +396,16 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
             slotStatus={state.slotStatus}
             pendingOAuth={state.pendingOAuth}
             addModalOpen={addAccOpen}
-            onOpenAddModal={() => setAddAccOpen(true)}
-            onCloseAddModal={() => setAddAccOpen(false)}
-            onRefresh={() => load(true)}
+            forceReplaceOAuth={forceReplaceOAuth}
+            onOpenAddModal={(forceReplace = false) => {
+              setForceReplaceOAuth(forceReplace);
+              setAddAccOpen(true);
+            }}
+            onCloseAddModal={() => {
+              setAddAccOpen(false);
+              setForceReplaceOAuth(false);
+            }}
+            onRefresh={() => load(true, true)}
             onRequestSwitch={requestSwitchAccount}
           />
         ) : tab === 'tunnels' ? (

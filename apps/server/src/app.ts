@@ -116,13 +116,14 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
     'http://127.0.0.1:5173',
     'http://localhost:8675',
     'http://127.0.0.1:8675',
+    'http://[::1]:8675',
     'http://tauri.localhost',
     'https://tauri.localhost',
     'tauri://localhost',
   ]);
   const isLoopbackHost = (host: string): boolean => /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(host);
-  const isAllowedOrigin = (origin: string | undefined, host?: string): boolean => {
-    if (!origin) return true;
+  const isTrustedOrigin = (origin: string | undefined, host?: string): boolean => {
+    if (!origin) return false;
     const norm = origin.replace(/\/+$/, '');
     if (allowedOrigins.has(norm)) return true;
     if (host && isLoopbackHost(host) && norm.toLowerCase() === `http://${host.toLowerCase()}`) {
@@ -130,36 +131,53 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
     }
     return false;
   };
+  const isAllowedOrigin = (origin: string | undefined, host?: string): boolean => {
+    if (!origin) return true;
+    return isTrustedOrigin(origin, host);
+  };
 
-  await app.register(cors, {
-    origin: (origin, cb) => {
-      cb(null, isAllowedOrigin(origin));
-    },
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  });
-
-  // Security guard: block DNS rebinding (invalid Host) and cross-origin simple-POST CSRF
+  // Security guard: block DNS rebinding (invalid Host) and untrusted cross-origin CSRF
+  // Registered BEFORE @fastify/cors so Host/Origin checks and PNA headers also run on OPTIONS preflight.
   app.addHook('onRequest', async (req, reply) => {
     const host = typeof req.headers.host === 'string' ? req.headers.host : '';
     if (host && !isLoopbackHost(host)) {
       return reply.code(403).send({ ok: false, error: { code: 'forbidden_host', message: '拒绝非本机 Host 访问' } });
     }
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    if (origin && !isAllowedOrigin(origin, host)) {
+    if (origin && !isTrustedOrigin(origin, host)) {
       return reply.code(403).send({ ok: false, error: { code: 'forbidden_origin', message: '拒绝跨站 Origin 访问' } });
+    }
+    // Support Chromium / WebView2 Private Network Access preflight for trusted app origins
+    if (
+      req.method === 'OPTIONS' &&
+      req.headers['access-control-request-private-network'] === 'true' &&
+      isTrustedOrigin(origin, host)
+    ) {
+      reply.header('Access-Control-Allow-Private-Network', 'true');
     }
     const fetchSite = typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'] : '';
     const isSafeMethod = req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS';
-    if (!isSafeMethod && fetchSite === 'cross-site' && !req.headers.authorization) {
+    const hasTrustedOrigin = isTrustedOrigin(origin, host);
+    if (!isSafeMethod && fetchSite === 'cross-site' && !hasTrustedOrigin && !req.headers.authorization) {
       return reply.code(403).send({ ok: false, error: { code: 'csrf_blocked', message: '拒绝跨站写操作请求' } });
     }
   });
 
-  // Accept raw octet-stream for zip plugin installs & archive streaming
+  await app.register(cors, {
+    origin: (origin, cb) => {
+      cb(null, isAllowedOrigin(origin));
+    },
+    methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  });
+
+  // Accept raw octet-stream & zip MIME variants for plugin installs & archive streaming
   app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer' }, (_req, body, done) => {
     done(null, body);
   });
   app.addContentTypeParser('application/zip', { parseAs: 'buffer' }, (_req, body, done) => {
+    done(null, body);
+  });
+  app.addContentTypeParser('application/x-zip-compressed', { parseAs: 'buffer' }, (_req, body, done) => {
     done(null, body);
   });
 
@@ -189,12 +207,13 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
   app.get('/api/core/events', (req, reply) => {
     reply.hijack();
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const host = typeof req.headers.host === 'string' ? req.headers.host : undefined;
     const headers: Record<string, string> = {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
     };
-    if (origin && allowedOrigins.has(origin)) {
+    if (origin && isTrustedOrigin(origin, host)) {
       headers['Access-Control-Allow-Origin'] = origin;
       headers['Vary'] = 'Origin';
     }
@@ -628,6 +647,7 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
     publishControlToken: (port: number) => {
       allowedOrigins.add(`http://127.0.0.1:${port}`);
       allowedOrigins.add(`http://localhost:${port}`);
+      allowedOrigins.add(`http://[::1]:${port}`);
       controlApi.publishTokenFile(port);
     },
     close: async () => {

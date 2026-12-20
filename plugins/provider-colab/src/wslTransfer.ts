@@ -250,7 +250,7 @@ fi`,
           lastErr = '';
           break;
         }
-        lastErr = r.stderr || r.stdout;
+        lastErr = r.stderr || r.stdout || '下载分片文件未生成';
       }
       if (lastErr) throw new Error(`分片 ${i + 1}/${totalParts} 下载失败：${lastErr}`);
       await appendFileToStream(localPart, outStream, () => streamErr);

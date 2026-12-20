@@ -17,6 +17,13 @@ export function shellQuote(arg: string): string {
 
 export function winPathToWsl(winPath: string): string {
   const stripped = winPath.replace(/^\\\\\?\\/, '');
+  const uncWsl = stripped.match(/^\\\\(?:wsl\.localhost|wsl\$)\\[^\\]+(?:\\(.*))?$/i);
+  if (uncWsl) {
+    return `/${(uncWsl[1] ?? '').replace(/\\/g, '/')}`;
+  }
+  if (stripped.startsWith('/') && !stripped.startsWith('//')) {
+    return stripped;
+  }
   const resolved = path.resolve(stripped);
   const m = resolved.match(/^([A-Za-z]):\\(.*)$/);
   if (!m) return resolved.replace(/\\/g, '/');

@@ -1,6 +1,7 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import { assertAccountId } from './validators.js';
+import type { ProxyMode, WslProxyBridge } from './wslProxyBridge.js';
 import { runWslScript, shellQuote, stripAnsi, winPathToWsl } from './wslTransport.js';
 
 export type CliInstallMethod = 'uv' | 'uv_install' | 'pip_user';
@@ -17,7 +18,11 @@ export interface EnvironmentReport {
   pythonPath: string | null;
   cliVersionSupported: boolean;
   patchOk: boolean;
+  patchDegraded: boolean;
   patchSummary: string;
+  networkOk: boolean;
+  proxyMode: ProxyMode;
+  networkDetail: string;
   uvAvailable: boolean;
   pipAvailable: boolean;
 }
@@ -62,16 +67,27 @@ if [ -z "$NOVA_COLAB" ]; then
 fi
 NOVA_PY=${customPy}
 if [ -z "$NOVA_PY" ] && [ -n "$NOVA_COLAB" ] && [ -f "$NOVA_COLAB" ]; then
-  SHEBANG="$(head -n 1 "$NOVA_COLAB" | sed 's/^#!//; s/\\r$//')"
+  SHEBANG="$(head -n 1 "$NOVA_COLAB" | sed 's/^#![[:space:]]*//; s/\\r$//')"
   case "$SHEBANG" in
-    "/usr/bin/env "*) NOVA_PY="$(command -v "\${SHEBANG#/usr/bin/env }" 2>/dev/null || true)" ;;
+    "/usr/bin/env "*)
+      ENV_REST="\${SHEBANG#/usr/bin/env }"
+      ENV_REST="\${ENV_REST#-S }"
+      ENV_BIN="\${ENV_REST%% *}"
+      NOVA_PY="$(command -v "$ENV_BIN" 2>/dev/null || true)"
+      ;;
     "/bin/sh"*|"/usr/bin/sh"*)
       # Handle uv/pip #!/bin/sh + '''exec' trampoline scripts for long/spaced venv paths
       EXEC_LINE="$(head -n 5 "$NOVA_COLAB" | grep -m 1 "'''exec'" || true)"
       NOVA_PY="$(printf '%s' "$EXEC_LINE" | sed -n "s/.*'''exec' '\\([^']*\\)'.*/\\1/p")"
       if [ -z "$NOVA_PY" ]; then NOVA_PY="$(command -v python3 2>/dev/null || true)"; fi
       ;;
-    *) NOVA_PY="$SHEBANG" ;;
+    *)
+      if [ -x "$SHEBANG" ]; then
+        NOVA_PY="$SHEBANG"
+      else
+        NOVA_PY="\${SHEBANG%% *}"
+      fi
+      ;;
   esac
 fi
 `.trim();
@@ -93,10 +109,10 @@ export class WslHostKeepalive {
     this.stop();
     this.activeDistro = distro;
     const boot = `
-for i in $(seq 1 40); do
-  if [ -n "\${DBUS_SESSION_BUS_ADDRESS:-}" ]; then break; fi
-  sleep 0.25
-done
+BUS="/run/user/$(id -u)/bus"
+if [ -z "\${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "$BUS" ]; then
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=$BUS"
+fi
 echo "__NOVA_KEEPALIVE_READY__"
 exec cat >/dev/null
 `.trim();
@@ -157,6 +173,10 @@ exec cat >/dev/null
   }
 }
 
+export function filterUsableWslDistros(names: string[]): string[] {
+  return names.filter((n) => !/^docker-desktop(-data)?$/i.test(n.trim()));
+}
+
 export function listWslDistros(): Promise<string[]> {
   return new Promise((resolve) => {
     execFile(
@@ -172,7 +192,7 @@ export function listWslDistros(): Promise<string[]> {
           .split(/\r?\n/)
           .map((s) => s.trim())
           .filter(Boolean);
-        resolve(names);
+        resolve(filterUsableWslDistros(names));
       },
     );
   });
@@ -183,7 +203,7 @@ export async function runPatchScript(
   pluginRootDir: string,
   colabPath?: string,
   pythonPath?: string,
-): Promise<{ ok: boolean; summary: string }> {
+): Promise<{ ok: boolean; degraded: boolean; summary: string }> {
   const patchScript = path.join(pluginRootDir, 'scripts', 'patch_colab_cli.py');
   const wslPatch = winPathToWsl(patchScript);
   const res = await runWslScript(
@@ -200,18 +220,19 @@ if [ -z "$NOVA_PY" ]; then echo '{"ok":false,"error":"python missing"}'; exit 1;
       results?: { name: string; status: string }[];
     };
     if (parsed.ok) {
-      return { ok: true, summary: 'WSL 3 项热修复补丁就绪（wsclient V2 / exec / drive_xsrf）' };
+      return { ok: true, degraded: false, summary: 'WSL 3 项热修复补丁就绪（wsclient V3 / exec / drive_xsrf）' };
     }
     if (parsed.degraded) {
       return {
         ok: false,
-        summary: `上游 CLI 有变动，部分补丁未命中（${(parsed.results ?? []).map((r) => `${r.name}:${r.status}`).join(', ')}）`,
+        degraded: true,
+        summary: `上游 CLI 有变动，部分补丁已降级跳过（${(parsed.results ?? []).map((r) => `${r.name}:${r.status}`).join(', ')}）`,
       };
     }
   } catch {
     // ignore
   }
-  return { ok: false, summary: `热补丁校验失败：${res.stderr || res.stdout || '未找到 colab CLI'}` };
+  return { ok: false, degraded: false, summary: `热补丁校验失败：${res.stderr || res.stdout || '未找到 colab CLI'}` };
 }
 
 export async function probeWslEnvironment(opts: {
@@ -219,6 +240,9 @@ export async function probeWslEnvironment(opts: {
   pluginRootDir: string;
   colabPath?: string;
   pythonPath?: string;
+  configuredProxyUrl?: string;
+  proxyBridge?: WslProxyBridge;
+  forceNetworkProbe?: boolean;
 }): Promise<EnvironmentReport> {
   const distros = await listWslDistros();
   const wslOk = distros.length > 0 && distros.includes(opts.distro);
@@ -228,14 +252,21 @@ export async function probeWslEnvironment(opts: {
       wslDistro: opts.distro,
       distros,
       shellToolsOk: false,
-      shellToolsDetail: distros.length === 0 ? '未检测到可用的 WSL2 发行版' : `未找到发行版 ${opts.distro}`,
+      shellToolsDetail:
+        distros.length === 0
+          ? '未检测到可用的 WSL2 发行版'
+          : `未找到发行版 ${opts.distro}（检测到：${distros.join(', ')}）`,
       cliOk: false,
       cliVersion: null,
       cliPath: null,
       pythonPath: null,
       cliVersionSupported: false,
       patchOk: false,
+      patchDegraded: false,
       patchSummary: '需先就绪 WSL2 与 google-colab-cli',
+      networkOk: false,
+      proxyMode: 'unreachable',
+      networkDetail: '需先就绪 WSL2 发行版',
       uvAvailable: false,
       pipAvailable: false,
     };
@@ -253,8 +284,32 @@ if [ -n "$NOVA_COLAB" ] && [ -x "$NOVA_COLAB" ]; then
 fi
 printf 'NOVA_ENV:%s|%s|%s|%s|%s|%s|%s|%s\\n' "$HAS_BASH" "$HAS_SSH" "$HAS_KEYGEN" "$HAS_UV" "$HAS_PIP" "$NOVA_COLAB" "$NOVA_PY" "$CLI_VER"`;
 
-  const res = await runWslScript(opts.distro, probeScript, { timeoutMs: 15_000 });
+  const res = await runWslScript(opts.distro, probeScript, { timeoutMs: 20_000 });
   const line = res.stdout.split(/\r?\n/).find((l) => l.startsWith('NOVA_ENV:')) || '';
+  if (!res.ok || !line) {
+    const errDetail = (res.stderr || res.stdout || 'WSL 环境探测超时').slice(-200);
+    return {
+      wslOk: true,
+      wslDistro: opts.distro,
+      distros,
+      shellToolsOk: false,
+      shellToolsDetail: `WSL2 探测失败：${errDetail}`,
+      cliOk: false,
+      cliVersion: null,
+      cliPath: null,
+      pythonPath: null,
+      cliVersionSupported: false,
+      patchOk: false,
+      patchDegraded: false,
+      patchSummary: 'WSL2 探测未完成',
+      networkOk: false,
+      proxyMode: 'unreachable',
+      networkDetail: 'WSL2 探测未完成',
+      uvAvailable: false,
+      pipAvailable: false,
+    };
+  }
+
   const parts = line.replace('NOVA_ENV:', '').split('|');
   const hasBash = parts[0] === '1';
   const hasSsh = parts[1] === '1';
@@ -270,9 +325,24 @@ printf 'NOVA_ENV:%s|%s|%s|%s|%s|%s|%s|%s\\n' "$HAS_BASH" "$HAS_SSH" "$HAS_KEYGEN
   const cliVersionSupported = isCliVersionSupported(cliVersion);
   const cliOk = Boolean(cliPath) && cliVersionSupported;
 
-  const patchRes = cliPath
-    ? await runPatchScript(opts.distro, opts.pluginRootDir, opts.colabPath, opts.pythonPath)
-    : { ok: false, summary: '尚未安装 google-colab-cli' };
+  const [patchRes, netRes] = await Promise.all([
+    cliPath
+      ? runPatchScript(opts.distro, opts.pluginRootDir, opts.colabPath, opts.pythonPath)
+      : Promise.resolve({ ok: false, degraded: false, summary: '尚未安装 google-colab-cli' }),
+    opts.proxyBridge
+      ? opts.proxyBridge.resolveEffectiveProxy({
+          distro: opts.distro,
+          pluginRootDir: opts.pluginRootDir,
+          configuredProxyUrl: opts.configuredProxyUrl,
+          forceProbe: opts.forceNetworkProbe,
+        })
+      : Promise.resolve({
+          effectiveProxyUrl: opts.configuredProxyUrl ?? '',
+          mode: 'direct' as ProxyMode,
+          networkOk: true,
+          detail: '未启用代理探测',
+        }),
+  ]);
 
   return {
     wslOk: true,
@@ -286,7 +356,11 @@ printf 'NOVA_ENV:%s|%s|%s|%s|%s|%s|%s|%s\\n' "$HAS_BASH" "$HAS_SSH" "$HAS_KEYGEN
     pythonPath,
     cliVersionSupported,
     patchOk: patchRes.ok,
+    patchDegraded: patchRes.degraded,
     patchSummary: patchRes.summary,
+    networkOk: netRes.networkOk,
+    proxyMode: netRes.mode,
+    networkDetail: netRes.detail,
     uvAvailable,
     pipAvailable,
   };
@@ -307,13 +381,14 @@ export function installColabCliInWsl(opts: {
     : '';
   let cmd = '';
   if (opts.method === 'uv') {
-    cmd = 'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; uv tool install --upgrade google-colab-cli';
+    cmd =
+      'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; uv tool install --upgrade --with keyrings.alt google-colab-cli';
   } else if (opts.method === 'uv_install') {
     cmd =
-      'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; curl -LsSf https://astral.sh/uv/install.sh | sh && uv tool install --upgrade google-colab-cli';
+      'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; curl -LsSf https://astral.sh/uv/install.sh | sh && uv tool install --upgrade --with keyrings.alt google-colab-cli';
   } else {
     cmd =
-      'export PATH="$HOME/.local/bin:$PATH"; python3 -m pip install --user --upgrade --break-system-packages google-colab-cli || python3 -m pip install --user --upgrade google-colab-cli';
+      'export PATH="$HOME/.local/bin:$PATH"; python3 -m pip install --user --upgrade --break-system-packages google-colab-cli keyrings.alt || python3 -m pip install --user --upgrade google-colab-cli keyrings.alt';
   }
   const b64 = Buffer.from(`set -euo pipefail\n${proxySnippet}\n${cmd}\ncolab version`, 'utf8').toString('base64');
 

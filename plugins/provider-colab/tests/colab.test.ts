@@ -5,7 +5,13 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { SlotLock } from '../src/accountStore.js';
 import { computeNextAutoStopDeadline, evaluateSessionCostGuard } from '../src/costGuard.js';
 import { ColabLedgerStore, DEFAULT_COLAB_SETTINGS, hardwareRateKey, type ManagedSessionRecord } from '../src/ledger.js';
-import { buildColabNewArgs, diffNewEndpoints, isCapacityQueueError, validateSessionName } from '../src/provisioner.js';
+import {
+  buildColabNewArgs,
+  diffNewEndpoints,
+  isCapacityQueueError,
+  isNonRetryableAllocationError,
+  validateSessionName,
+} from '../src/provisioner.js';
 import { buildSshTunnelScript, validateTunnelPorts } from '../src/tunnelManager.js';
 import {
   advanceManagedSpend,
@@ -14,7 +20,16 @@ import {
   PUBLISHED_RATES_CU_PER_HOUR,
 } from '../src/usageTracker.js';
 import { assertAccountId, assertOptionalHealthPath } from '../src/validators.js';
-import { buildAccountStatePathExpr, isCliVersionSupported } from '../src/wslHost.js';
+import { buildAccountStatePathExpr, filterUsableWslDistros, isCliVersionSupported } from '../src/wslHost.js';
+import {
+  BRIDGE_MAGIC,
+  BridgeFrameDecoder,
+  encodeBridgeFrame,
+  FRAME_DATA,
+  FRAME_READY,
+  parseProxyEndpoint,
+  parseWindowsProxyServer,
+} from '../src/wslProxyBridge.js';
 import { buildColabDownloadCommand, buildColabUploadCommand } from '../src/wslTransfer.js';
 import {
   buildColabCmdSnippet,
@@ -243,15 +258,67 @@ describe('provider-colab native standalone engine invariants', () => {
     // Must use POSIX single-quoting (never bash ${VAR@Q} which breaks /bin/sh on non-ASCII paths!)
     expect(script).not.toContain('@Q}');
     expect(script).toContain('sq()');
+    expect(script).toContain('PYTHONSAFEPATH=1');
+    expect(script).not.toContain(' -P ');
     expect(script).toContain('%%');
     expect(script).toContain('--force');
     expect(script).toContain('HTTP_PROXY="$NOVA_PROXY"');
     expect(script).not.toContain('colab-playground');
   });
 
-  it('normalizes Windows verbatim \\\\?\\ paths cleanly in winPathToWsl', () => {
+  it('normalizes Windows verbatim \\\\?\\ and WSL UNC paths cleanly in winPathToWsl', () => {
     expect(winPathToWsl('\\\\?\\D:\\云端\\data\\out.tar')).toBe('/mnt/d/云端/data/out.tar');
     expect(winPathToWsl('C:\\Users\\demo\\a.txt')).toBe('/mnt/c/Users/demo/a.txt');
+    expect(winPathToWsl('\\\\wsl.localhost\\Ubuntu-24.04\\home\\wzc\\test.py')).toBe('/home/wzc/test.py');
+    expect(winPathToWsl('\\\\wsl$\\Ubuntu\\tmp\\demo')).toBe('/tmp/demo');
+    expect(winPathToWsl('/mnt/d/already/posix')).toBe('/mnt/d/already/posix');
+  });
+
+  it('filters Docker Desktop utility distros and classifies non-retryable allocation errors', () => {
+    expect(filterUsableWslDistros(['Ubuntu-24.04', 'docker-desktop', 'docker-desktop-data', 'Ubuntu'])).toEqual([
+      'Ubuntu-24.04',
+      'Ubuntu',
+    ]);
+    expect(isNonRetryableAllocationError('TooManyAssignmentsError: too many active sessions')).toBe(true);
+    expect(isNonRetryableAllocationError('HTTP 401 Unauthorized: RefreshError')).toBe(true);
+    expect(isNonRetryableAllocationError('HTTP 503 Service Unavailable')).toBe(false);
+  });
+
+  it('parses Windows proxy strings and decodes split/prefixed WslProxyBridge binary frames', () => {
+    expect(parseWindowsProxyServer('127.0.0.1:7890')).toBe('http://127.0.0.1:7890');
+    expect(parseWindowsProxyServer('http=127.0.0.1:7890;https=127.0.0.1:7891')).toBe('http://127.0.0.1:7891');
+    expect(parseWindowsProxyServer('socks=127.0.0.1:1080')).toBe('socks5h://127.0.0.1:1080');
+
+    const ep = parseProxyEndpoint('127.0.0.1:7890');
+    expect(ep).toMatchObject({ scheme: 'http', host: '127.0.0.1', port: 7890, isLocalhost: true });
+    expect(parseProxyEndpoint('http://192.168.1.10:8080')?.isLocalhost).toBe(false);
+
+    const decoder = new BridgeFrameDecoder();
+    const wire = Buffer.concat([
+      Buffer.from('noise-before-magic'),
+      BRIDGE_MAGIC,
+      encodeBridgeFrame(FRAME_READY, 41235),
+      encodeBridgeFrame(FRAME_DATA, 7, Buffer.from('hello-colab')),
+    ]);
+    // Feed in awkward 3-byte chunks to prove incremental reassembly
+    const decoded = [];
+    for (let i = 0; i < wire.length; i += 3) {
+      decoded.push(...decoder.push(wire.subarray(i, i + 3)));
+    }
+    expect(decoded).toHaveLength(2);
+    expect(decoded[0]).toMatchObject({ type: FRAME_READY, connId: 41235 });
+    expect(decoded[1]?.type).toBe(FRAME_DATA);
+    expect(decoded[1]?.connId).toBe(7);
+    expect(decoded[1]?.payload.toString('utf8')).toBe('hello-colab');
+  });
+
+  it('keeps valid Python syntax in updateWatchdogConfig and avoids backup overwrite in patch_colab_cli.py', () => {
+    const execSrc = fs.readFileSync(path.resolve(__dirname, '../src/execRunner.ts'), 'utf8');
+    // Ensure the broken indentation paste never returns
+    expect(execSrc).not.toMatch(/except Exception:\r?\n\s+try:\r?\n\s+with open/);
+    const patchSrc = fs.readFileSync(path.resolve(__dirname, '../scripts/patch_colab_cli.py'), 'utf8');
+    expect(patchSrc).toContain('on_disk_has_marker = MARKER in src');
+    expect(patchSrc).toContain('if not on_disk_has_marker:');
   });
 
   it('enforces strict SlotLock mutual exclusion (zero microtask overlap) and unblocks readers on writer timeout', async () => {

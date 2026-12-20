@@ -12,7 +12,11 @@ export interface EnvironmentReport {
   pythonPath: string | null;
   cliVersionSupported: boolean;
   patchOk: boolean;
+  patchDegraded?: boolean;
   patchSummary: string;
+  networkOk?: boolean;
+  proxyMode?: 'direct' | 'custom_proxy' | 'windows_bridge' | 'unreachable';
+  networkDetail?: string;
   uvAvailable: boolean;
   pipAvailable: boolean;
 }
@@ -24,6 +28,8 @@ export interface KeyringSlotStatus {
   activeAccountId: string | null;
   slotEmail: string | null;
   unadoptedEmail: string | null;
+  emailError?: string | null;
+  emailErrorDetail?: string | null;
   recoveredPendingAdd: boolean;
   legacyTokenPresent: boolean;
   error?: string;

@@ -21,6 +21,8 @@ export interface KeyringSlotStatus {
   activeAccountId: string | null;
   slotEmail: string | null;
   unadoptedEmail: string | null;
+  emailError?: string | null;
+  emailErrorDetail?: string | null;
   recoveredPendingAdd: boolean;
   legacyTokenPresent: boolean;
   error?: string;
@@ -115,6 +117,7 @@ export interface AccountStoreConfig {
   getPythonPath: () => string;
   getProxyUrl?: () => string;
   keepalive: WslHostKeepalive;
+  onOAuthChanged?: () => void;
 }
 
 export class AccountStore {
@@ -125,6 +128,7 @@ export class AccountStore {
   private helperProc: ChildProcess | null = null;
   private helperSignature = '';
   private helperStdoutBuf = '';
+  private helperStderrTail = '';
   private helperQueue: Promise<unknown> = Promise.resolve();
   private oauthProc: ChildProcess | null = null;
   private oauthInProgress = false;
@@ -190,6 +194,7 @@ export class AccountStore {
       this.helperProc = null;
       this.helperSignature = '';
       this.helperStdoutBuf = '';
+      this.helperStderrTail = '';
     }
   }
 
@@ -242,9 +247,13 @@ exec "$NOVA_PY" -u ${shellQuote(scriptWsl)} serve`;
     this.helperProc = child;
     this.helperSignature = sig;
     this.helperStdoutBuf = '';
+    this.helperStderrTail = '';
     child.stdin?.on('error', () => {});
-    // Always drain stderr so verbose keyring/urllib3 warnings never fill the OS pipe buffer and deadlock
-    child.stderr?.resume();
+    // Keep a rolling 4 KB tail of stderr so helper crashes surface real Python tracebacks without deadlocking pipes
+    child.stderr?.on('data', (chunk: Buffer) => {
+      const text = stripAnsi(chunk.toString('utf8'));
+      this.helperStderrTail = (this.helperStderrTail + text).slice(-4096);
+    });
     child.on('error', () => {
       if (this.helperProc === child) {
         this.helperProc = null;
@@ -313,7 +322,14 @@ exec "$NOVA_PY" -u ${shellQuote(scriptWsl)} serve`;
         processLines();
       };
       const onExit = () => {
-        done({ ok: false, error: { kind: 'process_exited', detail: 'account helper exited unexpectedly' } });
+        const tail = this.helperStderrTail.trim().slice(-300);
+        done({
+          ok: false,
+          error: {
+            kind: 'process_exited',
+            detail: tail ? `account helper exited: ${tail}` : 'account helper exited unexpectedly',
+          },
+        });
       };
       const onError = (err: Error) => {
         done({ ok: false, error: { kind: 'spawn_error', detail: err.message } });
@@ -343,16 +359,20 @@ exec "$NOVA_PY" -u ${shellQuote(scriptWsl)} serve`;
       matches?: string | null;
       pending_add?: boolean;
       legacy_token?: boolean;
+      email_error?: string | null;
+      email_error_detail?: string | null;
     }>('status', knownIds);
 
     if (!res.ok) {
       return {
         ok: false,
-        keyringAvailable: res.error?.kind !== 'keyring_unavailable',
+        keyringAvailable: res.error?.kind !== 'keyring_unavailable' && res.error?.kind !== 'not_installed',
         hasToken: false,
         activeAccountId: this.activeAccountId,
         slotEmail: null,
         unadoptedEmail: null,
+        emailError: null,
+        emailErrorDetail: null,
         recoveredPendingAdd: alreadyRecovered,
         legacyTokenPresent: false,
         error: res.error?.detail,
@@ -368,6 +388,8 @@ exec "$NOVA_PY" -u ${shellQuote(scriptWsl)} serve`;
     this.activeAccountId = matched;
     const hasToken = Boolean(res.data?.has_token);
     const slotEmail = res.data?.email ?? null;
+    const emailError = res.data?.email_error ?? null;
+    const emailErrorDetail = res.data?.email_error_detail ?? null;
     const unadoptedEmail = hasToken && !matched ? (slotEmail || '已登录的标准 colab-cli 账号') : null;
 
     return {
@@ -377,9 +399,18 @@ exec "$NOVA_PY" -u ${shellQuote(scriptWsl)} serve`;
       activeAccountId: matched,
       slotEmail,
       unadoptedEmail,
+      emailError,
+      emailErrorDetail,
       recoveredPendingAdd: alreadyRecovered,
       legacyTokenPresent: Boolean(res.data?.legacy_token),
     };
+  }
+
+  async clearLegacyToken(): Promise<void> {
+    const res = await this.callHelper('clear-legacy', []);
+    if (!res.ok) {
+      throw new Error(res.error?.detail || '清理旧版 token.json 失败');
+    }
   }
 
   async adoptCliAccount(): Promise<SavedAccountMeta> {
@@ -408,7 +439,10 @@ exec "$NOVA_PY" -u ${shellQuote(scriptWsl)} serve`;
     });
   }
 
-  async startOAuthLogin(onCloseTunnels: () => Promise<void>): Promise<PendingOAuthState> {
+  async startOAuthLogin(
+    onCloseTunnels: () => Promise<void>,
+    opts?: { forceReplaceUnadopted?: boolean },
+  ): Promise<PendingOAuthState> {
     if (this.oauthProc && this.oauthState) {
       return this.getPendingOAuth()!;
     }
@@ -420,8 +454,15 @@ exec "$NOVA_PY" -u ${shellQuote(scriptWsl)} serve`;
       try {
         await onCloseTunnels();
         const status = await this.syncSlotStatus();
+        if (!status.ok) {
+          throw new Error(status.error || '无法读取 WSL Keyring 状态');
+        }
+        if (!status.keyringAvailable) {
+          throw new Error('WSL 系统密钥环不可用，请先在环境引导中修复密钥环后端（keyrings.alt）');
+        }
+        let allowForceReplace = Boolean(opts?.forceReplaceUnadopted);
         if (status.unadoptedEmail) {
-          // Safely save unadopted slot first so we never clobber user's existing login
+          // Try adopting valid unadopted CLI credential first so we never clobber an active login
           const tempId = `a${crypto.randomBytes(5).toString('hex')}`;
           const ad = await this.callHelper<{ email?: string }>('adopt', [tempId]);
           if (ad.ok && ad.data?.email) {
@@ -435,19 +476,31 @@ exec "$NOVA_PY" -u ${shellQuote(scriptWsl)} serve`;
               this.accounts.push({ id: tempId, email: ad.data.email, createdAt: now, updatedAt: now });
             }
             this.saveAccounts();
+          } else if (ad.error?.kind === 'auth_expired' || ad.error?.kind === 'login_verification_failed') {
+            // Existing unadopted CLI token is expired/revoked — back it up via pending-add and allow fresh login
+            allowForceReplace = true;
+          } else if (ad.error?.kind === 'network_error' && !allowForceReplace) {
+            throw new Error(
+              ad.error.detail ||
+                '检测到 WSL 中已有未认领凭据，但当前无法连接 Google 校验。请先确保代理畅通，或点击「跳过旧凭据并重新登录」。',
+            );
           }
         }
 
-        const begin = await this.callHelper('begin-add', this.accounts.map((a) => a.id));
+        const beginArgs = allowForceReplace
+          ? ['--force', ...this.accounts.map((a) => a.id)]
+          : this.accounts.map((a) => a.id);
+        const begin = await this.callHelper('begin-add', beginArgs);
         if (!begin.ok) {
           throw new Error(begin.error?.detail || '无法初始化 OAuth 登录流程');
         }
 
         this.oauthState = { phase: 'starting', authUrl: null };
         const distro = this.cfg.getDistro();
+        const helperWsl = winPathToWsl(path.join(this.cfg.pluginRootDir, 'scripts', 'nova_account_helper.py'));
         const cmd = `${buildColabResolveSnippet(this.cfg.getColabPath(), this.cfg.getPythonPath(), this.cfg.getProxyUrl?.())}
-if [ -z "$NOVA_COLAB" ]; then echo "colab CLI 未安装" >&2; exit 1; fi
-BROWSER=true DISPLAY= exec "$NOVA_COLAB" usage`;
+if [ -z "$NOVA_PY" ]; then echo "colab python 未安装" >&2; exit 1; fi
+exec "$NOVA_PY" -u ${shellQuote(helperWsl)} oauth-login`;
         const b64 = Buffer.from(cmd, 'utf8').toString('base64');
         const child = spawn(
           'wsl.exe',
@@ -458,55 +511,72 @@ BROWSER=true DISPLAY= exec "$NOVA_COLAB" usage`;
         this.oauthProc = child;
 
         let combined = '';
-        let onChunkRef: ((buf: Buffer) => void) | null = null;
-        let onUrlErrRef: ((err: Error) => void) | null = null;
-        let onUrlExitRef: ((code: number | null) => void) | null = null;
+        let resultError: string | null = null;
+        let authUrlResolved = false;
+        let resolveUrl: ((url: string) => void) | null = null;
+        let rejectUrl: ((err: Error) => void) | null = null;
+
         const urlPromise = new Promise<string>((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error('等待 Google OAuth 授权链接超时')), 30_000);
-          const cleanupUrlListeners = () => {
-            clearTimeout(timer);
-            if (onChunkRef) {
-              child.stdout?.off('data', onChunkRef);
-              child.stderr?.off('data', onChunkRef);
-            }
-            if (onUrlErrRef) child.off('error', onUrlErrRef);
-            if (onUrlExitRef) child.off('exit', onUrlExitRef);
-          };
-          onChunkRef = (buf: Buffer) => {
-            if (combined.length < 32_768) combined += stripAnsi(buf.toString('utf8'));
-            const m = combined.match(/(https:\/\/accounts\.google\.com\/[^\s"'<>]+)\s/);
-            if (m?.[1]) {
-              cleanupUrlListeners();
-              resolve(m[1]);
-            }
-          };
-          onUrlErrRef = (err: Error) => {
-            cleanupUrlListeners();
-            reject(err);
-          };
-          onUrlExitRef = (code: number | null) => {
-            cleanupUrlListeners();
-            reject(new Error(`colab 登录进程提前退出（exit ${code}）：${combined.slice(-240)}`));
-          };
-          child.stdout?.on('data', onChunkRef);
-          child.stderr?.on('data', onChunkRef);
-          child.once('error', onUrlErrRef);
-          child.once('exit', onUrlExitRef);
+          resolveUrl = resolve;
+          rejectUrl = reject;
         });
+        const urlTimer = setTimeout(() => {
+          if (!authUrlResolved) {
+            rejectUrl?.(new Error('等待 Google OAuth 授权链接超时'));
+          }
+        }, 30_000);
+
+        // Keep draining stdout/stderr for the ENTIRE child lifetime so buffers never stall and post-submit errors are captured
+        const onChunk = (buf: Buffer) => {
+          const text = stripAnsi(buf.toString('utf8'));
+          combined = (combined + text).slice(-32_768);
+          for (const rawLine of combined.split(/\r?\n/)) {
+            const line = rawLine.trim();
+            if (!authUrlResolved && line.startsWith('__NOVA_AUTH_URL__ ')) {
+              const url = line.slice('__NOVA_AUTH_URL__ '.length).trim();
+              if (url.startsWith('https://accounts.google.com/')) {
+                authUrlResolved = true;
+                clearTimeout(urlTimer);
+                resolveUrl?.(url);
+              }
+            }
+            if (line.startsWith('__NOVA_RESULT__ ')) {
+              try {
+                const parsed = JSON.parse(line.slice('__NOVA_RESULT__ '.length).trim()) as {
+                  ok?: boolean;
+                  error?: { detail?: string };
+                };
+                if (!parsed.ok && parsed.error?.detail) {
+                  resultError = parsed.error.detail;
+                }
+              } catch {
+                // ignore
+              }
+            }
+          }
+        };
+        child.stdout?.on('data', onChunk);
+        child.stderr?.on('data', onChunk);
 
         this.oauthDonePromise = new Promise((resolve) => {
           const finishDone = (ok: boolean, error?: string) => {
+            clearTimeout(urlTimer);
+            if (!authUrlResolved) {
+              rejectUrl?.(new Error(error || resultError || `colab 登录进程提前退出：${combined.slice(-240)}`));
+            }
             if (this.oauthProc === child) this.oauthProc = null;
-            // If child exited on its own while awaiting code (not inside submitOAuthCode), release lockout & rollback
             if (!ok && this.oauthState?.phase === 'awaiting_code') {
               this.oauthInProgress = false;
-              this.oauthState = { phase: 'failed', authUrl: null, error: error || 'OAuth 登录进程意外退出' };
+              this.oauthState = { phase: 'failed', authUrl: null, error: error || resultError || 'OAuth 登录进程意外退出' };
               void this.callHelper('rollback-add', []).catch(() => {});
+              this.cfg.onOAuthChanged?.();
             }
-            resolve({ ok, error });
+            resolve({ ok, error: error || resultError || undefined });
           };
           child.once('error', (err) => finishDone(false, err.message));
-          child.once('exit', (code) => finishDone(code === 0, code === 0 ? undefined : combined.slice(-260)));
+          child.once('exit', (code) =>
+            finishDone(code === 0, code === 0 ? undefined : resultError || combined.slice(-260)),
+          );
         });
 
         try {

@@ -165,6 +165,24 @@ export class UsageTracker {
   purgeAccount(accountId: string): void {
     this.usageByAccount.delete(accountId);
     this.assignmentsByAccount.delete(accountId);
+    for (const k of Array.from(this.steadyMeasure.keys())) {
+      if (k.startsWith(`${accountId}:`)) this.steadyMeasure.delete(k);
+    }
+  }
+
+  removeEndpoint(accountId: string, endpoint: string): void {
+    const list = this.assignmentsByAccount.get(accountId);
+    if (list) {
+      this.assignmentsByAccount.set(
+        accountId,
+        list.filter((a) => a.endpoint !== endpoint),
+      );
+    }
+    this.cliSessionsByEndpoint.delete(endpoint);
+  }
+
+  reschedule(): void {
+    if (!this.disposed) this.scheduleNext();
   }
 
   getAccountUsage(accountId: string): AccountUsageSnapshot | null {
@@ -188,6 +206,10 @@ export class UsageTracker {
   }
 
   private async refreshAllImpl(): Promise<{ accounts: ComputeAccount[]; sessions: ComputeSession[] }> {
+    if (this.accounts.isOAuthInProgress()) {
+      this.scheduleNext();
+      return this.buildAccountsAndSessions();
+    }
     if (!this.accounts.getActiveAccountId() && this.accounts.listSaved().length > 0) {
       await this.accounts.syncSlotStatus().catch(() => {});
     }
@@ -341,17 +363,20 @@ export class UsageTracker {
       if (rawList.length === 1 && rawList[0]!.managed && snap && !snap.stale && (snap.burnRateCuPerHour ?? 0) > 0.05) {
         const only = rawList[0]!;
         const key = hardwareRateKey(only.hardware, only.highMem, only.vramMib);
+        const steadyKey = `${acc.id}:${key}`;
         const curRate = snap.burnRateCuPerHour!;
-        const prevSteady = this.steadyMeasure.get(key);
+        const prevSteady = this.steadyMeasure.get(steadyKey);
         if (prevSteady && Math.abs(prevSteady.rate - curRate) < 0.05) {
           if (now - prevSteady.sinceMs >= MEASURE_HOLD_MS) {
             this.ledger.setMeasuredRate(key, curRate);
           }
         } else {
-          this.steadyMeasure.set(key, { rate: curRate, sinceMs: now });
+          this.steadyMeasure.set(steadyKey, { rate: curRate, sinceMs: now });
         }
       } else if (rawList.length !== 1) {
-        this.steadyMeasure.clear();
+        for (const k of Array.from(this.steadyMeasure.keys())) {
+          if (k.startsWith(`${acc.id}:`)) this.steadyMeasure.delete(k);
+        }
       }
 
       const rateMap = attributeSessionRates({

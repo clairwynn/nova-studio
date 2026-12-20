@@ -53,7 +53,7 @@ function parseOptionalNumber(raw: string, mult: number, min: number, max: number
   const t = raw.trim();
   if (!t) return null;
   const n = Number(t);
-  if (!Number.isFinite(n)) return null;
+  if (!Number.isFinite(n) || (min > 0 && n <= 0)) return null;
   const scaled = integer ? Math.round(n * mult) : Math.round(n * mult * 100) / 100;
   return Math.max(min, Math.min(max, scaled));
 }

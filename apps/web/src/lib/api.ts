@@ -14,7 +14,7 @@ export class ApiError extends Error {
 
 export async function apiFetch<T = unknown>(path: string, init?: RequestInit): Promise<T> {
   const url = `${getApiBase()}${path}`;
-  const hasBody = init?.body !== undefined && init?.body !== null;
+  const hasBody = init?.body !== undefined && init?.body !== null && init?.body !== '';
   const isFormOrBinary =
     init?.body instanceof FormData ||
     init?.body instanceof Blob ||

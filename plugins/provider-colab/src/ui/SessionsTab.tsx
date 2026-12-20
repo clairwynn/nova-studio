@@ -19,6 +19,7 @@ import type { ActiveProvisionView, StoppedSessionView } from './types.js';
 interface SessionsTabProps {
   host: PluginClientHost;
   pluginId: string;
+  setupReady: boolean;
   accounts: ComputeAccount[];
   sessions: ComputeSession[];
   forwards: PortForwardInfo[];
@@ -42,6 +43,7 @@ function formatDuration(ms: number): string {
 export const SessionsTab: React.FC<SessionsTabProps> = ({
   host,
   pluginId,
+  setupReady,
   accounts,
   sessions,
   forwards,
@@ -70,11 +72,15 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
   const act = async (key: string, endpoint: string, body: Record<string, unknown>, okTitle: string) => {
     setBusyKey(key);
     try {
-      await host.fetchJson(`/api/plugins/${pluginId}${endpoint}`, {
+      const res = await host.fetchJson<{ watchdogArmed?: boolean }>(`/api/plugins/${pluginId}${endpoint}`, {
         method: 'POST',
         body: JSON.stringify(body),
       });
-      host.toast('success', okTitle);
+      if (endpoint === '/sessions/set-auto-stop' && res.watchdogArmed === false) {
+        host.toast('warning', '仅启用本机自动停卡', 'VM 独立看门狗部署失败，关闭客户端后不会自动停卡');
+      } else {
+        host.toast('success', okTitle);
+      }
       onRefresh();
     } catch (err) {
       host.toast('error', '操作失败', err instanceof Error ? err.message : String(err));
@@ -130,7 +136,7 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
             title="当前没有运行中的云端 GPU 会话"
             description="点击右上角「新建会话」按需抢卡（支持 8 档硬件、显存猎卡与 VM 独立看门狗），或前往「云端炼丹」/「ComfyUI 隧道」自动调度。"
             action={
-              <Button variant="primary" onClick={onOpenNewSession}>
+              <Button variant="primary" disabled={!setupReady} onClick={onOpenNewSession}>
                 <Plus className="w-3.5 h-3.5" />
                 新建云端会话
               </Button>
@@ -186,26 +192,28 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
                             <Link2 className="w-3.5 h-3.5" />
                             转发端口
                           </Button>
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            disabled={busyKey !== null}
-                            onClick={() =>
-                              act(
-                                `ext-${s.name}`,
-                                '/extend',
-                                { sessionName: s.name, endpoint: s.endpoint, accountId: s.accountId },
-                                `已为 ${s.name} 续期 +${defaultExtendMin} 分钟`,
-                              )
-                            }
-                          >
-                            <Clock className="w-3.5 h-3.5" />
-                            续期
-                          </Button>
                           {s.autoStopAt ? (
-                            <Button variant="ghost" size="sm" onClick={() => setCancelWatchTarget(s)}>
-                              取消自停
-                            </Button>
+                            <>
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                disabled={busyKey !== null}
+                                onClick={() =>
+                                  act(
+                                    `ext-${s.name}`,
+                                    '/extend',
+                                    { sessionName: s.name, endpoint: s.endpoint, accountId: s.accountId },
+                                    `已为 ${s.name} 续期 +${defaultExtendMin} 分钟`,
+                                  )
+                                }
+                              >
+                                <Clock className="w-3.5 h-3.5" />
+                                续期
+                              </Button>
+                              <Button variant="ghost" size="sm" onClick={() => setCancelWatchTarget(s)}>
+                                取消自停
+                              </Button>
+                            </>
                           ) : (
                             <Button
                               variant="ghost"

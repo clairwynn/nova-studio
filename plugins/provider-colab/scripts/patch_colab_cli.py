@@ -160,11 +160,12 @@ def apply(rel: str, name: str, old: str, new: str) -> dict:
         return {"name": name, "status": "missing", "file": rel}
     with open(path, "r", encoding="utf-8") as f:
         src = f.read()
-    if MARKER in src and new in src:
+    on_disk_has_marker = MARKER in src
+    if on_disk_has_marker and new in src:
         return {"name": name, "status": "already", "file": path}
     backup = path + ".nova-orig"
     if old not in src:
-        if MARKER in src and os.path.isfile(backup):
+        if on_disk_has_marker and os.path.isfile(backup):
             with open(backup, "r", encoding="utf-8") as bf:
                 orig_src = bf.read()
             if old in orig_src:
@@ -174,8 +175,8 @@ def apply(rel: str, name: str, old: str, new: str) -> dict:
         else:
             return {"name": name, "status": "unrecognized", "file": path}
 
-    # Refresh backup whenever patching an unpatched (potentially newly upgraded) upstream file
-    if MARKER not in src or not os.path.exists(backup):
+    # Only save .nova-orig when the file currently on disk is unpatched (never overwrite backup with patched file)
+    if not on_disk_has_marker:
         shutil.copy2(path, backup)
 
     patched = src.replace(old, new, 1)
