@@ -2,6 +2,8 @@
 
 本文档是 **星枢 Nova Studio 2.0**（`apiVersion: "1"`）官方与第三方插件开发的权威工程规范。无论是内置插件还是独立仓库开发的外部热插拔插件（本地文件夹导入 / `.zip` 压缩包热装），均须遵循本文档约定的清单格式、能力契约、安全红线与零依赖耦合原则。
 
+> **中长期演进规划**：SDK v2 能力契约（`ModelProfile`、`StorageCloudProvider`、`WorkflowAutomationPort`）、8 插件集合化版图与 20 阶段完整开发规范见 [`docs/roadmap/README.md`](./roadmap/README.md)。
+
 ---
 
 ## 1. 架构模型与工程红线
