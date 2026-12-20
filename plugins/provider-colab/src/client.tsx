@@ -32,7 +32,7 @@ const TopbarWidget: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ 
   useEffect(() => {
     void load();
     const unsub = host.subscribe((ev) => {
-      if (ev.type !== 'compute.changed') return;
+      if (ev.type !== 'compute.changed' || ev.providerId !== pluginId) return;
       if (sseTimerRef.current) clearTimeout(sseTimerRef.current);
       sseTimerRef.current = setTimeout(() => {
         sseTimerRef.current = null;
@@ -219,7 +219,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   useEffect(() => {
     void load(false, true);
     const unsub = host.subscribe((ev) => {
-      if (ev.type !== 'compute.changed') return;
+      if (ev.type !== 'compute.changed' || ev.providerId !== pluginId) return;
       if (sseTimerRef.current) clearTimeout(sseTimerRef.current);
       sseTimerRef.current = setTimeout(() => {
         sseTimerRef.current = null;

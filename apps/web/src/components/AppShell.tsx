@@ -12,12 +12,6 @@ import {
   Minus,
   Square,
   X,
-  Cpu,
-  Flame,
-  Images,
-  Sparkles,
-  Cloud,
-  Layers,
 } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import type { PluginClientHost, PluginDescriptor } from '@nova/plugin-sdk';
@@ -31,28 +25,24 @@ import {
 } from '../lib/desktopBridge.js';
 import { useTheme } from '../lib/theme.js';
 import { useEventStream } from '../lib/eventStream.js';
-import { PluginTopbarSlot } from '../lib/pluginHost.js';
+import { HOST_ICONS, PluginTopbarSlot } from '../lib/pluginHost.js';
 import { QuitGuardModal } from './QuitGuardModal.js';
 import { SpotlightModal } from './SpotlightModal.js';
 
-const ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
-  Cpu,
-  Flame,
-  Images,
-  Sparkles,
-  Cloud,
-  Layers,
-  Puzzle,
-  Settings,
-  LayoutGrid,
-};
+const ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = HOST_ICONS;
+
+const EXTRA_SECTIONS: { id: 'compute' | 'assets'; label: string }[] = [
+  { id: 'compute', label: '云端算力' },
+  { id: 'assets', label: '数据与资产' },
+];
 
 export const AppShell: React.FC<{
   plugins: PluginDescriptor[];
   host: PluginClientHost;
   onScanPlugins: () => void;
+  onReloadPlugin?: (pluginId: string) => void;
   children: React.ReactNode;
-}> = ({ plugins, host, onScanPlugins, children }) => {
+}> = ({ plugins, host, onScanPlugins, onReloadPlugin, children }) => {
   const location = useLocation();
   const navigate = useNavigate();
   const { resolved, setMode } = useTheme();
@@ -89,6 +79,26 @@ export const AppShell: React.FC<{
       )
       .sort((a, b) => a.order - b.order);
   }, [plugins]);
+
+  const activeNavPath = useMemo(() => {
+    let best: string | null = null;
+    for (const nav of pluginNavItems) {
+      const matched = location.pathname === nav.path || location.pathname.startsWith(`${nav.path}/`);
+      if (matched && (!best || nav.path.length > best.length)) {
+        best = nav.path;
+      }
+    }
+    return best;
+  }, [pluginNavItems, location.pathname]);
+
+  const workspaceNavs = useMemo(
+    () => pluginNavItems.filter((n) => n.section === 'workspace'),
+    [pluginNavItems],
+  );
+  const systemPluginNavs = useMemo(
+    () => pluginNavItems.filter((n) => n.section === 'system'),
+    [pluginNavItems],
+  );
 
   const topbarPlugins = useMemo(
     () =>
@@ -153,15 +163,20 @@ export const AppShell: React.FC<{
         <div data-tauri-drag-region className="flex-1 h-full min-w-[16px]" />
 
         {/* Right Controls: Plugin Topbar Widgets + Connection + Theme + Native Window Buttons */}
-        <div className="flex items-center gap-2">
-          {topbarPlugins.map((p) => (
-            <PluginTopbarSlot
-              key={`${p.manifest.id}@${p.loadedAt}`}
-              pluginId={p.manifest.id}
-              loadedAt={p.loadedAt}
-              host={host}
-            />
-          ))}
+        <div className="flex items-center gap-2 min-w-0">
+          {topbarPlugins.length > 0 ? (
+            <div className="flex items-center gap-1.5 max-w-[42vw] overflow-x-auto">
+              {topbarPlugins.map((p) => (
+                <PluginTopbarSlot
+                  key={`${p.manifest.id}@${p.loadedAt}`}
+                  pluginId={p.manifest.id}
+                  loadedAt={p.loadedAt}
+                  host={host}
+                  onReload={onReloadPlugin ? () => onReloadPlugin(p.manifest.id) : undefined}
+                />
+              ))}
+            </div>
+          ) : null}
           <StatusDot tone={connected ? 'active' : 'warning'} label={connected ? '内核在线' : '重连中'} />
           <button
             type="button"
@@ -238,9 +253,9 @@ export const AppShell: React.FC<{
                     collapsed={collapsed}
                   />
                 </li>
-                {pluginNavItems.map((nav) => {
+                {workspaceNavs.map((nav) => {
                   const Icon = ICON_MAP[nav.icon] ?? Puzzle;
-                  const active = location.pathname === nav.path || location.pathname.startsWith(`${nav.path}/`);
+                  const active = activeNavPath === nav.path;
                   return (
                     <li key={`${nav.pluginId}-${nav.id}`}>
                       <NavLinkItem
@@ -256,6 +271,40 @@ export const AppShell: React.FC<{
               </ul>
             </div>
 
+            {EXTRA_SECTIONS.map((sec) => {
+              const items = pluginNavItems.filter((n) => n.section === sec.id);
+              if (items.length === 0) return null;
+              return (
+                <div key={sec.id}>
+                  {!collapsed ? (
+                    <div
+                      className="px-2.5 mb-1.5 text-[11px] font-medium"
+                      style={{ color: 'var(--nova-text-muted)' }}
+                    >
+                      {sec.label}
+                    </div>
+                  ) : null}
+                  <ul className="space-y-0.5">
+                    {items.map((nav) => {
+                      const Icon = ICON_MAP[nav.icon] ?? Puzzle;
+                      const active = activeNavPath === nav.path;
+                      return (
+                        <li key={`${nav.pluginId}-${nav.id}`}>
+                          <NavLinkItem
+                            to={nav.path}
+                            label={nav.label}
+                            icon={<Icon className="w-4 h-4" />}
+                            active={active}
+                            collapsed={collapsed}
+                          />
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              );
+            })}
+
             <div>
               {!collapsed ? (
                 <div
@@ -266,6 +315,21 @@ export const AppShell: React.FC<{
                 </div>
               ) : null}
               <ul className="space-y-0.5">
+                {systemPluginNavs.map((nav) => {
+                  const Icon = ICON_MAP[nav.icon] ?? Puzzle;
+                  const active = activeNavPath === nav.path;
+                  return (
+                    <li key={`${nav.pluginId}-${nav.id}`}>
+                      <NavLinkItem
+                        to={nav.path}
+                        label={nav.label}
+                        icon={<Icon className="w-4 h-4" />}
+                        active={active}
+                        collapsed={collapsed}
+                      />
+                    </li>
+                  );
+                })}
                 <li>
                   <NavLinkItem
                     to="/plugins"
@@ -294,7 +358,9 @@ export const AppShell: React.FC<{
               className="pt-3 px-2.5 flex items-center justify-between text-[11px]"
             >
               <span>v2.0.0</span>
-              <span>{plugins.filter((p) => p.status === 'active').length} 插件活跃</span>
+              <Link to="/plugins" className="hover:underline">
+                {plugins.filter((p) => p.status === 'active').length} 插件活跃
+              </Link>
             </div>
           ) : null}
         </aside>

@@ -1,8 +1,8 @@
 import React, { useRef, useState } from 'react';
 import { FolderPlus, Upload, RefreshCw, RotateCw, Trash2, AlertTriangle } from 'lucide-react';
 import type { PluginDescriptor } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, Modal, SegmentedControl, StatusDot, Switch } from '@nova/ui';
-import { apiFetch } from '../lib/api.js';
+import { Badge, Button, Card, CardContent, EmptyState, Modal, SegmentedControl, StatusDot, Switch } from '@nova/ui';
+import { ApiError, apiFetch } from '../lib/api.js';
 import { pickDirectory } from '../lib/desktopBridge.js';
 import { useToast } from '../lib/toast.js';
 
@@ -23,16 +23,25 @@ export const PluginsPage: React.FC<{
   const [filter, setFilter] = useState('all');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [uninstallTarget, setUninstallTarget] = useState<PluginDescriptor | null>(null);
+  const [forceConfirm, setForceConfirm] = useState<{
+    pluginId: string;
+    action: 'disable' | 'uninstall';
+    activeRuns: { id: string; title: string; status: string }[];
+  } | null>(null);
   const zipInputRef = useRef<HTMLInputElement>(null);
 
   const filtered = plugins.filter((p) => filter === 'all' || p.manifest.category === filter);
 
-  const runAction = async (pluginId: string, action: 'enable' | 'disable' | 'reload' | 'uninstall') => {
+  const runAction = async (
+    pluginId: string,
+    action: 'enable' | 'disable' | 'reload' | 'uninstall',
+    force = false,
+  ) => {
     setBusyId(pluginId);
     try {
       const res = await apiFetch<{ plugin?: PluginDescriptor }>(
         `/api/core/plugins/${encodeURIComponent(pluginId)}/${action}`,
-        { method: 'POST', body: '{}' },
+        { method: 'POST', body: JSON.stringify(force ? { force: true } : {}) },
       );
       if (res.plugin?.status === 'error') {
         toast('error', action === 'reload' ? '插件重载后激活失败' : '插件启用后激活失败', res.plugin.lastError || pluginId);
@@ -51,7 +60,20 @@ export const PluginsPage: React.FC<{
       }
       onRefresh();
     } catch (err) {
-      toast('error', '插件操作失败', err instanceof Error ? err.message : String(err));
+      if (
+        !force &&
+        (action === 'disable' || action === 'uninstall') &&
+        err instanceof ApiError &&
+        err.status === 409 &&
+        err.code === 'PLUGIN_IN_USE'
+      ) {
+        const activeRuns =
+          ((err.payload as { activeRuns?: { id: string; title: string; status: string }[] } | undefined)?.activeRuns) ??
+          [];
+        setForceConfirm({ pluginId, action, activeRuns });
+      } else {
+        toast('error', '插件操作失败', err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setBusyId(null);
     }
@@ -152,84 +174,169 @@ export const PluginsPage: React.FC<{
         options={Object.entries(CATEGORY_LABELS).map(([value, label]) => ({ value, label }))}
       />
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {filtered.map((p) => {
-          const isAnyBusy = busyId !== null;
-          const tone = p.status === 'active' ? 'active' : p.status === 'error' ? 'error' : 'idle';
-          return (
-            <Card key={p.manifest.id} elevated>
-              <CardContent className="space-y-3">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <StatusDot tone={tone} />
-                      <span className="text-[15px] font-semibold">{p.manifest.name}</span>
-                      <Badge tone="neutral">v{p.manifest.version}</Badge>
-                      <Badge tone={p.sourceType === 'user' ? 'accent' : 'neutral'}>
-                        {p.sourceType === 'user' ? '外部热装' : '官方内置'}
-                      </Badge>
+      {plugins.length === 0 ? (
+        <Card elevated>
+          <EmptyState
+            title="当前尚未安装任何插件"
+            description="你可以直接导入包含 nova.plugin.json 的本地文件夹或 .zip 插件包，也可以将插件放入 plugins/ 目录后点击「扫描目录」。"
+            action={
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <Button variant="secondary" disabled={busyId !== null} onClick={handleScan}>
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  扫描目录
+                </Button>
+                <Button variant="secondary" disabled={busyId !== null} onClick={handleInstallFolder}>
+                  <FolderPlus className="w-3.5 h-3.5" />
+                  从文件夹安装
+                </Button>
+                <Button variant="primary" disabled={busyId !== null} onClick={() => zipInputRef.current?.click()}>
+                  <Upload className="w-3.5 h-3.5" />
+                  导入 .zip 插件
+                </Button>
+              </div>
+            }
+          />
+        </Card>
+      ) : filtered.length === 0 ? (
+        <Card elevated>
+          <EmptyState
+            title={`「${CATEGORY_LABELS[filter] ?? filter}」分类下暂无插件`}
+            description="你可以切换回「全部」查看已安装插件，或安装该分类的外部插件。"
+            action={
+              <Button variant="secondary" onClick={() => setFilter('all')}>
+                查看全部插件
+              </Button>
+            }
+          />
+        </Card>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {filtered.map((p) => {
+            const isAnyBusy = busyId !== null;
+            const tone = p.status === 'active' ? 'active' : p.status === 'error' ? 'error' : 'idle';
+            return (
+              <Card key={p.manifest.id} elevated>
+                <CardContent className="space-y-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <StatusDot tone={tone} />
+                        <span className="text-[15px] font-semibold">{p.manifest.name}</span>
+                        <Badge tone="neutral">v{p.manifest.version}</Badge>
+                        <Badge tone={p.sourceType === 'user' ? 'accent' : 'neutral'}>
+                          {p.sourceType === 'user' ? '外部热装' : '官方内置'}
+                        </Badge>
+                      </div>
+                      <div className="text-[11px] font-mono mt-0.5" style={{ color: 'var(--nova-text-muted)' }}>
+                        {p.manifest.id} · {CATEGORY_LABELS[p.manifest.category] ?? p.manifest.category}
+                      </div>
                     </div>
-                    <div className="text-[11px] font-mono mt-0.5" style={{ color: 'var(--nova-text-muted)' }}>
-                      {p.manifest.id} · {CATEGORY_LABELS[p.manifest.category] ?? p.manifest.category}
-                    </div>
+                    <Switch
+                      checked={p.enabled}
+                      disabled={isAnyBusy}
+                      onChange={(next) => runAction(p.manifest.id, next ? 'enable' : 'disable')}
+                    />
                   </div>
-                  <Switch
-                    checked={p.enabled}
-                    disabled={isAnyBusy}
-                    onChange={(next) => runAction(p.manifest.id, next ? 'enable' : 'disable')}
-                  />
-                </div>
 
-                <p className="text-[13px] leading-relaxed" style={{ color: 'var(--nova-text-secondary)' }}>
-                  {p.manifest.description || '无描述信息'}
-                </p>
+                  <p className="text-[13px] leading-relaxed" style={{ color: 'var(--nova-text-secondary)' }}>
+                    {p.manifest.description || '无描述信息'}
+                  </p>
 
-                {p.lastError ? (
-                  <div
-                    style={{ background: 'rgba(255,59,48,0.08)', color: 'var(--nova-red)' }}
-                    className="rounded-xl p-2.5 text-xs flex items-start gap-2"
-                  >
-                    <AlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
-                    <span className="break-all">{p.lastError}</span>
-                  </div>
-                ) : null}
-
-                <div className="flex items-center justify-between pt-2" style={{ borderTop: '1px solid var(--nova-border)' }}>
-                  <div className="flex items-center gap-1 flex-wrap">
-                    {p.manifest.permissions.map((perm) => (
-                      <Badge key={perm} tone="neutral">
-                        {perm}
-                      </Badge>
-                    ))}
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      disabled={isAnyBusy || !p.enabled}
-                      onClick={() => runAction(p.manifest.id, 'reload')}
+                  {p.lastError ? (
+                    <div
+                      style={{ background: 'rgba(255,59,48,0.08)', color: 'var(--nova-red)' }}
+                      className="rounded-xl p-2.5 text-xs flex items-start gap-2"
                     >
-                      <RotateCw className="w-3.5 h-3.5" />
-                      热重载
-                    </Button>
-                    {p.sourceType === 'user' ? (
+                      <AlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+                      <span className="break-all">{p.lastError}</span>
+                    </div>
+                  ) : null}
+
+                  <div className="flex items-center justify-between pt-2" style={{ borderTop: '1px solid var(--nova-border)' }}>
+                    <div className="flex items-center gap-1 flex-wrap">
+                      {p.manifest.permissions.map((perm) => (
+                        <Badge key={perm} tone="neutral">
+                          {perm}
+                        </Badge>
+                      ))}
+                    </div>
+                    <div className="flex items-center gap-1.5">
                       <Button
                         variant="ghost"
                         size="sm"
-                        disabled={isAnyBusy}
-                        onClick={() => setUninstallTarget(p)}
+                        disabled={isAnyBusy || !p.enabled}
+                        onClick={() => runAction(p.manifest.id, 'reload')}
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        卸载
+                        <RotateCw className="w-3.5 h-3.5" />
+                        热重载
                       </Button>
-                    ) : null}
+                      {p.sourceType === 'user' ? (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={isAnyBusy}
+                          onClick={() => setUninstallTarget(p)}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          卸载
+                        </Button>
+                      ) : null}
+                    </div>
                   </div>
+                </CardContent>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      <Modal
+        open={forceConfirm !== null}
+        title={forceConfirm?.action === 'uninstall' ? '插件正被活跃任务占用，确认强制卸载？' : '插件正被活跃任务占用，确认强制停用？'}
+        onClose={() => setForceConfirm(null)}
+      >
+        {forceConfirm ? (
+          <div className="space-y-4">
+            <div
+              style={{ background: 'rgba(255,149,0,0.1)', color: 'var(--nova-amber)' }}
+              className="rounded-xl p-3 text-xs flex items-start gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
+              <span>
+                检测到以下 <strong>{forceConfirm.activeRuns.length}</strong> 个活跃任务正依赖插件 <code className="font-mono">{forceConfirm.pluginId}</code>。强制操作可能导致本地监控与看门狗暂停（重新启用后可自动重附着）。
+              </span>
+            </div>
+            <div className="space-y-1.5 max-h-40 overflow-y-auto">
+              {forceConfirm.activeRuns.map((r) => (
+                <div
+                  key={r.id}
+                  style={{ background: 'var(--nova-surface)', border: '1px solid var(--nova-border)' }}
+                  className="rounded-lg px-3 py-2 text-xs flex items-center justify-between gap-2"
+                >
+                  <span className="font-medium truncate">{r.title}</span>
+                  <Badge tone="warning">{r.status}</Badge>
                 </div>
-              </CardContent>
-            </Card>
-          );
-        })}
-      </div>
+              ))}
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button variant="secondary" onClick={() => setForceConfirm(null)}>
+                取消
+              </Button>
+              <Button
+                variant="danger"
+                disabled={busyId !== null}
+                onClick={async () => {
+                  const target = forceConfirm;
+                  setForceConfirm(null);
+                  await runAction(target.pluginId, target.action, true);
+                }}
+              >
+                {forceConfirm.action === 'uninstall' ? '仍要强制卸载' : '仍要强制停用'}
+              </Button>
+            </div>
+          </div>
+        ) : null}
+      </Modal>
 
       <Modal open={uninstallTarget !== null} title="确认卸载外部插件？" onClose={() => setUninstallTarget(null)}>
         {uninstallTarget ? (

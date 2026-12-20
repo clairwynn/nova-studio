@@ -68,27 +68,31 @@ async function main() {
     if (fs.existsSync(s)) fs.copyFileSync(s, path.join(scriptsDst, name));
   }
 
-  // 5. Copy built official plugins (manifest + dist/*.mjs + scripts/*)
+  // 5. Copy built official plugins (manifest + dist/*.mjs + scripts/*) — safely handles 0-plugin / missing plugins/
   const pluginsSrc = path.join(rootDir, 'plugins');
   const pluginsDst = path.join(stageRoot, 'plugins');
   fs.mkdirSync(pluginsDst, { recursive: true });
-  for (const ent of fs.readdirSync(pluginsSrc, { withFileTypes: true })) {
-    if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
-    const pSrc = path.join(pluginsSrc, ent.name);
-    const manifestPath = path.join(pSrc, 'nova.plugin.json');
-    if (!fs.existsSync(manifestPath)) continue;
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-    if (manifest.entry?.server && !fs.existsSync(path.join(pSrc, manifest.entry.server))) {
-      throw new Error(`插件 ${manifest.id} 缺少后端产物 ${manifest.entry.server}，请先运行 pnpm build:plugins`);
+  if (fs.existsSync(pluginsSrc)) {
+    for (const ent of fs.readdirSync(pluginsSrc, { withFileTypes: true })) {
+      if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+      const pSrc = path.join(pluginsSrc, ent.name);
+      const manifestPath = path.join(pSrc, 'nova.plugin.json');
+      if (!fs.existsSync(manifestPath)) continue;
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      if (manifest.entry?.server && !fs.existsSync(path.join(pSrc, manifest.entry.server))) {
+        throw new Error(`插件 ${manifest.id} 缺少后端产物 ${manifest.entry.server}，请先运行 pnpm build:plugins`);
+      }
+      if (manifest.entry?.client && !fs.existsSync(path.join(pSrc, manifest.entry.client))) {
+        throw new Error(`插件 ${manifest.id} 缺少前端产物 ${manifest.entry.client}，请先运行 pnpm build:plugins`);
+      }
+      const pDst = path.join(pluginsDst, ent.name);
+      fs.mkdirSync(pDst, { recursive: true });
+      fs.copyFileSync(manifestPath, path.join(pDst, 'nova.plugin.json'));
+      copyDir(path.join(pSrc, 'dist'), path.join(pDst, 'dist'), (_p, e) => !e.name.endsWith('.map'));
+      copyDir(path.join(pSrc, 'scripts'), path.join(pDst, 'scripts'));
     }
-    if (manifest.entry?.client && !fs.existsSync(path.join(pSrc, manifest.entry.client))) {
-      throw new Error(`插件 ${manifest.id} 缺少前端产物 ${manifest.entry.client}，请先运行 pnpm build:plugins`);
-    }
-    const pDst = path.join(pluginsDst, ent.name);
-    fs.mkdirSync(pDst, { recursive: true });
-    fs.copyFileSync(manifestPath, path.join(pDst, 'nova.plugin.json'));
-    copyDir(path.join(pSrc, 'dist'), path.join(pDst, 'dist'), (_p, e) => !e.name.endsWith('.map'));
-    copyDir(path.join(pSrc, 'scripts'), path.join(pDst, 'scripts'));
+  } else {
+    console.log('[stage-desktop] no plugins/ directory found; staged empty plugins directory');
   }
 
   console.log(`[stage-desktop] staged standalone runtime into ${stageRoot}`);

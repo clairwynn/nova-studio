@@ -24,11 +24,11 @@ async function main(): Promise<void> {
 
   // Run reconciliation asynchronously so slow/offline WSL probes never block HTTP readiness
   void ctx.runs
-    .reconcileActiveRuns()
+    .reconcileActiveRuns({ isPluginDisabled: (id) => ctx.plugins.isPluginDisabled(id) })
     .then((reconciled) => {
-      if (reconciled.reattached > 0 || reconciled.orphaned > 0) {
+      if (reconciled.reattached > 0 || reconciled.orphaned > 0 || reconciled.deferred > 0) {
         console.log(
-          `[nova-server] reconciled active runs: reattached=${reconciled.reattached}, orphaned=${reconciled.orphaned}`,
+          `[nova-server] reconciled active runs: reattached=${reconciled.reattached}, deferred=${reconciled.deferred}, orphaned=${reconciled.orphaned}`,
         );
       }
     })

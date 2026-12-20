@@ -55,7 +55,11 @@ export const DashboardPage: React.FC<{ plugins: PluginDescriptor[] }> = ({ plugi
   const runs = runsQuery.data?.runs ?? [];
   const activeRuns = runs.filter((r) => ACTIVE_SET.has(r.status));
   const activePlugins = plugins.filter((p) => p.status === 'active');
-  const trainerActive = activePlugins.some((p) => p.manifest.id === 'nova.trainer-studio');
+  const quickNavModules = activePlugins.flatMap((p) =>
+    p.manifest.contributes.navItems.map((nav) => ({ plugin: p, nav })),
+  );
+  const primaryWorkload =
+    quickNavModules.find((m) => m.plugin.manifest.category === 'workload') ?? quickNavModules[0] ?? null;
 
   return (
     <div className="max-w-6xl mx-auto px-7 py-7 space-y-7">
@@ -71,12 +75,17 @@ export const DashboardPage: React.FC<{ plugins: PluginDescriptor[] }> = ({ plugi
             <RefreshCw className="w-3.5 h-3.5" />
             刷新
           </Button>
-          {trainerActive ? (
-            <Button variant="primary" onClick={() => navigate('/p/nova.trainer-studio')}>
+          {primaryWorkload ? (
+            <Button variant="primary" onClick={() => navigate(primaryWorkload.nav.path)}>
               <Play className="w-3.5 h-3.5" />
-              开始云端炼丹
+              进入{primaryWorkload.nav.label}
             </Button>
-          ) : null}
+          ) : (
+            <Button variant="primary" onClick={() => navigate('/plugins')}>
+              <Puzzle className="w-3.5 h-3.5" />
+              前往插件中心
+            </Button>
+          )}
         </div>
       </div>
 
@@ -91,8 +100,8 @@ export const DashboardPage: React.FC<{ plugins: PluginDescriptor[] }> = ({ plugi
         <MetricCard
           label="已激活插件"
           value={`${activePlugins.length} / ${plugins.length}`}
-          hint="支持运行时动态热启停与重载"
-          dot="active"
+          hint={activePlugins.length > 0 ? '支持运行时动态热启停与重载' : '可前往插件中心安装或启用插件'}
+          dot={activePlugins.length > 0 ? 'active' : 'idle'}
         />
         <MetricCard
           label="可用训练引擎"
@@ -115,38 +124,48 @@ export const DashboardPage: React.FC<{ plugins: PluginDescriptor[] }> = ({ plugi
             <ArrowRight className="w-3.5 h-3.5" />
           </Button>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3.5">
-          {activePlugins
-            .filter((p) => p.manifest.contributes.navItems.length > 0)
-            .map((p) => {
-              const nav = p.manifest.contributes.navItems[0]!;
-              return (
-                <button
-                  key={p.manifest.id}
-                  type="button"
-                  onClick={() => navigate(nav.path)}
-                  style={{
-                    background: 'var(--nova-surface-elevated)',
-                    border: '1px solid var(--nova-border)',
-                    boxShadow: 'var(--nova-shadow-sm)',
-                  }}
-                  className="text-left p-4 rounded-2xl hover:border-[var(--nova-border-strong)] transition-all cursor-pointer group"
-                >
-                  <div className="flex items-center justify-between mb-2">
-                    <span className="text-[14px] font-semibold">{nav.label}</span>
-                    <ArrowRight className="w-3.5 h-3.5 opacity-40 group-hover:opacity-90 group-hover:translate-x-0.5 transition-all" />
-                  </div>
-                  <p className="text-xs line-clamp-2" style={{ color: 'var(--nova-text-secondary)' }}>
-                    {p.manifest.description || nav.description}
-                  </p>
-                  <div className="mt-3 flex items-center gap-1.5">
-                    <Badge tone="neutral">v{p.manifest.version}</Badge>
-                    <Badge tone="accent">{p.manifest.category}</Badge>
-                  </div>
-                </button>
-              );
-            })}
-        </div>
+        {quickNavModules.length === 0 ? (
+          <Card elevated>
+            <EmptyState
+              title="当前尚未启用任何带工作台页面的插件"
+              description="Nova Studio 采用零硬编码微内核架构，你可以在插件中心一键启用内置插件，或从本地目录 / .zip 热安装第三方扩展。"
+              action={
+                <Button variant="primary" onClick={() => navigate('/plugins')}>
+                  <Puzzle className="w-3.5 h-3.5" />
+                  前往插件中心安装或启用
+                </Button>
+              }
+            />
+          </Card>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3.5">
+            {quickNavModules.map(({ plugin: p, nav }) => (
+              <button
+                key={`${p.manifest.id}-${nav.id}`}
+                type="button"
+                onClick={() => navigate(nav.path)}
+                style={{
+                  background: 'var(--nova-surface-elevated)',
+                  border: '1px solid var(--nova-border)',
+                  boxShadow: 'var(--nova-shadow-sm)',
+                }}
+                className="text-left p-4 rounded-2xl hover:border-[var(--nova-border-strong)] transition-all cursor-pointer group"
+              >
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-[14px] font-semibold">{nav.label}</span>
+                  <ArrowRight className="w-3.5 h-3.5 opacity-40 group-hover:opacity-90 group-hover:translate-x-0.5 transition-all" />
+                </div>
+                <p className="text-xs line-clamp-2" style={{ color: 'var(--nova-text-secondary)' }}>
+                  {nav.description || p.manifest.description}
+                </p>
+                <div className="mt-3 flex items-center gap-1.5">
+                  <Badge tone="neutral">v{p.manifest.version}</Badge>
+                  <Badge tone="accent">{p.manifest.category}</Badge>
+                </div>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Recent Cloud Runs */}
@@ -161,11 +180,11 @@ export const DashboardPage: React.FC<{ plugins: PluginDescriptor[] }> = ({ plugi
           {runs.length === 0 ? (
             <EmptyState
               title="暂无云端运行记录"
-              description="前往「云端炼丹」或「ComfyUI 隧道」发起一次任务，进度与日志将通过 SSE 实时同步至此。"
+              description="启用工作负载或训练插件后即可发起云端任务，所有进度与日志将通过单条 SSE 实时同步至此。"
               action={
                 <Button variant="secondary" onClick={() => navigate('/plugins')}>
                   <Puzzle className="w-3.5 h-3.5" />
-                  查看已装插件
+                  管理工作台插件
                 </Button>
               }
             />

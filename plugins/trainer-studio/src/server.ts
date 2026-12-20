@@ -28,6 +28,7 @@ interface StartTrainPayload {
   engineId: string;
   recipeId: string;
   datasetId: string;
+  datasetProviderId?: string;
   providerId?: string;
   hardware: GpuTier;
   minVramMib?: number;
@@ -66,6 +67,7 @@ export default defineServerPlugin({
     ctx.subscriptions.push({
       dispose: () => {
         for (const ctrl of controls.values()) {
+          ctrl.pluginDisposing = true;
           if (ctrl.extendTimer) clearInterval(ctrl.extendTimer);
           if (ctrl.driveBackupTimer) clearInterval(ctrl.driveBackupTimer);
           ctrl.abort.abort();
@@ -81,8 +83,9 @@ export default defineServerPlugin({
       return dir;
     };
 
-    // Register automatic restart reattach handler (ONLY for already-launched running tasks!)
+    // Register automatic restart/reload reattach handler (ONLY for already-launched running tasks!)
     ctx.runs.registerReattachHandler(ctx.pluginId, async (run) => {
+      if (controls.has(run.id)) return;
       if (run.status !== 'running') {
         throw new Error(`任务在启动前阶段（${run.status}）中断，无法自动续接监控`);
       }
@@ -127,11 +130,12 @@ export default defineServerPlugin({
         session: { ...live, reused: Boolean(run.session?.reused) },
         remoteRunDir: run.remoteRunDir,
         remoteOutputDir: `${run.remoteRunDir}/output`,
-        useDrive: Boolean(run.config.useDrive),
+        useDrive: Boolean(run.config.useDrive && provider.mountStorage),
         driveOutputDir: typeof run.config.driveOutputDir === 'string' ? run.config.driveOutputDir : undefined,
         localOutputDir,
       })
         .catch((err) => {
+          if (ctrl.pluginDisposing) return;
           ctx.runs.updateRun(run.id, {
             status: 'failed',
             metrics: {
@@ -149,19 +153,63 @@ export default defineServerPlugin({
       method: 'GET',
       path: '/catalog',
       handler: async () => {
-        const engines = await Promise.all(
-          ctx.registry.listTrainingEngines().map(async (e) => ({
+        const engineList = ctx.registry.listTrainingEngines();
+        const engineSettled = await Promise.allSettled(
+          engineList.map(async (e) => ({
             id: e.id,
             displayName: e.displayName,
             description: e.description,
             versionInfo: await e.getVersionInfo(),
             recipes: await e.listRecipes(),
+            supportsUpdateCheck: typeof e.checkUpstreamUpdate === 'function',
           })),
         );
-        const dsProv = ctx.registry.getDatasetProvider();
-        const datasets = dsProv ? await dsProv.listDatasets() : [];
-        const providers = ctx.registry.listComputeProviders().map((p) => ({ id: p.id, displayName: p.displayName }));
-        return { body: { engines, datasets, providers } };
+        const engines = engineSettled
+          .filter((r): r is PromiseFulfilledResult<{
+            id: string;
+            displayName: string;
+            description: string;
+            versionInfo: Awaited<ReturnType<(typeof engineList)[number]['getVersionInfo']>>;
+            recipes: Awaited<ReturnType<(typeof engineList)[number]['listRecipes']>>;
+            supportsUpdateCheck: boolean;
+          }> => r.status === 'fulfilled')
+          .map((r) => r.value);
+
+        const dsProviders = ctx.registry.listDatasetProviders();
+        const dsSettled = await Promise.allSettled(
+          dsProviders.map(async (dp) => {
+            const list = await dp.listDatasets();
+            return list.map((d) => ({ ...d, providerId: dp.id }));
+          }),
+        );
+        const datasets = dsSettled
+          .filter((r): r is PromiseFulfilledResult<(Awaited<ReturnType<(typeof dsProviders)[number]['listDatasets']>>[number] & { providerId: string })[]> => r.status === 'fulfilled')
+          .flatMap((r) => r.value);
+
+        const providers = ctx.registry.listComputeProviders().map((p) => ({
+          id: p.id,
+          displayName: p.displayName,
+          supportsStorageMount: Boolean(p.mountStorage),
+          supportsDirTransfer: Boolean(p.packAndUploadDir && p.downloadAndExtractDir),
+        }));
+        const datasetManagePath = dsProviders[0] ? `/p/${dsProviders[0].id}` : null;
+        return { body: { engines, datasets, providers, datasetManagePath } };
+      },
+    });
+
+    ctx.registerRoute({
+      method: 'POST',
+      path: '/engines/:engineId/check-update',
+      handler: async (req) => {
+        const engineId = req.params.engineId || '';
+        const engine = ctx.registry.getTrainingEngine(engineId);
+        if (!engine) {
+          return { status: 404, body: { ok: false, error: `找不到训练器引擎：${engineId}` } };
+        }
+        if (!engine.checkUpstreamUpdate) {
+          return { body: { currentRef: '', latestCommit: null, hasUpdate: false, message: '该训练器引擎无需远端上游版本检查' } };
+        }
+        return { body: await engine.checkUpstreamUpdate() };
       },
     });
 
@@ -191,12 +239,32 @@ export default defineServerPlugin({
         const body = (req.body ?? {}) as StartTrainPayload;
         const provider = ctx.registry.getComputeProvider(body.providerId);
         if (!provider) {
-          return { status: 400, body: { ok: false, error: '未启用任何算力插件，请先在插件中心启用 Colab 算力引擎' } };
+          return { status: 400, body: { ok: false, error: '未启用任何算力插件，请先在插件中心启用云端算力插件' } };
+        }
+        if (!provider.packAndUploadDir || !provider.downloadAndExtractDir) {
+          return {
+            status: 400,
+            body: {
+              ok: false,
+              error: `所选算力插件「${provider.displayName}」未实现目录分片上传/下载能力，暂不支持云端训练`,
+            },
+          };
         }
         const engine = ctx.registry.getTrainingEngine(body.engineId);
         if (!engine) return { status: 400, body: { ok: false, error: `找不到训练器引擎：${body.engineId}` } };
-        const dsProv = ctx.registry.getDatasetProvider();
-        const dataset = dsProv ? await dsProv.getDataset(body.datasetId) : null;
+        let dataset = null;
+        if (body.datasetProviderId) {
+          const dp = ctx.registry.getDatasetProvider(body.datasetProviderId);
+          dataset = dp ? await dp.getDataset(body.datasetId) : null;
+        } else {
+          for (const dp of ctx.registry.listDatasetProviders()) {
+            const found = await dp.getDataset(body.datasetId).catch(() => null);
+            if (found) {
+              dataset = found;
+              break;
+            }
+          }
+        }
         if (!dataset) return { status: 400, body: { ok: false, error: `找不到数据集：${body.datasetId}` } };
 
         const resumePath = typeof body.resumeCheckpointPath === 'string' ? body.resumeCheckpointPath.trim() : '';
@@ -257,6 +325,7 @@ export default defineServerPlugin({
         let localOutputDir: string;
         let run: ReturnType<typeof ctx.runs.createRun>;
         let ctrl: ActiveRunControl;
+        const effectiveUseDrive = Boolean(body.useDrive && provider.mountStorage);
         try {
           safeJobName = sanitizeJobName(body.jobName, `${dataset.name}_lora`);
           remoteRunDir = `/content/runs/${runId}`;
@@ -264,7 +333,7 @@ export default defineServerPlugin({
           remoteOutputDir = `${remoteRunDir}/output`;
           remoteSecretsPath = `${remoteRunDir}/secrets.env`;
           driveSubdir = (body.driveSubdir || 'ai-toolkit').replace(/[^a-zA-Z0-9_-]/g, '_');
-          driveOutputDir = body.useDrive ? `/content/drive/MyDrive/${driveSubdir}/output/${safeJobName}` : undefined;
+          driveOutputDir = effectiveUseDrive ? `/content/drive/MyDrive/${driveSubdir}/output/${safeJobName}` : undefined;
           localOutputDir = resolveSafeLocalOutputDir(getLocalOutputRoot(), safeJobName);
 
           run = ctx.runs.createRun({
@@ -277,7 +346,7 @@ export default defineServerPlugin({
             engineId: engine.id,
             session: null,
             remoteRunDir,
-            config: { ...body, ...validatedNums, jobName: safeJobName, driveOutputDir },
+            config: { ...body, ...validatedNums, useDrive: effectiveUseDrive, jobName: safeJobName, driveOutputDir },
             metrics: { message: '正在抢占/连接云端 GPU...' },
             autoStop: body.autoStopOnFinish !== false,
           });
@@ -320,7 +389,7 @@ export default defineServerPlugin({
             ctx.runs.updateRun(runId, { session });
 
             // Step B: Optional Drive mount
-            if (body.useDrive && provider.mountStorage) {
+            if (effectiveUseDrive && provider.mountStorage) {
               ctx.runs.updateRun(runId, { status: 'mounting', metrics: { message: '正在挂载 Google Drive...' } });
               const mRes = await provider.mountStorage(
                 session,
@@ -486,12 +555,15 @@ echo $! > ${shQuote(`${remoteRunDir}/train.pid`)}`,
               session,
               remoteRunDir,
               remoteOutputDir,
-              useDrive: Boolean(body.useDrive),
+              useDrive: effectiveUseDrive,
               driveOutputDir,
               localOutputDir,
             });
           } catch (err) {
             grabLock.dispose();
+            if (ctrl.pluginDisposing) {
+              return;
+            }
             const msg = err instanceof Error ? err.message : String(err);
             ctx.runs.appendLog(runId, 'error', `[!] 任务中止：${msg}`);
             if (session && secretsUploaded && !trainingLaunched) {

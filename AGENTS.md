@@ -3,7 +3,7 @@
 本文档面向所有参与 **星枢 Nova Studio 2.0** 开发的 AI 编程助手与维护者，改代码前必须通读并严格遵守。
 
 ## 1. 架构与代码纪律
-1. **严格插件边界**：`plugins/*` 只能依赖 `@nova/plugin-sdk` 与 `@nova/ui`，**严禁**跨插件直接 `import` 内部代码或侵入 `packages/core` 内部文件；跨插件能力一律经 `ctx.registry` 与 `ctx.events` 交互。
+1. **严格插件边界**：`plugins/*` 只能依赖 `@nova/plugin-sdk` 与 `@nova/ui`，**严禁**跨插件直接 `import` 内部代码或侵入 `packages/core` 内部文件；跨插件能力一律经 `ctx.registry` 与 `ctx.events` 交互（完整插件开发规范见 [`docs/PLUGIN_DEVELOPMENT.md`](./docs/PLUGIN_DEVELOPMENT.md)）。
 2. **小文件高内聚**：单个业务源码文件建议控制在 **300 行以内**，禁止堆砌千行巨石组件。
 3. **零 `any` 强类型**：所有外部输入、API 载荷、插件清单与配方配置均须用 Zod 校验或严格 TypeScript 接口定义。
 4. **单条 SSE 原则**：前端禁止新增定时轮询 `setInterval` 刷 `/api/core/*` 或 `/api/plugins/*`；状态变更由服务端通过 `ctx.events.emit(...)` 推送至全局 `/api/core/events` SSE 驱动前端更新。

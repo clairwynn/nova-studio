@@ -8,6 +8,19 @@ const MAX_ZIP_ENTRIES = 2000;
 const MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024; // 100 MiB safety ceiling
 const ZIP_SYMLINK_MODE = 0o120000;
 
+function assertEntryFileExists(dirPath: string, relativeEntry: string, label: string): void {
+  const candidate = path.resolve(dirPath, relativeEntry);
+  if (!fs.existsSync(candidate)) {
+    throw new Error(`插件缺少声明的${label}入口文件：${relativeEntry}`);
+  }
+  const realRoot = fs.realpathSync(dirPath);
+  const realTarget = fs.realpathSync(candidate);
+  const prefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+  if (!realTarget.toLowerCase().startsWith(prefix.toLowerCase()) || !fs.statSync(realTarget).isFile()) {
+    throw new Error(`插件${label}入口越界或不是有效文件：${relativeEntry}`);
+  }
+}
+
 export function validatePluginDir(dirPath: string): PluginManifest {
   const manifestPath = path.join(dirPath, 'nova.plugin.json');
   if (!fs.existsSync(manifestPath)) {
@@ -19,7 +32,22 @@ export function validatePluginDir(dirPath: string): PluginManifest {
     const first = parsed.error.issues[0];
     throw new Error(`插件清单校验失败：${first?.path.join('.') || 'manifest'} ${first?.message || ''}`);
   }
+  if (parsed.data.entry.server) {
+    assertEntryFileExists(dirPath, parsed.data.entry.server, '后端');
+  }
+  if (parsed.data.entry.client) {
+    assertEntryFileExists(dirPath, parsed.data.entry.client, '前端');
+  }
   return parsed.data;
+}
+
+function assertExternalPluginIdAllowed(manifestId: string, builtinIds?: ReadonlySet<string>): void {
+  if (builtinIds?.has(manifestId)) {
+    throw new Error(`插件 ID「${manifestId}」与内置官方插件冲突，禁止覆盖安装`);
+  }
+  if (manifestId.startsWith('nova.')) {
+    throw new Error(`外部插件 ID「${manifestId}」禁止使用官方保留前缀「nova.」`);
+  }
 }
 
 function assertNoSymlinks(rootDir: string, currentDir = rootDir, depth = 0): void {
@@ -72,9 +100,7 @@ export function installPluginFromFolder(
   }
   assertNoSymlinks(resolvedSrc);
   const manifest = validatePluginDir(resolvedSrc);
-  if (builtinIds?.has(manifest.id)) {
-    throw new Error(`插件 ID「${manifest.id}」与内置官方插件冲突，禁止覆盖安装`);
-  }
+  assertExternalPluginIdAllowed(manifest.id, builtinIds);
 
   fs.mkdirSync(userPluginsRoot, { recursive: true });
   const installDir = path.join(userPluginsRoot, manifest.id);
@@ -169,9 +195,7 @@ export function installPluginFromZipBuffer(
     }
 
     const manifest = validatePluginDir(pluginRoot);
-    if (builtinIds?.has(manifest.id)) {
-      throw new Error(`插件 ID「${manifest.id}」与内置官方插件冲突，禁止覆盖安装`);
-    }
+    assertExternalPluginIdAllowed(manifest.id, builtinIds);
     const installDir = path.join(userPluginsRoot, manifest.id);
     swapDirAtomically(pluginRoot, installDir);
     return { manifest, installDir };

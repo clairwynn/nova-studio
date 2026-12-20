@@ -12,6 +12,7 @@ export interface ActiveRunControl {
   runId: string;
   abort: AbortController;
   cancelled: boolean;
+  pluginDisposing?: boolean;
   stopSessionRequested: boolean;
   confirmDriveAuth?: () => void;
   extendTimer?: ReturnType<typeof setInterval>;
@@ -90,6 +91,9 @@ export async function monitorRemoteAndFinish(opts: MonitorOptions): Promise<void
 
   try {
     while (true) {
+      if (ctrl.pluginDisposing) {
+        return;
+      }
       if (ctrl.cancelled) {
         ctx.runs.appendLog(run.id, 'warn', '[*] 正在优雅终止云端训练进程组 (kill -TERM)...');
         // CRITICAL: ignoreCancel=true so cancel flag never kills our own kill -TERM command!
@@ -157,6 +161,7 @@ print("NOVA_POLL:" + json.dumps({"offset": new_off, "size": sz, "alive": alive, 
 PY`;
 
       const pollRes = await provider.exec(session, pollScript, { timeoutMs: 45_000, signal: ctrl.abort.signal });
+      if (ctrl.pluginDisposing) return;
       if (ctrl.cancelled) continue;
       if (!pollRes.ok) {
         consecutivePollErrs++;
@@ -265,6 +270,10 @@ PY`;
     if (driveBackupPromise) {
       await driveBackupPromise.catch(() => {});
     }
+  }
+
+  if (ctrl.pluginDisposing) {
+    return;
   }
 
   if (ctrl.cancelled) {

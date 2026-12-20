@@ -66,7 +66,7 @@ import {
 import type { PluginClientHost, PluginClientModule } from '@nova/plugin-sdk';
 import { getApiBase } from './desktopBridge.js';
 
-const HOST_ICONS = {
+export const HOST_ICONS = {
   Cpu,
   Cloud,
   Play,
@@ -137,6 +137,7 @@ declare global {
         ReactDOM: typeof ReactDOM;
         ui: typeof ui;
         icons: typeof HOST_ICONS;
+        defineClientPlugin: (mod: PluginClientModule) => PluginClientModule;
       }
     | undefined;
 }
@@ -148,6 +149,7 @@ export function installPluginHostGlobals(): void {
     ReactDOM,
     ui,
     icons: HOST_ICONS,
+    defineClientPlugin: (mod) => mod,
   };
 }
 
@@ -223,6 +225,7 @@ export function usePluginClientModule(
 interface BoundaryProps {
   pluginId: string;
   resetKey?: string | number | null;
+  compact?: boolean;
   onReload?: () => void;
   children: React.ReactNode;
 }
@@ -249,6 +252,23 @@ export class PluginErrorBoundary extends React.Component<BoundaryProps, Boundary
 
   override render(): React.ReactNode {
     if (this.state.error) {
+      if (this.props.compact) {
+        return (
+          <button
+            type="button"
+            title={`顶栏挂件 ${this.props.pluginId} 渲染异常：${this.state.error.message}（点击重载）`}
+            onClick={() => {
+              this.setState({ error: null });
+              this.props.onReload?.();
+            }}
+            style={{ background: 'rgba(255,59,48,0.12)', color: 'var(--nova-red)', border: '1px solid rgba(255,59,48,0.3)' }}
+            className="h-7 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-[11px] font-medium cursor-pointer flex-shrink-0"
+          >
+            <AlertTriangle className="w-3 h-3" />
+            <span>挂件异常</span>
+          </button>
+        );
+      }
       return (
         <ui.Card elevated className="p-6 max-w-xl mx-auto mt-10">
           <div className="text-[15px] font-semibold mb-1.5">插件界面运行异常（已安全隔离）</div>
@@ -281,12 +301,13 @@ export const PluginTopbarSlot: React.FC<{
   pluginId: string;
   loadedAt: number | null;
   host: PluginClientHost;
-}> = ({ pluginId, loadedAt, host }) => {
+  onReload?: () => void;
+}> = ({ pluginId, loadedAt, host, onReload }) => {
   const { mod } = usePluginClientModule(pluginId, loadedAt, true);
   if (!mod?.TopbarWidget) return null;
   const Widget = mod.TopbarWidget as React.FC<{ host: PluginClientHost; pluginId: string }>;
   return (
-    <PluginErrorBoundary pluginId={pluginId} resetKey={loadedAt}>
+    <PluginErrorBoundary pluginId={pluginId} resetKey={loadedAt} compact onReload={onReload}>
       <Widget host={host} pluginId={pluginId} />
     </PluginErrorBoundary>
   );

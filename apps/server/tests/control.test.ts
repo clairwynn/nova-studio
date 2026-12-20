@@ -133,11 +133,41 @@ describe('Server security, CORS, DNS rebinding, 503 propagation, token lifecycle
       });
       expect(customPortSameOrigin.statusCode).toBe(200);
 
-      // 2. When provider-colab is not loaded, /api/control/* returns HTTP 503 with ok: false
-      // Including /api/control/refresh which only requires read-only externalControlEnabled
+      // 2. When 0 compute providers are loaded:
+      //    - /api/control/status MUST return 200 OK with empty plugins & computeProviders
+      //    - /api/core/diagnostics MUST return 200 OK with ok: true (zero 404/error checks)
+      //    - /api/core/compute/sessions MUST return 200 OK with empty sessions
+      //    - compute-specific /api/control/* endpoints return 503 provider_unavailable
       ctx.db.setSetting('core', 'externalControlEnabled', true);
+
+      const ctrlStatus = await ctx.app.inject({
+        method: 'GET',
+        url: '/api/control/status',
+        headers: { host: '127.0.0.1:8675', authorization: `Bearer ${token}` },
+      });
+      expect(ctrlStatus.statusCode).toBe(200);
+      const ctrlStatusBody = ctrlStatus.json() as { ok: boolean; plugins: unknown[]; computeProviders: unknown[] };
+      expect(ctrlStatusBody.ok).toBe(true);
+      expect(ctrlStatusBody.plugins).toEqual([]);
+      expect(ctrlStatusBody.computeProviders).toEqual([]);
+
+      const diagRes = await ctx.app.inject({
+        method: 'GET',
+        url: '/api/core/diagnostics',
+        headers: { host: '127.0.0.1:8675' },
+      });
+      expect(diagRes.statusCode).toBe(200);
+      expect((diagRes.json() as { ok: boolean }).ok).toBe(true);
+
+      const zeroSessions = await ctx.app.inject({
+        method: 'GET',
+        url: '/api/core/compute/sessions?fresh=1',
+        headers: { host: '127.0.0.1:8675' },
+      });
+      expect(zeroSessions.statusCode).toBe(200);
+      expect(zeroSessions.json()).toEqual({ providersCount: 0, sessions: [], errors: [] });
+
       for (const [method, ep] of [
-        ['GET', '/api/control/status'],
         ['GET', '/api/control/accounts'],
         ['GET', '/api/control/sessions'],
         ['GET', '/api/control/usage'],
@@ -153,6 +183,66 @@ describe('Server security, CORS, DNS rebinding, 503 propagation, token lifecycle
         expect(body.ok).toBe(false);
         expect(body.error?.code).toBe('provider_unavailable');
       }
+
+      // 2b. Multi-provider aggregation (/api/core/compute/sessions, /stop, and /api/control/sessions?providerId=)
+      const released: string[] = [];
+      const mkProvider = (id: string, sessName: string) => ({
+        id,
+        displayName: `Mock ${id}`,
+        getOverview: async () => ({
+          providerId: id,
+          connected: true,
+          accounts: [],
+          sessions: [{ id: sessName, name: sessName, providerId: id, hardware: 'L4' as const, status: 'running' as const }],
+          forwards: [],
+        }),
+        acquire: async () => {
+          throw new Error('not used');
+        },
+        release: async (s: { name: string }) => {
+          released.push(`${id}:${s.name}`);
+        },
+        extend: async () => ({ ok: true }),
+        exec: async () => ({ ok: true, exitCode: 0, stdout: '', stderr: '' }),
+        uploadFile: async () => {},
+        downloadFile: async () => {},
+        openPortForward: async () => {
+          throw new Error('not used');
+        },
+        closePortForward: async () => {},
+      });
+      const dispA = ctx.registry.registerComputeProvider(mkProvider('ext.prov-a', 'gpu-a1'));
+      const dispB = ctx.registry.registerComputeProvider(mkProvider('ext.prov-b', 'gpu-b1'));
+
+      const aggRes = await ctx.app.inject({
+        method: 'GET',
+        url: '/api/core/compute/sessions?fresh=1',
+        headers: { host: '127.0.0.1:8675' },
+      });
+      const agg = aggRes.json() as { providersCount: number; sessions: { providerId: string; name: string }[] };
+      expect(agg.providersCount).toBe(2);
+      expect(agg.sessions.map((s) => `${s.providerId}:${s.name}`)).toEqual(['ext.prov-a:gpu-a1', 'ext.prov-b:gpu-b1']);
+
+      const stopB = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/core/compute/stop',
+        headers: { host: '127.0.0.1:8675' },
+        payload: { providerId: 'ext.prov-b', session: agg.sessions[1] },
+      });
+      expect(stopB.statusCode).toBe(200);
+      expect(released).toEqual(['ext.prov-b:gpu-b1']);
+
+      const ctrlSessB = await ctx.app.inject({
+        method: 'GET',
+        url: '/api/control/sessions?providerId=ext.prov-b',
+        headers: { host: '127.0.0.1:8675', authorization: `Bearer ${token}` },
+      });
+      expect(ctrlSessB.statusCode).toBe(200);
+      expect((ctrlSessB.json() as { providerId: string; data: { sessions: { name: string }[] } }).providerId).toBe(
+        'ext.prov-b',
+      );
+      dispA.dispose();
+      dispB.dispose();
 
       // 3. Settings scope & body validation + null deletion works cleanly
       const badScope = await ctx.app.inject({

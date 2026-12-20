@@ -1,5 +1,17 @@
 import { getApiBase } from './desktopBridge.js';
 
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+    readonly payload?: unknown,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
 export async function apiFetch<T = unknown>(path: string, init?: RequestInit): Promise<T> {
   const url = `${getApiBase()}${path}`;
   const hasBody = init?.body !== undefined && init?.body !== null;
@@ -23,7 +35,11 @@ export async function apiFetch<T = unknown>(path: string, init?: RequestInit): P
     }
   }
   if (!res.ok) {
-    const errObj = data as { error?: string | { message?: string }; message?: string } | null;
+    const errObj = data as {
+      code?: string;
+      error?: string | { code?: string; message?: string };
+      message?: string;
+    } | null;
     const msg =
       typeof errObj?.error === 'string'
         ? errObj.error
@@ -32,7 +48,13 @@ export async function apiFetch<T = unknown>(path: string, init?: RequestInit): P
           : typeof errObj?.message === 'string'
             ? errObj.message
             : `请求失败（HTTP ${res.status}）`;
-    throw new Error(msg);
+    const code =
+      typeof errObj?.code === 'string'
+        ? errObj.code
+        : typeof errObj?.error === 'object' && errObj.error !== null && typeof errObj.error.code === 'string'
+          ? errObj.error.code
+          : undefined;
+    throw new ApiError(msg, res.status, code, data);
   }
   return data as T;
 }

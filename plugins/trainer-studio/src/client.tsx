@@ -22,12 +22,17 @@ interface EngineCatalogItem {
   description: string;
   versionInfo: { repoUrl?: string; pinnedRef: string; mode: string };
   recipes: TrainingRecipe[];
+  supportsUpdateCheck?: boolean;
 }
 
 interface ProviderCatalogItem {
   id: string;
   displayName: string;
+  supportsStorageMount?: boolean;
+  supportsDirTransfer?: boolean;
 }
+
+type DatasetCatalogItem = DatasetRecord & { providerId?: string };
 
 const GPU_OPTIONS = [
   { value: 'L4', label: 'L4 · 22.5 GB（推荐性价比）' },
@@ -38,8 +43,10 @@ const GPU_OPTIONS = [
 
 const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pluginId }) => {
   const [engines, setEngines] = useState<EngineCatalogItem[]>([]);
-  const [datasets, setDatasets] = useState<DatasetRecord[]>([]);
+  const [datasets, setDatasets] = useState<DatasetCatalogItem[]>([]);
   const [providers, setProviders] = useState<ProviderCatalogItem[]>([]);
+  const [datasetManagePath, setDatasetManagePath] = useState<string | null>(null);
+  const [catalogLoaded, setCatalogLoaded] = useState(false);
   const [providerId, setProviderId] = useState('');
   const [engineId, setEngineId] = useState('');
   const [recipeId, setRecipeId] = useState('');
@@ -105,13 +112,18 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     try {
       const res = await host.fetchJson<{
         engines: EngineCatalogItem[];
-        datasets: DatasetRecord[];
+        datasets: DatasetCatalogItem[];
         providers: ProviderCatalogItem[];
+        datasetManagePath?: string | null;
       }>(`/api/plugins/${pluginId}/catalog`);
       setEngines(res.engines);
       setDatasets(res.datasets);
       setProviders(res.providers ?? []);
-      setProviderId((prev) => prev || res.providers?.[0]?.id || '');
+      setDatasetManagePath(res.datasetManagePath ?? null);
+      setCatalogLoaded(true);
+      setProviderId((prev) =>
+        prev && (res.providers ?? []).some((p) => p.id === prev) ? prev : res.providers?.[0]?.id || '',
+      );
       const curEngineId = engineIdRef.current;
       if (!curEngineId || !res.engines.some((e) => e.id === curEngineId)) {
         const first = res.engines[0];
@@ -129,7 +141,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     let cancelled = false;
     void loadCatalog();
     host
-      .fetchJson<{ runs: RunRecord[] }>('/api/core/runs?kind=train&limit=1')
+      .fetchJson<{ runs: RunRecord[] }>(`/api/core/runs?kind=train&pluginId=${encodeURIComponent(pluginId)}&limit=1`)
       .then((res) => {
         if (cancelled) return;
         const latest = res.runs[0];
@@ -149,7 +161,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     return () => {
       cancelled = true;
     };
-  }, [host, loadCatalog]);
+  }, [host, pluginId, loadCatalog]);
 
   // Stable SSE subscription using activeRunIdRef (never re-subscribes on every metric tick!)
   useEffect(() => {
@@ -158,17 +170,23 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         setActiveRun((prev) => (!prev || ev.run.id === prev.id || ev.run.startedAt >= prev.startedAt ? ev.run : prev));
       } else if (ev.type === 'run.log' && activeRunIdRef.current && ev.runId === activeRunIdRef.current) {
         setLogs((prev) => [...prev.slice(-399), ev.entry]);
-      } else if (ev.type === 'dataset.changed') {
+      } else if (ev.type === 'dataset.changed' || ev.type === 'plugin.changed') {
         void loadCatalog();
       }
     });
   }, [host, pluginId, loadCatalog]);
 
+  const currentProvider = useMemo(() => providers.find((p) => p.id === providerId) ?? providers[0] ?? null, [providers, providerId]);
   const currentEngine = useMemo(() => engines.find((e) => e.id === engineId) ?? null, [engines, engineId]);
   const currentRecipe = useMemo(
     () => currentEngine?.recipes.find((r) => r.id === recipeId) ?? currentEngine?.recipes[0] ?? null,
     [currentEngine, recipeId],
   );
+  const currentDataset = useMemo(() => datasets.find((d) => d.id === datasetId) ?? null, [datasets, datasetId]);
+  const missingDeps: string[] = [];
+  if (catalogLoaded && providers.length === 0) missingDeps.push('云端算力插件');
+  if (catalogLoaded && engines.length === 0) missingDeps.push('训练器引擎插件');
+  if (catalogLoaded && !datasetManagePath && datasets.length === 0) missingDeps.push('数据集插件');
 
   const estimate = useMemo(() => {
     const secPerStep = currentRecipe?.estimatedSecPerStepL4 ?? 7.5;
@@ -179,6 +197,14 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   }, [currentRecipe, steps, hardware]);
 
   const handleStart = async () => {
+    if (providers.length === 0) {
+      host.toast('warning', '请先在插件中心启用至少一个云端算力插件');
+      return;
+    }
+    if (engines.length === 0 || !engineId) {
+      host.toast('warning', '请先在插件中心启用至少一个训练器引擎插件');
+      return;
+    }
     if (!datasetId) {
       host.toast('warning', '请先选择或导入一个数据集');
       return;
@@ -194,12 +220,13 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           engineId,
           recipeId: currentRecipe?.id || recipeId,
           datasetId,
+          datasetProviderId: currentDataset?.providerId,
           hardware,
           minVramMib: Math.round(minVramGb * 1024),
           reuseSession: reuseSession.trim() || undefined,
           retryIntervalSec: adv.retryIntervalSec,
           maxAttempts: adv.maxAttempts,
-          useDrive,
+          useDrive: Boolean(useDrive && currentProvider?.supportsStorageMount),
           driveSubdir: adv.driveSubdir.trim() || 'ai-toolkit',
           autoStopOnFinish,
           triggerWord,
@@ -261,7 +288,10 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const handleCheckUpdate = async () => {
     if (!engineId) return;
     try {
-      const res = await host.fetchJson<{ message: string }>(`/api/plugins/${engineId}/check-update`);
+      const res = await host.fetchJson<{ message: string }>(
+        `/api/plugins/${pluginId}/engines/${encodeURIComponent(engineId)}/check-update`,
+        { method: 'POST', body: '{}' },
+      );
       setUpdateMsg(res.message);
       host.toast('info', '训练器上游版本检查', res.message);
     } catch {
@@ -270,6 +300,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   };
 
   const isRunning = Boolean(activeRun && ACTIVE_TRAIN_STATUSES.includes(activeRun.status));
+  const canStart = !starting && !isRunning && providers.length > 0 && engines.length > 0 && Boolean(datasetId);
 
   return (
     <div className="max-w-6xl mx-auto px-7 py-7 space-y-6">
@@ -282,7 +313,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         </div>
         <div className="flex items-center gap-2">
           <input ref={recipeFileRef} type="file" accept=".json" className="hidden" onChange={handleImportRecipe} />
-          <Button variant="secondary" onClick={() => recipeFileRef.current?.click()}>
+          <Button variant="secondary" disabled={engines.length === 0} onClick={() => recipeFileRef.current?.click()}>
             <Upload className="w-3.5 h-3.5" />
             导入 JSON 配方
           </Button>
@@ -290,12 +321,29 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
             <Sliders className="w-3.5 h-3.5" />
             高级参数 Inspector
           </Button>
-          <Button variant="primary" disabled={starting || isRunning} onClick={handleStart}>
+          <Button variant="primary" disabled={!canStart} onClick={handleStart}>
             <Play className="w-3.5 h-3.5" />
             {starting ? '启动中...' : '开始云端炼丹'}
           </Button>
         </div>
       </div>
+
+      {missingDeps.length > 0 ? (
+        <div
+          style={{ background: 'rgba(255,149,0,0.1)', border: '1px solid rgba(255,149,0,0.3)', color: 'var(--nova-amber)' }}
+          className="rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 flex-shrink-0" />
+            <span>
+              当前缺少必需的协同插件：<strong>{missingDeps.join('、')}</strong>，请前往插件中心启用或安装后再开始训练。
+            </span>
+          </div>
+          <Button variant="secondary" size="sm" onClick={() => host.navigate('/plugins')}>
+            前往插件中心
+          </Button>
+        </div>
+      ) : null}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <Card elevated className="lg:col-span-2">
@@ -359,8 +407,8 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                     </option>
                   ))}
                 </Select>
-                <Button variant="secondary" onClick={() => host.navigate('/p/nova.dataset-studio')}>
-                  管理
+                <Button variant="secondary" onClick={() => host.navigate(datasetManagePath || '/plugins')}>
+                  {datasetManagePath ? '管理' : '去启用'}
                 </Button>
               </div>
             </div>
@@ -490,7 +538,16 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
 
             <div className="space-y-2.5 pt-1">
               <Switch checked={autoStopOnFinish} onChange={setAutoStopOnFinish} label="落盘确认后自动停卡" />
-              <Switch checked={useDrive} onChange={setUseDrive} label="挂载 Google Drive（默认关）" />
+              <Switch
+                checked={Boolean(useDrive && currentProvider?.supportsStorageMount)}
+                disabled={!currentProvider?.supportsStorageMount}
+                onChange={setUseDrive}
+                label={
+                  currentProvider && !currentProvider.supportsStorageMount
+                    ? '当前算力插件不支持云盘挂载'
+                    : '挂载云端持久化存储（默认关）'
+                }
+              />
             </div>
           </CardContent>
         </Card>

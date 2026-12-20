@@ -161,6 +161,19 @@ export default defineServerPlugin({
       },
     };
     ctx.registry.registerDatasetProvider(provider);
+    ctx.registerDiagnostic(async () => {
+      const root = getRoot();
+      const items = await listAll();
+      return [
+        {
+          id: 'datasets',
+          label: '本地数据集目录',
+          ok: Boolean(root),
+          severity: 'ok',
+          detail: `${root}（${items.length} 个数据集）`,
+        },
+      ];
+    });
 
     ctx.registerRoute({
       method: 'GET',

@@ -25,6 +25,16 @@ export const PluginNavItemSchema = z.object({
 
 export type PluginNavItem = z.infer<typeof PluginNavItemSchema>;
 
+export const RESERVED_PLUGIN_IDS: ReadonlySet<string> = new Set([
+  'core',
+  'system',
+  'plugins',
+  'runs',
+  'events',
+  'health',
+  'capabilities',
+]);
+
 const SafeRelativeEntrySchema = z
   .string()
   .min(1)
@@ -79,7 +89,16 @@ export const PluginManifestSchema = z
       .default([]),
   })
   .superRefine((data, ctx) => {
+    if (RESERVED_PLUGIN_IDS.has(data.id)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['id'],
+        message: `插件 ID「${data.id}」为系统保留关键字，禁止使用`,
+      });
+    }
     const prefix = `/p/${data.id}`;
+    const navIds = new Set<string>();
+    const navPaths = new Set<string>();
     data.contributes.navItems.forEach((nav, idx) => {
       if (nav.path !== prefix && !nav.path.startsWith(`${prefix}/`)) {
         ctx.addIssue({
@@ -88,7 +107,41 @@ export const PluginManifestSchema = z
           message: `导航路径必须以 ${prefix} 开头`,
         });
       }
+      if (navIds.has(nav.id)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['contributes', 'navItems', idx, 'id'],
+          message: `导航项 ID「${nav.id}」重复`,
+        });
+      }
+      navIds.add(nav.id);
+      if (navPaths.has(nav.path)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['contributes', 'navItems', idx, 'path'],
+          message: `导航路径「${nav.path}」重复`,
+        });
+      }
+      navPaths.add(nav.path);
     });
+    const settingKeys = new Set<string>();
+    data.contributes.settings.forEach((field, idx) => {
+      if (settingKeys.has(field.key)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['contributes', 'settings', idx, 'key'],
+          message: `设置字段 key「${field.key}」重复`,
+        });
+      }
+      settingKeys.add(field.key);
+    });
+    if ((data.contributes.navItems.length > 0 || data.contributes.topbarWidget) && !data.entry.client) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['entry', 'client'],
+        message: '声明了导航项或顶栏挂件时，必须提供 entry.client 前端入口',
+      });
+    }
   });
 
 export type PluginManifest = z.infer<typeof PluginManifestSchema>;

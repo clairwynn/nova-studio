@@ -7,10 +7,14 @@ import { PluginErrorBoundary, usePluginClientModule } from '../lib/pluginHost.js
 export const PluginRoutePage: React.FC<{
   plugins: PluginDescriptor[];
   pluginsLoading?: boolean;
+  pluginsError?: string | null;
+  onRetryPlugins?: () => void;
   host: PluginClientHost;
   onReloadPlugin: (pluginId: string) => void;
-}> = ({ plugins, pluginsLoading, host, onReloadPlugin }) => {
-  const { pluginId } = useParams<{ pluginId: string }>();
+}> = ({ plugins, pluginsLoading, pluginsError, onRetryPlugins, host, onReloadPlugin }) => {
+  const params = useParams<{ pluginId: string; '*': string }>();
+  const pluginId = params.pluginId;
+  const subPath = params['*'] || '';
   const desc = plugins.find((p) => p.manifest.id === pluginId);
 
   const { mod, loading, error } = usePluginClientModule(
@@ -24,6 +28,22 @@ export const PluginRoutePage: React.FC<{
       <div className="p-10 text-center text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
         正在加载插件清单...
       </div>
+    );
+  }
+
+  if (pluginsError && !desc) {
+    return (
+      <EmptyState
+        title="无法连接微内核获取插件列表"
+        description={pluginsError}
+        action={
+          onRetryPlugins ? (
+            <Button variant="primary" onClick={onRetryPlugins}>
+              重试连接
+            </Button>
+          ) : undefined
+        }
+      />
     );
   }
 
@@ -84,14 +104,14 @@ export const PluginRoutePage: React.FC<{
     );
   }
 
-  const PageComp = mod.Page as React.FC<{ host: PluginClientHost; pluginId: string }>;
+  const PageComp = mod.Page as React.FC<{ host: PluginClientHost; pluginId: string; subPath?: string }>;
   return (
     <PluginErrorBoundary
       pluginId={desc.manifest.id}
       resetKey={`${desc.manifest.id}@${desc.loadedAt}`}
       onReload={() => onReloadPlugin(desc.manifest.id)}
     >
-      <PageComp key={`${desc.manifest.id}@${desc.loadedAt}`} host={host} pluginId={desc.manifest.id} />
+      <PageComp key={`${desc.manifest.id}@${desc.loadedAt}`} host={host} pluginId={desc.manifest.id} subPath={subPath} />
     </PluginErrorBoundary>
   );
 };

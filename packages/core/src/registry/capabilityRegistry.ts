@@ -3,15 +3,23 @@ import type {
   ComputeProvider,
   DatasetProvider,
   Disposable,
+  PluginDiagnosticItem,
   TrainingEngine,
 } from '@nova/plugin-sdk';
 
 export class CoreCapabilityRegistry implements CapabilityRegistry {
   private readonly computeProviders = new Map<string, ComputeProvider>();
   private readonly trainingEngines = new Map<string, TrainingEngine>();
-  private datasetProvider: DatasetProvider | null = null;
+  private readonly datasetProviders = new Map<string, DatasetProvider>();
+  private readonly diagnostics = new Map<
+    string,
+    Set<() => Promise<PluginDiagnosticItem[]> | PluginDiagnosticItem[]>
+  >();
 
   registerComputeProvider(provider: ComputeProvider): Disposable {
+    if (this.computeProviders.has(provider.id)) {
+      throw new Error(`算力提供器 ID「${provider.id}」已被其他活跃插件占用`);
+    }
     this.computeProviders.set(provider.id, provider);
     return {
       dispose: () => {
@@ -33,6 +41,9 @@ export class CoreCapabilityRegistry implements CapabilityRegistry {
   }
 
   registerTrainingEngine(engine: TrainingEngine): Disposable {
+    if (this.trainingEngines.has(engine.id)) {
+      throw new Error(`训练器引擎 ID「${engine.id}」已被其他活跃插件占用`);
+    }
     this.trainingEngines.set(engine.id, engine);
     return {
       dispose: () => {
@@ -52,17 +63,75 @@ export class CoreCapabilityRegistry implements CapabilityRegistry {
   }
 
   registerDatasetProvider(provider: DatasetProvider): Disposable {
-    this.datasetProvider = provider;
+    if (this.datasetProviders.has(provider.id)) {
+      throw new Error(`数据集提供器 ID「${provider.id}」已被其他活跃插件占用`);
+    }
+    this.datasetProviders.set(provider.id, provider);
     return {
       dispose: () => {
-        if (this.datasetProvider === provider) {
-          this.datasetProvider = null;
+        if (this.datasetProviders.get(provider.id) === provider) {
+          this.datasetProviders.delete(provider.id);
         }
       },
     };
   }
 
-  getDatasetProvider(): DatasetProvider | null {
-    return this.datasetProvider;
+  getDatasetProvider(id?: string): DatasetProvider | null {
+    if (id) return this.datasetProviders.get(id) ?? null;
+    const first = this.datasetProviders.values().next();
+    return first.done ? null : first.value;
+  }
+
+  listDatasetProviders(): DatasetProvider[] {
+    return Array.from(this.datasetProviders.values());
+  }
+
+  registerDiagnostic(
+    pluginId: string,
+    fn: () => Promise<PluginDiagnosticItem[]> | PluginDiagnosticItem[],
+  ): Disposable {
+    let bucket = this.diagnostics.get(pluginId);
+    if (!bucket) {
+      bucket = new Set();
+      this.diagnostics.set(pluginId, bucket);
+    }
+    bucket.add(fn);
+    return {
+      dispose: () => {
+        bucket?.delete(fn);
+        if (bucket && bucket.size === 0) {
+          this.diagnostics.delete(pluginId);
+        }
+      },
+    };
+  }
+
+  async collectDiagnostics(): Promise<PluginDiagnosticItem[]> {
+    const tasks: Promise<PluginDiagnosticItem[]>[] = [];
+    for (const [pluginId, bucket] of this.diagnostics.entries()) {
+      for (const fn of bucket) {
+        tasks.push(
+          Promise.resolve()
+            .then(() => fn())
+            .then((items) =>
+              items.map((item) => ({
+                ...item,
+                id: item.id.startsWith(`${pluginId}:`) ? item.id : `${pluginId}:${item.id}`,
+              })),
+            )
+            .catch((err) => [
+              {
+                id: `${pluginId}:diagnostic-error`,
+                label: `插件诊断异常 (${pluginId})`,
+                ok: false,
+                severity: 'warning',
+                detail: err instanceof Error ? err.message : String(err),
+              },
+            ]),
+        );
+      }
+    }
+    const settled = await Promise.all(tasks);
+    return settled.flat();
   }
 }

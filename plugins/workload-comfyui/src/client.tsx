@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Play, Square, ExternalLink, RefreshCw, Sparkles, CheckCircle2, Monitor, UploadCloud } from 'lucide-react';
+import { Play, Square, ExternalLink, RefreshCw, Sparkles, CheckCircle2, Monitor, UploadCloud, AlertTriangle } from 'lucide-react';
 import type { PluginClientHost, RunEventRecord, RunRecord } from '@nova/plugin-sdk';
 import {
   Badge,
@@ -22,12 +22,19 @@ interface LocalComfyMeta {
   workflowsDir: string;
   workflowCount: number;
   loras: { relPath: string; sizeMb: number }[];
+  providers?: {
+    id: string;
+    displayName: string;
+    supportsStorageMount?: boolean;
+    supportsDirTransfer?: boolean;
+  }[];
 }
 
 const ACTIVE_STATUSES = ['grabbing', 'mounting', 'awaiting_auth', 'installing', 'uploading', 'running', 'cancelling'];
 
 const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pluginId }) => {
   const [meta, setMeta] = useState<LocalComfyMeta | null>(null);
+  const [providerId, setProviderId] = useState('');
   const [hardware, setHardware] = useState('L4');
   const [localPort, setLocalPort] = useState('8188');
   const [reuseSession, setReuseSession] = useState('');
@@ -52,6 +59,8 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       setMeta(m);
       const validPaths = new Set(m.loras.map((l) => l.relPath));
       setSelectedLoras((prev) => prev.filter((p) => validPaths.has(p)));
+      const provs = m.providers ?? [];
+      setProviderId((prev) => (prev && provs.some((p) => p.id === prev) ? prev : provs[0]?.id || ''));
     } catch {
       // ignore
     }
@@ -61,7 +70,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     let cancelled = false;
     void loadMeta();
     host
-      .fetchJson<{ runs: RunRecord[] }>('/api/core/runs?kind=comfyui&limit=1')
+      .fetchJson<{ runs: RunRecord[] }>(`/api/core/runs?kind=comfyui&pluginId=${encodeURIComponent(pluginId)}&limit=1`)
       .then((res) => {
         if (cancelled) return;
         const latest = res.runs[0];
@@ -81,7 +90,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     return () => {
       cancelled = true;
     };
-  }, [host, loadMeta]);
+  }, [host, pluginId, loadMeta]);
 
   useEffect(() => {
     return host.subscribe((ev) => {
@@ -89,11 +98,20 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         setActiveRun((prev) => (!prev || ev.run.id === prev.id || ev.run.startedAt >= prev.startedAt ? ev.run : prev));
       } else if (ev.type === 'run.log' && activeRunIdRef.current && ev.runId === activeRunIdRef.current) {
         setLogs((prev) => [...prev.slice(-299), ev.entry]);
+      } else if (ev.type === 'plugin.changed' || (ev.type === 'settings.changed' && (ev.scope === pluginId || ev.scope === 'core'))) {
+        void loadMeta();
       }
     });
-  }, [host, pluginId]);
+  }, [host, pluginId, loadMeta]);
+
+  const providers = meta?.providers ?? [];
+  const currentProvider = providers.find((p) => p.id === providerId) ?? providers[0] ?? null;
 
   const executeStart = async () => {
+    if (providers.length === 0) {
+      host.toast('warning', '请先在插件中心启用至少一个云端算力插件');
+      return;
+    }
     const parsedPort = Number(localPort.trim());
     if (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535 || parsedPort === 8080) {
       host.toast('error', '本地转发端口无效', '请填写 1024~65535 之间的整数（不能为 8080）');
@@ -106,12 +124,13 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       const res = await host.fetchJson<{ run: RunRecord }>(`/api/plugins/${pluginId}/start`, {
         method: 'POST',
         body: JSON.stringify({
+          providerId: providerId || undefined,
           hardware,
           localPort: parsedPort,
           reuseSession: reuseSession.trim() || undefined,
           syncWorkflows,
           syncLoras: selectedLoras,
-          useDrive,
+          useDrive: Boolean(useDrive && currentProvider?.supportsStorageMount),
           driveSubdir: driveSubdir.trim() || 'ai-toolkit',
         }),
       });
@@ -235,7 +254,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
               </Button>
             </>
           ) : (
-            <Button variant="primary" disabled={busy || isRunning} onClick={handleStartClick}>
+            <Button variant="primary" disabled={busy || isRunning || providers.length === 0} onClick={handleStartClick}>
               <Play className="w-3.5 h-3.5" />
               一键启动云端 ComfyUI
             </Button>
@@ -243,12 +262,39 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         </div>
       </div>
 
+      {meta && providers.length === 0 ? (
+        <div
+          style={{ background: 'rgba(255,149,0,0.1)', border: '1px solid rgba(255,149,0,0.3)', color: 'var(--nova-amber)' }}
+          className="rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 flex-shrink-0" />
+            <span>当前未启用任何云端算力插件，请前往插件中心启用后再部署 ComfyUI。</span>
+          </div>
+          <Button variant="secondary" size="sm" onClick={() => host.navigate('/plugins')}>
+            前往插件中心
+          </Button>
+        </div>
+      ) : null}
+
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <Card elevated>
           <CardHeader>
             <CardTitle>显卡与转发配置</CardTitle>
           </CardHeader>
           <CardContent className="space-y-3.5">
+            {providers.length > 1 ? (
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium">云端算力插件</label>
+                <Select value={providerId} onChange={(e) => setProviderId(e.target.value)}>
+                  {providers.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.displayName}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+            ) : null}
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <label className="text-xs font-medium">云端显卡</label>
@@ -285,7 +331,16 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                 onChange={setSyncWorkflows}
                 label={`自动同步本机工作流（已扫到 ${meta?.workflowCount ?? 0} 个 .json）`}
               />
-              <Switch checked={useDrive} onChange={setUseDrive} label="挂载 Google Drive 保存生图输出" />
+              <Switch
+                checked={Boolean(useDrive && currentProvider?.supportsStorageMount)}
+                disabled={!currentProvider?.supportsStorageMount}
+                onChange={setUseDrive}
+                label={
+                  currentProvider && !currentProvider.supportsStorageMount
+                    ? '当前算力插件不支持云盘挂载'
+                    : '挂载云端持久化存储保存生图输出'
+                }
+              />
             </div>
           </CardContent>
         </Card>

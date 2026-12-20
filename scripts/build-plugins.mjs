@@ -39,7 +39,7 @@ const hostExternalsPlugin = {
       if (!prop) return null;
       if (args.path === 'react') {
         return {
-          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod; export const { useState, useEffect, useMemo, useCallback, useRef, useContext, createContext, Fragment, memo, forwardRef, useReducer, useLayoutEffect, useId, Suspense, createElement } = mod;`,
+          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod; export const { useState, useEffect, useMemo, useCallback, useRef, useContext, createContext, Fragment, memo, forwardRef, useReducer, useLayoutEffect, useId, Suspense, createElement, Component, cloneElement, useTransition, useSyncExternalStore } = mod;`,
           loader: 'js',
         };
       }

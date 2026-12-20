@@ -20,8 +20,7 @@
 
 - **Node.js `>= 24.0.0`**（原生内置 `node:sqlite`，零 C++ / `node-gyp` 编译依赖）
 - **`pnpm >= 10.0.0`**
-- **WSL2 (`Ubuntu-24.04`)** + `google-colab-cli`（用于云端大文件分片传收与 Drive 挂载）
-- **Colab Playground** 客户端（放于同级 `colab-playground/` 目录，或在「系统设置」配置路径）
+- **WSL2 (`Ubuntu-24.04`)** + `google-colab-cli >= 0.8.1`（内置一键环境引导与原生多账号管理，**已完全独立，无需任何外部客户端**）
 - *（仅运行或打包桌面壳时需要）* **Rust (`cargo` / `rustc`)**；纯前端与插件开发无需 Rust
 
 ---
@@ -55,6 +54,6 @@ pnpm verify
 ## 工程文档索引
 
 - [`ARCHITECTURE.md`](./ARCHITECTURE.md) — 系统微内核、Tauri 2 桌面壳、SQLite 6 表与 SSE 事件流架构详解
-- [`PLUGIN_DEV_GUIDE.md`](./PLUGIN_DEV_GUIDE.md) — 编写、打包与热安装自定义动态插件完整指南
+- [`docs/PLUGIN_DEVELOPMENT.md`](./docs/PLUGIN_DEVELOPMENT.md) — 星枢 Nova Studio 2.0 权威插件开发规范、SDK 契约、独立打包与零/多插件兼容指南
 - [`AGENTS.md`](./AGENTS.md) — AI 编程助手协作红线与工程纪律
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md) — 团队协作、测试门禁与密钥零泄露规范

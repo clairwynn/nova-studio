@@ -7,6 +7,7 @@ import {
   CoreCapabilityRegistry,
   EventBus,
   NovaDatabase,
+  PluginInUseError,
   PluginManager,
   RunOrchestrator,
 } from '../src/index.js';
@@ -252,6 +253,157 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
     );
     await expect(pm.installFromZip(badManifestZip.toBuffer())).rejects.toThrow();
 
+    // 6. Reserved ID ("core"), external "nova.*" prefix, missing entry file, and nav without client must be rejected
+    const coreIdZip = new AdmZip();
+    coreIdZip.addFile(
+      'nova.plugin.json',
+      Buffer.from(
+        JSON.stringify({
+          id: 'core',
+          name: 'Core Hijack',
+          version: '1.0.0',
+          apiVersion: '1',
+          category: 'utility',
+          entry: { server: './dist/server.mjs' },
+        }),
+      ),
+    );
+    coreIdZip.addFile('dist/server.mjs', Buffer.from('export default { activate() {} };'));
+    await expect(pm.installFromZip(coreIdZip.toBuffer())).rejects.toThrow(/保留关键字/);
+
+    const novaPrefixZip = new AdmZip();
+    novaPrefixZip.addFile(
+      'nova.plugin.json',
+      Buffer.from(
+        JSON.stringify({
+          id: 'nova.fake-official',
+          name: 'Fake Official',
+          version: '1.0.0',
+          apiVersion: '1',
+          category: 'utility',
+          entry: { server: './dist/server.mjs' },
+        }),
+      ),
+    );
+    novaPrefixZip.addFile('dist/server.mjs', Buffer.from('export default { activate() {} };'));
+    await expect(pm.installFromZip(novaPrefixZip.toBuffer())).rejects.toThrow(/保留前缀/);
+
+    const missingEntryZip = new AdmZip();
+    missingEntryZip.addFile(
+      'nova.plugin.json',
+      Buffer.from(
+        JSON.stringify({
+          id: 'ext.missing-file',
+          name: 'Missing Entry',
+          version: '1.0.0',
+          apiVersion: '1',
+          category: 'utility',
+          entry: { server: './dist/does-not-exist.mjs' },
+        }),
+      ),
+    );
+    await expect(pm.installFromZip(missingEntryZip.toBuffer())).rejects.toThrow(/缺少声明的后端入口/);
+
+    const navWithoutClientZip = new AdmZip();
+    navWithoutClientZip.addFile(
+      'nova.plugin.json',
+      Buffer.from(
+        JSON.stringify({
+          id: 'ext.no-client',
+          name: 'No Client',
+          version: '1.0.0',
+          apiVersion: '1',
+          category: 'utility',
+          entry: {},
+          contributes: {
+            navItems: [{ id: 'main', label: 'Main', path: '/p/ext.no-client', icon: 'Puzzle' }],
+          },
+        }),
+      ),
+    );
+    await expect(pm.installFromZip(navWithoutClientZip.toBuffer())).rejects.toThrow(/entry\.client/);
+
+    db.close();
+  });
+
+  it('supports multiple DatasetProviders without overwrite, blocks duplicate IDs, and guards active-run disable + deferred reattach', async () => {
+    const reg = new CoreCapabilityRegistry();
+    const d1 = reg.registerDatasetProvider({
+      id: 'ext.ds-a',
+      listDatasets: async () => [],
+      getDataset: async () => null,
+    });
+    const d2 = reg.registerDatasetProvider({
+      id: 'ext.ds-b',
+      listDatasets: async () => [],
+      getDataset: async () => null,
+    });
+    expect(reg.listDatasetProviders().map((p) => p.id)).toEqual(['ext.ds-a', 'ext.ds-b']);
+    expect(() =>
+      reg.registerDatasetProvider({
+        id: 'ext.ds-a',
+        listDatasets: async () => [],
+        getDataset: async () => null,
+      }),
+    ).toThrow(/已被其他活跃插件占用/);
+
+    // Disposing the 2nd provider must keep the 1st provider alive
+    d2.dispose();
+    expect(reg.listDatasetProviders().map((p) => p.id)).toEqual(['ext.ds-a']);
+    expect(reg.getDatasetProvider()?.id).toBe('ext.ds-a');
+    d1.dispose();
+    expect(reg.getDatasetProvider()).toBeNull();
+
+    // Active-run guard on disablePlugin & deferred reconcileActiveRuns
+    const root = makeTmpDir();
+    const builtinDir = path.join(root, 'plugins');
+    fs.mkdirSync(builtinDir, { recursive: true });
+    createPluginFixture(builtinDir, 'ext.worker', 'export default { activate() {} };');
+
+    const db = new NovaDatabase(':memory:');
+    const events = new EventBus();
+    const runs = new RunOrchestrator(db, events);
+    const pm = new PluginManager(
+      { builtinPluginsDir: builtinDir, userPluginsDir: path.join(root, 'user'), appDataRoot: root },
+      db,
+      events,
+      new CoreCapabilityRegistry(),
+      runs,
+    );
+    await pm.discoverAndLoadAll();
+
+    runs.createRun({
+      id: 'active-run-1',
+      pluginId: 'ext.worker',
+      kind: 'workload',
+      title: 'Live GPU Job',
+      status: 'running',
+      providerId: 'ext.worker',
+      session: {
+        id: 's1',
+        name: 'sess-live',
+        providerId: 'ext.worker',
+        hardware: 'L4',
+        status: 'running',
+      },
+      config: {},
+      metrics: {},
+      autoStop: true,
+    });
+
+    await expect(pm.disablePlugin('ext.worker')).rejects.toBeInstanceOf(PluginInUseError);
+    await pm.disablePlugin('ext.worker', { force: true });
+    expect(pm.getPlugin('ext.worker')?.status).toBe('disabled');
+
+    // Reconcile while plugin is disabled must defer instead of marking run terminal 'stopped'
+    const deferredRes = await runs.reconcileActiveRuns({
+      isPluginDisabled: (id) => pm.isPluginDisabled(id),
+    });
+    expect(deferredRes.deferred).toBe(1);
+    expect(deferredRes.orphaned).toBe(0);
+    expect(runs.getRun('active-run-1')?.status).toBe('running');
+
+    await pm.shutdownAll();
     db.close();
   });
 

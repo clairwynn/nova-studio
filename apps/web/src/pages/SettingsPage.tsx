@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Save, ShieldCheck, CheckCircle2, XCircle, RefreshCw } from 'lucide-react';
-import type { SettingsField } from '@nova/plugin-sdk';
+import { Save, ShieldCheck, CheckCircle2, XCircle, RefreshCw, Info } from 'lucide-react';
+import type { PluginDiagnosticItem, SettingsField } from '@nova/plugin-sdk';
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, SchemaForm } from '@nova/ui';
 import { apiFetch } from '../lib/api.js';
 import { pickDirectory, pickFile } from '../lib/desktopBridge.js';
@@ -12,15 +12,10 @@ interface SettingsScope {
   scope: string;
   title: string;
   description: string;
+  pluginStatus?: 'active' | 'disabled' | 'error';
+  pluginEnabled?: boolean;
   fields: SettingsField[];
   values: Record<string, unknown>;
-}
-
-interface HealthItem {
-  id: string;
-  label: string;
-  ok: boolean;
-  detail: string;
 }
 
 export const SettingsPage: React.FC = () => {
@@ -34,7 +29,7 @@ export const SettingsPage: React.FC = () => {
   const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({});
   const [dirtyKeys, setDirtyKeys] = useState<Record<string, Set<string>>>({});
   const [savingScope, setSavingScope] = useState<string | null>(null);
-  const [healthChecks, setHealthChecks] = useState<HealthItem[] | null>(null);
+  const [healthChecks, setHealthChecks] = useState<PluginDiagnosticItem[] | null>(null);
   const [checking, setChecking] = useState(false);
 
   // Merge fresh server values per-key ONLY for non-dirty keys so SSE settings.changed never wipes unsaved edits
@@ -99,70 +94,9 @@ export const SettingsPage: React.FC = () => {
   const handleHealthCheck = async () => {
     setChecking(true);
     try {
-      const checks: HealthItem[] = [];
-      const [core, caps] = await Promise.all([
-        apiFetch<{ ok: boolean; pluginsActive: number; version: string }>('/api/core/health'),
-        apiFetch<{
-          computeProviders: { id: string; displayName: string }[];
-          hasDatasetProvider: boolean;
-        }>('/api/core/capabilities'),
-      ]);
-      checks.push({
-        id: 'core',
-        label: 'Nova Studio 微内核服务',
-        ok: core.ok,
-        detail: `v${core.version} · ${core.pluginsActive} 个插件活跃`,
-      });
-
-      // Dynamically probe every registered compute provider
-      if (caps.computeProviders.length === 0) {
-        checks.push({ id: 'compute', label: '云端算力插件', ok: false, detail: '未启用任何算力插件' });
-      } else {
-        for (const cp of caps.computeProviders) {
-          try {
-            const res = await apiFetch<{ ok: boolean; checks: HealthItem[] }>(
-              `/api/plugins/${encodeURIComponent(cp.id)}/health`,
-            );
-            checks.push(...res.checks.map((c) => ({ ...c, id: `${cp.id}:${c.id}` })));
-          } catch {
-            checks.push({ id: cp.id, label: cp.displayName, ok: false, detail: '健康检查路由未响应' });
-          }
-        }
-      }
-
-      // Probe Dataset root
-      try {
-        const ds = await apiFetch<{ root: string; datasets: unknown[] }>('/api/plugins/nova.dataset-studio/list');
-        checks.push({
-          id: 'datasets',
-          label: '数据集目录',
-          ok: Boolean(ds.root),
-          detail: `${ds.root}（${ds.datasets.length} 个数据集）`,
-        });
-      } catch {
-        checks.push({ id: 'datasets', label: '数据集插件', ok: false, detail: '未启用或不可用' });
-      }
-
-      // Probe ComfyUI metadata (read-only, never touches installations.json)
-      try {
-        const comfy = await apiFetch<{ desktopExists: boolean; workflowsDir: string; workflowCount: number }>(
-          '/api/plugins/nova.workload-comfyui/meta',
-        );
-        checks.push({
-          id: 'comfyui',
-          label: 'ComfyUI 本地资产与工作流',
-          ok: Boolean(comfy.workflowsDir) || comfy.desktopExists,
-          detail: comfy.workflowsDir
-            ? `已扫描 ${comfy.workflowCount} 个工作流 · Desktop ${comfy.desktopExists ? '就绪' : '未配置'}`
-            : '可选：可在下方配置本机工作流与 Comfy Desktop 路径',
-        });
-      } catch {
-        // ComfyUI plugin may be disabled
-      }
-
-      setHealthChecks(checks);
-      const allOk = checks.every((c) => c.ok);
-      toast(allOk ? 'success' : 'warning', allOk ? '全部环境联通自检通过' : '自检完成，部分项需配置');
+      const res = await apiFetch<{ ok: boolean; checks: PluginDiagnosticItem[] }>('/api/core/diagnostics');
+      setHealthChecks(res.checks);
+      toast(res.ok ? 'success' : 'warning', res.ok ? '环境自检通过' : '自检完成，部分项需配置');
     } catch (err) {
       toast('error', '自检失败', err instanceof Error ? err.message : String(err));
     } finally {
@@ -200,7 +134,9 @@ export const SettingsPage: React.FC = () => {
                 style={{ background: 'var(--nova-surface)', border: '1px solid var(--nova-border)' }}
                 className="p-3 rounded-xl flex items-start gap-2.5"
               >
-                {item.ok ? (
+                {item.severity === 'info' ? (
+                  <Info className="w-4 h-4 mt-0.5 flex-shrink-0" style={{ color: 'var(--nova-accent)' }} />
+                ) : item.ok ? (
                   <CheckCircle2 className="w-4 h-4 mt-0.5 flex-shrink-0" style={{ color: 'var(--nova-green)' }} />
                 ) : (
                   <XCircle className="w-4 h-4 mt-0.5 flex-shrink-0" style={{ color: 'var(--nova-amber)' }} />
@@ -223,8 +159,10 @@ export const SettingsPage: React.FC = () => {
           <Card key={scope.scope} elevated>
             <CardHeader>
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <CardTitle>{scope.title}</CardTitle>
+                  {scope.pluginStatus === 'disabled' ? <Badge tone="neutral">已停用</Badge> : null}
+                  {scope.pluginStatus === 'error' ? <Badge tone="danger">激活异常</Badge> : null}
                   {isDirty ? <Badge tone="warning">未保存</Badge> : null}
                 </div>
                 <p className="text-xs mt-0.5" style={{ color: 'var(--nova-text-secondary)' }}>

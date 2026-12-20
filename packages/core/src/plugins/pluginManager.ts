@@ -33,6 +33,18 @@ export interface PluginManagerOptions {
   appDataRoot: string;
 }
 
+export class PluginInUseError extends Error {
+  readonly code = 'PLUGIN_IN_USE';
+  constructor(
+    readonly pluginId: string,
+    readonly activeRuns: { id: string; title: string; status: string; pluginId: string }[],
+  ) {
+    const names = activeRuns.map((r) => `${r.title} (${r.status})`).join('、');
+    super(`插件「${pluginId}」正被 ${activeRuns.length} 个活跃任务使用（${names}），为防云卡失管已拦截操作`);
+    this.name = 'PluginInUseError';
+  }
+}
+
 function resolveContainedRealFile(rootDir: string, relativeEntry: string): string | null {
   if (
     !relativeEntry ||
@@ -191,6 +203,11 @@ export class PluginManager {
     });
   }
 
+  isPluginDisabled(pluginId: string): boolean {
+    const entry = this.entries.get(pluginId);
+    return Boolean(entry && (!entry.descriptor.enabled || entry.descriptor.status !== 'active'));
+  }
+
   enablePlugin(pluginId: string): Promise<PluginDescriptor> {
     return this.enqueue(async () => {
       const entry = this.entries.get(pluginId);
@@ -198,14 +215,28 @@ export class PluginManager {
       entry.descriptor.enabled = true;
       await this.activateEntry(entry);
       this.broadcastChange();
+      if (entry.descriptor.status === 'active') {
+        void this.runs
+          .reconcileActiveRuns({ pluginId, isPluginDisabled: (id) => this.isPluginDisabled(id) })
+          .catch(() => {});
+      }
       return entry.descriptor;
     });
   }
 
-  disablePlugin(pluginId: string): Promise<PluginDescriptor> {
+  disablePlugin(pluginId: string, opts?: { force?: boolean }): Promise<PluginDescriptor> {
     return this.enqueue(async () => {
       const entry = this.entries.get(pluginId);
       if (!entry) throw new Error(`找不到插件：${pluginId}`);
+      if (!opts?.force) {
+        const active = this.runs.listActiveRunsForPlugin(pluginId);
+        if (active.length > 0) {
+          throw new PluginInUseError(
+            pluginId,
+            active.map((r) => ({ id: r.id, title: r.title, status: r.status, pluginId: r.pluginId })),
+          );
+        }
+      }
       await this.deactivateEntry(entry);
       entry.descriptor.enabled = false;
       entry.descriptor.status = 'disabled';
@@ -237,6 +268,11 @@ export class PluginManager {
       entry.descriptor.enabled = true;
       await this.activateEntry(entry);
       this.broadcastChange();
+      if (entry.descriptor.status === 'active') {
+        void this.runs
+          .reconcileActiveRuns({ pluginId, isPluginDisabled: (id) => this.isPluginDisabled(id) })
+          .catch(() => {});
+      }
       return entry.descriptor;
     });
   }
@@ -263,12 +299,21 @@ export class PluginManager {
     });
   }
 
-  uninstallPlugin(pluginId: string): Promise<void> {
+  uninstallPlugin(pluginId: string, opts?: { force?: boolean }): Promise<void> {
     return this.enqueue(async () => {
       const entry = this.entries.get(pluginId);
       if (!entry) throw new Error(`找不到插件：${pluginId}`);
       if (entry.descriptor.sourceType !== 'user') {
         throw new Error('内置官方插件不能卸载，请使用「停用」功能');
+      }
+      if (!opts?.force) {
+        const active = this.runs.listActiveRunsForPlugin(pluginId);
+        if (active.length > 0) {
+          throw new PluginInUseError(
+            pluginId,
+            active.map((r) => ({ id: r.id, title: r.title, status: r.status, pluginId: r.pluginId })),
+          );
+        }
       }
       await this.deactivateEntry(entry);
       this.entries.delete(pluginId);
@@ -298,11 +343,21 @@ export class PluginManager {
     installDir: string,
   ): Promise<PluginDescriptor> {
     const existing = this.entries.get(manifest.id);
+    let legacyUserDirToRemove: string | null = null;
     if (existing) {
       if (existing.descriptor.sourceType === 'builtin') {
         throw new Error(`插件 ID「${manifest.id}」与内置官方插件冲突`);
       }
       await this.deactivateEntry(existing);
+      const oldResolved = path.resolve(existing.descriptor.sourcePath);
+      const newResolved = path.resolve(installDir);
+      const userRoot = path.resolve(this.opts.userPluginsDir);
+      if (
+        oldResolved.toLowerCase() !== newResolved.toLowerCase() &&
+        oldResolved.toLowerCase().startsWith(userRoot.toLowerCase() + path.sep)
+      ) {
+        legacyUserDirToRemove = oldResolved;
+      }
     }
     const entry: LoadedPluginEntry = {
       descriptor: {
@@ -320,6 +375,9 @@ export class PluginManager {
     };
     this.entries.set(manifest.id, entry);
     await this.activateEntry(entry);
+    if (legacyUserDirToRemove && fs.existsSync(legacyUserDirToRemove)) {
+      fs.rmSync(legacyUserDirToRemove, { recursive: true, force: true });
+    }
     this.broadcastChange();
     return entry.descriptor;
   }
@@ -425,7 +483,8 @@ export class PluginManager {
       getTrainingEngine: (id) => this.registry.getTrainingEngine(id),
       listTrainingEngines: () => this.registry.listTrainingEngines(),
       registerDatasetProvider: (dp) => track(this.registry.registerDatasetProvider(dp)),
-      getDatasetProvider: () => this.registry.getDatasetProvider(),
+      getDatasetProvider: (id) => this.registry.getDatasetProvider(id),
+      listDatasetProviders: () => this.registry.listDatasetProviders(),
     };
 
     const scopedRuns: PluginContext['runs'] = {
@@ -507,6 +566,10 @@ export class PluginManager {
           dispose: () => clearInterval(timer),
         });
       },
+      registerDiagnostic: (fn) => {
+        if (isDisposed()) return { dispose: () => {} };
+        return track(this.registry.registerDiagnostic(manifest.id, fn));
+      },
     };
   }
 
@@ -525,7 +588,12 @@ export class PluginManager {
         if (!fs.existsSync(path.join(full, 'nova.plugin.json'))) continue;
         try {
           const manifest = validatePluginDir(full);
-          if (seen.has(manifest.id)) continue;
+          if (seen.has(manifest.id)) {
+            console.warn(
+              `[PluginManager] 检测到重复插件 ID「${manifest.id}」，已跳过后扫描目录：${full}`,
+            );
+            continue;
+          }
           seen.add(manifest.id);
           out.push({ manifest, sourceType: root.type, sourcePath: full });
         } catch (err) {

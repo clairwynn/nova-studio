@@ -7,9 +7,11 @@ import {
   CoreCapabilityRegistry,
   EventBus,
   NovaDatabase,
+  PluginInUseError,
   PluginManager,
   RunOrchestrator,
 } from '@nova/core';
+import type { ComputeSession, PluginDiagnosticItem } from '@nova/plugin-sdk';
 import { registerControlApi } from './controlApi.js';
 
 export interface NovaServerOptions {
@@ -267,16 +269,26 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
 
   app.post('/api/core/plugins/:pluginId/:action', async (req, reply) => {
     const { pluginId, action } = req.params as { pluginId: string; action: string };
+    const body = (req.body ?? {}) as { force?: boolean };
+    const force = Boolean(body?.force);
     try {
       if (action === 'enable') return { ok: true, plugin: await plugins.enablePlugin(pluginId) };
-      if (action === 'disable') return { ok: true, plugin: await plugins.disablePlugin(pluginId) };
+      if (action === 'disable') return { ok: true, plugin: await plugins.disablePlugin(pluginId, { force }) };
       if (action === 'reload') return { ok: true, plugin: await plugins.reloadPlugin(pluginId) };
       if (action === 'uninstall') {
-        await plugins.uninstallPlugin(pluginId);
+        await plugins.uninstallPlugin(pluginId, { force });
         return { ok: true };
       }
       return reply.code(400).send({ ok: false, error: `未知插件操作：${action}` });
     } catch (err) {
+      if (err instanceof PluginInUseError) {
+        return reply.code(409).send({
+          ok: false,
+          code: err.code,
+          error: err.message,
+          activeRuns: err.activeRuns,
+        });
+      }
       return reply.code(400).send({ ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   });
@@ -318,10 +330,158 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
       }> => r.status === 'fulfilled')
       .map((r) => r.value);
     return {
-      computeProviders: registry.listComputeProviders().map((p) => ({ id: p.id, displayName: p.displayName })),
+      computeProviders: registry.listComputeProviders().map((p) => ({
+        id: p.id,
+        displayName: p.displayName,
+        supportsStorageMount: Boolean(p.mountStorage),
+        supportsDirTransfer: Boolean(p.packAndUploadDir && p.downloadAndExtractDir),
+      })),
       trainingEngines,
-      hasDatasetProvider: registry.getDatasetProvider() !== null,
+      datasetProviders: registry.listDatasetProviders().map((d) => ({ id: d.id })),
+      hasDatasetProvider: registry.listDatasetProviders().length > 0,
     };
+  });
+
+  // --- Provider-Agnostic Compute Aggregation (used by QuitGuard & multi-provider tooling) ---
+  app.get('/api/core/compute/sessions', async (req) => {
+    const q = req.query as { fresh?: string };
+    const bypassCache = q.fresh === '1' || q.fresh === 'true';
+    const providers = registry.listComputeProviders();
+    const settled = await Promise.allSettled(
+      providers.map(async (p) => ({
+        providerId: p.id,
+        displayName: p.displayName,
+        overview: await p.getOverview({ bypassCache }),
+      })),
+    );
+    const sessions: ComputeSession[] = [];
+    const errors: { providerId: string; error: string }[] = [];
+    settled.forEach((res, idx) => {
+      const p = providers[idx]!;
+      if (res.status === 'fulfilled') {
+        for (const s of res.value.overview.sessions) {
+          sessions.push({ ...s, providerId: s.providerId || p.id });
+        }
+      } else {
+        errors.push({
+          providerId: p.id,
+          error: res.reason instanceof Error ? res.reason.message : String(res.reason),
+        });
+      }
+    });
+    return { providersCount: providers.length, sessions, errors };
+  });
+
+  app.post('/api/core/compute/stop', async (req, reply) => {
+    const body = (req.body ?? {}) as { providerId?: string; session?: ComputeSession };
+    const providerId = body.providerId || body.session?.providerId;
+    if (!providerId || !body.session) {
+      return reply.code(400).send({ ok: false, error: '缺少 providerId 或 session 参数' });
+    }
+    const provider = registry.getComputeProvider(providerId);
+    if (!provider) {
+      return reply.code(404).send({ ok: false, error: `算力提供器未启用：${providerId}` });
+    }
+    try {
+      await provider.release(body.session);
+      return { ok: true };
+    } catch (err) {
+      return reply.code(500).send({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // --- Unified Provider & Plugin Diagnostics (zero hardcoded plugin IDs) ---
+  app.get('/api/core/diagnostics', async () => {
+    const list = plugins.listPlugins();
+    const activeCount = list.filter((p) => p.status === 'active').length;
+    const checks: PluginDiagnosticItem[] = [
+      {
+        id: 'core',
+        label: 'Nova Studio 微内核服务',
+        ok: true,
+        severity: 'ok',
+        detail: `v2.0.0 · ${activeCount} / ${list.length} 个插件活跃`,
+      },
+    ];
+
+    const computeProviders = registry.listComputeProviders();
+    if (computeProviders.length === 0) {
+      checks.push({
+        id: 'compute:none',
+        label: '云端算力插件（可选）',
+        ok: true,
+        severity: 'info',
+        detail: '当前未启用任何算力插件，可在插件中心按需安装或启用',
+      });
+    } else {
+      const cpSettled = await Promise.allSettled(
+        computeProviders.map(async (cp) => {
+          if (cp.checkHealth) {
+            const res = await cp.checkHealth();
+            return res.checks.map((c) => ({
+              id: `${cp.id}:${c.id}`,
+              label: c.label,
+              ok: c.ok,
+              severity: (c.ok ? 'ok' : 'warning') as PluginDiagnosticItem['severity'],
+              detail: c.detail,
+            }));
+          }
+          return [
+            {
+              id: `${cp.id}:ready`,
+              label: cp.displayName,
+              ok: true,
+              severity: 'ok' as const,
+              detail: '已注册（未声明自定义健康探测）',
+            },
+          ];
+        }),
+      );
+      cpSettled.forEach((res, idx) => {
+        const cp = computeProviders[idx]!;
+        if (res.status === 'fulfilled') {
+          checks.push(...res.value);
+        } else {
+          checks.push({
+            id: `${cp.id}:error`,
+            label: cp.displayName,
+            ok: false,
+            severity: 'warning',
+            detail: res.reason instanceof Error ? res.reason.message : String(res.reason),
+          });
+        }
+      });
+    }
+
+    const pluginDiags = await registry.collectDiagnostics();
+    checks.push(...pluginDiags);
+
+    const dsProviders = registry.listDatasetProviders();
+    if (dsProviders.length === 0) {
+      checks.push({
+        id: 'datasets:none',
+        label: '数据集插件（可选）',
+        ok: true,
+        severity: 'info',
+        detail: '当前未启用数据集提供器插件',
+      });
+    } else if (!pluginDiags.some((d) => dsProviders.some((dp) => d.id.startsWith(`${dp.id}:`)))) {
+      const dsSettled = await Promise.allSettled(dsProviders.map((dp) => dp.listDatasets()));
+      const totalDatasets = dsSettled.reduce(
+        (sum, r) => sum + (r.status === 'fulfilled' ? r.value.length : 0),
+        0,
+      );
+      checks.push({
+        id: 'datasets:summary',
+        label: `数据集提供器 (${dsProviders.length})`,
+        ok: true,
+        severity: 'ok',
+        detail: `已就绪，共发现 ${totalDatasets} 个数据集`,
+      });
+    }
+
+    const ok = checks.every((c) => c.ok);
+    return { ok, checks };
   });
 
   app.get('/api/core/settings', async () => {
@@ -340,6 +500,8 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
           scope: p.manifest.id,
           title: p.manifest.name,
           description: p.manifest.description,
+          pluginStatus: p.status,
+          pluginEnabled: p.enabled,
           fields: p.manifest.contributes.settings,
           values: db.getScopeSettings(p.manifest.id, true),
         })),
@@ -374,10 +536,10 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
 
   // --- Unified Runs API ---
   app.get('/api/core/runs', async (req) => {
-    const q = req.query as { kind?: 'train' | 'comfyui' | 'workload'; limit?: string };
+    const q = req.query as { kind?: string; pluginId?: string; limit?: string };
     const parsedLimit = q.limit !== undefined ? Number(q.limit) : 50;
     const limit = Number.isFinite(parsedLimit) ? parsedLimit : 50;
-    return { runs: runs.listRuns({ kind: q.kind, limit }) };
+    return { runs: runs.listRuns({ kind: q.kind, pluginId: q.pluginId, limit }) };
   });
 
   app.get('/api/core/runs/:runId', async (req, reply) => {

@@ -76,9 +76,11 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   useEffect(() => {
     void loadList();
     return host.subscribe((ev) => {
-      if (ev.type === 'dataset.changed') void loadList();
+      if (ev.type === 'dataset.changed' || (ev.type === 'settings.changed' && ev.scope === pluginId)) {
+        void loadList();
+      }
     });
-  }, [host, loadList]);
+  }, [host, loadList, pluginId]);
 
   const totalPages = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
   const pagedItems = useMemo(() => {

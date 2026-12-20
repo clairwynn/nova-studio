@@ -24,7 +24,7 @@ export type RunStatus =
 export interface RunRecord {
   id: string;
   pluginId: string;
-  kind: 'train' | 'comfyui' | 'workload';
+  kind: 'train' | 'comfyui' | 'workload' | (string & {});
   title: string;
   status: RunStatus;
   providerId: string;
@@ -94,6 +94,14 @@ export interface PluginSettingsStore {
   getCore<T = unknown>(key: string, fallback?: T): T;
 }
 
+export interface PluginDiagnosticItem {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+  severity?: 'ok' | 'info' | 'warning' | 'error';
+}
+
 export interface CapabilityRegistry {
   registerComputeProvider(provider: ComputeProvider): Disposable;
   getComputeProvider(id?: string): ComputeProvider | null;
@@ -104,7 +112,8 @@ export interface CapabilityRegistry {
   listTrainingEngines(): TrainingEngine[];
 
   registerDatasetProvider(provider: DatasetProvider): Disposable;
-  getDatasetProvider(): DatasetProvider | null;
+  getDatasetProvider(id?: string): DatasetProvider | null;
+  listDatasetProviders(): DatasetProvider[];
 }
 
 export interface RunOrchestratorPort {
@@ -158,6 +167,7 @@ export interface PluginContext {
   readonly subscriptions: Disposable[];
   registerRoute(route: PluginRouteDefinition): Disposable;
   registerInterval(fn: () => void | Promise<void>, intervalMs: number): Disposable;
+  registerDiagnostic(fn: () => Promise<PluginDiagnosticItem[]> | PluginDiagnosticItem[]): Disposable;
 }
 
 export interface PluginServerModule {
@@ -181,7 +191,7 @@ export interface PluginClientHost {
 }
 
 export interface PluginClientModule {
-  Page?: (props: { host: PluginClientHost; pluginId: string }) => unknown;
+  Page?: (props: { host: PluginClientHost; pluginId: string; subPath?: string }) => unknown;
   TopbarWidget?: (props: { host: PluginClientHost; pluginId: string }) => unknown;
 }
 

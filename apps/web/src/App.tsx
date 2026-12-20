@@ -70,7 +70,7 @@ export const App: React.FC = () => {
   };
 
   return (
-    <AppShell plugins={plugins} host={host} onScanPlugins={handleScanPlugins}>
+    <AppShell plugins={plugins} host={host} onScanPlugins={handleScanPlugins} onReloadPlugin={handleReloadPlugin}>
       <Routes>
         <Route path="/" element={<DashboardPage plugins={plugins} />} />
         <Route
@@ -84,6 +84,14 @@ export const App: React.FC = () => {
             <PluginRoutePage
               plugins={plugins}
               pluginsLoading={pluginsQuery.isLoading}
+              pluginsError={
+                pluginsQuery.isError
+                  ? pluginsQuery.error instanceof Error
+                    ? pluginsQuery.error.message
+                    : '无法读取插件清单'
+                  : null
+              }
+              onRetryPlugins={() => void pluginsQuery.refetch()}
               host={host}
               onReloadPlugin={handleReloadPlugin}
             />

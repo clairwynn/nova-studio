@@ -18,6 +18,7 @@ interface ComfyControl {
   runId: string;
   abort: AbortController;
   stopped?: boolean;
+  pluginDisposing?: boolean;
   stopSessionRequested?: boolean;
   confirmDriveAuth?: () => void;
   extendTimer?: ReturnType<typeof setInterval>;
@@ -103,7 +104,10 @@ export default defineServerPlugin({
 
     ctx.subscriptions.push({
       dispose: () => {
-        activeCtrl?.abort.abort();
+        if (activeCtrl) {
+          activeCtrl.pluginDisposing = true;
+          activeCtrl.abort.abort();
+        }
         clearActive();
       },
     });
@@ -220,8 +224,29 @@ export default defineServerPlugin({
         workflowsDir,
         workflowCount,
         loras,
+        providers: ctx.registry.listComputeProviders().map((p) => ({
+          id: p.id,
+          displayName: p.displayName,
+          supportsStorageMount: Boolean(p.mountStorage),
+          supportsDirTransfer: Boolean(p.packAndUploadDir && p.downloadAndExtractDir),
+        })),
       };
     };
+
+    ctx.registerDiagnostic(() => {
+      const m = scanLocalMeta();
+      return [
+        {
+          id: 'assets',
+          label: 'ComfyUI 本地资产与工作流',
+          ok: true,
+          severity: m.workflowsDir || m.desktopExists ? 'ok' : 'info',
+          detail: m.workflowsDir
+            ? `已扫描 ${m.workflowCount} 个工作流 · Desktop ${m.desktopExists ? '就绪' : '未配置'}`
+            : '可选：可在设置中配置本机工作流与 Comfy Desktop 路径',
+        },
+      ];
+    });
 
     const startWatchdog = (runId: string, provider: ComputeProvider, session: ComputeSession) => {
       if (!activeCtrl || activeCtrl.runId !== runId) return;
@@ -236,8 +261,9 @@ export default defineServerPlugin({
       }, 15 * 60 * 1000);
     };
 
-    // Automatic restart liveness verify & watchdog reattach (must verify /system_stats!)
+    // Automatic restart/reload liveness verify & watchdog reattach (must verify /system_stats!)
     ctx.runs.registerReattachHandler(ctx.pluginId, async (run: RunRecord) => {
+      if (activeCtrl?.runId === run.id) return;
       if (run.status !== 'running') {
         throw new Error(`ComfyUI 在部署阶段（${run.status}）中断，无法自动续接`);
       }
@@ -331,7 +357,7 @@ export default defineServerPlugin({
 
         const provider = ctx.registry.getComputeProvider(body.providerId);
         if (!provider) {
-          return { status: 400, body: { ok: false, error: '未启用算力插件，请先在插件中心启用 Colab 算力引擎' } };
+          return { status: 400, body: { ok: false, error: '未启用任何算力插件，请先在插件中心启用云端算力插件' } };
         }
 
         let pinnedRef: string;
@@ -342,7 +368,7 @@ export default defineServerPlugin({
         }
 
         // Guard against concurrent starts in any deploying state across recent ComfyUI runs
-        const recentRuns = ctx.runs.listRuns({ kind: 'comfyui', limit: 20 });
+        const recentRuns = ctx.runs.listRuns({ kind: 'comfyui', pluginId: ctx.pluginId, limit: 20 });
         const deploying = recentRuns.find((r) => ACTIVE_COMFY_STATUSES.has(r.status));
         if (deploying) {
           return { status: 409, body: { ok: false, error: '已有 ComfyUI 正在部署中，请等待完成或先点击停止' } };
@@ -351,9 +377,10 @@ export default defineServerPlugin({
         const reuseTarget = body.reuseSession?.trim() || '';
         for (const prev of runningRuns) {
           if (prev.session) {
-            await provider.closePortForward(prev.metrics.localPort || 8188).catch(() => {});
+            const prevProvider = ctx.registry.getComputeProvider(prev.providerId) ?? provider;
+            await prevProvider.closePortForward(prev.metrics.localPort || 8188).catch(() => {});
             if (!reuseTarget && !prev.session.reused) {
-              await provider.release(prev.session).catch(() => {});
+              await prevProvider.release(prev.session).catch(() => {});
             }
           }
           ctx.runs.updateRun(prev.id, {
@@ -430,8 +457,9 @@ export default defineServerPlugin({
             grabLock.dispose();
             ctx.runs.updateRun(runId, { session });
 
+            const effectiveUseDrive = Boolean(body.useDrive && provider.mountStorage);
             const driveSubdir = (body.driveSubdir || 'ai-toolkit').replace(/[^a-zA-Z0-9_-]/g, '_');
-            if (body.useDrive && provider.mountStorage) {
+            if (effectiveUseDrive && provider.mountStorage) {
               ctx.runs.updateRun(runId, { status: 'mounting', metrics: { message: '正在挂载 Google Drive...' } });
               const m = await provider.mountStorage(
                 session,
@@ -482,7 +510,7 @@ cd /content/ComfyUI
 git fetch --depth 1 origin ${qRef}
 git checkout ${qRef} || git checkout FETCH_HEAD
 pip install -q -r requirements.txt
-mkdir -p /content/ComfyUI/user/default/workflows /content/ComfyUI/models/loras/nova${body.useDrive ? ` ${shQuote(driveOutDir)}` : ''}`,
+mkdir -p /content/ComfyUI/user/default/workflows /content/ComfyUI/models/loras/nova${effectiveUseDrive ? ` ${shQuote(driveOutDir)}` : ''}`,
               { timeoutMs: 420_000, signal: ctrl.abort.signal },
             );
             if (!installRes.ok) throw new Error(installRes.error || installRes.stderr || 'ComfyUI 部署失败');
@@ -513,7 +541,7 @@ mkdir -p /content/ComfyUI/user/default/workflows /content/ComfyUI/models/loras/n
               }
             }
 
-            const outputArg = body.useDrive ? `--output-directory ${shQuote(driveOutDir)}` : '';
+            const outputArg = effectiveUseDrive ? `--output-directory ${shQuote(driveOutDir)}` : '';
             const startRes = await provider.exec(
               session,
               `set -euo pipefail
@@ -572,6 +600,10 @@ exit 1`,
             });
           } catch (err) {
             grabLock.dispose();
+            if (ctrl.pluginDisposing) {
+              if (activeCtrl === ctrl) clearActive();
+              return;
+            }
             const msg = err instanceof Error ? err.message : String(err);
             ctx.runs.appendLog(runId, 'error', `[!] ComfyUI 启动失败：${msg}`);
             if (session && secretsUploaded && !comfyStarted) {

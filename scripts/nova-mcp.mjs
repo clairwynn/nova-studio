@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Nova Studio 2.0 Stdio MCP Server (`nova-mcp.mjs`, zero external dependencies).
- * Exposes 15 Google Colab compute tools over JSON-RPC 2.0 stdio, gated by Nova Studio's
- * two-stage external control switches in System Settings.
+ * Exposes provider-agnostic Nova Studio kernel & compute control tools over JSON-RPC 2.0 stdio,
+ * gated by Nova Studio's two-stage external control switches in System Settings.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -42,11 +42,11 @@ function resolveTokenFile() {
 }
 
 const TOOLS = [
-  { name: 'nova_status', method: 'GET', path: 'status', description: 'Get Nova Studio Colab environment, accounts, sessions, and guard status', inputSchema: { type: 'object', properties: {} } },
-  { name: 'nova_accounts', method: 'GET', path: 'accounts', description: 'List saved Google Colab accounts and active account', inputSchema: { type: 'object', properties: {} } },
-  { name: 'nova_sessions', method: 'GET', path: 'sessions', description: 'List active Colab GPU/TPU sessions and port forwards', inputSchema: { type: 'object', properties: {} } },
-  { name: 'nova_usage', method: 'GET', path: 'usage', description: 'Fetch fresh Compute Unit (CU) balances and burn rates across saved accounts', inputSchema: { type: 'object', properties: {} } },
-  { name: 'nova_refresh', method: 'POST', path: 'refresh', description: 'Force refresh accounts, sessions, and CU usage', inputSchema: { type: 'object', properties: {} } },
+  { name: 'nova_status', method: 'GET', path: 'status', description: 'Get Nova Studio kernel, installed plugins, active compute providers, and active provider status (works even with 0 plugins)', inputSchema: { type: 'object', properties: { providerId: { type: 'string' } } } },
+  { name: 'nova_accounts', method: 'GET', path: 'accounts', description: 'List saved accounts for the active (or specified) compute provider', inputSchema: { type: 'object', properties: { providerId: { type: 'string' } } } },
+  { name: 'nova_sessions', method: 'GET', path: 'sessions', description: 'List active cloud compute sessions and port forwards', inputSchema: { type: 'object', properties: { providerId: { type: 'string' } } } },
+  { name: 'nova_usage', method: 'GET', path: 'usage', description: 'Fetch fresh compute unit / quota balances and burn rates across saved accounts', inputSchema: { type: 'object', properties: { providerId: { type: 'string' } } } },
+  { name: 'nova_refresh', method: 'POST', path: 'refresh', description: 'Force refresh accounts, sessions, and usage for the active compute provider', inputSchema: { type: 'object', properties: { providerId: { type: 'string' } } } },
   {
     name: 'nova_start',
     method: 'POST',
@@ -195,7 +195,11 @@ async function callControl(tool, args) {
     return { isError: true, data: { ok: false, error: { code: 'invalid_token_file', message: err.message } } };
   }
   const timeoutMs = tool.path === 'exec' || tool.path === 'start' ? 600_000 : 45_000;
-  const res = await fetch(`http://127.0.0.1:${meta.port || 8675}/api/control/${tool.path}`, {
+  const queryStr =
+    tool.method === 'GET' && args && typeof args.providerId === 'string' && args.providerId
+      ? `?providerId=${encodeURIComponent(args.providerId)}`
+      : '';
+  const res = await fetch(`http://127.0.0.1:${meta.port || 8675}/api/control/${tool.path}${queryStr}`, {
     method: tool.method,
     signal: AbortSignal.timeout(timeoutMs),
     headers: {

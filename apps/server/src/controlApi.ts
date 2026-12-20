@@ -90,7 +90,21 @@ export function registerControlApi(
     return null;
   };
 
-  const dispatchColab = async (
+  const extractRequestedProviderId = (req: FastifyRequest): string | undefined => {
+    const q = req.query as { providerId?: string } | undefined;
+    if (q?.providerId && typeof q.providerId === 'string') return q.providerId;
+    const b = req.body as { providerId?: string } | undefined;
+    if (b?.providerId && typeof b.providerId === 'string') return b.providerId;
+    return undefined;
+  };
+
+  const resolveProvider = (req: FastifyRequest) => {
+    const reqId = extractRequestedProviderId(req);
+    return { reqId, provider: deps.registry.getComputeProvider(reqId) };
+  };
+
+  const dispatchProviderRoute = async (
+    pluginId: string,
     req: FastifyRequest,
     reply: FastifyReply,
     method: 'GET' | 'POST',
@@ -98,10 +112,8 @@ export function registerControlApi(
     body?: unknown,
     query: Record<string, string | undefined> = {},
   ) => {
-    const matched = deps.plugins.matchRoute('nova.provider-colab', method, subPath);
-    if (!matched) {
-      return { status: 503, body: { ok: false, error: { code: 'provider_unavailable', message: 'Colab 算力插件未启用' } } };
-    }
+    const matched = deps.plugins.matchRoute(pluginId, method, subPath);
+    if (!matched) return null;
     const abortCtrl = new AbortController();
     const onClose = () => {
       if (!reply.raw.writableEnded) abortCtrl.abort();
@@ -127,65 +139,121 @@ export function registerControlApi(
     }
   };
 
+  // Always available even in 0-plugin mode
   deps.app.get('/api/control/status', async (req, reply) => {
     const denied = guard(req, reply, false);
     if (denied) return denied;
-    const res = await dispatchColab(req, reply, 'GET', '/state');
-    const status = res.status ?? 200;
-    if (status >= 400) return reply.code(status).send(res.body);
-    return reply.code(status).send({
+    const pluginList = deps.plugins.listPlugins();
+    const providers = deps.registry.listComputeProviders();
+    const { provider } = resolveProvider(req);
+    let providerData: unknown = null;
+    if (provider) {
+      const routeRes = await dispatchProviderRoute(provider.id, req, reply, 'GET', '/state');
+      if (routeRes && (routeRes.status ?? 200) < 400) {
+        providerData = routeRes.body;
+      } else {
+        try {
+          providerData = { overview: await provider.getOverview() };
+        } catch (err) {
+          providerData = { error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+    }
+    return reply.code(200).send({
       ok: true,
       changesAllowed: Boolean(deps.db.getSetting<boolean>('core', 'externalChangesEnabled', false)),
-      data: res.body,
+      plugins: pluginList.map((p) => ({
+        id: p.manifest.id,
+        name: p.manifest.name,
+        version: p.manifest.version,
+        category: p.manifest.category,
+        status: p.status,
+        enabled: p.enabled,
+      })),
+      computeProviders: providers.map((p) => ({ id: p.id, displayName: p.displayName })),
+      activeProviderId: provider?.id ?? null,
+      data: providerData,
     });
   });
 
   deps.app.get('/api/control/accounts', async (req, reply) => {
     const denied = guard(req, reply, false);
     if (denied) return denied;
-    const res = await dispatchColab(req, reply, 'GET', '/overview');
-    const status = res.status ?? 200;
-    if (status >= 400) return reply.code(status).send(res.body);
-    const ov = res.body as { accounts?: unknown[]; activeAccountId?: string };
-    return { ok: true, data: { accounts: ov.accounts ?? [], active: ov.activeAccountId ?? null } };
+    const { reqId, provider } = resolveProvider(req);
+    if (!provider) {
+      return reply.code(503).send({
+        ok: false,
+        error: { code: 'provider_unavailable', message: reqId ? `算力插件未启用：${reqId}` : '未启用任何算力插件' },
+      });
+    }
+    try {
+      const ov = await provider.getOverview();
+      return { ok: true, providerId: provider.id, data: { accounts: ov.accounts ?? [], active: ov.activeAccountId ?? null } };
+    } catch (err) {
+      return reply.code(500).send({ ok: false, error: { code: 'internal_error', message: err instanceof Error ? err.message : String(err) } });
+    }
   });
 
   deps.app.get('/api/control/sessions', async (req, reply) => {
     const denied = guard(req, reply, false);
     if (denied) return denied;
-    const res = await dispatchColab(req, reply, 'GET', '/overview');
-    const status = res.status ?? 200;
-    if (status >= 400) return reply.code(status).send(res.body);
-    const ov = res.body as { sessions?: unknown[]; forwards?: unknown[] };
-    return { ok: true, data: { sessions: ov.sessions ?? [], forwards: ov.forwards ?? [] } };
+    const { reqId, provider } = resolveProvider(req);
+    if (!provider) {
+      return reply.code(503).send({
+        ok: false,
+        error: { code: 'provider_unavailable', message: reqId ? `算力插件未启用：${reqId}` : '未启用任何算力插件' },
+      });
+    }
+    try {
+      const ov = await provider.getOverview();
+      return { ok: true, providerId: provider.id, data: { sessions: ov.sessions ?? [], forwards: ov.forwards ?? [] } };
+    } catch (err) {
+      return reply.code(500).send({ ok: false, error: { code: 'internal_error', message: err instanceof Error ? err.message : String(err) } });
+    }
   });
 
   deps.app.get('/api/control/usage', async (req, reply) => {
     const denied = guard(req, reply, false);
     if (denied) return denied;
-    const res = await dispatchColab(req, reply, 'GET', '/overview', undefined, { fresh: '1' });
-    const status = res.status ?? 200;
-    if (status >= 400) return reply.code(status).send(res.body);
-    const ov = res.body as {
-      accounts?: unknown[];
-      totalBalanceCu?: number | null;
-      totalBurnRateCuPerHour?: number | null;
-    };
-    return {
-      ok: true,
-      data: {
-        accounts: ov.accounts ?? [],
-        totalBalanceCu: ov.totalBalanceCu ?? null,
-        totalBurnRateCuPerHour: ov.totalBurnRateCuPerHour ?? null,
-      },
-    };
+    const { reqId, provider } = resolveProvider(req);
+    if (!provider) {
+      return reply.code(503).send({
+        ok: false,
+        error: { code: 'provider_unavailable', message: reqId ? `算力插件未启用：${reqId}` : '未启用任何算力插件' },
+      });
+    }
+    try {
+      const ov = await provider.getOverview({ bypassCache: true });
+      return {
+        ok: true,
+        providerId: provider.id,
+        data: {
+          accounts: ov.accounts ?? [],
+          totalBalanceCu: ov.totalBalanceCu ?? null,
+          totalBurnRateCuPerHour: ov.totalBurnRateCuPerHour ?? null,
+        },
+      };
+    } catch (err) {
+      return reply.code(500).send({ ok: false, error: { code: 'internal_error', message: err instanceof Error ? err.message : String(err) } });
+    }
   });
 
   deps.app.post('/api/control/refresh', async (req, reply) => {
     const denied = guard(req, reply, false);
     if (denied) return denied;
-    const res = await dispatchColab(req, reply, 'GET', '/overview', undefined, { fresh: '1' });
-    return reply.code(res.status ?? 200).send(res.body);
+    const { reqId, provider } = resolveProvider(req);
+    if (!provider) {
+      return reply.code(503).send({
+        ok: false,
+        error: { code: 'provider_unavailable', message: reqId ? `算力插件未启用：${reqId}` : '未启用任何算力插件' },
+      });
+    }
+    try {
+      const ov = await provider.getOverview({ bypassCache: true });
+      return { ...ov, ok: true, providerId: provider.id };
+    } catch (err) {
+      return reply.code(500).send({ ok: false, error: { code: 'internal_error', message: err instanceof Error ? err.message : String(err) } });
+    }
   });
 
   const mutatingMap: { route: string; target: string; method?: 'GET' | 'POST' }[] = [
@@ -205,8 +273,58 @@ export function registerControlApi(
     deps.app.post(item.route, async (req, reply) => {
       const denied = guard(req, reply, true);
       if (denied) return denied;
-      const res = await dispatchColab(req, reply, item.method ?? 'POST', item.target, req.body, {});
-      return reply.code(res.status ?? 200).send(res.body);
+      const { reqId, provider } = resolveProvider(req);
+      if (!provider) {
+        return reply.code(503).send({
+          ok: false,
+          error: { code: 'provider_unavailable', message: reqId ? `算力插件未启用：${reqId}` : '未启用任何算力插件' },
+        });
+      }
+      const routeRes = await dispatchProviderRoute(provider.id, req, reply, item.method ?? 'POST', item.target, req.body, {});
+      if (routeRes) {
+        return reply.code(routeRes.status ?? 200).send(routeRes.body);
+      }
+      // Generic ComputeProvider SDK fallback for non-Colab compute plugins
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      try {
+        if (item.route === '/api/control/stop') {
+          const ov = await provider.getOverview();
+          const target = ov.sessions.find(
+            (s) => s.name === body.sessionName || (body.endpoint && s.endpoint === body.endpoint),
+          );
+          if (!target) return reply.code(404).send({ ok: false, error: { code: 'not_found', message: '找不到目标会话' } });
+          await provider.release(target);
+          return { ok: true };
+        }
+        if (item.route === '/api/control/extend') {
+          const ov = await provider.getOverview();
+          const target = ov.sessions.find((s) => s.name === body.sessionName);
+          if (!target) return reply.code(404).send({ ok: false, error: { code: 'not_found', message: '找不到目标会话' } });
+          return await provider.extend(target);
+        }
+        if (item.route === '/api/control/close-forward') {
+          await provider.closePortForward(Number(body.localPort));
+          return { ok: true };
+        }
+        if (item.route === '/api/control/switch-account' && provider.switchAccount) {
+          return await provider.switchAccount(String(body.accountId || ''));
+        }
+        if (item.route === '/api/control/exec') {
+          const ov = await provider.getOverview();
+          const target = ov.sessions.find((s) => s.name === body.sessionName);
+          if (!target) return reply.code(404).send({ ok: false, error: { code: 'not_found', message: '找不到目标会话' } });
+          return await provider.exec(target, String(body.code || ''));
+        }
+        return reply.code(501).send({
+          ok: false,
+          error: { code: 'not_supported', message: `当前算力插件 ${provider.id} 未实现扩展控制指令 ${item.route}` },
+        });
+      } catch (err) {
+        return reply.code(500).send({
+          ok: false,
+          error: { code: 'internal_error', message: err instanceof Error ? err.message : String(err) },
+        });
+      }
     });
   }
 

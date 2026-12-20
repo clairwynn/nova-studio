@@ -271,17 +271,56 @@ export class RunOrchestrator implements RunOrchestratorPort {
     };
   }
 
-  async reconcileActiveRuns(): Promise<{ reattached: number; orphaned: number }> {
+  listActiveRunsForPlugin(pluginId: string): RunRecord[] {
     const rows = this.storage.db
       .prepare(
-        `SELECT * FROM runs WHERE status IN ('grabbing','mounting','awaiting_auth','uploading','installing','running','finishing','cancelling')`,
+        `SELECT * FROM runs
+         WHERE status IN ('grabbing','mounting','awaiting_auth','uploading','installing','running','finishing','cancelling')
+           AND (plugin_id = ? OR provider_id = ? OR engine_id = ?)
+         ORDER BY started_at DESC`,
       )
-      .all() as unknown as RunRow[];
+      .all(pluginId, pluginId, pluginId) as unknown as RunRow[];
+    return rows.map((r) => this.mapRunRow(r));
+  }
+
+  async reconcileActiveRuns(opts?: {
+    pluginId?: string;
+    isPluginDisabled?: (id: string) => boolean;
+  }): Promise<{ reattached: number; orphaned: number; deferred: number }> {
+    const rows = opts?.pluginId
+      ? (this.storage.db
+          .prepare(
+            `SELECT * FROM runs
+             WHERE status IN ('grabbing','mounting','awaiting_auth','uploading','installing','running','finishing','cancelling')
+               AND (plugin_id = ? OR provider_id = ? OR engine_id = ?)`,
+          )
+          .all(opts.pluginId, opts.pluginId, opts.pluginId) as unknown as RunRow[])
+      : (this.storage.db
+          .prepare(
+            `SELECT * FROM runs WHERE status IN ('grabbing','mounting','awaiting_auth','uploading','installing','running','finishing','cancelling')`,
+          )
+          .all() as unknown as RunRow[]);
 
     let reattached = 0;
     let orphaned = 0;
+    let deferred = 0;
     for (const row of rows) {
       const run = this.mapRunRow(row);
+      const isDepDisabled =
+        Boolean(opts?.isPluginDisabled?.(run.pluginId)) ||
+        Boolean(run.providerId && opts?.isPluginDisabled?.(run.providerId)) ||
+        Boolean(run.engineId && opts?.isPluginDisabled?.(run.engineId));
+
+      if (run.status === 'running' && run.session && isDepDisabled) {
+        this.appendLog(
+          run.id,
+          'warn',
+          '[*] 所属插件或依赖算力/引擎当前处于停用状态，已保留运行记录，待重新启用后自动重附着',
+        );
+        deferred++;
+        continue;
+      }
+
       const handler = this.reattachHandlers.get(run.pluginId);
       if (handler && run.session) {
         try {
@@ -311,7 +350,7 @@ export class RunOrchestrator implements RunOrchestratorPort {
       });
       orphaned++;
     }
-    return { reattached, orphaned };
+    return { reattached, orphaned, deferred };
   }
 
   private mapRunRow(row: RunRow): RunRecord {
