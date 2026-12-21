@@ -184,13 +184,6 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
   // --- Core Health ---
   app.get('/api/core/health', async () => {
     const list = plugins.listPlugins();
-    const activeRuns = runs
-      .listRuns({ limit: 50 })
-      .filter((r) =>
-        ['grabbing', 'mounting', 'awaiting_auth', 'uploading', 'installing', 'running', 'finishing', 'cancelling'].includes(
-          r.status,
-        ),
-      );
     return {
       ok: true,
       name: 'Nova Studio',
@@ -198,7 +191,7 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
       uptimeSec: Math.floor(process.uptime()),
       pluginsTotal: list.length,
       pluginsActive: list.filter((p) => p.status === 'active').length,
-      runsActive: activeRuns.length,
+      runsActive: runs.countActiveRuns(),
     };
   });
 
