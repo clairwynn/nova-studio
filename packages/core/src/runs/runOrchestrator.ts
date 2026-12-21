@@ -1,37 +1,23 @@
-import type {
-  ComputeSession,
-  Disposable,
-  RunEventRecord,
-  RunOrchestratorPort,
-  RunRecord,
-  RunStatus,
+import {
+  isActiveRunStatus,
+  isTerminalRunStatus,
+  type Disposable,
+  type RunEventRecord,
+  type RunOrchestratorPort,
+  type RunRecord,
 } from '@nova/plugin-sdk';
 import type { NovaDatabase, RunEventRow, RunRow } from '../db/database.js';
 import type { EventBus } from '../events/eventBus.js';
+import {
+  countActiveRunsInDb,
+  listActiveRunsForPluginInDb,
+  mapRunRow,
+  reconcileActiveRunsInDb,
+  type ReconcileActiveRunsOptions,
+  type ReconcileActiveRunsSummary,
+} from './activeRunQueries.js';
 
-const ACTIVE_STATUSES: ReadonlySet<RunStatus> = new Set([
-  'grabbing',
-  'mounting',
-  'awaiting_auth',
-  'uploading',
-  'installing',
-  'running',
-  'finishing',
-  'cancelling',
-]);
-
-const TERMINAL_STATUSES: ReadonlySet<RunStatus> = new Set(['completed', 'stopped', 'failed']);
 const MAX_EVENTS_PER_RUN = 5000;
-const REATTACH_TIMEOUT_MS = 15_000;
-
-function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
 
 export class RunOrchestrator implements RunOrchestratorPort {
   private globalGrabOwner: string | null = null;
@@ -79,7 +65,7 @@ export class RunOrchestrator implements RunOrchestratorPort {
 
   getRun(id: string): RunRecord | null {
     const row = this.storage.db.prepare('SELECT * FROM runs WHERE id = ?').get(id) as RunRow | undefined;
-    return row ? this.mapRunRow(row) : null;
+    return row ? mapRunRow(row) : null;
   }
 
   listRuns(filter?: { kind?: RunRecord['kind']; pluginId?: string; limit?: number }): RunRecord[] {
@@ -98,7 +84,7 @@ export class RunOrchestrator implements RunOrchestratorPort {
     const sql = `SELECT * FROM runs ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY started_at DESC LIMIT ?`;
     params.push(limit);
     const rows = this.storage.db.prepare(sql).all(...params) as unknown as RunRow[];
-    return rows.map((r) => this.mapRunRow(r));
+    return rows.map((r) => mapRunRow(r));
   }
 
   updateRun(
@@ -116,7 +102,7 @@ export class RunOrchestrator implements RunOrchestratorPort {
     // Prevent terminal runs from regressing back to an active state unless finishedAt is explicitly cleared
     const requestedStatus = patch.status ?? existing.status;
     const nextStatus =
-      TERMINAL_STATUSES.has(existing.status) && ACTIVE_STATUSES.has(requestedStatus) && patch.finishedAt !== null
+      isTerminalRunStatus(existing.status) && isActiveRunStatus(requestedStatus) && patch.finishedAt !== null
         ? existing.status
         : requestedStatus;
     const nextSession = patch.session !== undefined ? patch.session : existing.session;
@@ -127,7 +113,7 @@ export class RunOrchestrator implements RunOrchestratorPort {
     const nextFinished =
       patch.finishedAt !== undefined
         ? patch.finishedAt
-        : !ACTIVE_STATUSES.has(nextStatus) && existing.finishedAt === null
+        : !isActiveRunStatus(nextStatus) && existing.finishedAt === null
           ? now
           : existing.finishedAt;
 
@@ -150,7 +136,7 @@ export class RunOrchestrator implements RunOrchestratorPort {
         id,
       );
 
-    if (TERMINAL_STATUSES.has(nextStatus)) {
+    if (isTerminalRunStatus(nextStatus)) {
       this.seqCounter.delete(id);
     }
 
@@ -271,106 +257,23 @@ export class RunOrchestrator implements RunOrchestratorPort {
     };
   }
 
+  countActiveRuns(): number {
+    return countActiveRunsInDb(this.storage);
+  }
+
   listActiveRunsForPlugin(pluginId: string): RunRecord[] {
-    const rows = this.storage.db
-      .prepare(
-        `SELECT * FROM runs
-         WHERE status IN ('grabbing','mounting','awaiting_auth','uploading','installing','running','finishing','cancelling')
-           AND (plugin_id = ? OR provider_id = ? OR engine_id = ?)
-         ORDER BY started_at DESC`,
-      )
-      .all(pluginId, pluginId, pluginId) as unknown as RunRow[];
-    return rows.map((r) => this.mapRunRow(r));
+    return listActiveRunsForPluginInDb(this.storage, pluginId);
   }
 
-  async reconcileActiveRuns(opts?: {
-    pluginId?: string;
-    isPluginDisabled?: (id: string) => boolean;
-  }): Promise<{ reattached: number; orphaned: number; deferred: number }> {
-    const rows = opts?.pluginId
-      ? (this.storage.db
-          .prepare(
-            `SELECT * FROM runs
-             WHERE status IN ('grabbing','mounting','awaiting_auth','uploading','installing','running','finishing','cancelling')
-               AND (plugin_id = ? OR provider_id = ? OR engine_id = ?)`,
-          )
-          .all(opts.pluginId, opts.pluginId, opts.pluginId) as unknown as RunRow[])
-      : (this.storage.db
-          .prepare(
-            `SELECT * FROM runs WHERE status IN ('grabbing','mounting','awaiting_auth','uploading','installing','running','finishing','cancelling')`,
-          )
-          .all() as unknown as RunRow[]);
-
-    let reattached = 0;
-    let orphaned = 0;
-    let deferred = 0;
-    for (const row of rows) {
-      const run = this.mapRunRow(row);
-      const isDepDisabled =
-        Boolean(opts?.isPluginDisabled?.(run.pluginId)) ||
-        Boolean(run.providerId && opts?.isPluginDisabled?.(run.providerId)) ||
-        Boolean(run.engineId && opts?.isPluginDisabled?.(run.engineId));
-
-      if (run.status === 'running' && run.session && isDepDisabled) {
-        this.appendLog(
-          run.id,
-          'warn',
-          '[*] 所属插件或依赖算力/引擎当前处于停用状态，已保留运行记录，待重新启用后自动重附着',
-        );
-        deferred++;
-        continue;
-      }
-
-      const handler = this.reattachHandlers.get(run.pluginId);
-      if (handler && run.session) {
-        try {
-          await new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(() => reject(new Error('重附着探测超时（15s）')), REATTACH_TIMEOUT_MS);
-            handler(run).then(
-              () => {
-                clearTimeout(timer);
-                resolve();
-              },
-              (err) => {
-                clearTimeout(timer);
-                reject(err);
-              },
-            );
-          });
-          reattached++;
-          continue;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.appendLog(run.id, 'warn', `重启恢复重附着失败：${msg}`);
-        }
-      }
-      this.updateRun(run.id, {
-        status: 'stopped',
-        metrics: { message: '服务重启后未检测到可续接的云端会话，已标记为已停止' },
-      });
-      orphaned++;
-    }
-    return { reattached, orphaned, deferred };
-  }
-
-  private mapRunRow(row: RunRow): RunRecord {
-    return {
-      id: row.id,
-      pluginId: row.plugin_id,
-      kind: row.kind as RunRecord['kind'],
-      title: row.title,
-      status: row.status as RunStatus,
-      providerId: row.provider_id,
-      engineId: row.engine_id,
-      session: safeJsonParse<ComputeSession | null>(row.session_json, null),
-      remoteRunDir: row.remote_run_dir,
-      logOffset: row.log_offset,
-      config: safeJsonParse<Record<string, unknown>>(row.config_json, {}),
-      metrics: safeJsonParse<RunRecord['metrics']>(row.metrics_json, {}),
-      autoStop: row.auto_stop === 1,
-      startedAt: row.started_at,
-      updatedAt: row.updated_at,
-      finishedAt: row.finished_at,
-    };
+  reconcileActiveRuns(opts?: ReconcileActiveRunsOptions): Promise<ReconcileActiveRunsSummary> {
+    return reconcileActiveRunsInDb(
+      this.storage,
+      {
+        reattachHandlers: this.reattachHandlers,
+        appendLog: (runId, level, message) => this.appendLog(runId, level, message),
+        updateRun: (id, patch) => this.updateRun(id, patch),
+      },
+      opts,
+    );
   }
 }

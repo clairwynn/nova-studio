@@ -1,0 +1,143 @@
+import {
+  ACTIVE_RUN_STATUSES,
+  type ComputeSession,
+  type RunEventRecord,
+  type RunRecord,
+  type RunStatus,
+} from '@nova/plugin-sdk';
+import type { NovaDatabase, RunRow } from '../db/database.js';
+
+const ACTIVE_STATUS_SQL_PLACEHOLDERS = ACTIVE_RUN_STATUSES.map(() => '?').join(',');
+const REATTACH_TIMEOUT_MS = 15_000;
+
+export interface ReconcileActiveRunsOptions {
+  pluginId?: string;
+  isPluginDisabled?: (id: string) => boolean;
+}
+
+export interface ReconcileActiveRunsSummary {
+  reattached: number;
+  orphaned: number;
+  deferred: number;
+}
+
+export interface ReconcileActiveRunsDeps {
+  reattachHandlers: ReadonlyMap<string, (run: RunRecord) => Promise<void>>;
+  appendLog: (runId: string, level: RunEventRecord['level'], message: string) => RunEventRecord;
+  updateRun: (id: string, patch: Partial<Pick<RunRecord, 'status' | 'metrics'>>) => RunRecord | null;
+}
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export function mapRunRow(row: RunRow): RunRecord {
+  return {
+    id: row.id,
+    pluginId: row.plugin_id,
+    kind: row.kind as RunRecord['kind'],
+    title: row.title,
+    status: row.status as RunStatus,
+    providerId: row.provider_id,
+    engineId: row.engine_id,
+    session: safeJsonParse<ComputeSession | null>(row.session_json, null),
+    remoteRunDir: row.remote_run_dir,
+    logOffset: row.log_offset,
+    config: safeJsonParse<Record<string, unknown>>(row.config_json, {}),
+    metrics: safeJsonParse<RunRecord['metrics']>(row.metrics_json, {}),
+    autoStop: row.auto_stop === 1,
+    startedAt: row.started_at,
+    updatedAt: row.updated_at,
+    finishedAt: row.finished_at,
+  };
+}
+
+export function countActiveRunsInDb(storage: NovaDatabase): number {
+  const row = storage.db
+    .prepare(`SELECT COUNT(*) AS count FROM runs WHERE status IN (${ACTIVE_STATUS_SQL_PLACEHOLDERS})`)
+    .get(...ACTIVE_RUN_STATUSES) as { count: number } | undefined;
+  return Number(row?.count ?? 0);
+}
+
+export function listActiveRunsForPluginInDb(storage: NovaDatabase, pluginId: string): RunRecord[] {
+  const rows = storage.db
+    .prepare(
+      `SELECT * FROM runs
+       WHERE status IN (${ACTIVE_STATUS_SQL_PLACEHOLDERS})
+         AND (plugin_id = ? OR provider_id = ? OR engine_id = ?)
+       ORDER BY started_at DESC`,
+    )
+    .all(...ACTIVE_RUN_STATUSES, pluginId, pluginId, pluginId) as unknown as RunRow[];
+  return rows.map((row) => mapRunRow(row));
+}
+
+export async function reconcileActiveRunsInDb(
+  storage: NovaDatabase,
+  deps: ReconcileActiveRunsDeps,
+  opts?: ReconcileActiveRunsOptions,
+): Promise<ReconcileActiveRunsSummary> {
+  const activeRuns = opts?.pluginId
+    ? listActiveRunsForPluginInDb(storage, opts.pluginId)
+    : (
+        storage.db
+          .prepare(`SELECT * FROM runs WHERE status IN (${ACTIVE_STATUS_SQL_PLACEHOLDERS})`)
+          .all(...ACTIVE_RUN_STATUSES) as unknown as RunRow[]
+      ).map((row) => mapRunRow(row));
+
+  let reattached = 0;
+  let orphaned = 0;
+  let deferred = 0;
+  for (const run of activeRuns) {
+    const isDepDisabled =
+      Boolean(opts?.isPluginDisabled?.(run.pluginId)) ||
+      Boolean(run.providerId && opts?.isPluginDisabled?.(run.providerId)) ||
+      Boolean(run.engineId && opts?.isPluginDisabled?.(run.engineId));
+
+    if (run.status === 'running' && run.session && isDepDisabled) {
+      deps.appendLog(
+        run.id,
+        'warn',
+        '[*] 所属插件或依赖算力/引擎当前处于停用状态，已保留运行记录，待重新启用后自动重附着',
+      );
+      deferred++;
+      continue;
+    }
+
+    const handler = deps.reattachHandlers.get(run.pluginId);
+    if (handler && run.session) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('重附着探测超时（15s）')), REATTACH_TIMEOUT_MS);
+          Promise.resolve()
+            .then(() => handler(run))
+            .then(
+              () => {
+                clearTimeout(timer);
+                resolve();
+              },
+              (err) => {
+                clearTimeout(timer);
+                reject(err);
+              },
+            );
+        });
+        reattached++;
+        continue;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        deps.appendLog(run.id, 'warn', `重启恢复重附着失败：${msg}`);
+      }
+    }
+    deps.updateRun(run.id, {
+      status: 'stopped',
+      metrics: { message: '服务重启后未检测到可续接的云端会话，已标记为已停止' },
+    });
+    orphaned++;
+  }
+  return { reattached, orphaned, deferred };
+}
