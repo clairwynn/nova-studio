@@ -1,7 +1,9 @@
 import type { ComputeProvider, ComputeSession } from './compute.js';
 import type { DatasetProvider } from './dataset.js';
 import type { PluginDescriptor, PluginManifest } from './manifest.js';
+import type { CloudDownloadProgress, StorageCloudProvider } from './storage.js';
 import type { TrainingEngine } from './training.js';
+import type { WorkflowAutomationPort } from './workflow.js';
 
 export interface Disposable {
   dispose(): void | Promise<void>;
@@ -9,6 +11,8 @@ export interface Disposable {
 
 export type RunStatus =
   | 'idle'
+  | 'preflight'
+  | 'downloading'
   | 'grabbing'
   | 'mounting'
   | 'awaiting_auth'
@@ -20,6 +24,36 @@ export type RunStatus =
   | 'completed'
   | 'stopped'
   | 'failed';
+
+export const ACTIVE_RUN_STATUSES: readonly RunStatus[] = Object.freeze([
+  'preflight',
+  'downloading',
+  'grabbing',
+  'mounting',
+  'awaiting_auth',
+  'uploading',
+  'installing',
+  'running',
+  'finishing',
+  'cancelling',
+]);
+
+export const TERMINAL_RUN_STATUSES: readonly RunStatus[] = Object.freeze([
+  'completed',
+  'stopped',
+  'failed',
+]);
+
+const ACTIVE_RUN_STATUS_SET: ReadonlySet<RunStatus> = new Set(ACTIVE_RUN_STATUSES);
+const TERMINAL_RUN_STATUS_SET: ReadonlySet<RunStatus> = new Set(TERMINAL_RUN_STATUSES);
+
+export function isActiveRunStatus(status: RunStatus): boolean {
+  return ACTIVE_RUN_STATUS_SET.has(status);
+}
+
+export function isTerminalRunStatus(status: RunStatus): boolean {
+  return TERMINAL_RUN_STATUS_SET.has(status);
+}
 
 export interface RunRecord {
   id: string;
@@ -64,7 +98,7 @@ export interface RunEventRecord {
   createdAt: number;
 }
 
-export type NovaEvent =
+export type NovaEventV1 =
   | { type: 'plugin.changed'; plugins: PluginDescriptor[] }
   | { type: 'run.updated'; run: RunRecord }
   | { type: 'run.log'; runId: string; entry: RunEventRecord }
@@ -72,6 +106,18 @@ export type NovaEvent =
   | { type: 'dataset.changed' }
   | { type: 'settings.changed'; scope: string }
   | { type: 'notification'; level: 'info' | 'success' | 'warning' | 'error'; title: string; body?: string };
+
+export type NovaEventV2Additions =
+  | { type: 'storage.download.progress'; runId?: string; progress: CloudDownloadProgress }
+  | { type: 'storage.cache.changed' }
+  | { type: 'dataset.ready_for_train'; datasetId: string; datasetName: string }
+  | { type: 'train.checkpoint.saved'; runId: string; step: number; remotePath: string; syncedLocalPath?: string }
+  | { type: 'train.sample.ready'; runId: string; step: number; previewUrl: string }
+  | { type: 'train.artifact.delivered'; runId: string; jobName: string; loraFiles: string[]; comfyImported: boolean }
+  | { type: 'comfyui.ready'; runId: string; localUrl: string; sessionName: string }
+  | { type: 'workflow.queue.updated'; activeCount: number; queuedCount: number };
+
+export type NovaEvent = NovaEventV1 | NovaEventV2Additions;
 
 export interface ScopedLogger {
   info(msg: string, meta?: Record<string, unknown>): void;
@@ -114,6 +160,14 @@ export interface CapabilityRegistry {
   registerDatasetProvider(provider: DatasetProvider): Disposable;
   getDatasetProvider(id?: string): DatasetProvider | null;
   listDatasetProviders(): DatasetProvider[];
+
+  registerStorageProvider(provider: StorageCloudProvider): Disposable;
+  getStorageProvider(id?: string): StorageCloudProvider | null;
+  listStorageProviders(): StorageCloudProvider[];
+
+  registerWorkflowPort(port: WorkflowAutomationPort): Disposable;
+  getWorkflowPort(id?: string): WorkflowAutomationPort | null;
+  listWorkflowPorts(): WorkflowAutomationPort[];
 }
 
 export interface RunOrchestratorPort {

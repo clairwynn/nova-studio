@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { SettingsFieldSchema } from './manifest.js';
+import type { ModelProfile } from './modelProfile.js';
 
 export const TrainingRecipeSchema = z.object({
   id: z.string().min(1),
@@ -65,7 +66,57 @@ export interface TrainProgressEvent {
   speedText?: string;
 }
 
-export interface TrainingEngine {
+export type PreflightCheckId = 'disk' | 'token' | 'dataset' | 'vram' | 'smoke' | 'assets';
+
+export type PreflightCheckSeverity = 'ok' | 'warning' | 'error';
+
+export interface PreflightCheckItem {
+  id: PreflightCheckId;
+  label: string;
+  ok: boolean;
+  severity: PreflightCheckSeverity;
+  detail: string;
+}
+
+export interface PreflightReport {
+  ok: boolean;
+  estimatedVramGb: number;
+  availableVramGb?: number;
+  checks: PreflightCheckItem[];
+}
+
+export interface SampleImageEvent {
+  step: number;
+  promptIndex: number;
+  remotePath: string;
+  localPreviewPath?: string;
+  createdAt: number;
+}
+
+export interface TrainTelemetryEvent {
+  step?: number;
+  totalSteps?: number;
+  loss?: number;
+  lr?: number;
+  vramUsedGb?: number;
+  speedText?: string;
+  checkpointPath?: string;
+  samplePath?: string;
+  oomDetected?: boolean;
+}
+
+export interface TrainingEngineV2Extensions {
+  listModelProfiles?(): Promise<ModelProfile[]>;
+  importModelProfile?(profile: ModelProfile): Promise<ModelProfile>;
+  deleteModelProfile?(profileId: string): Promise<boolean>;
+  estimateVramGb?(profile: ModelProfile, config: Record<string, unknown>): number;
+  buildSmokeTestScript?(spec: TrainJobSpec, ctx: RemoteTrainContext): string;
+  buildGracefulStopScript?(ctx: RemoteTrainContext): string; // 先触发保存当前步 checkpoint 再退出
+  buildOnDemandSampleScript?(ctx: RemoteTrainContext, prompt: string): string;
+  parseTelemetryLine?(line: string): TrainTelemetryEvent | null;
+}
+
+export interface TrainingEngine extends TrainingEngineV2Extensions {
   readonly id: string;
   readonly displayName: string;
   readonly description: string;
