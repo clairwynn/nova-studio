@@ -181,9 +181,11 @@ export class PluginManager {
 
       const priority: Record<PluginManifest['category'], number> = {
         'compute-provider': 10,
+        storage: 15,
         dataset: 20,
         'training-engine': 30,
         workload: 40,
+        automation: 45,
         utility: 50,
       };
       const ordered = Array.from(this.entries.values()).sort(
@@ -485,6 +487,12 @@ export class PluginManager {
       registerDatasetProvider: (dp) => track(this.registry.registerDatasetProvider(dp)),
       getDatasetProvider: (id) => this.registry.getDatasetProvider(id),
       listDatasetProviders: () => this.registry.listDatasetProviders(),
+      registerStorageProvider: (sp) => track(this.registry.registerStorageProvider(sp)),
+      getStorageProvider: (id) => this.registry.getStorageProvider(id),
+      listStorageProviders: () => this.registry.listStorageProviders(),
+      registerWorkflowPort: (wp) => track(this.registry.registerWorkflowPort(wp)),
+      getWorkflowPort: (id) => this.registry.getWorkflowPort(id),
+      listWorkflowPorts: () => this.registry.listWorkflowPorts(),
     };
 
     const scopedRuns: PluginContext['runs'] = {
