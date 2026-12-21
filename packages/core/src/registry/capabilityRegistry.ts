@@ -4,13 +4,17 @@ import type {
   DatasetProvider,
   Disposable,
   PluginDiagnosticItem,
+  StorageCloudProvider,
   TrainingEngine,
+  WorkflowAutomationPort,
 } from '@nova/plugin-sdk';
 
 export class CoreCapabilityRegistry implements CapabilityRegistry {
   private readonly computeProviders = new Map<string, ComputeProvider>();
   private readonly trainingEngines = new Map<string, TrainingEngine>();
   private readonly datasetProviders = new Map<string, DatasetProvider>();
+  private readonly storageProviders = new Map<string, StorageCloudProvider>();
+  private readonly workflowPorts = new Map<string, WorkflowAutomationPort>();
   private readonly diagnostics = new Map<
     string,
     Set<() => Promise<PluginDiagnosticItem[]> | PluginDiagnosticItem[]>
@@ -84,6 +88,60 @@ export class CoreCapabilityRegistry implements CapabilityRegistry {
 
   listDatasetProviders(): DatasetProvider[] {
     return Array.from(this.datasetProviders.values());
+  }
+
+  registerStorageProvider(provider: StorageCloudProvider): Disposable {
+    if (this.storageProviders.has(provider.id)) {
+      throw new Error(`存储提供器 ID「${provider.id}」已被其他活跃插件占用`);
+    }
+    this.storageProviders.set(provider.id, provider);
+    let disposed = false;
+    return {
+      dispose: () => {
+        if (disposed) return;
+        disposed = true;
+        if (this.storageProviders.get(provider.id) === provider) {
+          this.storageProviders.delete(provider.id);
+        }
+      },
+    };
+  }
+
+  getStorageProvider(id?: string): StorageCloudProvider | null {
+    if (id) return this.storageProviders.get(id) ?? null;
+    const first = this.storageProviders.values().next();
+    return first.done ? null : first.value;
+  }
+
+  listStorageProviders(): StorageCloudProvider[] {
+    return Array.from(this.storageProviders.values());
+  }
+
+  registerWorkflowPort(port: WorkflowAutomationPort): Disposable {
+    if (this.workflowPorts.has(port.id)) {
+      throw new Error(`工作流端口 ID「${port.id}」已被其他活跃插件占用`);
+    }
+    this.workflowPorts.set(port.id, port);
+    let disposed = false;
+    return {
+      dispose: () => {
+        if (disposed) return;
+        disposed = true;
+        if (this.workflowPorts.get(port.id) === port) {
+          this.workflowPorts.delete(port.id);
+        }
+      },
+    };
+  }
+
+  getWorkflowPort(id?: string): WorkflowAutomationPort | null {
+    if (id) return this.workflowPorts.get(id) ?? null;
+    const first = this.workflowPorts.values().next();
+    return first.done ? null : first.value;
+  }
+
+  listWorkflowPorts(): WorkflowAutomationPort[] {
+    return Array.from(this.workflowPorts.values());
   }
 
   registerDiagnostic(
