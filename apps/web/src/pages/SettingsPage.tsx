@@ -1,202 +1,171 @@
-import React, { useEffect, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { Save, ShieldCheck, CheckCircle2, XCircle, RefreshCw, Info } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { RefreshCw, Save } from 'lucide-react';
 import type { PluginDiagnosticItem, SettingsField } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, SchemaForm } from '@nova/ui';
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, InfoTooltip, SchemaForm } from '@nova/ui';
 import { apiFetch } from '../lib/api.js';
 import { pickDirectory, pickFile } from '../lib/desktopBridge.js';
-import { useTheme, type ThemeMode } from '../lib/theme.js';
+import { useTheme } from '../lib/theme.js';
 import { useToast } from '../lib/toast.js';
 
+type Dict = Record<string, unknown>;
+type NumMap = Record<string, number>;
 interface SettingsScope {
   scope: string;
   title: string;
   description: string;
   pluginStatus?: 'active' | 'disabled' | 'error';
-  pluginEnabled?: boolean;
   fields: SettingsField[];
-  values: Record<string, unknown>;
+  values: Dict;
 }
 
+const REDACTED = '__REDACTED__';
+const KEY = ['settings'] as const;
+const API = '/api/core/';
+const RED = 'var(--nova-red)';
+const SEC = 'var(--nova-text-secondary)';
+const isSec = (s: SettingsScope, k: string) => s.fields.some((f) => f.key === k && (f.secret || f.type === 'password'));
+const errOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+const collectErrors = (fields: SettingsField[], vals: Dict): Record<string, string> => {
+  const out: Record<string, string> = {};
+  for (const f of fields) {
+    const v = vals[f.key], t = typeof v;
+    if (f.type === 'number' && !f.secret && v != null && (t !== 'string' || (v as string).trim())) {
+      const n = t === 'number' || t === 'string' ? +(v as number | string) : NaN;
+      if (!isFinite(n)) out[f.key] = '无效数字';
+      else if (Math.abs(n) > 9007199254740991) out[f.key] = '数值超限';
+    }
+  }
+  return out;
+};
+
+const patchRec = <T,>(p: Record<string, T>, k: string, v?: T) => {
+  if (!v && !(k in p)) return p;
+  const c = { ...p };
+  if (v) c[k] = v;
+  else delete c[k];
+  return c;
+};
+
 export const SettingsPage: React.FC = () => {
+  const qc = useQueryClient();
   const { toast } = useToast();
   const { setMode } = useTheme();
-  const query = useQuery({
-    queryKey: ['settings'],
-    queryFn: () => apiFetch<{ scopes: SettingsScope[] }>('/api/core/settings'),
-  });
-
-  const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({});
-  const [dirtyKeys, setDirtyKeys] = useState<Record<string, Set<string>>>({});
+  const q = useQuery({ queryKey: KEY, queryFn: () => apiFetch<{ scopes: SettingsScope[] }>(`${API}settings`) });
+  const [dirtyKeys, setDirtyKeys] = useState<Record<string, Dict>>({});
   const [savingScope, setSavingScope] = useState<string | null>(null);
-  const [healthChecks, setHealthChecks] = useState<PluginDiagnosticItem[] | null>(null);
+  const [scopeErrors, setScopeErrors] = useState<Record<string, string>>({});
+  const [checks, setChecks] = useState<PluginDiagnosticItem[] | null>(null);
   const [checking, setChecking] = useState(false);
+  const savingRef = useRef<string | null>(null);
+  const seqRef = useRef<Record<string, NumMap>>({});
+  const verRef = useRef(0);
 
-  // Merge fresh server values per-key ONLY for non-dirty keys so SSE settings.changed never wipes unsaved edits
-  useEffect(() => {
-    if (!query.data) return;
-    setDrafts((prev) => {
-      const next: Record<string, Record<string, unknown>> = { ...prev };
-      for (const s of query.data.scopes) {
-        const dirty = dirtyKeys[s.scope];
-        if (!dirty || dirty.size === 0) {
-          next[s.scope] = { ...s.values };
-        } else {
-          const merged: Record<string, unknown> = { ...s.values };
-          const currentDraft = prev[s.scope] ?? {};
-          for (const k of dirty) {
-            if (k in currentDraft) merged[k] = currentDraft[k];
-          }
-          next[s.scope] = merged;
-        }
-      }
-      return next;
+  const setErr = (id: string, msg?: string) => setScopeErrors((p) => patchRec(p, id, msg));
+  const setDirty = (id: string, fn: (d: Dict) => void) =>
+    setDirtyKeys((p) => {
+      const d = { ...p[id] };
+      fn(d);
+      return patchRec(p, id, Object.keys(d).length ? d : undefined);
     });
-  }, [query.data, dirtyKeys]);
+  const setSave = (v: string | null) => setSavingScope((savingRef.current = v));
 
-  const handleSave = async (scope: string) => {
-    setSavingScope(scope);
+  const onField = (s: SettingsScope, k: string, v: unknown) => {
+    const id = s.scope, sv = s.values[k], saving = savingRef.current === id, sec = isSec(s, k), sameR = sv === REDACTED && v === REDACTED;
+    const dm = (seqRef.current[id] ??= {});
+    if (sec && saving && sameR && dirtyKeys[id]?.[k] === '') return;
+    const rev = sec && (sameR || (sv !== REDACTED && v === ''));
+    if (rev) delete dm[k];
+    else dm[k] = ++verRef.current;
+    setDirty(id, (d) => { if (rev) delete d[k]; else d[k] = v; });
+    setErr(id);
+  };
+
+  const onSave = async (s: SettingsScope, draft: Dict, errs: Record<string, string>) => {
+    if (savingRef.current) return;
+    const id = s.scope, bad = s.fields.find((f) => errs[f.key]);
+    const fail = (msg: string) => { setErr(id, msg); toast('error', '保存失败', msg); };
+    if (bad) return fail(`${bad.label}：${errs[bad.key]}`);
+    setSave(id);
+    setErr(id);
     try {
-      const dirty = dirtyKeys[scope];
-      const fullDraft = drafts[scope] ?? {};
-      const payload: Record<string, unknown> = {};
-      if (dirty && dirty.size > 0) {
-        for (const k of dirty) {
-          payload[k] = fullDraft[k];
-        }
+      const dm = seqRef.current[id], payload: Dict = {}, sent: NumMap = {};
+      for (const k in dm) if (!isSec(s, k) || draft[k] !== REDACTED) { payload[k] = draft[k]; sent[k] = dm[k]!; }
+      const { values: sv } = await apiFetch<{ values?: Dict }>(`${API}settings/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) });
+      const t = payload.theme;
+      if (id === 'core' && (t === 'light' || t === 'dark' || t === 'system')) setMode(t, false);
+      if (sv) await qc.cancelQueries?.({ queryKey: KEY });
+      if (dm) {
+        for (const k in sent) if (dm[k] === sent[k]) delete dm[k];
+        setDirty(id, (d) => { for (const k in sent) if (!dm[k]) delete d[k]; });
       }
-      const res = await apiFetch<{ values?: Record<string, unknown> }>(
-        `/api/core/settings/${encodeURIComponent(scope)}`,
-        {
-          method: 'PUT',
-          body: JSON.stringify(payload),
-        },
+      if (sv) qc.setQueryData<{ scopes: SettingsScope[] }>(KEY, (o) =>
+        o && { ...o, scopes: o.scopes.map((x) => (x.scope === id ? { ...x, values: sv } : x)) },
       );
-      if (scope === 'core' && typeof payload.theme === 'string') {
-        setMode(payload.theme as ThemeMode, false);
-      }
-      setDirtyKeys((prev) => {
-        const next = { ...prev };
-        delete next[scope];
-        return next;
-      });
-      if (res.values) {
-        setDrafts((prev) => ({ ...prev, [scope]: { ...res.values } }));
-      }
-      toast('success', '设置已保存', `作用域：${scope}`);
-    } catch (err) {
-      toast('error', '保存设置失败', err instanceof Error ? err.message : String(err));
-    } finally {
-      setSavingScope(null);
-    }
+      toast('success', '已保存', id);
+    } catch (e) { fail(errOf(e)); }
+    finally { setSave(null); }
   };
 
-  const handleHealthCheck = async () => {
-    setChecking(true);
-    try {
-      const res = await apiFetch<{ ok: boolean; checks: PluginDiagnosticItem[] }>('/api/core/diagnostics');
-      setHealthChecks(res.checks);
-      toast(res.ok ? 'success' : 'warning', res.ok ? '环境自检通过' : '自检完成，部分项需配置');
-    } catch (err) {
-      toast('error', '自检失败', err instanceof Error ? err.message : String(err));
-    } finally {
-      setChecking(false);
-    }
-  };
-
+  const qErr = q.isError;
   return (
-    <div className="max-w-4xl mx-auto px-7 py-7 space-y-6">
-      <div className="flex items-end justify-between gap-4">
-        <div>
-          <h1 className="text-[22px] font-semibold tracking-tight">系统设置</h1>
-          <p className="text-[13px] mt-1" style={{ color: 'var(--nova-text-secondary)' }}>
-            所有路径与密钥仅保存于本机 SQLite（零硬编码），各插件设置由清单 Schema 自动渲染
-          </p>
-        </div>
-        <Button variant="secondary" disabled={checking} onClick={handleHealthCheck}>
-          <RefreshCw className={`w-3.5 h-3.5 ${checking ? 'animate-spin' : ''}`} />
-          一键环境自检
+    <div className="max-w-4xl mx-auto p-4 sm:p-7 space-y-5 min-w-0">
+      <div className="flex items-center justify-between gap-3">
+        <h1 className="text-[22px] font-semibold tracking-tight truncate">系统设置</h1>
+        <Button disabled={checking} onClick={async () => {
+          setChecking(true);
+          try {
+            const r = await apiFetch<{ ok: boolean; checks: PluginDiagnosticItem[] }>(`${API}diagnostics`);
+            setChecks(r.checks);
+            toast(r.ok ? 'success' : 'warning', r.ok ? '自检通过' : '部分项需配置');
+          } catch (e) { toast('error', '自检失败', errOf(e)); }
+          finally { setChecking(false); }
+        }}>
+          <RefreshCw className={`size-3.5 ${checking ? 'animate-spin' : ''}`} />环境自检
         </Button>
       </div>
-
-      {healthChecks ? (
+      {checks && (
         <Card elevated>
-          <CardHeader>
-            <div className="flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4" style={{ color: 'var(--nova-accent)' }} />
-              <CardTitle>环境联通自检结果</CardTitle>
-            </div>
-          </CardHeader>
-          <CardContent className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {healthChecks.map((item) => (
-              <div
-                key={item.id}
-                style={{ background: 'var(--nova-surface)', border: '1px solid var(--nova-border)' }}
-                className="p-3 rounded-xl flex items-start gap-2.5"
-              >
-                {item.severity === 'info' ? (
-                  <Info className="w-4 h-4 mt-0.5 flex-shrink-0" style={{ color: 'var(--nova-accent)' }} />
-                ) : item.ok ? (
-                  <CheckCircle2 className="w-4 h-4 mt-0.5 flex-shrink-0" style={{ color: 'var(--nova-green)' }} />
-                ) : (
-                  <XCircle className="w-4 h-4 mt-0.5 flex-shrink-0" style={{ color: 'var(--nova-amber)' }} />
-                )}
-                <div className="min-w-0">
-                  <div className="text-xs font-medium">{item.label}</div>
-                  <div className="text-[11px] mt-0.5 break-all" style={{ color: 'var(--nova-text-secondary)' }}>
-                    {item.detail}
-                  </div>
-                </div>
-              </div>
+          <CardHeader><CardTitle>环境自检结果</CardTitle></CardHeader>
+          <CardContent className="grid sm:grid-cols-2 gap-3">
+            {checks.map((c) => (
+              <Card key={c.id} className="p-3 space-y-1 text-xs min-w-0">
+                <Badge tone={c.severity === 'info' ? 'neutral' : c.ok ? 'success' : 'warning'}>{c.label}</Badge>
+                <div className="break-words" style={{ color: SEC }}>{c.detail}</div>
+              </Card>
             ))}
           </CardContent>
         </Card>
-      ) : null}
-
-      {(query.data?.scopes ?? []).map((scope) => {
-        const isDirty = (dirtyKeys[scope.scope]?.size ?? 0) > 0;
+      )}
+      {(qErr || q.isLoading) && (
+        <Card elevated>
+          <CardContent className="flex items-center justify-between gap-3 text-xs">
+            <span role={qErr ? 'alert' : undefined} className="break-words min-w-0" style={{ color: qErr ? RED : SEC }}>
+              {qErr ? `加载失败：${errOf(q.error)}` : '加载中...'}
+            </span>
+            {qErr && <Button size="sm" onClick={() => q.refetch()}>重试</Button>}
+          </CardContent>
+        </Card>
+      )}
+      {(q.data?.scopes ?? []).map((s) => {
+        const id = s.scope, ps = s.pluginStatus, dirty = dirtyKeys[id], vals = dirty ? { ...s.values, ...dirty } : s.values, errs = collectErrors(s.fields, vals), busy = savingScope === id;
         return (
-          <Card key={scope.scope} elevated>
+          <Card key={id} elevated>
             <CardHeader>
-              <div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <CardTitle>{scope.title}</CardTitle>
-                  {scope.pluginStatus === 'disabled' ? <Badge tone="neutral">已停用</Badge> : null}
-                  {scope.pluginStatus === 'error' ? <Badge tone="danger">激活异常</Badge> : null}
-                  {isDirty ? <Badge tone="warning">未保存</Badge> : null}
-                </div>
-                <p className="text-xs mt-0.5" style={{ color: 'var(--nova-text-secondary)' }}>
-                  {scope.description}
-                </p>
+              <div className="flex items-center gap-2 flex-wrap min-w-0 flex-1">
+                <CardTitle>{s.title}</CardTitle>
+                {s.description && <InfoTooltip content={s.description} label={`${s.title}说明`} />}
+                {ps && ps !== 'active' && <Badge tone={ps === 'error' ? 'danger' : 'neutral'}>{ps === 'error' ? '激活异常' : '已停用'}</Badge>}
+                {dirty && <Badge tone="warning">未保存</Badge>}
               </div>
-              <Button
-                variant="primary"
-                size="sm"
-                disabled={savingScope === scope.scope}
-                onClick={() => handleSave(scope.scope)}
-              >
-                <Save className="w-3.5 h-3.5" />
-                {savingScope === scope.scope ? '保存中...' : '保存'}
+              <Button variant="primary" size="sm" disabled={savingScope !== null} aria-busy={busy} onClick={() => onSave(s, vals, errs)}>
+                <Save className="size-3.5" />{busy ? '保存中...' : '保存'}
               </Button>
             </CardHeader>
             <CardContent>
-              <SchemaForm
-                fields={scope.fields}
-                values={drafts[scope.scope] ?? {}}
-                onChange={(key, value) => {
-                  setDirtyKeys((prev) => {
-                    const nextSet = new Set(prev[scope.scope] ?? []);
-                    nextSet.add(key);
-                    return { ...prev, [scope.scope]: nextSet };
-                  });
-                  setDrafts((prev) => ({
-                    ...prev,
-                    [scope.scope]: { ...(prev[scope.scope] ?? {}), [key]: value },
-                  }));
-                }}
-                onPickFolder={(title) => pickDirectory(title)}
-                onPickFile={(title) => pickFile({ title })}
-              />
+              {scopeErrors[id] && <Card role="alert" style={{ borderColor: RED, color: RED }} className="mb-4 p-3 text-xs break-words">{scopeErrors[id]}</Card>}
+              <SchemaForm fields={s.fields} values={vals} savedValues={s.values} errors={errs} onChange={(k, v) => onField(s, k, v)} onPickFolder={pickDirectory} onPickFile={(title) => pickFile({ title })} />
             </CardContent>
           </Card>
         );

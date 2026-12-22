@@ -57,7 +57,7 @@ const hostExternalsPlugin = {
       }
       if (args.path === '@nova/ui') {
         return {
-          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod; export const { Button, Card, CardHeader, CardTitle, CardContent, Badge, StatusDot, Input, PathPickerInput, Textarea, Select, Switch, SegmentedControl, Tabs, InspectorDrawer, Modal, EmptyState, TerminalLog, MetricCard, SchemaForm, ProgressBar, cn } = mod;`,
+          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod; export const { Button, Card, CardHeader, CardTitle, CardContent, Badge, StatusDot, Input, PathPickerInput, Textarea, Select, Switch, SegmentedControl, Tabs, InspectorDrawer, Modal, EmptyState, TerminalLog, MetricCard, SchemaForm, ProgressBar, cn, MetricSparkline, VramBudgetBar, StepWizard, InfoTooltip } = mod;`,
           loader: 'js',
         };
       }

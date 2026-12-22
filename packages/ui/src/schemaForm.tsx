@@ -1,163 +1,120 @@
-import React from 'react';
+import { useId, useRef, type ChangeEvent, type FC } from 'react';
 import type { SettingsField } from '@nova/plugin-sdk';
 import { Button, Input, PathPickerInput, Select, Switch, Textarea } from './components.js';
+import { InfoTooltip } from './InfoTooltip.js';
 
 export interface SchemaFormProps {
   fields: SettingsField[];
   values: Record<string, unknown>;
+  savedValues?: Record<string, unknown>;
   onChange: (key: string, value: unknown) => void;
   onPickFolder?: (title?: string) => Promise<string | null>;
   onPickFile?: (title?: string) => Promise<string | null>;
+  errors?: Record<string, string>;
 }
 
-export const SchemaForm: React.FC<SchemaFormProps> = ({
+const REDACTED = '__REDACTED__';
+
+export const SchemaForm: FC<SchemaFormProps> = ({
   fields,
   values,
+  savedValues,
   onChange,
   onPickFolder,
   onPickFile,
+  errors,
 }) => {
-  const [hadSavedSecret, setHadSavedSecret] = React.useState<Record<string, boolean>>({});
-  const [explicitlyCleared, setExplicitlyCleared] = React.useState<Record<string, boolean>>({});
-
-  React.useEffect(() => {
-    setHadSavedSecret((prev) => {
-      let changed = false;
-      const next = { ...prev };
-      for (const f of fields) {
-        if ((f.secret || f.type === 'password') && values[f.key] === '__REDACTED__' && !next[f.key]) {
-          next[f.key] = true;
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-  }, [fields, values]);
+  const formId = useId();
+  const sec = useRef<Record<string, 1 | 2>>({});
 
   return (
     <div className="space-y-4">
       {fields.map((field) => {
-        const currentVal = values[field.key];
-        const isSecret = Boolean(field.secret || field.type === 'password');
-        const isRedacted = isSecret && currentVal === '__REDACTED__';
-        const raw = currentVal !== undefined ? currentVal : (field.defaultValue ?? '');
-        const strVal = raw === null || raw === undefined ? '' : String(raw);
+        const k = field.key, cur = values[k], s = sec.current, tp = field.type;
+        const t = tp !== 'boolean' && (field.secret || tp === 'password') ? 'password' : tp;
+        const isSec = t === 'password', isNum = t === 'number', isRedacted = isSec && cur === REDACTED;
+        if (!savedValues && isSec) isRedacted ? (s[k] = 1) : cur == null && delete s[k];
+        const st = s[k];
+        const hasSaved = isSec && (savedValues ? savedValues[k] === REDACTED : isRedacted || Boolean(st));
+        const pendingClear = hasSaved && cur === '' && (Boolean(savedValues) || st === 2);
+        const raw = cur !== undefined ? cur : field.defaultValue;
+        const strVal = raw == null ? '' : String(raw);
+        const err = errors?.[k]?.trim(), inputId = `${formId}-${k}`, errorId = `${inputId}-error`;
+        const a11y = err
+          ? { id: inputId, 'aria-invalid': true as const, 'aria-describedby': errorId, style: { borderColor: 'var(--nova-red)' } }
+          : { id: inputId };
+        let displayLabel = field.label, unit = '', extra = '';
+        if (isNum) {
+          const m = /^(.+?)\s*[（(]([^（）()]+)[）)]\s*$/.exec(displayLabel), a = m && m[1]!.trim(), b = m && m[2]!.trim();
+          if (a && b) {
+            const [u, ...rest] = b.split(/\s*[，,;；]\s*/);
+            if (/^(?:秒|分钟|小时|次|步|%|ms|s|min|h|[kmg]?b|px|cu)$/i.test(u!)) { displayLabel = a; unit = u!; extra = rest.join('，'); }
+            else if (b.length > 6 || rest.length || /[=：:]/.test(b)) { displayLabel = a; extra = b; }
+          }
+        }
+        const tip = [extra, field.description?.trim()].filter(Boolean).join(' · ');
+        const set = (v: unknown) => onChange(k, v);
+        const onStr = (e: ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => set(e.target.value);
+        const picker = t === 'folder' ? onPickFolder : onPickFile;
+        const tail = isSec
+          ? (isRedacted || pendingClear) && (
+              <Button
+                type="button"
+                variant={isRedacted ? 'secondary' : 'ghost'}
+                size="sm"
+                onClick={() => { if (!savedValues) s[k] = isRedacted ? 2 : 1; set(isRedacted ? '' : REDACTED); }}
+              >
+                {isRedacted ? '清除' : '撤销清除'}
+              </Button>
+            )
+          : unit && (
+              <span
+                style={{ background: 'var(--nova-surface-hover)', borderColor: 'var(--nova-border)', color: 'var(--nova-text-secondary)' }}
+                className="flex items-center h-9 px-2.5 rounded-xl border text-xs font-medium shrink-0 select-none"
+              >
+                {unit}
+              </span>
+            );
+        const inp = (
+          <Input
+            {...a11y}
+            type={isSec || isNum ? t : 'text'}
+            autoComplete={isSec ? 'off' : undefined}
+            className={isNum ? 'tabular-nums min-w-0' : 'min-w-0'}
+            value={isRedacted || (isNum && typeof raw === 'number' && !isFinite(raw)) ? '' : strVal}
+            placeholder={isRedacted ? '已安全保存（留空保持不变）' : pendingClear ? '已标记清除（保存后生效）' : field.placeholder}
+            onChange={(e) => {
+              const v = e.target.value;
+              if (isSec) {
+                if (!v && hasSaved && !pendingClear) return set(REDACTED);
+                if (!savedValues && v && st === 2) s[k] = 1;
+              }
+              set(isNum ? (v && isFinite(+v) ? +v : null) : v);
+            }}
+          />
+        );
 
         return (
-          <div key={field.key} className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <label className="text-[13px] font-medium">{field.label}</label>
-              {field.type === 'boolean' ? (
-                <Switch checked={Boolean(raw)} onChange={(v) => onChange(field.key, v)} />
-              ) : null}
-            </div>
-            {field.description ? (
-              <p className="text-[11px]" style={{ color: 'var(--nova-text-secondary)' }}>
-                {field.description}
-              </p>
-            ) : null}
-            {field.type === 'select' ? (
-              <Select value={strVal} onChange={(e) => onChange(field.key, e.target.value)}>
-                {(field.options ?? []).map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </Select>
-            ) : field.type === 'number' ? (
-              <Input
-                type="number"
-                value={raw === undefined || raw === null || raw === '' ? '' : String(raw)}
-                placeholder={field.placeholder}
-                onChange={(e) => {
-                  if (e.target.value === '') {
-                    onChange(field.key, null);
-                  } else {
-                    const n = Number(e.target.value);
-                    onChange(field.key, Number.isFinite(n) ? n : null);
-                  }
-                }}
-              />
-            ) : field.type === 'textarea' ? (
-              <Textarea
-                rows={4}
-                value={strVal}
-                placeholder={field.placeholder}
-                className="font-mono text-xs"
-                onChange={(e) => onChange(field.key, e.target.value)}
-              />
-            ) : field.type === 'folder' ? (
-              <PathPickerInput
-                value={strVal}
-                placeholder={field.placeholder}
-                onChange={(v) => onChange(field.key, v)}
-                onPick={onPickFolder ? () => onPickFolder(field.label) : undefined}
-              />
-            ) : field.type === 'path' ? (
-              <PathPickerInput
-                value={strVal}
-                placeholder={field.placeholder}
-                onChange={(v) => onChange(field.key, v)}
-                onPick={onPickFile ? () => onPickFile(field.label) : undefined}
-              />
-            ) : isSecret ? (
-              <div className="flex items-center gap-2">
-                <Input
-                  type="password"
-                  value={isRedacted ? '' : strVal}
-                  placeholder={
-                    isRedacted
-                      ? '已安全保存（留空保持不变）'
-                      : explicitlyCleared[field.key]
-                        ? '已标记清除（保存后生效）'
-                        : field.placeholder
-                  }
-                  onChange={(e) => {
-                    const nextText = e.target.value;
-                    if (nextText === '' && hadSavedSecret[field.key] && !explicitlyCleared[field.key]) {
-                      onChange(field.key, '__REDACTED__');
-                    } else {
-                      if (nextText !== '' && explicitlyCleared[field.key]) {
-                        setExplicitlyCleared((p) => ({ ...p, [field.key]: false }));
-                      }
-                      onChange(field.key, nextText);
-                    }
-                  }}
-                />
-                {isRedacted ? (
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => {
-                      setExplicitlyCleared((p) => ({ ...p, [field.key]: true }));
-                      onChange(field.key, '');
-                    }}
-                  >
-                    清除
-                  </Button>
-                ) : hadSavedSecret[field.key] && explicitlyCleared[field.key] ? (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      setExplicitlyCleared((p) => ({ ...p, [field.key]: false }));
-                      onChange(field.key, '__REDACTED__');
-                    }}
-                  >
-                    撤销清除
-                  </Button>
-                ) : null}
+          <div key={k} className="space-y-1.5 min-w-0">
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <label htmlFor={t === 'boolean' ? undefined : inputId} className="text-[13px] font-medium">{displayLabel}</label>
+                {tip && <InfoTooltip content={tip} label={`${field.label}说明`} />}
               </div>
-            ) : field.type === 'boolean' ? null : (
-              <Input
-                type="text"
-                value={strVal}
-                placeholder={field.placeholder}
-                onChange={(e) => onChange(field.key, e.target.value)}
-              />
+              {t === 'boolean' && <Switch checked={Boolean(raw)} onChange={set} />}
+            </div>
+            {t === 'boolean' ? null : t === 'select' ? (
+              <Select {...a11y} value={strVal} onChange={onStr}>
+                {(field.options ?? []).map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+              </Select>
+            ) : t === 'textarea' ? (
+              <Textarea {...a11y} rows={4} value={strVal} placeholder={field.placeholder} className="font-mono text-xs" onChange={onStr} />
+            ) : t === 'folder' || t === 'path' ? (
+              <PathPickerInput inputProps={a11y} value={strVal} placeholder={field.placeholder} onChange={set} onPick={picker && (() => picker(field.label))} />
+            ) : (
+              <div className="flex items-center gap-2 min-w-0">{inp}{tail || null}</div>
             )}
+            {err && <p id={errorId} role="alert" className="text-[11px]" style={{ color: 'var(--nova-red)' }}>{err}</p>}
           </div>
         );
       })}
