@@ -72,12 +72,16 @@ export const AppShell: React.FC<{
     return plugins
       .filter((p) => p.status === 'active')
       .flatMap((p) =>
-        p.manifest.contributes.navItems.map((nav) => ({
-          ...nav,
-          pluginId: p.manifest.id,
-        })),
+        p.manifest.contributes.navItems
+          .filter((nav) => !nav.hiddenInSidebar)
+          .map((nav) => ({
+            ...nav,
+            pluginId: p.manifest.id,
+          })),
       )
-      .sort((a, b) => a.order - b.order);
+      .sort(
+        (a, b) => a.order - b.order || a.pluginId.localeCompare(b.pluginId) || a.id.localeCompare(b.id),
+      );
   }, [plugins]);
 
   const activeNavPath = useMemo(() => {
