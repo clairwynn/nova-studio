@@ -2,6 +2,19 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync as NodeDatabaseSync } from 'node:sqlite';
+import {
+  SETTINGS_SCHEMA_VERSION_KEY,
+  applyScopeSettingsPatch as applyScopeSettingsPatchTx,
+  commitMigratedSettings as commitScopeMigratedSettings,
+  getScopeSchemaVersion as readScopeSchemaVersion,
+  getScopeSecretKeys as readScopeSecretKeys,
+  getScopeSettingsSnapshot,
+  readScopeSettingsBaseline,
+  writeScopeSetting,
+  type CommitMigratedSettingsParams,
+  type CommitMigratedSettingsResult,
+  type ScopeSettingsBaseline,
+} from './settingsStore.js';
 
 const _require = createRequire(import.meta.url);
 const { DatabaseSync } = _require('node:sqlite') as typeof import('node:sqlite');
@@ -139,6 +152,9 @@ export class NovaDatabase {
 
   // --- Settings ---
   getSetting<T = unknown>(scope: string, key: string, fallback?: T): T {
+    if (key === SETTINGS_SCHEMA_VERSION_KEY) {
+      return fallback as T;
+    }
     const row = this.db
       .prepare('SELECT value_json FROM settings WHERE scope = ? AND key = ?')
       .get(scope, key) as { value_json: string } | undefined;
@@ -150,41 +166,53 @@ export class NovaDatabase {
     }
   }
 
-  getScopeSettings(scope: string, maskSecrets = false): Record<string, unknown> {
-    const rows = this.db
-      .prepare('SELECT key, value_json, is_secret FROM settings WHERE scope = ? ORDER BY key')
-      .all(scope) as unknown as { key: string; value_json: string; is_secret: number }[];
-    const result: Record<string, unknown> = {};
-    for (const r of rows) {
-      if (maskSecrets && r.is_secret === 1) {
-        const parsed = this.safeParse(r.value_json);
-        result[r.key] = parsed ? '__REDACTED__' : '';
-      } else {
-        result[r.key] = this.safeParse(r.value_json);
-      }
-    }
-    return result;
+  getScopeSettings(
+    scope: string,
+    maskSecrets = false,
+    extraSecretKeys?: ReadonlySet<string>,
+  ): Record<string, unknown> {
+    return getScopeSettingsSnapshot(this.db, scope, {
+      maskSecrets,
+      includeInternal: false,
+      extraSecretKeys,
+    });
+  }
+
+  getScopeSettingsBaseline(scope: string): ScopeSettingsBaseline {
+    return readScopeSettingsBaseline(this.db, scope);
+  }
+
+  getScopeSecretKeys(scope: string): Set<string> {
+    return readScopeSecretKeys(this.db, scope);
+  }
+
+  applyScopeSettingsPatch(
+    scope: string,
+    body: Record<string, unknown>,
+    declaredSecretKeys?: ReadonlySet<string>,
+  ): void {
+    applyScopeSettingsPatchTx(this.db, scope, body, declaredSecretKeys);
+  }
+
+  getScopeSchemaVersion(scope: string): number {
+    return readScopeSchemaVersion(this.db, scope);
+  }
+
+  commitMigratedSettings(
+    scope: string,
+    params: CommitMigratedSettingsParams,
+  ): CommitMigratedSettingsResult {
+    return commitScopeMigratedSettings(this.db, scope, params);
   }
 
   setSetting(scope: string, key: string, value: unknown, isSecret = false): void {
-    if (value === undefined) {
-      this.deleteSetting(scope, key);
-      return;
-    }
-    const now = Date.now();
-    this.db
-      .prepare(
-        `INSERT INTO settings (scope, key, value_json, is_secret, updated_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(scope, key) DO UPDATE SET
-           value_json = excluded.value_json,
-           is_secret = excluded.is_secret,
-           updated_at = excluded.updated_at`,
-      )
-      .run(scope, key, JSON.stringify(value), isSecret ? 1 : 0, now);
+    writeScopeSetting(this.db, scope, key, value, isSecret);
   }
 
   deleteSetting(scope: string, key: string): void {
+    if (key === SETTINGS_SCHEMA_VERSION_KEY) {
+      throw new Error(`禁止直接删除内部保留设置键：${SETTINGS_SCHEMA_VERSION_KEY}`);
+    }
     this.db.prepare('DELETE FROM settings WHERE scope = ? AND key = ?').run(scope, key);
   }
 
@@ -217,13 +245,5 @@ export class NovaDatabase {
 
   deletePluginState(id: string): void {
     this.db.prepare('DELETE FROM plugins WHERE id = ?').run(id);
-  }
-
-  private safeParse(raw: string): unknown {
-    try {
-      return JSON.parse(raw);
-    } catch {
-      return raw;
-    }
   }
 }
