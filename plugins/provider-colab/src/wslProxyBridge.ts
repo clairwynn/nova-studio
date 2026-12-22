@@ -29,6 +29,109 @@ export interface ParsedProxyEndpoint {
   isLocalhost: boolean;
 }
 
+export interface WslProxyBridgeDeps {
+  probeGoogleFromWsl?: (distro: string, proxyUrl?: string) => Promise<boolean>;
+  isWindowsTcpReachable?: (host: string, port: number, timeoutMs?: number) => Promise<boolean>;
+  detectWindowsSystemProxy?: () => Promise<string | null>;
+  ensureBridge?: (
+    distro: string,
+    pluginRootDir: string,
+    upstream: ParsedProxyEndpoint,
+  ) => Promise<string | null>;
+}
+
+const ALLOWED_PROXY_SCHEMES = new Set(['http', 'https', 'socks4', 'socks4a', 'socks5', 'socks5h']);
+const HIDDEN_INVALID_PROXY_LABEL = '已隐藏无效代理地址';
+const EXPLICIT_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+const EXPLICIT_PORT_RE = /^[^/?#]+:(\d{1,5})(?:[/?#]|$)/;
+
+function extractWindowsProxyCandidate(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes('=')) {
+    const entries = new Map<string, string>();
+    for (const part of trimmed.split(';')) {
+      const eq = part.indexOf('=');
+      if (eq > 0) {
+        entries.set(part.slice(0, eq).trim().toLowerCase(), part.slice(eq + 1).trim());
+      }
+    }
+    return entries.get('https') || entries.get('http') || entries.get('socks') || null;
+  }
+  return trimmed;
+}
+
+/**
+ * Formats a parsed proxy endpoint as `scheme://host:port` for display/diagnostics only,
+ * stripping credentials, percent-encoded userinfo, paths, queries, and fragments.
+ */
+export function formatProxyEndpointForDisplay(
+  endpoint: Pick<ParsedProxyEndpoint, 'scheme' | 'host' | 'port'>,
+): string {
+  const scheme = endpoint.scheme.trim().toLowerCase();
+  if (!ALLOWED_PROXY_SCHEMES.has(scheme)) return HIDDEN_INVALID_PROXY_LABEL;
+  if (!Number.isInteger(endpoint.port) || endpoint.port < 1 || endpoint.port > 65535) {
+    return HIDDEN_INVALID_PROXY_LABEL;
+  }
+  const rawHost = endpoint.host.trim();
+  const unbracketed =
+    rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+  if (!unbracketed || /[\s@/?#\\[\]%"'<>\u0000-\u001f\u007f]/.test(unbracketed)) {
+    return HIDDEN_INVALID_PROXY_LABEL;
+  }
+  let hostDisplay: string;
+  if (unbracketed.includes(':')) {
+    if (!net.isIPv6(unbracketed)) return HIDDEN_INVALID_PROXY_LABEL;
+    hostDisplay = `[${unbracketed}]`;
+  } else {
+    hostDisplay = unbracketed;
+  }
+  return `${scheme}://${hostDisplay}:${endpoint.port}`;
+}
+
+/**
+ * Formats a raw proxy string as a safe display summary without echoing
+ * invalid raw input or substrings of it.
+ */
+export function formatProxyUrlForDisplay(rawProxy: string): string {
+  if (typeof rawProxy !== 'string') return HIDDEN_INVALID_PROXY_LABEL;
+  const trimmed = rawProxy.trim();
+  if (!trimmed) return HIDDEN_INVALID_PROXY_LABEL;
+  const candidate = extractWindowsProxyCandidate(trimmed);
+  if (candidate) {
+    const hasExplicitScheme = EXPLICIT_SCHEME_RE.test(candidate);
+    const hasExplicitPort = EXPLICIT_PORT_RE.test(candidate.replace(EXPLICIT_SCHEME_RE, ''));
+    if (hasExplicitScheme || hasExplicitPort) {
+      const parsed = parseProxyEndpoint(trimmed);
+      if (parsed) {
+        const isHttpLike = parsed.scheme === 'http' || parsed.scheme === 'https';
+        if (!isHttpLike && !hasExplicitPort) return HIDDEN_INVALID_PROXY_LABEL;
+        return formatProxyEndpointForDisplay(parsed);
+      }
+    }
+  }
+  // Fallback for direct URLs containing `=` (e.g. query params or passwords with `=`)
+  // without altering parseWindowsProxyServer / connection behavior.
+  if (EXPLICIT_SCHEME_RE.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      const scheme = u.protocol.replace(/:$/, '').toLowerCase();
+      if (!ALLOWED_PROXY_SCHEMES.has(scheme)) return HIDDEN_INVALID_PROXY_LABEL;
+      const port = u.port
+        ? Number(u.port)
+        : scheme === 'https'
+          ? 443
+          : scheme === 'http'
+            ? 80
+            : Number.NaN;
+      return formatProxyEndpointForDisplay({ scheme, host: u.hostname, port });
+    } catch {
+      return HIDDEN_INVALID_PROXY_LABEL;
+    }
+  }
+  return HIDDEN_INVALID_PROXY_LABEL;
+}
+
 export function encodeBridgeFrame(type: number, connId: number, payload?: Buffer): Buffer {
   const len = payload ? payload.length : 0;
   const out = Buffer.allocUnsafe(HEADER_LEN + len);
@@ -191,6 +294,22 @@ export class WslProxyBridge {
   private sockets = new Map<number, net.Socket>();
   private cache: { ts: number; sig: string; data: ProxyResolution } | null = null;
   private inflight: Promise<ProxyResolution> | null = null;
+  private readonly probeGoogle: (distro: string, proxyUrl?: string) => Promise<boolean>;
+  private readonly checkWindowsTcp: (host: string, port: number, timeoutMs?: number) => Promise<boolean>;
+  private readonly detectSystemProxy: () => Promise<string | null>;
+  private readonly startBridge: (
+    distro: string,
+    pluginRootDir: string,
+    upstream: ParsedProxyEndpoint,
+  ) => Promise<string | null>;
+
+  constructor(deps?: WslProxyBridgeDeps) {
+    this.probeGoogle = deps?.probeGoogleFromWsl ?? probeGoogleFromWsl;
+    this.checkWindowsTcp = deps?.isWindowsTcpReachable ?? isWindowsTcpReachable;
+    this.detectSystemProxy = deps?.detectWindowsSystemProxy ?? detectWindowsSystemProxy;
+    this.startBridge =
+      deps?.ensureBridge ?? ((distro, pluginRootDir, upstream) => this.ensureBridge(distro, pluginRootDir, upstream));
+  }
 
   getCachedEffectiveProxyUrl(configuredProxyUrl?: string): string {
     if (this.child && !this.child.killed && this.child.exitCode === null && this.bridgePort) {
@@ -261,33 +380,34 @@ export class WslProxyBridge {
       if (!parsed) {
         this.stop();
         return {
-          effectiveProxyUrl: rawCfg,
+          effectiveProxyUrl: '',
           mode: 'unreachable',
           networkOk: false,
-          detail: `代理地址格式无效：${rawCfg}`,
+          detail: '代理地址格式无效（已隐藏原始输入，仅支持 http/https/socks4/socks4a/socks5/socks5h）',
         };
       }
+      const customDisplay = formatProxyUrlForDisplay(rawCfg);
       // First test whether WSL2 can use the configured proxy directly (e.g. mirrored mode or LAN IP)
-      if (await probeGoogleFromWsl(distro, parsed.normalizedUrl)) {
+      if (await this.probeGoogle(distro, parsed.normalizedUrl)) {
         this.stop();
         return {
           effectiveProxyUrl: parsed.normalizedUrl,
           mode: 'custom_proxy',
           networkOk: true,
-          detail: `WSL2 已通过自定义代理连通 Google（${parsed.normalizedUrl}）`,
-          upstreamProxy: parsed.normalizedUrl,
+          detail: `WSL2 已通过自定义代理连通 Google（${customDisplay}）`,
+          upstreamProxy: customDisplay,
         };
       }
       // If configured proxy points to Windows localhost (127.0.0.1:7890), automatically bridge it into WSL2 NAT
-      if (parsed.isLocalhost && (await isWindowsTcpReachable(parsed.host, parsed.port))) {
-        const bridged = await this.ensureBridge(distro, pluginRootDir, parsed);
-        if (bridged && (await probeGoogleFromWsl(distro, bridged))) {
+      if (parsed.isLocalhost && (await this.checkWindowsTcp(parsed.host, parsed.port))) {
+        const bridged = await this.startBridge(distro, pluginRootDir, parsed);
+        if (bridged && (await this.probeGoogle(distro, bridged))) {
           return {
             effectiveProxyUrl: bridged,
             mode: 'windows_bridge',
             networkOk: true,
-            detail: `已自动桥接 Windows 本机代理（${parsed.normalizedUrl} → WSL2 ${bridged}）`,
-            upstreamProxy: parsed.normalizedUrl,
+            detail: `已自动桥接 Windows 本机代理（${customDisplay} → WSL2 ${formatProxyUrlForDisplay(bridged)}）`,
+            upstreamProxy: customDisplay,
           };
         }
       }
@@ -296,12 +416,12 @@ export class WslProxyBridge {
         effectiveProxyUrl: parsed.normalizedUrl,
         mode: 'unreachable',
         networkOk: false,
-        detail: `无法通过代理 ${parsed.normalizedUrl} 访问 Google，请检查代理软件是否运行`,
+        detail: `无法通过代理 ${customDisplay} 访问 Google，请检查代理软件是否运行`,
       };
     }
 
     // No explicit proxy configured: test direct Google access from WSL2 first
-    if (await probeGoogleFromWsl(distro)) {
+    if (await this.probeGoogle(distro)) {
       this.stop();
       return {
         effectiveProxyUrl: '',
@@ -312,28 +432,29 @@ export class WslProxyBridge {
     }
 
     // Fallback: detect Windows system/env proxy and bridge it automatically into WSL2
-    const winProxy = await detectWindowsSystemProxy();
+    const winProxy = await this.detectSystemProxy();
+    const winDisplay = winProxy ? formatProxyUrlForDisplay(winProxy) : '';
     const parsed = winProxy ? parseProxyEndpoint(winProxy) : null;
-    if (parsed && (await isWindowsTcpReachable(parsed.host, parsed.port))) {
+    if (parsed && (await this.checkWindowsTcp(parsed.host, parsed.port))) {
       // Check if WSL2 mirrored networking can already reach it directly
-      if (await probeGoogleFromWsl(distro, parsed.normalizedUrl)) {
+      if (await this.probeGoogle(distro, parsed.normalizedUrl)) {
         this.stop();
         return {
           effectiveProxyUrl: parsed.normalizedUrl,
           mode: 'custom_proxy',
           networkOk: true,
-          detail: `已自动复用本机系统代理（${parsed.normalizedUrl}）`,
-          upstreamProxy: parsed.normalizedUrl,
+          detail: `已自动复用本机系统代理（${winDisplay}）`,
+          upstreamProxy: winDisplay,
         };
       }
-      const bridged = await this.ensureBridge(distro, pluginRootDir, parsed);
-      if (bridged && (await probeGoogleFromWsl(distro, bridged))) {
+      const bridged = await this.startBridge(distro, pluginRootDir, parsed);
+      if (bridged && (await this.probeGoogle(distro, bridged))) {
         return {
           effectiveProxyUrl: bridged,
           mode: 'windows_bridge',
           networkOk: true,
-          detail: `已自动桥接 Windows 系统代理（${parsed.normalizedUrl} → WSL2 ${bridged}）`,
-          upstreamProxy: parsed.normalizedUrl,
+          detail: `已自动桥接 Windows 系统代理（${winDisplay} → WSL2 ${formatProxyUrlForDisplay(bridged)}）`,
+          upstreamProxy: winDisplay,
         };
       }
     }
@@ -344,7 +465,7 @@ export class WslProxyBridge {
       mode: 'unreachable',
       networkOk: false,
       detail: winProxy
-        ? `检测到 Windows 代理 ${winProxy}，但仍无法连通 Google，请检查代理节点或网络`
+        ? `检测到 Windows 代理（${winDisplay}），但仍无法连通 Google，请检查代理节点或网络`
         : 'WSL2 无法直连 Google 且未检测到可用的 Windows 系统代理，请开启代理软件或在插件设置中配置代理',
     };
   }
