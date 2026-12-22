@@ -11,8 +11,10 @@ import {
   PluginManager,
   RunOrchestrator,
 } from '@nova/core';
-import type { ComputeSession, PluginDiagnosticItem } from '@nova/plugin-sdk';
+import type { ComputeSession } from '@nova/plugin-sdk';
 import { registerControlApi } from './controlApi.js';
+import { registerCoreDiscoveryRoutes } from './coreDiscoveryRoutes.js';
+import { registerCoreSettingsRoutes } from './settingsRoutes.js';
 
 export interface NovaServerOptions {
   rootDir: string;
@@ -35,57 +37,6 @@ export interface NovaServerContext {
   publishControlToken: (port: number) => void;
   close: () => Promise<void>;
 }
-
-const CORE_SETTINGS_SCHEMA = [
-  {
-    key: 'theme',
-    label: '界面外观主题',
-    description: '默认采用 Apple 浅色极简风格，可随时切换深色或跟随系统',
-    type: 'select' as const,
-    defaultValue: 'light',
-    options: [
-      { label: '浅色（Apple 极简优先）', value: 'light' },
-      { label: '深色（哑光深空）', value: 'dark' },
-      { label: '跟随系统', value: 'system' },
-    ],
-  },
-  {
-    key: 'hfToken',
-    label: 'Hugging Face 访问令牌 (HF_TOKEN)',
-    description: '用于云端下载受限底模，仅以 0600 临时文件注入云端并在退出时销毁',
-    type: 'password' as const,
-    secret: true,
-    placeholder: 'hf_...（选填）',
-  },
-  {
-    key: 'outputDir',
-    label: '本地训练产物目录',
-    description: '云端训练完成后自动分片回传并解压到此目录（留空则使用默认 data/output）',
-    type: 'folder' as const,
-    placeholder: '默认使用 data/output',
-  },
-  {
-    key: 'closeToTray',
-    label: '点击关闭按钮时最小化到系统托盘',
-    description: '开启后点 X 将窗口收起到托盘保持后台监控；关闭后点 X 直接触发退出与计费云卡检查',
-    type: 'boolean' as const,
-    defaultValue: true,
-  },
-  {
-    key: 'externalControlEnabled',
-    label: '允许外部 CLI / MCP 控制（只读查询）',
-    description: '开启后本机脚本或 MCP 客户端可携带 data/control-token.json 令牌查询账号、CU 余额与会话',
-    type: 'boolean' as const,
-    defaultValue: false,
-  },
-  {
-    key: 'externalChangesEnabled',
-    label: '允许外部 CLI / MCP 修改（开卡 / 停卡 / 执行 / 转发）',
-    description: '仅在上方「只读控制」同时开启时生效；用于让 AI 助手或命令行自动开卡、停卡与执行命令',
-    type: 'boolean' as const,
-    defaultValue: false,
-  },
-];
 
 export async function createNovaServer(opts: NovaServerOptions): Promise<NovaServerContext> {
   const dataDir = path.resolve(opts.dataDir);
@@ -246,9 +197,10 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
     req.raw.on('close', cleanup);
   });
 
-  // --- Plugin Management API ---
-  app.get('/api/core/plugins', async () => ({ plugins: plugins.listPlugins() }));
+  // --- Core Discovery API (/plugins, /capabilities, /diagnostics) ---
+  registerCoreDiscoveryRoutes({ app, plugins, registry });
 
+  // --- Plugin Management API ---
   app.post('/api/core/plugins/scan', async () => {
     const list = await plugins.discoverAndLoadAll();
     return { ok: true, plugins: list };
@@ -322,38 +274,6 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
     }
   });
 
-  // --- Capabilities & Settings ---
-  app.get('/api/core/capabilities', async () => {
-    const engines = registry.listTrainingEngines();
-    const settled = await Promise.allSettled(
-      engines.map(async (e) => ({
-        id: e.id,
-        displayName: e.displayName,
-        description: e.description,
-        versionInfo: await e.getVersionInfo(),
-      })),
-    );
-    const trainingEngines = settled
-      .filter((r): r is PromiseFulfilledResult<{
-        id: string;
-        displayName: string;
-        description: string;
-        versionInfo: Awaited<ReturnType<(typeof engines)[number]['getVersionInfo']>>;
-      }> => r.status === 'fulfilled')
-      .map((r) => r.value);
-    return {
-      computeProviders: registry.listComputeProviders().map((p) => ({
-        id: p.id,
-        displayName: p.displayName,
-        supportsStorageMount: Boolean(p.mountStorage),
-        supportsDirTransfer: Boolean(p.packAndUploadDir && p.downloadAndExtractDir),
-      })),
-      trainingEngines,
-      datasetProviders: registry.listDatasetProviders().map((d) => ({ id: d.id })),
-      hasDatasetProvider: registry.listDatasetProviders().length > 0,
-    };
-  });
-
   // --- Provider-Agnostic Compute Aggregation (used by QuitGuard & multi-provider tooling) ---
   app.get('/api/core/compute/sessions', async (req) => {
     const q = req.query as { fresh?: string };
@@ -402,149 +322,8 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
     }
   });
 
-  // --- Unified Provider & Plugin Diagnostics (zero hardcoded plugin IDs) ---
-  app.get('/api/core/diagnostics', async () => {
-    const list = plugins.listPlugins();
-    const activeCount = list.filter((p) => p.status === 'active').length;
-    const checks: PluginDiagnosticItem[] = [
-      {
-        id: 'core',
-        label: 'Nova Studio 微内核服务',
-        ok: true,
-        severity: 'ok',
-        detail: `v2.0.0 · ${activeCount} / ${list.length} 个插件活跃`,
-      },
-    ];
-
-    const computeProviders = registry.listComputeProviders();
-    if (computeProviders.length === 0) {
-      checks.push({
-        id: 'compute:none',
-        label: '云端算力插件（可选）',
-        ok: true,
-        severity: 'info',
-        detail: '当前未启用任何算力插件，可在插件中心按需安装或启用',
-      });
-    } else {
-      const cpSettled = await Promise.allSettled(
-        computeProviders.map(async (cp) => {
-          if (cp.checkHealth) {
-            const res = await cp.checkHealth();
-            return res.checks.map((c) => ({
-              id: `${cp.id}:${c.id}`,
-              label: c.label,
-              ok: c.ok,
-              severity: (c.ok ? 'ok' : 'warning') as PluginDiagnosticItem['severity'],
-              detail: c.detail,
-            }));
-          }
-          return [
-            {
-              id: `${cp.id}:ready`,
-              label: cp.displayName,
-              ok: true,
-              severity: 'ok' as const,
-              detail: '已注册（未声明自定义健康探测）',
-            },
-          ];
-        }),
-      );
-      cpSettled.forEach((res, idx) => {
-        const cp = computeProviders[idx]!;
-        if (res.status === 'fulfilled') {
-          checks.push(...res.value);
-        } else {
-          checks.push({
-            id: `${cp.id}:error`,
-            label: cp.displayName,
-            ok: false,
-            severity: 'warning',
-            detail: res.reason instanceof Error ? res.reason.message : String(res.reason),
-          });
-        }
-      });
-    }
-
-    const pluginDiags = await registry.collectDiagnostics();
-    checks.push(...pluginDiags);
-
-    const dsProviders = registry.listDatasetProviders();
-    if (dsProviders.length === 0) {
-      checks.push({
-        id: 'datasets:none',
-        label: '数据集插件（可选）',
-        ok: true,
-        severity: 'info',
-        detail: '当前未启用数据集提供器插件',
-      });
-    } else if (!pluginDiags.some((d) => dsProviders.some((dp) => d.id.startsWith(`${dp.id}:`)))) {
-      const dsSettled = await Promise.allSettled(dsProviders.map((dp) => dp.listDatasets()));
-      const totalDatasets = dsSettled.reduce(
-        (sum, r) => sum + (r.status === 'fulfilled' ? r.value.length : 0),
-        0,
-      );
-      checks.push({
-        id: 'datasets:summary',
-        label: `数据集提供器 (${dsProviders.length})`,
-        ok: true,
-        severity: 'ok',
-        detail: `已就绪，共发现 ${totalDatasets} 个数据集`,
-      });
-    }
-
-    const ok = checks.every((c) => c.ok);
-    return { ok, checks };
-  });
-
-  app.get('/api/core/settings', async () => {
-    const scopes = [
-      {
-        scope: 'core',
-        title: '通用与外观',
-        description: 'Nova Studio 桌面客户端基础偏好与全局凭据',
-        fields: CORE_SETTINGS_SCHEMA,
-        values: db.getScopeSettings('core', true),
-      },
-      ...plugins
-        .listPlugins()
-        .filter((p) => p.manifest.contributes.settings.length > 0)
-        .map((p) => ({
-          scope: p.manifest.id,
-          title: p.manifest.name,
-          description: p.manifest.description,
-          pluginStatus: p.status,
-          pluginEnabled: p.enabled,
-          fields: p.manifest.contributes.settings,
-          values: db.getScopeSettings(p.manifest.id, true),
-        })),
-    ];
-    return { scopes };
-  });
-
-  app.put('/api/core/settings/:scope', async (req, reply) => {
-    const { scope } = req.params as { scope: string };
-    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
-      return reply.code(400).send({ ok: false, error: '设置载荷必须是 JSON 对象' });
-    }
-    const body = req.body as Record<string, unknown>;
-    const pluginDesc = scope === 'core' ? null : plugins.getPlugin(scope);
-    if (scope !== 'core' && !pluginDesc) {
-      return reply.code(404).send({ ok: false, error: `未知设置作用域：${scope}` });
-    }
-    const fields = scope === 'core' ? CORE_SETTINGS_SCHEMA : (pluginDesc?.manifest.contributes.settings ?? []);
-    const secretKeys = new Set(fields.filter((f) => f.secret || f.type === 'password').map((f) => f.key));
-
-    for (const [k, v] of Object.entries(body)) {
-      if (secretKeys.has(k) && v === '__REDACTED__') continue;
-      if (v === null || v === undefined) {
-        db.deleteSetting(scope, k);
-      } else {
-        db.setSetting(scope, k, v, secretKeys.has(k));
-      }
-    }
-    events.emit({ type: 'settings.changed', scope });
-    return { ok: true, values: db.getScopeSettings(scope, true) };
-  });
+  // --- Core & Plugin Settings ---
+  registerCoreSettingsRoutes({ app, db, events, plugins });
 
   // --- Unified Runs API ---
   app.get('/api/core/runs', async (req) => {
