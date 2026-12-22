@@ -11,6 +11,7 @@
     "client": "./dist/client.mjs"
   },
   "contributes": {
+    "group": "comfyui",
     "navItems": [
       {
         "id": "comfyui",
