@@ -1,12 +1,26 @@
-import type {
-  ComputeProvider,
-  ComputeSession,
-  PluginContext,
-  RunRecord,
-  TrainingEngine,
-  TrainProgressEvent,
+import {
+  MAX_LOSS_HISTORY_POINTS,
+  type ComputeProvider,
+  type ComputeSession,
+  type LossHistoryPoint,
+  type PluginContext,
+  type RunRecord,
+  type TrainingEngine,
+  type TrainProgressEvent,
 } from '@nova/plugin-sdk';
 import { isDownloadNonEmpty, shouldAutoStopAfterFinish, shQuote } from './policy.js';
+
+const MAX_PENDING_LINE_CHARS = 262_144;
+const PENDING_TAIL_KEEP_CHARS = 8_192;
+
+interface PollPayload {
+  offset: number;
+  size?: number;
+  alive: boolean;
+  rc: number | null;
+  chunk: string;
+  partial?: boolean;
+}
 
 export interface ActiveRunControl {
   runId: string;
@@ -84,10 +98,15 @@ export async function monitorRemoteAndFinish(opts: MonitorOptions): Promise<void
   };
 
   let logOffset = run.logOffset || 0;
+  let pendingLine = '';
   let consecutivePollErrs = 0;
   let consecutiveMissingExit = 0;
   const maxPollErrs = 20;
   let exitCode: number | null = null;
+  const initialLossHistory =
+    (typeof ctx.runs.getRun === 'function' ? ctx.runs.getRun(run.id)?.metrics?.lossHistory : undefined) ??
+    run.metrics?.lossHistory;
+  let lossHistory = cloneValidLossHistory(initialLossHistory);
 
   try {
     while (true) {
@@ -145,19 +164,33 @@ if os.path.exists(exit_p):
 chunk = ''
 new_off = off
 sz = 0
+partial = False
 if os.path.exists(log_p):
     sz = os.path.getsize(log_p)
     if off < sz:
         with open(log_p, 'rb') as f:
             f.seek(off)
             raw = f.read(65536)
-            if alive and (off + len(raw)) < sz:
+            has_more = (off + len(raw)) < sz
+            if has_more or alive:
                 nl = max(raw.rfind(b'\\n'), raw.rfind(b'\\r'))
                 if nl >= 0:
                     raw = raw[:nl + 1]
+                elif len(raw) == 65536:
+                    i = len(raw) - 1
+                    while i > 0 and (raw[i] & 0xC0) == 0x80 and (len(raw) - 1 - i) < 3:
+                        i -= 1
+                    b = raw[i]
+                    need = 2 if 0xC0 <= b < 0xE0 else 3 if 0xE0 <= b < 0xF0 else 4 if 0xF0 <= b < 0xF8 else 1
+                    if (len(raw) - i) < need and i > 0:
+                        raw = raw[:i]
+                elif alive:
+                    raw = b''
+                if nl < 0 and len(raw) > 0 and ((off + len(raw)) < sz or alive):
+                    partial = True
             new_off = off + len(raw)
             chunk = raw.decode('utf-8', errors='replace')
-print("NOVA_POLL:" + json.dumps({"offset": new_off, "size": sz, "alive": alive, "rc": rc, "chunk": chunk}))
+print("NOVA_POLL:" + json.dumps({"offset": new_off, "size": sz, "alive": alive, "rc": rc, "chunk": chunk, "partial": partial}))
 PY`;
 
       const pollRes = await provider.exec(session, pollScript, { timeoutMs: 45_000, signal: ctrl.abort.signal });
@@ -178,10 +211,10 @@ PY`;
       }
 
       const m = pollRes.stdout.match(/NOVA_POLL:(\{.*\})/);
-      let parsed: { offset: number; size?: number; alive: boolean; rc: number | null; chunk: string } | null = null;
+      let parsed: PollPayload | null = null;
       if (m) {
         try {
-          parsed = JSON.parse(m[1]!) as { offset: number; size?: number; alive: boolean; rc: number | null; chunk: string };
+          parsed = JSON.parse(m[1]!) as PollPayload;
         } catch {
           parsed = null;
         }
@@ -201,23 +234,66 @@ PY`;
       }
       consecutivePollErrs = 0;
 
+      const prevLogOffset = logOffset;
       logOffset = parsed.offset;
+      const advancedOffset = parsed.offset > prevLogOffset;
+      const hasMoreLogToDrain =
+        typeof parsed.size === 'number' && parsed.offset < parsed.size && advancedOffset;
+      const willFinishLoop =
+        !parsed.alive && !hasMoreLogToDrain && (parsed.rc !== null || consecutiveMissingExit + 1 >= 2);
       let latestMetric: TrainProgressEvent = {};
       let hasMetric = false;
+      const batchLossPoints: LossHistoryPoint[] = [];
+      let completedLines: string[] = [];
 
       if (parsed.chunk) {
-        for (const rawLine of parsed.chunk.split(/\r|\n/)) {
+        if (parsed.partial === true) {
+          pendingLine += parsed.chunk;
+          if (pendingLine.length > MAX_PENDING_LINE_CHARS) {
+            let splitAt = pendingLine.length - PENDING_TAIL_KEEP_CHARS;
+            if (splitAt > 0) {
+              const prevCode = pendingLine.charCodeAt(splitAt - 1);
+              if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+                splitAt -= 1;
+              }
+            }
+            const overflowPrefix = pendingLine.slice(0, splitAt).trim();
+            if (overflowPrefix) {
+              ctx.runs.appendLog(run.id, 'info', overflowPrefix);
+            }
+            pendingLine = pendingLine.slice(splitAt);
+          }
+        } else {
+          const parts = parsed.chunk.split(/\r|\n/);
+          if (pendingLine.length > 0) {
+            parts[0] = pendingLine + (parts[0] ?? '');
+            pendingLine = '';
+          }
+          completedLines = parts;
+        }
+      }
+
+      if (willFinishLoop && pendingLine.length > 0) {
+        completedLines.push(pendingLine);
+        pendingLine = '';
+      }
+
+      if (completedLines.length > 0) {
+        for (const rawLine of completedLines) {
           const line = rawLine.trim();
           if (!line) continue;
           const metric = engine.parseLogLine(line);
           if (metric) {
             hasMetric = true;
             latestMetric = {
-              step: metric.step ?? latestMetric.step,
-              totalSteps: metric.totalSteps ?? latestMetric.totalSteps,
-              loss: metric.loss ?? latestMetric.loss,
+              step: isFiniteNum(metric.step) ? metric.step : latestMetric.step,
+              totalSteps: isFiniteNum(metric.totalSteps) ? metric.totalSteps : latestMetric.totalSteps,
+              loss: isFiniteNum(metric.loss) ? metric.loss : latestMetric.loss,
               speedText: metric.speedText ?? latestMetric.speedText,
             };
+            if (isFiniteNum(metric.step) && isFiniteNum(metric.loss)) {
+              batchLossPoints.push({ step: metric.step, loss: metric.loss, ts: Date.now() });
+            }
             ctx.runs.appendLog(run.id, 'metric', line, { step: metric.step, loss: metric.loss });
           } else {
             ctx.runs.appendLog(run.id, 'info', line);
@@ -225,23 +301,34 @@ PY`;
         }
       }
 
+      if (batchLossPoints.length > 0) {
+        lossHistory = appendLossHistory(lossHistory, batchLossPoints);
+      }
+
       // Batch run update ONCE per poll cycle to avoid SQLite/SSE storms
       if (hasMetric) {
+        const metricsPatch: RunRecord['metrics'] = {
+          message: `训练中：${latestMetric.step ?? '?'}/${latestMetric.totalSteps ?? '?'}${latestMetric.speedText ? ` (${latestMetric.speedText})` : ''}`,
+        };
+        if (isFiniteNum(latestMetric.step)) metricsPatch.step = latestMetric.step;
+        if (isFiniteNum(latestMetric.totalSteps)) metricsPatch.totalSteps = latestMetric.totalSteps;
+        if (isFiniteNum(latestMetric.loss)) metricsPatch.loss = latestMetric.loss;
+        if (latestMetric.speedText !== undefined) metricsPatch.speedText = latestMetric.speedText;
+        if (
+          batchLossPoints.length > 0 ||
+          lossHistory.length > 0 ||
+          (isFiniteNum(latestMetric.step) && isFiniteNum(latestMetric.loss))
+        ) {
+          metricsPatch.lossHistory = lossHistory.map((p) => ({ ...p }));
+        }
         ctx.runs.updateRun(run.id, {
           logOffset,
-          metrics: {
-            step: latestMetric.step,
-            totalSteps: latestMetric.totalSteps,
-            loss: latestMetric.loss,
-            speedText: latestMetric.speedText,
-            message: `训练中：${latestMetric.step ?? '?'}/${latestMetric.totalSteps ?? '?'}${latestMetric.speedText ? ` (${latestMetric.speedText})` : ''}`,
-          },
+          metrics: metricsPatch,
         });
-      } else {
+      } else if (advancedOffset) {
         ctx.runs.updateRun(run.id, { logOffset });
       }
 
-      const hasMoreLogToDrain = typeof parsed.size === 'number' && parsed.offset < parsed.size;
       if (!parsed.alive && parsed.rc !== null) {
         if (hasMoreLogToDrain) {
           continue;
@@ -468,6 +555,38 @@ echo "NOVA_DRIVE_SYNCED"`,
     title: `训练完成：${run.title}`,
     body: downloadedLocal ? `产物已保存至 ${opts.localOutputDir}` : '请前往工坊查看结果',
   });
+}
+
+function isFiniteNum(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function cloneValidLossHistory(raw: readonly LossHistoryPoint[] | undefined): LossHistoryPoint[] {
+  if (!Array.isArray(raw)) return [];
+  const valid: LossHistoryPoint[] = [];
+  for (const point of raw) {
+    if (!point || typeof point !== 'object' || !isFiniteNum(point.step) || !isFiniteNum(point.loss)) continue;
+    const cloned: LossHistoryPoint = { step: point.step, loss: point.loss };
+    if (isFiniteNum(point.ts)) cloned.ts = point.ts;
+    valid.push(cloned);
+  }
+  return valid.length > MAX_LOSS_HISTORY_POINTS ? valid.slice(-MAX_LOSS_HISTORY_POINTS) : valid;
+}
+
+function appendLossHistory(
+  history: LossHistoryPoint[],
+  incoming: readonly LossHistoryPoint[],
+): LossHistoryPoint[] {
+  for (const point of incoming) {
+    if (!isFiniteNum(point.step) || !isFiniteNum(point.loss)) continue;
+    const last = history[history.length - 1];
+    if (!last || last.step !== point.step || last.loss !== point.loss) {
+      const cloned: LossHistoryPoint = { step: point.step, loss: point.loss };
+      if (isFiniteNum(point.ts)) cloned.ts = point.ts;
+      history.push(cloned);
+    }
+  }
+  return history.length > MAX_LOSS_HISTORY_POINTS ? history.slice(-MAX_LOSS_HISTORY_POINTS) : history;
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
