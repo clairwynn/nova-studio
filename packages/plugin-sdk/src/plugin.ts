@@ -1,8 +1,8 @@
 import type { ComputeProvider, ComputeSession } from './compute.js';
 import type { DatasetProvider } from './dataset.js';
-import type { PluginDescriptor, PluginManifest } from './manifest.js';
+import type { PluginCategory, PluginDescriptor, PluginGroup, PluginManifest, PluginNavItem } from './manifest.js';
 import type { CloudDownloadProgress, StorageCloudProvider } from './storage.js';
-import type { TrainingEngine } from './training.js';
+import type { SampleImageEvent, TrainingEngine } from './training.js';
 import type { WorkflowAutomationPort } from './workflow.js';
 
 export interface Disposable {
@@ -55,6 +55,14 @@ export function isTerminalRunStatus(status: RunStatus): boolean {
   return TERMINAL_RUN_STATUS_SET.has(status);
 }
 
+export const MAX_LOSS_HISTORY_POINTS = 200;
+
+export interface LossHistoryPoint {
+  step: number;
+  loss: number;
+  ts?: number;
+}
+
 export interface RunRecord {
   id: string;
   pluginId: string;
@@ -80,6 +88,10 @@ export interface RunRecord {
     localOutputPath?: string;
     driveOutputPath?: string;
     autoStopped?: boolean;
+    lossHistory?: LossHistoryPoint[];
+    samples?: SampleImageEvent[];
+    preflightOk?: boolean;
+    downloadProgress?: CloudDownloadProgress | null;
   };
   autoStop: boolean;
   startedAt: number;
@@ -224,9 +236,39 @@ export interface PluginContext {
   registerDiagnostic(fn: () => Promise<PluginDiagnosticItem[]> | PluginDiagnosticItem[]): Disposable;
 }
 
+export interface PluginGroupDependencySummary {
+  group: PluginGroup;
+  optional: boolean;
+  satisfied: boolean;
+  activeProviders: string[];
+}
+
+export interface PluginGroupSummary {
+  id: PluginGroup;
+  label: string;
+  order: number;
+  totalCount: number;
+  activeCount: number;
+  pluginIds: string[];
+  plugins: PluginDescriptor[];
+  dependencies: PluginGroupDependencySummary[];
+}
+
+export interface SidebarNavItem extends PluginNavItem {
+  pluginId: string;
+  group: PluginGroup;
+  category: PluginCategory;
+}
+
 export interface PluginServerModule {
   activate(ctx: PluginContext): Promise<void> | void;
   deactivate?(): Promise<void> | void;
+  onMigrateSettings?(
+    fromVersion: number,
+    toVersion: number,
+    currentValues: Record<string, unknown>,
+    ctx?: { pluginId: string; manifest: PluginManifest },
+  ): Promise<Record<string, unknown>> | Record<string, unknown>;
 }
 
 export function defineServerPlugin(mod: PluginServerModule): PluginServerModule {
