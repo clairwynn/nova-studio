@@ -142,7 +142,7 @@ describe('Phase 01 server HTTP status guard, capabilities boundary, and v2 event
     }
   });
 
-  it('keeps /api/core/capabilities within P01 contract and streams NovaEventV2Additions over event bus + SSE', async () => {
+  it('exposes P02 /api/core/capabilities fields and streams NovaEventV2Additions over event bus + SSE', async () => {
     const { ctx } = await createIsolatedServer();
     const abortCtrl = new AbortController();
     const timeout = setTimeout(() => abortCtrl.abort(), 4000);
@@ -169,11 +169,21 @@ describe('Phase 01 server HTTP status guard, capabilities boundary, and v2 event
       expect(capRes.statusCode).toBe(200);
       const capBody = capRes.json<Record<string, unknown>>();
       expect(Object.keys(capBody).sort()).toEqual([
-        'computeProviders', 'datasetProviders', 'hasDatasetProvider', 'trainingEngines',
+        'computeProviders',
+        'datasetProviders',
+        'hasDatasetProvider',
+        'hasStorageProvider',
+        'hasWorkflowPort',
+        'storageProviders',
+        'trainingEngines',
+        'workflowPorts',
       ]);
-      for (const p02Key of ['storageProviders', 'workflowPorts', 'hasStorageProvider', 'hasWorkflowPort']) {
-        expect(p02Key in capBody).toBe(false);
-      }
+      expect(capBody).toMatchObject({
+        storageProviders: [{ id: 'ext.mock-storage', displayName: 'Mock Storage' }],
+        workflowPorts: [{ id: 'ext.mock-workflow' }],
+        hasStorageProvider: true,
+        hasWorkflowPort: true,
+      });
       dispStorage.dispose();
       dispWorkflow.dispose();
 

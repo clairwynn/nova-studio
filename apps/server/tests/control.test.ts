@@ -3,6 +3,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import type {
+  ComputeProvider,
+  DatasetProvider,
+  StorageCloudProvider,
+  TrainingEngine,
+  WorkflowAutomationPort,
+} from '@nova/plugin-sdk';
 import { createNovaServer } from '../src/app.js';
 import { checkExternalControlPermission } from '../src/controlApi.js';
 
@@ -383,5 +390,165 @@ describe('Server security, CORS, DNS rebinding, 503 propagation, token lifecycle
     expect(responses[0]).toEqual({ jsonrpc: '2.0', id: 0, result: {} });
     expect((responses[1]?.error as { code: number })?.code).toBe(-32601);
     expect((responses[2]?.result as { isError?: boolean })?.isError).toBe(true);
+  });
+});
+
+describe('P02 /api/core/capabilities discovery contract (0 plugins & multi-plugin)', () => {
+  it('returns complete capability schema for 0 plugins, multi-provider setups, and post-dispose teardown', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-cap-gate-'));
+    tmpDirs.push(dir);
+    const ctx = await createNovaServer({ rootDir: dir, dataDir: path.join(dir, 'data') });
+    const headers = { host: '127.0.0.1:8675' };
+    try {
+      const zeroRes = await ctx.app.inject({ method: 'GET', url: '/api/core/capabilities', headers });
+      expect(zeroRes.statusCode).toBe(200);
+      expect(zeroRes.json()).toEqual({
+        computeProviders: [],
+        trainingEngines: [],
+        datasetProviders: [],
+        storageProviders: [],
+        workflowPorts: [],
+        hasDatasetProvider: false,
+        hasStorageProvider: false,
+        hasWorkflowPort: false,
+      });
+
+      const mkCompute = (id: string, withExtras: boolean): ComputeProvider => ({
+        id,
+        displayName: `Compute ${id}`,
+        getOverview: async () => ({
+          providerId: id,
+          connected: true,
+          canMutate: false,
+          accounts: [],
+          sessions: [],
+          forwards: [],
+        }),
+        acquire: async () => {
+          throw new Error('not used');
+        },
+        release: async () => {},
+        extend: async () => ({ ok: true }),
+        exec: async () => ({ ok: true, exitCode: 0, stdout: '', stderr: '' }),
+        uploadFile: async () => {},
+        downloadFile: async () => {},
+        openPortForward: async () => {
+          throw new Error('not used');
+        },
+        closePortForward: async () => {},
+        ...(withExtras
+          ? {
+              mountStorage: async () => ({ ok: true, mountPath: '/mnt/drive' }),
+              packAndUploadDir: async () => ({ fileCount: 1, archiveBytes: 10 }),
+              downloadAndExtractDir: async () => ({ downloadedBytes: 10, fileCount: 1 }),
+            }
+          : {}),
+      });
+
+      const mkEngine = (id: string, withProfiles: boolean): TrainingEngine => ({
+        id,
+        displayName: `Engine ${id}`,
+        description: `Desc ${id}`,
+        getVersionInfo: async () => ({ pinnedRef: 'v1', mode: 'pinned' }),
+        listRecipes: async () => [],
+        importRecipe: async (r) => r,
+        buildInstallScript: () => '',
+        buildJobFiles: () => [],
+        buildLaunchScript: () => '',
+        parseLogLine: () => null,
+        ...(withProfiles ? { listModelProfiles: async () => [] } : {}),
+      });
+
+      const mkDataset = (id: string): DatasetProvider => ({
+        id,
+        listDatasets: async () => [],
+        getDataset: async () => null,
+      });
+
+      const mkStorage = (id: string): StorageCloudProvider => ({
+        id,
+        displayName: `Storage ${id}`,
+        ensureAssetsOnSession: async () => ({
+          ok: true,
+          resolvedPaths: {},
+          cacheHits: 0,
+          downloadedBytes: 0,
+          elapsedMs: 1,
+        }),
+        listCachedModels: async () => [],
+        evictCacheEntry: async () => true,
+        archiveArtifacts: async () => ({ ok: true, destinations: [] }),
+        checkSourceAccess: async () => ({ ok: true, detail: 'ok' }),
+      });
+
+      const mkWorkflow = (id: string): WorkflowAutomationPort => ({
+        id,
+        enqueue: async () => ({ queueId: `q-${id}` }),
+        listQueue: async () => [],
+      });
+
+      const disposables = [
+        ctx.registry.registerComputeProvider(mkCompute('ext.cp-full', true)),
+        ctx.registry.registerComputeProvider(mkCompute('ext.cp-basic', false)),
+        ctx.registry.registerTrainingEngine(mkEngine('ext.eng-v2', true)),
+        ctx.registry.registerTrainingEngine(mkEngine('ext.eng-v1', false)),
+        ctx.registry.registerDatasetProvider(mkDataset('ext.ds-main')),
+        ctx.registry.registerStorageProvider(mkStorage('ext.st-a')),
+        ctx.registry.registerStorageProvider(mkStorage('ext.st-b')),
+        ctx.registry.registerWorkflowPort(mkWorkflow('ext.wf-a')),
+        ctx.registry.registerWorkflowPort(mkWorkflow('ext.wf-b')),
+      ];
+
+      const multiRes = await ctx.app.inject({ method: 'GET', url: '/api/core/capabilities', headers });
+      expect(multiRes.statusCode).toBe(200);
+      expect(multiRes.json()).toEqual({
+        computeProviders: [
+          { id: 'ext.cp-full', displayName: 'Compute ext.cp-full', supportsStorageMount: true, supportsDirTransfer: true },
+          { id: 'ext.cp-basic', displayName: 'Compute ext.cp-basic', supportsStorageMount: false, supportsDirTransfer: false },
+        ],
+        trainingEngines: [
+          {
+            id: 'ext.eng-v2',
+            displayName: 'Engine ext.eng-v2',
+            description: 'Desc ext.eng-v2',
+            versionInfo: { pinnedRef: 'v1', mode: 'pinned' },
+            supportsModelProfiles: true,
+          },
+          {
+            id: 'ext.eng-v1',
+            displayName: 'Engine ext.eng-v1',
+            description: 'Desc ext.eng-v1',
+            versionInfo: { pinnedRef: 'v1', mode: 'pinned' },
+            supportsModelProfiles: false,
+          },
+        ],
+        datasetProviders: [{ id: 'ext.ds-main' }],
+        storageProviders: [
+          { id: 'ext.st-a', displayName: 'Storage ext.st-a' },
+          { id: 'ext.st-b', displayName: 'Storage ext.st-b' },
+        ],
+        workflowPorts: [{ id: 'ext.wf-a' }, { id: 'ext.wf-b' }],
+        hasDatasetProvider: true,
+        hasStorageProvider: true,
+        hasWorkflowPort: true,
+      });
+
+      for (const d of disposables) d.dispose();
+
+      const afterRes = await ctx.app.inject({ method: 'GET', url: '/api/core/capabilities', headers });
+      expect(afterRes.statusCode).toBe(200);
+      expect(afterRes.json()).toEqual({
+        computeProviders: [],
+        trainingEngines: [],
+        datasetProviders: [],
+        storageProviders: [],
+        workflowPorts: [],
+        hasDatasetProvider: false,
+        hasStorageProvider: false,
+        hasWorkflowPort: false,
+      });
+    } finally {
+      await ctx.close();
+    }
   });
 });
