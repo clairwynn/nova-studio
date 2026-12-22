@@ -16,6 +16,7 @@ import {
   type ReconcileActiveRunsOptions,
   type ReconcileActiveRunsSummary,
 } from './activeRunQueries.js';
+import { mergeRunMetrics, normalizeRunMetrics } from './runMetrics.js';
 
 const MAX_EVENTS_PER_RUN = 5000;
 
@@ -52,7 +53,7 @@ export class RunOrchestrator implements RunOrchestratorPort {
         input.session ? JSON.stringify(input.session) : null,
         input.remoteRunDir ?? null,
         JSON.stringify(input.config ?? {}),
-        JSON.stringify(input.metrics ?? {}),
+        JSON.stringify(normalizeRunMetrics(input.metrics)),
         input.autoStop ? 1 : 0,
         now,
         now,
@@ -101,15 +102,17 @@ export class RunOrchestrator implements RunOrchestratorPort {
     const now = Date.now();
     // Prevent terminal runs from regressing back to an active state unless finishedAt is explicitly cleared
     const requestedStatus = patch.status ?? existing.status;
-    const nextStatus =
-      isTerminalRunStatus(existing.status) && isActiveRunStatus(requestedStatus) && patch.finishedAt !== null
-        ? existing.status
-        : requestedStatus;
+    const blockedRegression =
+      isTerminalRunStatus(existing.status) && isActiveRunStatus(requestedStatus) && patch.finishedAt !== null;
+    const nextStatus = blockedRegression ? existing.status : requestedStatus;
     const nextSession = patch.session !== undefined ? patch.session : existing.session;
     const nextRemoteDir = patch.remoteRunDir !== undefined ? patch.remoteRunDir : existing.remoteRunDir;
     const nextLogOffset = patch.logOffset !== undefined ? patch.logOffset : existing.logOffset;
     const nextConfig = patch.config ? { ...existing.config, ...patch.config } : existing.config;
-    const nextMetrics = patch.metrics ? { ...existing.metrics, ...patch.metrics } : existing.metrics;
+    const nextMetrics =
+      !blockedRegression && patch.metrics
+        ? mergeRunMetrics(existing.metrics, patch.metrics)
+        : existing.metrics;
     const nextFinished =
       patch.finishedAt !== undefined
         ? patch.finishedAt

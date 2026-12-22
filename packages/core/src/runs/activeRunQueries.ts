@@ -6,6 +6,7 @@ import {
   type RunStatus,
 } from '@nova/plugin-sdk';
 import type { NovaDatabase, RunRow } from '../db/database.js';
+import { normalizeRunMetrics } from './runMetrics.js';
 
 const ACTIVE_STATUS_SQL_PLACEHOLDERS = ACTIVE_RUN_STATUSES.map(() => '?').join(',');
 const REATTACH_TIMEOUT_MS = 15_000;
@@ -49,7 +50,7 @@ export function mapRunRow(row: RunRow): RunRecord {
     remoteRunDir: row.remote_run_dir,
     logOffset: row.log_offset,
     config: safeJsonParse<Record<string, unknown>>(row.config_json, {}),
-    metrics: safeJsonParse<RunRecord['metrics']>(row.metrics_json, {}),
+    metrics: normalizeRunMetrics(safeJsonParse<RunRecord['metrics']>(row.metrics_json, {})),
     autoStop: row.auto_stop === 1,
     startedAt: row.started_at,
     updatedAt: row.updated_at,
