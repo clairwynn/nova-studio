@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import AdmZip from 'adm-zip';
+import type { StorageCloudProvider, WorkflowAutomationPort } from '@nova/plugin-sdk';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   CoreCapabilityRegistry,
@@ -482,5 +483,438 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
     expect(reattachedIds).toEqual(['run-train-1']);
     expect(orch2.listLogs('run-train-1')).toHaveLength(1);
     db2.close();
+  });
+});
+
+function makeStorageProvider(id: string): StorageCloudProvider {
+  return {
+    id,
+    displayName: `Storage ${id}`,
+    ensureAssetsOnSession: async () => ({
+      ok: true,
+      resolvedPaths: {},
+      cacheHits: 0,
+      downloadedBytes: 0,
+      elapsedMs: 0,
+    }),
+    listCachedModels: async () => [],
+    evictCacheEntry: async () => true,
+    archiveArtifacts: async () => ({ ok: true, destinations: [] }),
+    checkSourceAccess: async () => ({ ok: true, detail: 'ok' }),
+  };
+}
+
+function makeWorkflowPort(id: string): WorkflowAutomationPort {
+  return {
+    id,
+    enqueue: async () => ({ queueId: `queue-${id}` }),
+    listQueue: async () => [],
+  };
+}
+
+function createManifestPluginFixture(
+  parentDir: string,
+  manifest: Record<string, unknown> & { id: string },
+  serverCode: string,
+): string {
+  const dir = path.join(parentDir, manifest.id);
+  fs.mkdirSync(path.join(dir, 'dist'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'nova.plugin.json'), JSON.stringify(manifest));
+  fs.writeFileSync(path.join(dir, 'dist', 'server.mjs'), serverCode);
+  return dir;
+}
+
+function buildCapabilityPluginCode(storageId: string, workflowId: string, extraSetup = ''): string {
+  return `export default {
+    activate(ctx) {
+      ${extraSetup}
+      ctx.registry.registerStorageProvider({
+        id: ${JSON.stringify(storageId)},
+        displayName: ${JSON.stringify(`Storage ${storageId}`)},
+        ensureAssetsOnSession: async () => ({ ok: true, resolvedPaths: {}, cacheHits: 0, downloadedBytes: 0, elapsedMs: 0 }),
+        listCachedModels: async () => [],
+        evictCacheEntry: async () => true,
+        archiveArtifacts: async () => ({ ok: true, destinations: [] }),
+        checkSourceAccess: async () => ({ ok: true, detail: 'ok' }),
+      });
+      ctx.registry.registerWorkflowPort({
+        id: ${JSON.stringify(workflowId)},
+        enqueue: async () => ({ queueId: 'q' }),
+        listQueue: async () => [],
+      });
+    },
+  };`;
+}
+
+async function expectPluginInUseError(
+  promise: Promise<unknown>,
+  expectedPluginId: string,
+  expectedRunId: string,
+  expectedStatus: string,
+): Promise<void> {
+  let caught: unknown;
+  try {
+    await promise;
+  } catch (err) {
+    caught = err;
+  }
+  expect(caught).toBeInstanceOf(PluginInUseError);
+  const inUse = caught as PluginInUseError;
+  expect(inUse.code).toBe('PLUGIN_IN_USE');
+  expect(inUse.pluginId).toBe(expectedPluginId);
+  expect(inUse.activeRuns.some((r) => r.id === expectedRunId && r.status === expectedStatus)).toBe(true);
+}
+
+describe('Core P02 Hard Gates (Volume 2)', () => {
+  it('supports multi-slot StorageCloudProvider & WorkflowAutomationPort, blocks duplicates, and reclaims on disable/reload/uninstall without harming siblings', async () => {
+    const reg = new CoreCapabilityRegistry();
+    const sA = makeStorageProvider('ext.storage-a');
+    const sB = makeStorageProvider('ext.storage-b');
+    const dsA = reg.registerStorageProvider(sA);
+    const dsB = reg.registerStorageProvider(sB);
+    expect(reg.listStorageProviders().map((p) => p.id)).toEqual(['ext.storage-a', 'ext.storage-b']);
+    expect(reg.getStorageProvider('ext.storage-b')?.id).toBe('ext.storage-b');
+    expect(() => reg.registerStorageProvider(makeStorageProvider('ext.storage-a'))).toThrow(/已被其他活跃插件占用/);
+
+    const wA = makeWorkflowPort('ext.wf-a');
+    const wB = makeWorkflowPort('ext.wf-b');
+    const dwA = reg.registerWorkflowPort(wA);
+    const dwB = reg.registerWorkflowPort(wB);
+    expect(reg.listWorkflowPorts().map((p) => p.id)).toEqual(['ext.wf-a', 'ext.wf-b']);
+    expect(reg.getWorkflowPort('ext.wf-b')?.id).toBe('ext.wf-b');
+    expect(() => reg.registerWorkflowPort(makeWorkflowPort('ext.wf-a'))).toThrow(/已被其他活跃插件占用/);
+
+    // Disposing one slot must keep its sibling alive and repeated dispose must not evict a re-registered slot
+    dsB.dispose();
+    expect(reg.listStorageProviders().map((p) => p.id)).toEqual(['ext.storage-a']);
+    dsA.dispose();
+    const sAReplaced = reg.registerStorageProvider(makeStorageProvider('ext.storage-a'));
+    dsA.dispose();
+    expect(reg.getStorageProvider('ext.storage-a')).not.toBeNull();
+    sAReplaced.dispose();
+    expect(reg.getStorageProvider()).toBeNull();
+
+    dwB.dispose();
+    expect(reg.listWorkflowPorts().map((p) => p.id)).toEqual(['ext.wf-a']);
+    dwA.dispose();
+    const wAReplaced = reg.registerWorkflowPort(makeWorkflowPort('ext.wf-a'));
+    dwA.dispose();
+    expect(reg.getWorkflowPort('ext.wf-a')).not.toBeNull();
+    wAReplaced.dispose();
+    expect(reg.getWorkflowPort()).toBeNull();
+
+    // Real PluginManager multi-plugin coexistence, duplicate isolation, disable/enable/reload/uninstall reclamation
+    const root = makeTmpDir();
+    const builtinDir = path.join(root, 'plugins');
+    const userDir = path.join(root, 'user-plugins');
+    const stagingDir = path.join(root, 'staging');
+    fs.mkdirSync(builtinDir, { recursive: true });
+    fs.mkdirSync(stagingDir, { recursive: true });
+
+    createPluginFixture(builtinDir, 'ext.store-a', buildCapabilityPluginCode('ext.store-a', 'ext.wf-a'));
+    createPluginFixture(builtinDir, 'ext.store-b', buildCapabilityPluginCode('ext.store-b', 'ext.wf-b'));
+    createPluginFixture(
+      builtinDir,
+      'ext.store-dup',
+      buildCapabilityPluginCode(
+        'ext.store-a',
+        'ext.wf-dup-unused',
+        `ctx.registerRoute({ method: 'GET', path: '/probe', handler: () => ({ body: { ok: 1 } }) });`,
+      ),
+    );
+    createPluginFixture(
+      builtinDir,
+      'ext.wf-dup',
+      `export default {
+        activate(ctx) {
+          ctx.registerRoute({ method: 'GET', path: '/probe', handler: () => ({ body: { ok: 1 } }) });
+          ctx.registry.registerWorkflowPort({
+            id: 'ext.wf-a',
+            enqueue: async () => ({ queueId: 'dup' }),
+            listQueue: async () => [],
+          });
+        },
+      };`,
+    );
+
+    const db = new NovaDatabase(':memory:');
+    const events = new EventBus();
+    const registry = new CoreCapabilityRegistry();
+    const pm = new PluginManager(
+      { builtinPluginsDir: builtinDir, userPluginsDir: userDir, appDataRoot: root },
+      db,
+      events,
+      registry,
+      new RunOrchestrator(db, events),
+    );
+
+    await pm.discoverAndLoadAll();
+    expect(pm.getPlugin('ext.store-a')?.status).toBe('active');
+    expect(pm.getPlugin('ext.store-b')?.status).toBe('active');
+    expect(pm.getPlugin('ext.store-dup')?.status).toBe('error');
+    expect(pm.getPlugin('ext.store-dup')?.lastError).toMatch(/已被其他活跃插件占用/);
+    expect(pm.matchRoute('ext.store-dup', 'GET', '/probe')).toBeNull();
+    expect(pm.getPlugin('ext.wf-dup')?.status).toBe('error');
+    expect(pm.getPlugin('ext.wf-dup')?.lastError).toMatch(/已被其他活跃插件占用/);
+    expect(pm.matchRoute('ext.wf-dup', 'GET', '/probe')).toBeNull();
+    expect(registry.listStorageProviders().map((p) => p.id).sort()).toEqual(['ext.store-a', 'ext.store-b']);
+    expect(registry.listWorkflowPorts().map((p) => p.id).sort()).toEqual(['ext.wf-a', 'ext.wf-b']);
+
+    // Disable plugin A -> reclaim A's storage & workflow slots while sibling B remains live
+    await pm.disablePlugin('ext.store-a');
+    expect(registry.getStorageProvider('ext.store-a')).toBeNull();
+    expect(registry.getWorkflowPort('ext.wf-a')).toBeNull();
+    expect(registry.listStorageProviders().map((p) => p.id)).toEqual(['ext.store-b']);
+    expect(registry.listWorkflowPorts().map((p) => p.id)).toEqual(['ext.wf-b']);
+
+    // Re-enable A -> both slots return cleanly alongside B
+    await pm.enablePlugin('ext.store-a');
+    expect(registry.listStorageProviders().map((p) => p.id).sort()).toEqual(['ext.store-a', 'ext.store-b']);
+    expect(registry.listWorkflowPorts().map((p) => p.id).sort()).toEqual(['ext.wf-a', 'ext.wf-b']);
+
+    // Reload B -> old subscriptions reclaimed before re-register (no duplicate error), A untouched
+    await pm.reloadPlugin('ext.store-b');
+    expect(pm.getPlugin('ext.store-b')?.status).toBe('active');
+    expect(registry.listStorageProviders().map((p) => p.id).sort()).toEqual(['ext.store-a', 'ext.store-b']);
+    expect(registry.listWorkflowPorts().map((p) => p.id).sort()).toEqual(['ext.wf-a', 'ext.wf-b']);
+
+    // Hot-install user plugin and uninstall -> automatically reclaims its slots without harming A or B
+    const userSrc = createPluginFixture(
+      stagingDir,
+      'ext.store-user',
+      buildCapabilityPluginCode('ext.store-user', 'ext.wf-user'),
+    );
+    const installed = await pm.installFromFolder(userSrc);
+    expect(installed.status).toBe('active');
+    expect(registry.listStorageProviders().map((p) => p.id).sort()).toEqual([
+      'ext.store-a',
+      'ext.store-b',
+      'ext.store-user',
+    ]);
+    expect(registry.listWorkflowPorts().map((p) => p.id).sort()).toEqual(['ext.wf-a', 'ext.wf-b', 'ext.wf-user']);
+
+    await pm.uninstallPlugin('ext.store-user');
+    expect(registry.getStorageProvider('ext.store-user')).toBeNull();
+    expect(registry.getWorkflowPort('ext.wf-user')).toBeNull();
+    expect(registry.listStorageProviders().map((p) => p.id).sort()).toEqual(['ext.store-a', 'ext.store-b']);
+    expect(registry.listWorkflowPorts().map((p) => p.id).sort()).toEqual(['ext.wf-a', 'ext.wf-b']);
+
+    await pm.shutdownAll();
+    db.close();
+  });
+
+  it('runs settings migration exactly once across first activation, disable, enable, reload, and restart', async () => {
+    const root = makeTmpDir();
+    const builtinDir = path.join(root, 'plugins');
+    const userDir = path.join(root, 'user-plugins');
+    const dbPath = path.join(root, 'nova.db');
+    const migrationLogPath = path.join(root, 'migrations.jsonl');
+    fs.mkdirSync(builtinDir, { recursive: true });
+
+    const pluginId = 'ext.migrate-v2';
+    createManifestPluginFixture(
+      builtinDir,
+      {
+        id: pluginId,
+        name: 'Migrate V2 Fixture',
+        version: '2.0.0',
+        apiVersion: '1',
+        category: 'utility',
+        settingsSchemaVersion: 2,
+        entry: { server: './dist/server.mjs' },
+        contributes: {
+          navItems: [],
+          topbarWidget: false,
+          settings: [
+            { key: 'endpoint', label: 'Endpoint', type: 'text' },
+            { key: 'apiKey', label: 'API Key', type: 'password', secret: true },
+          ],
+        },
+        permissions: [],
+      },
+      `import fs from 'node:fs';
+      const LOG_PATH = ${JSON.stringify(migrationLogPath)};
+      export default {
+        onMigrateSettings(fromVersion, toVersion, currentValues) {
+          fs.appendFileSync(LOG_PATH, JSON.stringify({ fromVersion, toVersion, currentValues }) + '\\n');
+          const next = { ...currentValues };
+          if (typeof next.oldEndpoint === 'string') {
+            next.endpoint = next.oldEndpoint;
+            delete next.oldEndpoint;
+          }
+          next.migrated = true;
+          return next;
+        },
+        activate(ctx) {
+          ctx.registerRoute({
+            method: 'GET',
+            path: '/settings',
+            handler: () => ({ body: ctx.settings.getAll() }),
+          });
+        },
+      };`,
+    );
+
+    const readMigrations = (): { fromVersion: number; toVersion: number; currentValues: Record<string, unknown> }[] => {
+      if (!fs.existsSync(migrationLogPath)) return [];
+      return fs
+        .readFileSync(migrationLogPath, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { fromVersion: number; toVersion: number; currentValues: Record<string, unknown> });
+    };
+
+    const db1 = new NovaDatabase(dbPath);
+    db1.setSetting(pluginId, 'oldEndpoint', 'https://legacy.example.com');
+    db1.setSetting(pluginId, 'apiKey', 'secret-token', true);
+
+    const events1 = new EventBus();
+    const pm1 = new PluginManager(
+      { builtinPluginsDir: builtinDir, userPluginsDir: userDir, appDataRoot: root },
+      db1,
+      events1,
+      new CoreCapabilityRegistry(),
+      new RunOrchestrator(db1, events1),
+    );
+
+    await pm1.discoverAndLoadAll();
+    expect(pm1.getPlugin(pluginId)?.status).toBe('active');
+    const firstMigrations = readMigrations();
+    expect(firstMigrations).toHaveLength(1);
+    expect(firstMigrations[0]?.fromVersion).toBe(0);
+    expect(firstMigrations[0]?.toVersion).toBe(2);
+    expect(firstMigrations[0]?.currentValues.oldEndpoint).toBe('https://legacy.example.com');
+
+    // _schemaVersion=2 is persisted in SQLite and hidden from ordinary settings snapshots
+    const rawVersionRow = db1.db
+      .prepare('SELECT value_json FROM settings WHERE scope = ? AND key = ?')
+      .get(pluginId, '_schemaVersion') as { value_json: string } | undefined;
+    expect(rawVersionRow?.value_json).toBe('2');
+    expect(db1.getScopeSchemaVersion(pluginId)).toBe(2);
+    expect(db1.getScopeSettings(pluginId)).toEqual({
+      endpoint: 'https://legacy.example.com',
+      apiKey: 'secret-token',
+      migrated: true,
+    });
+    expect(db1.getScopeSettings(pluginId, true)).toEqual({
+      endpoint: 'https://legacy.example.com',
+      apiKey: '__REDACTED__',
+      migrated: true,
+    });
+
+    const routeMatch = pm1.matchRoute(pluginId, 'GET', '/settings');
+    expect(routeMatch).not.toBeNull();
+    const settingsRes = await routeMatch!.route.handler({
+      method: 'GET',
+      path: '/settings',
+      query: {},
+      params: {},
+      body: undefined,
+      headers: {},
+      signal: new AbortController().signal,
+    });
+    expect(Object.hasOwn(settingsRes.body as Record<string, unknown>, '_schemaVersion')).toBe(false);
+
+    // Disable -> enable -> reload must remain strictly idempotent (migrationsCount === 1)
+    await pm1.disablePlugin(pluginId);
+    expect(pm1.getPlugin(pluginId)?.status).toBe('disabled');
+    await pm1.enablePlugin(pluginId);
+    expect(pm1.getPlugin(pluginId)?.status).toBe('active');
+    await pm1.reloadPlugin(pluginId);
+    expect(pm1.getPlugin(pluginId)?.status).toBe('active');
+    expect(readMigrations()).toHaveLength(1);
+    expect(db1.getScopeSchemaVersion(pluginId)).toBe(2);
+
+    await pm1.shutdownAll();
+    db1.close();
+
+    // Restart with fresh NovaDatabase & PluginManager against the same SQLite file
+    const db2 = new NovaDatabase(dbPath);
+    const events2 = new EventBus();
+    const pm2 = new PluginManager(
+      { builtinPluginsDir: builtinDir, userPluginsDir: userDir, appDataRoot: root },
+      db2,
+      events2,
+      new CoreCapabilityRegistry(),
+      new RunOrchestrator(db2, events2),
+    );
+    await pm2.discoverAndLoadAll();
+    expect(pm2.getPlugin(pluginId)?.status).toBe('active');
+    expect(readMigrations()).toHaveLength(1);
+    expect(db2.getScopeSchemaVersion(pluginId)).toBe(2);
+    expect(db2.getScopeSettings(pluginId)).toEqual({
+      endpoint: 'https://legacy.example.com',
+      apiKey: 'secret-token',
+      migrated: true,
+    });
+    await pm2.shutdownAll();
+    db2.close();
+  });
+
+  it('blocks disablePlugin and uninstallPlugin with PluginInUseError (PLUGIN_IN_USE) for preflight and downloading runs across pluginId/providerId/engineId', async () => {
+    const root = makeTmpDir();
+    const builtinDir = path.join(root, 'plugins');
+    const userDir = path.join(root, 'user-plugins');
+    const stagingDir = path.join(root, 'staging');
+    fs.mkdirSync(builtinDir, { recursive: true });
+    fs.mkdirSync(stagingDir, { recursive: true });
+
+    const db = new NovaDatabase(':memory:');
+    const events = new EventBus();
+    const runs = new RunOrchestrator(db, events);
+    const pm = new PluginManager(
+      { builtinPluginsDir: builtinDir, userPluginsDir: userDir, appDataRoot: root },
+      db,
+      events,
+      new CoreCapabilityRegistry(),
+      runs,
+    );
+
+    const statuses: readonly ('preflight' | 'downloading')[] = ['preflight', 'downloading'];
+    const roles: readonly { field: 'pluginId' | 'providerId' | 'engineId'; slug: string }[] = [
+      { field: 'pluginId', slug: 'plugin' },
+      { field: 'providerId', slug: 'provider' },
+      { field: 'engineId', slug: 'engine' },
+    ];
+
+    for (const status of statuses) {
+      for (const role of roles) {
+        const pluginId = `ext.busy-${status}-${role.slug}`;
+        const srcDir = createPluginFixture(stagingDir, pluginId, 'export default { activate() {} };');
+        const installed = await pm.installFromFolder(srcDir);
+        expect(installed.sourceType).toBe('user');
+        expect(installed.status).toBe('active');
+
+        const runId = `run-${status}-${role.slug}`;
+        runs.createRun({
+          id: runId,
+          pluginId: role.field === 'pluginId' ? pluginId : 'ext.other-app',
+          kind: 'train',
+          title: `Active ${status} via ${role.field}`,
+          status,
+          providerId: role.field === 'providerId' ? pluginId : 'ext.other-provider',
+          engineId: role.field === 'engineId' ? pluginId : 'ext.other-engine',
+          session: null,
+          config: {},
+          metrics: {},
+          autoStop: true,
+        });
+
+        await expectPluginInUseError(pm.disablePlugin(pluginId), pluginId, runId, status);
+        expect(pm.getPlugin(pluginId)?.status).toBe('active');
+
+        await expectPluginInUseError(pm.uninstallPlugin(pluginId), pluginId, runId, status);
+        expect(pm.getPlugin(pluginId)?.status).toBe('active');
+
+        // Once the run reaches a terminal state, uninstall succeeds cleanly
+        runs.updateRun(runId, { status: 'stopped' });
+        await pm.uninstallPlugin(pluginId);
+        expect(pm.getPlugin(pluginId)).toBeNull();
+      }
+    }
+
+    await pm.shutdownAll();
+    db.close();
   });
 });
