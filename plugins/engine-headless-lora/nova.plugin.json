@@ -10,6 +10,7 @@
     "server": "./dist/server.mjs"
   },
   "contributes": {
+    "group": "training",
     "navItems": [],
     "topbarWidget": false,
     "settings": [
