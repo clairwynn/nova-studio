@@ -1,45 +1,123 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type {
-  ComputeProvider,
-  ComputeSession,
-  DatasetRecord,
-  Disposable,
-  PluginContext,
-  RemoteTrainContext,
-  RunRecord,
-  TrainingEngine,
-  TrainJobSpec,
+import {
+  VALID_GPU_TIERS,
+  type ComputeProvider,
+  type ComputeSession,
+  type DatasetRecord,
+  type Disposable,
+  type GpuTier,
+  type PluginContext,
+  type RemoteTrainContext,
+  type RunRecord,
+  type TrainingEngine,
+  type TrainJobSpec,
 } from '@nova/plugin-sdk';
-import { monitorRemoteAndFinish, type ActiveRunControl } from './monitor.js';
-import { isProtectedGpu, shouldReleaseOnPrelaunchFailure, shQuote } from './policy.js';
-import type { StartTrainPayload } from './validator.js';
+import {
+  computeWeightFingerprint,
+  INTERNAL_RESUME_FINGERPRINT_KEY,
+  normalizeArtifactRelPath,
+  resolveResumeInputFingerprint,
+  type WeightFingerprint,
+} from './artifactPolicy.js';
+import { monitorRemoteAndFinish, type ActiveRunControl, type TrainerRunMetrics } from './monitor.js';
+import { isProtectedGpu, resolveSafeLocalOutputDir, shouldReleaseOnPrelaunchFailure, shQuote } from './policy.js';
+import { resolveGpuVramGb, type StartTrainPayload } from './validator.js';
 
 export interface TrainPipelineArgs {
-  ctx: PluginContext;
-  run: RunRecord;
-  ctrl: ActiveRunControl;
-  grabLock: Disposable;
-  cleanupControl: (runId: string) => void;
-  provider: ComputeProvider;
-  engine: TrainingEngine;
-  profileId: string;
-  dataset: DatasetRecord;
-  body: StartTrainPayload;
-  resolvedConfig: Record<string, unknown>;
-  extraConfig: Record<string, unknown>;
-  safeJobName: string;
-  remoteRunDir: string;
-  remoteDatasetDir: string;
-  remoteOutputDir: string;
-  remoteSecretsPath: string;
-  effectiveUseDrive: boolean;
-  driveSubdir: string;
-  driveOutputDir?: string;
-  localOutputDir: string;
-  resumePath: string;
-  protectedG4: boolean;
+  ctx: PluginContext; run: RunRecord; ctrl: ActiveRunControl; grabLock: Disposable;
+  cleanupControl: (runId: string) => void; provider: ComputeProvider; engine: TrainingEngine;
+  profileId: string; dataset: DatasetRecord; body: StartTrainPayload;
+  resolvedConfig: Record<string, unknown>; extraConfig: Record<string, unknown>;
+  safeJobName: string; remoteRunDir: string; remoteDatasetDir: string;
+  remoteOutputDir: string; remoteSecretsPath: string;
+  effectiveUseDrive: boolean; driveSubdir: string; driveOutputDir?: string;
+  localOutputDir: string; resumePath: string; protectedG4: boolean;
+}
+
+const normCase = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
+const isInsideRootDir = (rootReal: string, targetReal: string): boolean => {
+  const rel = path.relative(normCase(rootReal), normCase(targetReal));
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+};
+
+export function sanitizeRunIdSegment(runId: string): string {
+  const cleaned = runId.trim().replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '').replace(/\.{2,}/g, '_');
+  return !cleaned ? 'run' : cleaned.length > 64 ? cleaned.slice(-64) : cleaned;
+}
+
+export function buildIsolatedOutputSegment(safeJobName: string, runId: string): string {
+  const safeId = sanitizeRunIdSegment(runId);
+  const maxPrefix = Math.max(1, 120 - 2 - safeId.length);
+  const cleanJob = safeJobName.trim().replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '').replace(/\.{2,}/g, '_');
+  const prefix = (cleanJob || 'nova_run').slice(0, maxPrefix).replace(/\.+$/, '') || 'nova_run';
+  return `${prefix}__${safeId}`;
+}
+
+function hasRunIdTag(dirPath: string, runId: string): boolean {
+  const cleanId = runId.trim();
+  if (!cleanId) return false;
+  const base = normCase(path.basename(path.resolve(dirPath)));
+  const raw = normCase(cleanId);
+  const safe = normCase(sanitizeRunIdSegment(cleanId));
+  return base === raw || base === safe || base.endsWith(`__${raw}`) || base.endsWith(`__${safe}`);
+}
+
+export function resolveIsolatedLocalOutputDir(outputRoot: string, safeJobName: string, runId: string): string {
+  const segment = buildIsolatedOutputSegment(safeJobName, runId);
+  if (/[\\/]/.test(segment) || segment === '.' || segment === '..') throw new Error(`非法任务隔离目录名：${segment}`);
+  const candidate = resolveSafeLocalOutputDir(outputRoot, segment);
+  const resolvedRoot = path.resolve(outputRoot);
+  let rootReal = resolvedRoot;
+  try {
+    if (!fs.statSync(resolvedRoot).isDirectory()) throw new Error(`本地输出根非目录：${resolvedRoot}`);
+    rootReal = fs.realpathSync(resolvedRoot);
+  } catch (err) { if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err; }
+  try {
+    const lst = fs.lstatSync(candidate);
+    if (lst.isSymbolicLink() || !lst.isDirectory()) throw new Error(`本地输出目录不安全或非目录：${candidate}`);
+    if (!isInsideRootDir(rootReal, fs.realpathSync(candidate))) throw new Error(`本地输出目录越界：${candidate}`);
+  } catch (err) { if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err; }
+  return candidate;
+}
+
+export function resolveReattachLocalOutputDir(run: RunRecord, outputRoot: string, safeJobName: string): string {
+  const raw = typeof run.config?.localOutputDir === 'string' ? run.config.localOutputDir.trim() : '';
+  if (raw && !raw.includes('\0') && path.isAbsolute(raw)) {
+    const candidate = path.resolve(raw);
+    const resolvedRoot = path.resolve(outputRoot);
+    let rootReal = resolvedRoot;
+    try { rootReal = fs.realpathSync(resolvedRoot); } catch { /* lexical fallback */ }
+    const lexicalInside = isInsideRootDir(resolvedRoot, candidate);
+    if (lexicalInside || hasRunIdTag(candidate, run.id)) {
+      try {
+        const lst = fs.lstatSync(candidate);
+        if (!lst.isSymbolicLink() && lst.isDirectory() && (!lexicalInside || isInsideRootDir(rootReal, fs.realpathSync(candidate)))) {
+          return candidate;
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          try {
+            const parent = path.dirname(candidate);
+            const pLst = fs.lstatSync(parent);
+            if (!pLst.isSymbolicLink() && pLst.isDirectory() && (!lexicalInside || isInsideRootDir(rootReal, path.join(fs.realpathSync(parent), path.basename(candidate))))) {
+              return candidate;
+            }
+          } catch (pErr) { if ((pErr as NodeJS.ErrnoException)?.code === 'ENOENT') return candidate; }
+        }
+      }
+    }
+  }
+  return resolveIsolatedLocalOutputDir(outputRoot, safeJobName, run.id);
+}
+
+function resolveSessionVramGb(session: ComputeSession, body: StartTrainPayload): number {
+  if (typeof session.vramMib === 'number' && Number.isFinite(session.vramMib) && session.vramMib > 0) {
+    return Math.round((session.vramMib / 1024) * 10) / 10;
+  }
+  const hw = (VALID_GPU_TIERS as readonly string[]).includes(session.hardware) ? (session.hardware as GpuTier) : body.hardware;
+  return resolveGpuVramGb(hw, { gpuVramGb: body.gpuVramGb, highMem: body.highMem ?? session.highMem });
 }
 
 export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<void> {
@@ -54,17 +132,17 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
   let trainingLaunched = false;
   let secretsUploaded = false;
 
+  Object.assign(ctrl, {
+    provider, engine, profileId, remoteRunDir, remoteDatasetDir,
+    remoteOutputDir, remoteSecretsPath, driveOutputDir, localOutputDir,
+  });
+
   try {
     session = await provider.acquire(
       {
-        hardware: body.hardware,
-        highMem: body.highMem,
-        minVramMib: body.minVramMib ?? 0,
-        reuseSession: body.reuseSession,
-        autoRetry: body.autoRetry !== false,
-        retryIntervalSec: body.retryIntervalSec ?? 15,
-        maxAttempts: body.maxAttempts ?? 20,
-        labelPrefix: 'nova-train',
+        hardware: body.hardware, highMem: body.highMem, minVramMib: body.minVramMib ?? 0,
+        reuseSession: body.reuseSession, autoRetry: body.autoRetry !== false,
+        retryIntervalSec: body.retryIntervalSec ?? 15, maxAttempts: body.maxAttempts ?? 20, labelPrefix: 'nova-train',
       },
       (ev) => {
         ctx.runs.appendLog(runId, ev.stage === 'warning' ? 'warn' : 'info', `[抢卡] ${ev.message}`);
@@ -73,7 +151,10 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
       ctrl.abort.signal,
     );
     grabLock.dispose();
-    ctx.runs.updateRun(runId, { session });
+    ctrl.session = session;
+    const sessionGpuVramGb = resolveSessionVramGb(session, body);
+    const acquireMetrics: TrainerRunMetrics = { preflightOk: true, ...(sessionGpuVramGb > 0 ? { gpuVramGb: sessionGpuVramGb } : {}) };
+    ctx.runs.updateRun(runId, { session, metrics: acquireMetrics });
 
     if (effectiveUseDrive && provider.mountStorage) {
       ctx.runs.updateRun(runId, { status: 'mounting', metrics: { message: '正在挂载 Google Drive...' } });
@@ -115,25 +196,36 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
       extraConfig,
     };
 
-    const ckptRemoteDir = engine.resolveCheckpointRemoteDir?.(spec, runCtx) ?? remoteOutputDir;
-    const mkdirRes = await provider.exec(
-      session,
-      `mkdir -p ${shQuote(remoteRunDir)} ${shQuote(remoteDatasetDir)} ${shQuote(remoteOutputDir)} ${shQuote(ckptRemoteDir)}`,
-      { timeoutMs: 30_000, signal: ctrl.abort.signal },
-    );
+    const ckptRemoteDir = resumePath ? (engine.resolveCheckpointRemoteDir?.(spec, runCtx) ?? `${remoteRunDir}/resume`) : '';
+    const mkdirDirs = [remoteRunDir, remoteDatasetDir, remoteOutputDir, ...(ckptRemoteDir ? [ckptRemoteDir] : [])].map(shQuote).join(' ');
+    const mkdirRes = await provider.exec(session, `mkdir -p ${mkdirDirs}`, { timeoutMs: 30_000, signal: ctrl.abort.signal });
     if (!mkdirRes.ok) throw new Error(mkdirRes.error || mkdirRes.stderr || '创建云端任务目录失败');
 
     const up = await provider.packAndUploadDir!(session, dataset.localPath, remoteDatasetDir, { signal: ctrl.abort.signal });
     ctx.runs.appendLog(runId, 'info', `[+] 数据集已上传并校验（${up.fileCount} 文件，${(up.archiveBytes / (1024 * 1024)).toFixed(1)} MB）`);
 
+    let remoteCkptPath = '';
     if (resumePath) {
-      const remoteCkptPath = `${ckptRemoteDir}/${path.basename(resumePath)}`;
-      ctx.runs.appendLog(runId, 'info', `[*] 正在上传断点续训检查点至 ${remoteCkptPath}`);
+      remoteCkptPath = `${ckptRemoteDir}/${path.basename(resumePath)}`;
+      const outPrefix = remoteOutputDir.endsWith('/') ? remoteOutputDir : `${remoteOutputDir}/`;
+      const remoteRelPath = remoteCkptPath.startsWith(outPrefix)
+        ? normalizeArtifactRelPath(remoteCkptPath.slice(outPrefix.length)) : undefined;
+      const baseFp = computeWeightFingerprint(resumePath, remoteRelPath) ?? resolveResumeInputFingerprint(run, ctrl.resumeInputFingerprint);
+      const resumeFp: WeightFingerprint | undefined = baseFp ? { ...baseFp, ...(remoteRelPath ? { remoteRelPath } : {}) } : undefined;
+      if (resumeFp) {
+        ctrl.resumeInputFingerprint = resumeFp;
+        const curRun = ctx.runs.getRun(runId) ?? run;
+        ctx.runs.updateRun(runId, { config: { ...curRun.config, [INTERNAL_RESUME_FINGERPRINT_KEY]: resumeFp } });
+      }
+      ctx.runs.appendLog(runId, 'info', remoteRelPath
+        ? `[*] 正在上传断点续训输入至 ${remoteCkptPath}（已记录内容指纹，未变更原件不计入本次新产物）`
+        : `[*] 正在上传断点续训输入至隔离目录 ${remoteCkptPath}`);
       await provider.uploadFile(session, resumePath, remoteCkptPath, { signal: ctrl.abort.signal });
     }
 
-    const files = engine.buildJobFiles(spec, runCtx);
-    files.push({ remotePath: `${remoteRunDir}/_run_train.sh`, content: engine.buildLaunchScript(spec, runCtx), mode: '0755' });
+    const remoteSpec: TrainJobSpec = remoteCkptPath ? { ...spec, resumeCheckpointPath: remoteCkptPath } : spec;
+    const files = engine.buildJobFiles(remoteSpec, runCtx);
+    files.push({ remotePath: `${remoteRunDir}/_run_train.sh`, content: engine.buildLaunchScript(remoteSpec, runCtx), mode: '0755' });
     if (hfToken) files.push({ remotePath: remoteSecretsPath, content: `export HF_TOKEN=${shQuote(hfToken)}\n`, mode: '0600' });
 
     for (const f of files) {
@@ -146,9 +238,7 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
           const chmodRes = await provider.exec(session, `chmod ${f.mode} ${shQuote(f.remotePath)}`, { timeoutMs: 20_000, signal: ctrl.abort.signal });
           if (!chmodRes.ok) throw new Error(chmodRes.error || `chmod ${f.mode} 失败`);
         }
-      } finally {
-        fs.rmSync(tmp, { force: true });
-      }
+      } finally { fs.rmSync(tmp, { force: true }); }
     }
 
     ctx.runs.updateRun(runId, { status: 'installing', metrics: { message: `正在云端部署训练器引擎（${engine.displayName}）...` } });
@@ -170,32 +260,35 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
     const monitorRun: RunRecord = isG4Session ? { ...latestRun, autoStop: false } : latestRun;
     await monitorRemoteAndFinish({
       ctx, run: monitorRun, ctrl, provider, engine, session, remoteRunDir, remoteOutputDir,
-      useDrive: effectiveUseDrive, driveOutputDir, localOutputDir,
+      useDrive: effectiveUseDrive, driveOutputDir, localOutputDir, requireVerifiedRecovery: true,
     });
   } catch (err) {
     grabLock.dispose();
-    if (ctrl.pluginDisposing) return;
+    if (ctrl.pluginDisposing || ctrl.gracefulStopFailed) return;
     const msg = err instanceof Error ? err.message : String(err);
     ctx.runs.appendLog(runId, 'error', `[!] 任务中止：${msg}`);
     if (session && secretsUploaded && !trainingLaunched) {
       await provider.exec(session, `rm -f ${shQuote(remoteSecretsPath)}`, { timeoutMs: 15_000, ignoreCancel: true }).catch(() => {});
     }
     const isG4Fail = protectedG4 || isProtectedGpu(session?.hardware, session?.gpuName);
-    const shouldReleaseOnFail = session
+    const shouldReleaseOnFail = session && !(isG4Fail || Boolean(session?.reused))
       ? shouldReleaseOnPrelaunchFailure({
           autoStop: run.autoStop, reused: Boolean(session.reused), trainingLaunched,
           cancelledByUser: ctrl.cancelled, stopSessionOnCancel: ctrl.stopSessionRequested,
-          hardware: isG4Fail ? 'G4' : (session.hardware ?? body.hardware),
-          gpuName: session.gpuName,
+          hardware: isG4Fail ? 'G4' : (session.hardware ?? body.hardware), gpuName: session.gpuName,
         })
       : false;
+    let releasedOk = false;
     if (session && shouldReleaseOnFail) {
       ctx.runs.appendLog(runId, 'warn', `[*] 正在回收云卡 ${session.name} 避免空转计费...`);
-      await provider.release(session).catch(() => {});
+      try { await provider.release(session); releasedOk = true; }
+      catch (relErr) {
+        ctx.runs.appendLog(runId, 'warn', `[!] 回收云卡失败，请前往云端算力页手动确认：${relErr instanceof Error ? relErr.message : String(relErr)}`);
+      }
     }
     ctx.runs.updateRun(runId, {
       status: ctrl.cancelled ? 'stopped' : 'failed',
-      metrics: { message: msg, autoStopped: shouldReleaseOnFail, authUrl: undefined, authAccountEmail: undefined },
+      metrics: { message: msg, autoStopped: releasedOk, authUrl: undefined, authAccountEmail: undefined },
     });
   } finally {
     grabLock.dispose();

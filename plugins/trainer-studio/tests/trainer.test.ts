@@ -1,8 +1,10 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import React from 'react';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type {
   AcquireGpuRequest,
   CapabilityRegistry,
@@ -15,6 +17,7 @@ import type {
   ModelProfile,
   NovaEvent,
   PluginContext,
+  PluginClientHost,
   PluginManifest,
   PluginRouteDefinition,
   PluginServerModule,
@@ -35,7 +38,14 @@ import {
   shouldAutoStopAfterFinish,
   shouldReleaseOnPrelaunchFailure,
 } from '../src/policy.js';
-import trainerPlugin, { parseModelProfileInput } from '../src/server.js';
+import trainerPlugin, {
+  parseModelProfileInput,
+  type RunHistoryItem,
+  type RunWizardPatch,
+} from '../src/server.js';
+import type { ActiveRunControl, TrainerRunMetrics } from '../src/monitor.js';
+import { monitorRemoteAndFinish } from '../src/monitor.js';
+import { finishCompletedOrGracefulRun } from '../src/monitorFinish.js';
 import {
   applyAutoFixPatch,
   applyPresetToState,
@@ -52,11 +62,82 @@ import {
   type EstimateResponse,
   type UserTrainingPreset,
 } from '../src/ui/wizardTypes.js';
+import { FocusMonitor } from '../src/ui/FocusMonitor.js';
+import { RunHistoryDrawer } from '../src/ui/RunHistoryDrawer.js';
+import { SampleGallery } from '../src/ui/SampleGallery.js';
+import {
+  appendSampleFromEvent,
+  applyRunConfigToWizardState,
+  extractRunSamples,
+  formatLossMetric,
+  formatSpeedMetric,
+  formatStepMetric,
+  formatVramMetric,
+  groupSamplesByStep,
+  isProtectedRunSession,
+  resolvePipelineStages,
+  toSparklinePoints,
+  TRAIN_PIPELINE_STAGES,
+  type RunHistoryItem as UiRunHistoryItem,
+} from '../src/ui/monitorTypes.js';
 import { parseYamlOrJson } from '../src/yamlParser.js';
 
 const TMP_PREFIX = 'nova-p08-test-';
 const TRAINER_PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WORKSPACE_PLUGINS_ROOT = path.resolve(TRAINER_PLUGIN_ROOT, '..');
+
+interface MiniSafetensorsOptions {
+  fillByte?: number;
+  tensorName?: string;
+  dataBytes?: number;
+  tag?: string;
+  metadata?: Record<string, string>;
+}
+
+function makeMiniSafetensors(opts: MiniSafetensorsOptions = {}): Buffer {
+  const fillByte = opts.fillByte ?? 1;
+  const tensorName = opts.tensorName ?? 'lora_down.weight';
+  const dataBytes = opts.dataBytes ?? 16;
+  const headerObj: Record<string, unknown> = {
+    [tensorName]:
+      dataBytes % 4 === 0
+        ? { dtype: 'F32', shape: [dataBytes / 4], data_offsets: [0, dataBytes] }
+        : { dtype: 'U8', shape: [dataBytes], data_offsets: [0, dataBytes] },
+  };
+  const meta: Record<string, string> = { ...(opts.metadata ?? {}) };
+  if (opts.tag !== undefined) meta.tag = opts.tag;
+  if (Object.keys(meta).length > 0) headerObj.__metadata__ = meta;
+  let headerStr = JSON.stringify(headerObj);
+  headerStr = headerStr.padEnd(Math.ceil(headerStr.length / 8) * 8, ' ');
+  const headerBuf = Buffer.from(headerStr, 'utf8');
+  const lenBuf = Buffer.alloc(8);
+  lenBuf.writeBigUInt64LE(BigInt(headerBuf.length));
+  return Buffer.concat([lenBuf, headerBuf, Buffer.alloc(dataBytes, fillByte)]);
+}
+
+function makeExactSizeMiniSafetensors(totalBytes: number, fillByte = 1): Buffer {
+  const dataBytes = totalBytes - 80;
+  if (dataBytes <= 0) throw new Error(`totalBytes must be > 80, got ${totalBytes}`);
+  const headerObj = { w: { dtype: 'U8', shape: [dataBytes], data_offsets: [0, dataBytes] } };
+  let headerStr = JSON.stringify(headerObj);
+  if (headerStr.length > 72) throw new Error(`Header too long (${headerStr.length}) for exact size ${totalBytes}`);
+  headerStr = headerStr.padEnd(72, ' ');
+  const headerBuf = Buffer.from(headerStr, 'utf8');
+  const lenBuf = Buffer.alloc(8);
+  lenBuf.writeBigUInt64LE(BigInt(headerBuf.length));
+  return Buffer.concat([lenBuf, headerBuf, Buffer.alloc(dataBytes, fillByte)]);
+}
+
+function readMiniSafetensorsTag(filePath: string): string | null {
+  const buf = fs.readFileSync(filePath);
+  if (buf.length < 10) return null;
+  const headerLen = Number(buf.readBigUInt64LE(0));
+  if (8 + headerLen > buf.length) return null;
+  const parsed = JSON.parse(buf.subarray(8, 8 + headerLen).toString('utf8')) as {
+    __metadata__?: Record<string, string>;
+  };
+  return parsed.__metadata__?.tag ?? null;
+}
 
 const CRC_TABLE: Uint32Array = (() => {
   const table = new Uint32Array(256);
@@ -124,6 +205,11 @@ interface MockComputeBehavior {
   downloadResult?: { downloadedBytes: number; fileCount: number };
   downloadError?: string;
   liveSessions?: ComputeSession[];
+  writeDownloadedFiles?: boolean;
+  onExec?: (session: ComputeSession, script: string, opts?: ExecOptions) => Promise<ExecResult | null | undefined> | ExecResult | null | undefined;
+  onDownloadFile?: (session: ComputeSession, remotePath: string, localPath: string, opts?: { signal?: AbortSignal }) => Promise<void>;
+  onDownloadDir?: (session: ComputeSession, remoteDir: string, localDir: string) => Promise<{ downloadedBytes: number; fileCount: number }>;
+  onRelease?: (session: ComputeSession) => Promise<void>;
 }
 
 interface MockComputeHarness {
@@ -189,16 +275,23 @@ function createMockComputeProvider(initial: MockComputeBehavior = {}): MockCompu
     release: async (session) => {
       releaseCalls += 1;
       releasedSessions.push(session);
+      if (behavior.onRelease) await behavior.onRelease(session);
     },
     extend: async () => ({ ok: true }),
-    exec: async (_session, script, opts): Promise<ExecResult> => {
+    exec: async (session, script, opts): Promise<ExecResult> => {
       execCalls.push({ script, opts });
+      if (script.includes('NOVA_POLL:')) {
+        pollStartedResolve?.();
+        pollStartedResolve = null;
+      }
+      if (behavior.onExec) {
+        const custom = await behavior.onExec(session, script, opts);
+        if (custom) return custom;
+      }
       if (script.includes('kill -TERM')) {
         return { ok: true, exitCode: 0, stdout: '', stderr: '' };
       }
       if (script.includes('NOVA_POLL:')) {
-        pollStartedResolve?.();
-        pollStartedResolve = null;
         if (behavior.holdPollUntilAbort) {
           await new Promise<void>((resolve) => {
             if (opts?.signal?.aborted) {
@@ -235,7 +328,11 @@ function createMockComputeProvider(initial: MockComputeBehavior = {}): MockCompu
       const content = fs.readFileSync(localPath, 'utf8');
       uploadedFiles.set(remotePath, content);
     },
-    downloadFile: async () => undefined,
+    downloadFile: async (session, remotePath, localPath, opts) => {
+      if (behavior.onDownloadFile) {
+        await behavior.onDownloadFile(session, remotePath, localPath, opts);
+      }
+    },
     openPortForward: async () => {
       throw new Error('not used in trainer tests');
     },
@@ -245,9 +342,15 @@ function createMockComputeProvider(initial: MockComputeBehavior = {}): MockCompu
   const applyOptionalCapabilities = () => {
     if (behavior.supportsDirTransfer) {
       baseProvider.packAndUploadDir = async () => ({ fileCount: 2, archiveBytes: 4096 });
-      baseProvider.downloadAndExtractDir = async () => {
+      baseProvider.downloadAndExtractDir = async (session, remoteDir, localDir) => {
         if (behavior.downloadError) throw new Error(behavior.downloadError);
-        return behavior.downloadResult ?? { downloadedBytes: 8192, fileCount: 2 };
+        if (behavior.onDownloadDir) return behavior.onDownloadDir(session, remoteDir, localDir);
+        const res = behavior.downloadResult ?? { downloadedBytes: 8192, fileCount: 2 };
+        if (behavior.writeDownloadedFiles !== false && res.fileCount > 0 && res.downloadedBytes > 0) {
+          fs.mkdirSync(localDir, { recursive: true });
+          fs.writeFileSync(path.join(localDir, 'lora_final.safetensors'), makeExactSizeMiniSafetensors(128, 0x5a));
+        }
+        return res;
       };
     } else {
       delete baseProvider.packAndUploadDir;
@@ -300,6 +403,7 @@ interface RealPluginWorldOptions {
 
 interface RouteResponse<T = Record<string, unknown>> {
   status: number;
+  headers: Record<string, string>;
   body: T;
 }
 
@@ -311,6 +415,10 @@ interface RealPluginWorld {
   headlessDataDir: string;
   registry: CapabilityRegistry;
   runs: RunOrchestratorPort;
+  events: ScopedEventBus;
+  emittedEvents: NovaEvent[];
+  clearEmittedEvents: () => void;
+  triggerReattach: (run: RunRecord) => Promise<void>;
   compute: MockComputeHarness;
   invokeTrainer: <T = Record<string, unknown>>(
     method: PluginRouteDefinition['method'],
@@ -411,8 +519,10 @@ async function createRealPluginWorld(opts: RealPluginWorldOptions = {}): Promise
   };
 
   const listeners = new Map<NovaEvent['type'], Set<(ev: NovaEvent) => void>>();
+  const emittedEvents: NovaEvent[] = [];
   const events: ScopedEventBus = {
     emit(ev) {
+      emittedEvents.push(structuredClone(ev));
       for (const fn of listeners.get(ev.type) ?? []) fn(ev);
     },
     on(type, handler) {
@@ -430,6 +540,7 @@ async function createRealPluginWorld(opts: RealPluginWorldOptions = {}): Promise
   const logMap = new Map<string, RunEventRecord[]>();
   let nextLogId = 1;
   let grabLockOwner: string | null = null;
+  let reattachHandler: ((run: RunRecord) => Promise<void>) | null = null;
   const runs: RunOrchestratorPort = {
     createRun(input) {
       const now = Date.now();
@@ -498,7 +609,10 @@ async function createRealPluginWorld(opts: RealPluginWorldOptions = {}): Promise
         },
       };
     },
-    registerReattachHandler: () => ({ dispose: () => undefined }),
+    registerReattachHandler: (_pluginId, handler) => {
+      reattachHandler = handler;
+      return { dispose: () => { if (reattachHandler === handler) reattachHandler = null; } };
+    },
   };
 
   const allDisposables: Disposable[] = [];
@@ -626,7 +740,7 @@ async function createRealPluginWorld(opts: RealPluginWorldOptions = {}): Promise
       headers: {},
       signal: new AbortController().signal,
     });
-    return { status: res.status ?? 200, body: res.body as T };
+    return { status: res.status ?? 200, headers: res.headers ?? {}, body: res.body as T };
   };
 
   const createDatasetOnDisk = (name: string, files: Array<{ name: string; content: Buffer | string }>): string => {
@@ -678,6 +792,13 @@ async function createRealPluginWorld(opts: RealPluginWorldOptions = {}): Promise
     headlessDataDir,
     registry,
     runs,
+    events,
+    emittedEvents,
+    clearEmittedEvents: () => { emittedEvents.length = 0; },
+    triggerReattach: async (run) => {
+      if (!reattachHandler) throw new Error('Reattach handler not registered');
+      await reattachHandler(run);
+    },
     compute,
     invokeTrainer,
     createDatasetOnDisk,
@@ -1679,7 +1800,7 @@ describe('P08 real multi-plugin integration: G4 protection, cancel ignoreCancel,
     });
     expect(l4Empty.status).toBe(200);
     const l4EmptyDone = await world.waitForRunTerminal(l4Empty.body.run.id);
-    expect(l4EmptyDone.status).toBe('completed');
+    expect(l4EmptyDone.status).toBe('failed');
     expect(l4EmptyDone.metrics.autoStopped).toBe(false);
     expect(world.compute.releaseCalls).toBe(0);
 
@@ -2086,7 +2207,7 @@ describe('P08-0027 regression: real compiled YAML & _run_train.sh parity for gra
       { name: 'c.txt', content: 'sks_cap' },
     ]);
     const ckptFile = path.join(world.rootDir, 'valid-resume.safetensors');
-    fs.writeFileSync(ckptFile, 'dummy-ckpt', 'utf8');
+    fs.writeFileSync(ckptFile, makeMiniSafetensors({ fillByte: 0x12 }));
 
     const cat = await world.invokeTrainer<CatalogResponse>('GET', '/catalog');
     const sdxl = cat.body.profiles.find((p) => p.id === 'sdxl_illustrious')!;
@@ -2628,5 +2749,4577 @@ describe('P08-0027 regression: real compiled YAML & _run_train.sh parity for gra
     expect('cacheTextEmbeddings' in persistedExtra).toBe(false);
     const doneClean = await world.waitForRunTerminal(cleanStart.body.run.id);
     expect(doneClean.status).toBe('completed');
+  });
+});
+
+describe('P09 regression: telemetry, 200-point cap, event deduplication, sample safety, graceful-stop, history & resume', () => {
+  function makePollOutput(opts: {
+    offset: number;
+    size: number;
+    alive: boolean;
+    rc: number | null;
+    chunk: string;
+    partial?: boolean;
+  }): ExecResult {
+    return {
+      ok: true,
+      exitCode: 0,
+      stdout: `NOVA_POLL:${JSON.stringify({ partial: false, ...opts })}`,
+      stderr: '',
+    };
+  }
+
+  function createRestrictedNoMidNoResumeProfile(base: ModelProfile, id: string): ModelProfile {
+    return {
+      ...structuredClone(base),
+      id,
+      name: `Restricted ${id}`,
+      isBuiltin: false,
+      vram: {
+        baseModelGb: 10,
+        quantizedModelGb: 10,
+        teOffloadSavingGb: 0,
+        perBatch1024Gb: 2,
+        rank32OverheadGb: 0.4,
+        minSupportedVramGb: 12,
+        recommendedVramGb: 16,
+      },
+      capabilities: {
+        supportsQuantize: false,
+        quantizeModes: ['none'],
+        supportsTeCache: false,
+        supportsGradientCheckpointing: false,
+        supportsMidSampling: false,
+        supportsResume: false,
+        supportedResolutions: [512, 768],
+      },
+      defaults: {
+        ...base.defaults,
+        resolution: 768,
+        quantizeMode: 'none',
+        cacheTextEmbeddings: false,
+        disableSampling: true,
+      },
+      conflictRules: [],
+    };
+  }
+
+  it('parses real engine-headless-lora and engine-custom-script telemetry with 200-point loss cap, vramUsedGb pass-through, event deduplication, failed/0-byte sample resilience, and strict reattach recovery', async () => {
+    const world = await createRealPluginWorld();
+    world.createDatasetOnDisk('p09_tel_ds', [
+      { name: '01.png', content: createValidPngBuffer() },
+      { name: '01.txt', content: 'sks_tel portrait' },
+    ]);
+    const cat = await world.invokeTrainer<CatalogResponse>('GET', '/catalog');
+    const anima = cat.body.profiles.find((p) => p.id === 'anima')!;
+    const customEngine = cat.body.engines.find((e) => e.id === 'nova.engine-custom-script')!;
+    const customRecipe = customEngine.recipes[0]!;
+
+    // 1. Real engine-headless-lora: 260 steps -> capped at 200 (61..260), vramUsedGb pass-through,
+    //    duplicate checkpoint & sample deduplicated, missing & 0-byte sample never crash or emit fake events.
+    const validPng = createValidPngBuffer(512, 512);
+    const headlessLines = [
+      ...Array.from({ length: 260 }, (_, idx) => {
+        const s = idx + 1;
+        return `step ${s}/260 [00:10<00:00, 6.2s/it, lr: 1e-4, loss: ${(0.5 - idx * 0.001).toFixed(4)}, VRAM: 18.4GB]`;
+      }),
+      'Saved checkpoint /content/runs/r1/output/ckpt_0100.safetensors',
+      'Saved checkpoint /content/runs/r1/output/ckpt_0100.safetensors',
+      'Saved sample /content/runs/r1/output/sample_0100.png',
+      'Saved sample /content/runs/r1/output/sample_0100.png',
+      'Saved sample /content/runs/r1/output/missing_0150.png',
+      'Saved sample /content/runs/r1/output/empty_0160.png',
+    ].join('\n') + '\n';
+
+    let headlessPolled = false;
+    const sampleDownloads: string[] = [];
+    world.compute.setBehavior({
+      onExec: (_session, script) => {
+        if (!script.includes('NOVA_POLL:')) return null;
+        if (!headlessPolled) {
+          headlessPolled = true;
+          const bytes = Buffer.byteLength(headlessLines, 'utf8');
+          return makePollOutput({ offset: bytes, size: bytes, alive: false, rc: 0, chunk: headlessLines });
+        }
+        return null;
+      },
+      onDownloadFile: async (_session, remotePath, localPath) => {
+        sampleDownloads.push(remotePath);
+        if (remotePath.includes('missing_0150.png')) {
+          throw new Error('ENOENT: remote sample missing');
+        }
+        if (remotePath.includes('empty_0160.png')) {
+          fs.writeFileSync(localPath, Buffer.alloc(0));
+          return;
+        }
+        fs.writeFileSync(localPath, validPng);
+      },
+    });
+
+    const headlessState = applyProfileDefaultsRespectingDirty(
+      createDefaultWizardState({
+        datasetId: 'p09_tel_ds',
+        datasetProviderId: 'nova.dataset-studio',
+        jobName: 'p09_headless_tel',
+        triggerWord: 'sks_tel',
+        hardware: 'L4',
+      }),
+      anima,
+      ['jobName', 'triggerWord'],
+    );
+    world.clearEmittedEvents();
+    const startHeadless = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
+      body: buildStartTrainRequest(headlessState),
+    });
+    expect(startHeadless.status).toBe(200);
+    const doneHeadless = await world.waitForRunTerminal(startHeadless.body.run.id);
+    expect(doneHeadless.status).toBe('completed');
+    expect(doneHeadless.metrics.autoStopped).toBe(true);
+    expect(world.compute.releaseCalls).toBe(1);
+
+    const hMetrics = doneHeadless.metrics as TrainerRunMetrics;
+    expect(hMetrics.lossHistory?.length).toBe(200);
+    expect(hMetrics.lossHistory?.[0]?.step).toBe(61);
+    expect(hMetrics.lossHistory?.[199]?.step).toBe(260);
+    expect(hMetrics.vramUsedGb).toBe(18.4);
+    expect(hMetrics.gpuVramGb).toBe(22.5);
+    expect(hMetrics.lr).toBeCloseTo(1e-4, 8);
+    expect(hMetrics.speedText).toBe('6.2s/it');
+
+    const ckptEvents = world.emittedEvents.filter(
+      (e): e is Extract<NovaEvent, { type: 'train.checkpoint.saved' }> =>
+        e.type === 'train.checkpoint.saved' && e.runId === doneHeadless.id,
+    );
+    expect(ckptEvents).toHaveLength(1);
+    expect(ckptEvents[0]?.remotePath).toBe('/content/runs/r1/output/ckpt_0100.safetensors');
+
+    const sampleEvents = world.emittedEvents.filter(
+      (e): e is Extract<NovaEvent, { type: 'train.sample.ready' }> =>
+        e.type === 'train.sample.ready' && e.runId === doneHeadless.id,
+    );
+    expect(sampleEvents).toHaveLength(1);
+    expect(sampleEvents[0]?.previewUrl).toContain(`/runs/${encodeURIComponent(doneHeadless.id)}/samples/`);
+    expect(doneHeadless.metrics.samples).toHaveLength(1);
+    expect(sampleDownloads.filter((p) => p.includes('sample_0100.png'))).toHaveLength(1);
+
+    // Ensure 0-byte temp file was cleaned up and not left in previews/<runId>
+    const previewDir = path.join(world.trainerDataDir, 'previews', doneHeadless.id);
+    const storedPreviewFiles = fs.readdirSync(previewDir);
+    expect(storedPreviewFiles).toHaveLength(1);
+    expect(storedPreviewFiles[0]).not.toContain('empty_0160');
+    expect(storedPreviewFiles[0]).not.toContain('.tmp-');
+
+    const deliveredEvents = world.emittedEvents.filter(
+      (e): e is Extract<NovaEvent, { type: 'train.artifact.delivered' }> =>
+        e.type === 'train.artifact.delivered' && e.runId === doneHeadless.id,
+    );
+    expect(deliveredEvents).toHaveLength(1);
+    expect(deliveredEvents[0]?.loraFiles).toContain('lora_final.safetensors');
+
+    // 2. Real engine-custom-script: __NOVA_TELEMETRY__ JSONL + regex fallback + event dedupe
+    world.compute.resetCounters();
+    world.clearEmittedEvents();
+    const customChunk = [
+      `__NOVA_TELEMETRY__ ${JSON.stringify({ step: 10, totalSteps: 20, loss: 0.25, lr: 0.0002, vramUsedGb: 15.2, speedText: '3.1s/it', checkpointPath: '/content/custom/ckpt_10.safetensors', samplePath: '/content/custom/sample_10.png' })}`,
+      `__NOVA_TELEMETRY__ ${JSON.stringify({ step: 10, totalSteps: 20, loss: 0.25, checkpointPath: '/content/custom/ckpt_10.safetensors', samplePath: '/content/custom/sample_10.png' })}`,
+      'step 12/20 loss=0.19',
+    ].join('\n') + '\n';
+    let customPolled = false;
+    world.compute.setBehavior({
+      onExec: (_session, script) => {
+        if (!script.includes('NOVA_POLL:')) return null;
+        if (!customPolled) {
+          customPolled = true;
+          const bytes = Buffer.byteLength(customChunk, 'utf8');
+          return makePollOutput({ offset: bytes, size: bytes, alive: false, rc: 0, chunk: customChunk });
+        }
+        return null;
+      },
+      onDownloadFile: async (_session, _remotePath, localPath) => {
+        fs.writeFileSync(localPath, validPng);
+      },
+    });
+    const customState = applyRecipeDefaultsRespectingDirty(
+      createDefaultWizardState({
+        datasetId: 'p09_tel_ds',
+        datasetProviderId: 'nova.dataset-studio',
+        jobName: 'p09_custom_tel',
+        triggerWord: 'sks_tel',
+        hardware: 'L4',
+      }),
+      customRecipe,
+      ['jobName', 'triggerWord'],
+    );
+    const startCustom = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
+      body: buildStartTrainRequest(customState),
+    });
+    expect(startCustom.status).toBe(200);
+    const doneCustom = await world.waitForRunTerminal(startCustom.body.run.id);
+    expect(doneCustom.status).toBe('completed');
+    const cMetrics = doneCustom.metrics as TrainerRunMetrics;
+    expect(cMetrics.vramUsedGb).toBe(15.2);
+    expect(cMetrics.step).toBe(12);
+    expect(cMetrics.loss).toBe(0.19);
+    expect(cMetrics.lossHistory?.map((p) => [p.step, p.loss])).toEqual([[10, 0.25], [12, 0.19]]);
+    expect(
+      world.emittedEvents.filter((e) => e.type === 'train.checkpoint.saved' && e.runId === doneCustom.id),
+    ).toHaveLength(1);
+    expect(
+      world.emittedEvents.filter((e) => e.type === 'train.sample.ready' && e.runId === doneCustom.id),
+    ).toHaveLength(1);
+
+    // 3. Reattach handler preserves prior lossHistory AND enforces requireVerifiedRecovery (0-byte file -> failed, 0 release)
+    world.compute.resetCounters();
+    world.clearEmittedEvents();
+    const reattachSession: ComputeSession = {
+      id: 'sess-reattach',
+      name: 'live-reattach-l4',
+      providerId: 'mock.compute',
+      hardware: 'L4',
+      status: 'running',
+      reused: false,
+    };
+    const priorHistory = Array.from({ length: 50 }, (_, i) => ({ step: i + 1, loss: 0.4 - i * 0.002, ts: 1000 + i }));
+    const interruptedRun = world.runs.createRun({
+      id: 'run-reattach-zero-byte',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'reattach_zero_byte',
+      status: 'running',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: reattachSession,
+      remoteRunDir: '/content/runs/run-reattach-zero-byte',
+      config: { jobName: 'reattach_zero_byte', profileId: 'anima', hardware: 'L4' },
+      metrics: { step: 50, totalSteps: 100, loss: 0.302, lossHistory: priorHistory },
+      autoStop: true,
+    });
+    const tailChunk = 'step 51/100 [00:05<00:04, 2.0s/it, loss: 0.295, VRAM: 16.1GB]\n';
+    let reattachPolled = false;
+    world.compute.setBehavior({
+      liveSessions: [reattachSession],
+      onExec: (_session, script) => {
+        if (script.includes('test -f')) return { ok: true, exitCode: 0, stdout: '', stderr: '' };
+        if (script.includes('NOVA_POLL:') && !reattachPolled) {
+          reattachPolled = true;
+          const bytes = Buffer.byteLength(tailChunk, 'utf8');
+          return makePollOutput({ offset: bytes, size: bytes, alive: false, rc: 0, chunk: tailChunk });
+        }
+        return null;
+      },
+      onDownloadDir: async (_session, _remoteDir, localDir) => {
+        fs.mkdirSync(localDir, { recursive: true });
+        fs.writeFileSync(path.join(localDir, 'empty_ckpt.safetensors'), Buffer.alloc(0));
+        return { downloadedBytes: 1024, fileCount: 1 };
+      },
+    });
+    await world.triggerReattach(interruptedRun);
+    const reattachDone = await world.waitForRunTerminal(interruptedRun.id);
+    expect(reattachDone.status).toBe('failed');
+    expect(reattachDone.metrics.autoStopped).toBe(false);
+    expect(world.compute.releaseCalls).toBe(0);
+    expect(reattachDone.metrics.lossHistory?.length).toBe(51);
+    expect(reattachDone.metrics.lossHistory?.[0]?.step).toBe(1);
+    expect(reattachDone.metrics.lossHistory?.[50]?.step).toBe(51);
+    expect(
+      world.emittedEvents.filter((e) => e.type === 'train.artifact.delivered' && e.runId === interruptedRun.id),
+    ).toHaveLength(0);
+  });
+
+  it('enforces POST /runs/:id/sample-now gates for engine, profile capabilities, running status, concurrency 409, and prompt validation', async () => {
+    const world = await createRealPluginWorld();
+    world.createDatasetOnDisk('p09_sample_ds', [
+      { name: '01.png', content: createValidPngBuffer() },
+      { name: '01.txt', content: 'sks_sample portrait' },
+    ]);
+    const cat = await world.invokeTrainer<CatalogResponse>('GET', '/catalog');
+    const anima = cat.body.profiles.find((p) => p.id === 'anima')!;
+    const customEngine = cat.body.engines.find((e) => e.id === 'nova.engine-custom-script')!;
+    const customRecipe = customEngine.recipes[0]!;
+
+    // 1. Active running headless-lora (supportsMidSampling: true)
+    const sampleGate: { release: (() => void) | null } = { release: null };
+    let blockNextSampleExec = false;
+    const samplePng = createValidPngBuffer(256, 256);
+    world.compute.setBehavior({
+      holdPollUntilAbort: true,
+      onExec: async (_session, script) => {
+        if (script.includes('NOVA_SAMPLE_REQUESTED')) {
+          if (blockNextSampleExec) {
+            blockNextSampleExec = false;
+            await new Promise<void>((resolve) => { sampleGate.release = resolve; });
+          }
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: '[+] NOVA_SAMPLE_REQUESTED\nSaved sample /content/runs/live/ondemand_001.png\n',
+            stderr: '',
+          };
+        }
+        return null;
+      },
+      onDownloadFile: async (_session, _remotePath, localPath) => {
+        fs.writeFileSync(localPath, samplePng);
+      },
+    });
+
+    const animaStart = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
+      body: buildStartTrainRequest(
+        applyProfileDefaultsRespectingDirty(
+          createDefaultWizardState({
+            datasetId: 'p09_sample_ds',
+            datasetProviderId: 'nova.dataset-studio',
+            jobName: 'sample_now_ok',
+            hardware: 'L4',
+          }),
+          anima,
+          ['jobName'],
+        ),
+      ),
+    });
+    expect(animaStart.status).toBe(200);
+    const liveRunId = animaStart.body.run.id;
+    await world.compute.waitUntilPollStarted();
+
+    // Invalid prompts rejected with 400
+    for (const [label, body] of [
+      ['non-object body', 'bad'],
+      ['non-string prompt', { prompt: 42 }],
+      ['newline control char', { prompt: 'hello\nworld' }],
+      ['nul control char', { prompt: 'hello\x00world' }],
+      ['ansi escape char', { prompt: 'hello\x1b[31mred' }],
+      ['over 1000 chars', { prompt: 'a'.repeat(1001) }],
+    ] as Array<[string, unknown]>) {
+      const bad = await world.invokeTrainer('POST', '/runs/:id/sample-now', {
+        params: { id: liveRunId },
+        body,
+      });
+      expect(bad.status, `sample-now bad prompt [${label}]`).toBe(400);
+    }
+
+    // Concurrent double-click -> second call gets 409 immediately while first is in-flight
+    blockNextSampleExec = true;
+    const firstReq = world.invokeTrainer<{ ok: boolean; sample?: { localPreviewPath?: string }; previewUrl?: string }>(
+      'POST',
+      '/runs/:id/sample-now',
+      { params: { id: liveRunId }, body: { prompt: 'sks_sample sunset lighting' } },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    const dupReq = await world.invokeTrainer('POST', '/runs/:id/sample-now', {
+      params: { id: liveRunId },
+      body: { prompt: 'sks_sample duplicate click' },
+    });
+    expect(dupReq.status).toBe(409);
+    sampleGate.release?.();
+    const firstRes = await firstReq;
+    expect(firstRes.status).toBe(200);
+    expect(firstRes.body.ok).toBe(true);
+    expect(firstRes.body.previewUrl).toContain(`/runs/${encodeURIComponent(liveRunId)}/samples/`);
+
+    // Cancel live run -> non-running status must return 409
+    await world.invokeTrainer('POST', '/cancel', { body: { runId: liveRunId, stopSession: false } });
+    await world.waitForRunTerminal(liveRunId);
+    const afterTerminal = await world.invokeTrainer('POST', '/runs/:id/sample-now', {
+      params: { id: liveRunId },
+      body: { prompt: 'after stop' },
+    });
+    expect(afterTerminal.status).toBe(409);
+
+    // 2. engine-custom-script (does not implement buildOnDemandSampleScript) -> 400
+    world.compute.resetCounters();
+    world.compute.setBehavior({ holdPollUntilAbort: true, onExec: undefined });
+    const customStart = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
+      body: buildStartTrainRequest(
+        applyRecipeDefaultsRespectingDirty(
+          createDefaultWizardState({
+            datasetId: 'p09_sample_ds',
+            datasetProviderId: 'nova.dataset-studio',
+            jobName: 'sample_now_custom',
+            hardware: 'L4',
+          }),
+          customRecipe,
+          ['jobName'],
+        ),
+      ),
+    });
+    expect(customStart.status).toBe(200);
+    await world.compute.waitUntilPollStarted();
+    const customSampleRes = await world.invokeTrainer('POST', '/runs/:id/sample-now', {
+      params: { id: customStart.body.run.id },
+      body: { prompt: 'test' },
+    });
+    expect(customSampleRes.status).toBe(400);
+    await world.invokeTrainer('POST', '/cancel', { body: { runId: customStart.body.run.id, stopSession: false } });
+    await world.waitForRunTerminal(customStart.body.run.id);
+
+    // 3. Profile with supportsMidSampling: false on engine-headless-lora -> 400
+    const restricted = createRestrictedNoMidNoResumeProfile(anima, 'p09-no-midsample');
+    const imp = await world.invokeTrainer<{ ok: boolean; profile: ModelProfile }>('POST', '/profiles/import', {
+      body: { engineId: 'nova.engine-headless-lora', profile: restricted },
+    });
+    expect(imp.status).toBe(200);
+    world.compute.resetCounters();
+    world.compute.setBehavior({ holdPollUntilAbort: true });
+    const restrictedStart = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
+      body: buildStartTrainRequest(
+        applyProfileDefaultsRespectingDirty(
+          createDefaultWizardState({
+            datasetId: 'p09_sample_ds',
+            datasetProviderId: 'nova.dataset-studio',
+            jobName: 'sample_now_disabled_cap',
+            hardware: 'L4',
+          }),
+          { ...imp.body.profile, engineId: 'nova.engine-headless-lora' },
+          ['jobName'],
+        ),
+      ),
+    });
+    expect(restrictedStart.status).toBe(200);
+    await world.compute.waitUntilPollStarted();
+    const restrictedSampleRes = await world.invokeTrainer('POST', '/runs/:id/sample-now', {
+      params: { id: restrictedStart.body.run.id },
+      body: { prompt: 'blocked by profile' },
+    });
+    expect(restrictedSampleRes.status).toBe(400);
+    await world.invokeTrainer('POST', '/cancel', { body: { runId: restrictedStart.body.run.id, stopSession: false } });
+    await world.waitForRunTerminal(restrictedStart.body.run.id);
+  });
+
+  it('secures GET /runs/:id/samples/:file against traversal, encoded traversal, symlink/junction escape, cross-run access, XSS extensions, and missing/0-byte files', async () => {
+    const world = await createRealPluginWorld();
+    const runA = world.runs.createRun({
+      id: 'run-sample-a',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'sample_a',
+      status: 'running',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: null,
+      config: {},
+      metrics: {},
+      autoStop: false,
+    });
+    const runB = world.runs.createRun({
+      id: 'run-sample-b',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'sample_b',
+      status: 'running',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: null,
+      config: {},
+      metrics: {},
+      autoStop: false,
+    });
+    const runJunction = world.runs.createRun({
+      id: 'run-sample-junction',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'sample_junction',
+      status: 'running',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: null,
+      config: {},
+      metrics: {},
+      autoStop: false,
+    });
+    const foreignRun = world.runs.createRun({
+      id: 'run-comfy-foreign',
+      pluginId: 'nova.workload-comfyui',
+      kind: 'comfyui',
+      title: 'foreign',
+      status: 'running',
+      providerId: 'mock.compute',
+      session: null,
+      config: {},
+      metrics: {},
+      autoStop: false,
+    });
+
+    const previewsRoot = path.join(world.trainerDataDir, 'previews');
+    const dirA = path.join(previewsRoot, runA.id);
+    const dirForeign = path.join(previewsRoot, foreignRun.id);
+    const outsideDir = path.join(world.rootDir, 'outside-secret');
+    fs.mkdirSync(dirA, { recursive: true });
+    fs.mkdirSync(dirForeign, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    const pngBuf = createValidPngBuffer(128, 128);
+    const jpgBuf = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+    const webpBuf = Buffer.from('RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00\x00\x00\x00\x00', 'binary');
+    fs.writeFileSync(path.join(dirA, 'step100.png'), pngBuf);
+    fs.writeFileSync(path.join(dirA, 'step200.jpg'), jpgBuf);
+    fs.writeFileSync(path.join(dirA, 'step300.webp'), webpBuf);
+    fs.writeFileSync(path.join(dirA, 'zero.png'), Buffer.alloc(0));
+    fs.writeFileSync(path.join(dirA, 'xss.svg'), '<svg onload="alert(1)"/>', 'utf8');
+    fs.writeFileSync(path.join(dirA, 'page.html'), '<html>bad</html>', 'utf8');
+    fs.writeFileSync(path.join(dirA, 'note.txt'), 'plain text', 'utf8');
+    fs.writeFileSync(path.join(dirForeign, 'secret.png'), pngBuf);
+    fs.writeFileSync(path.join(outsideDir, 'escaped.png'), pngBuf);
+
+    // 1. Valid .png / .jpg / .webp return 200 with exact Buffer, Content-Type & nosniff
+    for (const [file, expectedMime, expectedBuf] of [
+      ['step100.png', 'image/png', pngBuf],
+      ['step200.jpg', 'image/jpeg', jpgBuf],
+      ['step300.webp', 'image/webp', webpBuf],
+    ] as const) {
+      const ok = await world.invokeTrainer<Buffer>('GET', '/runs/:id/samples/:file', {
+        params: { id: runA.id, file },
+      });
+      expect(ok.status, file).toBe(200);
+      expect(Buffer.isBuffer(ok.body), file).toBe(true);
+      expect(ok.body.equals(expectedBuf), file).toBe(true);
+      expect(ok.headers['Content-Type']).toBe(expectedMime);
+      expect(ok.headers['X-Content-Type-Options']).toBe('nosniff');
+    }
+
+    // 2. Missing & 0-byte files -> 404
+    expect((await world.invokeTrainer('GET', '/runs/:id/samples/:file', { params: { id: runA.id, file: 'missing.png' } })).status).toBe(404);
+    expect((await world.invokeTrainer('GET', '/runs/:id/samples/:file', { params: { id: runA.id, file: 'zero.png' } })).status).toBe(404);
+
+    // 3. Path traversal, encoded traversal, backslashes, multi-segment, control chars, non-image XSS extensions -> 400
+    for (const badFile of [
+      '../outside-secret/escaped.png',
+      '..\\outside-secret\\escaped.png',
+      '%2e%2e/escaped.png',
+      '%2e%2e%2fescaped.png',
+      '%252e%252e/escaped.png',
+      'sub/step100.png',
+      'sub\\step100.png',
+      'step100.png\x00.jpg',
+      '.hidden.png',
+      'xss.svg',
+      'page.html',
+      'note.txt',
+      'script.js',
+    ]) {
+      const res = await world.invokeTrainer('GET', '/runs/:id/samples/:file', {
+        params: { id: runA.id, file: badFile },
+      });
+      expect(res.status, `blocked bad file [${badFile}]`).toBe(400);
+    }
+
+    // 4. Symlink / Windows Junction escape -> 403
+    const junctionRunDir = path.join(previewsRoot, runJunction.id);
+    fs.symlinkSync(outsideDir, junctionRunDir, 'junction');
+    const junctionRes = await world.invokeTrainer('GET', '/runs/:id/samples/:file', {
+      params: { id: runJunction.id, file: 'escaped.png' },
+    });
+    expect(junctionRes.status).toBe(403);
+
+    const fileLinkPath = path.join(dirA, 'link_escape.png');
+    let createdFileSymlink = false;
+    try {
+      fs.symlinkSync(path.join(outsideDir, 'escaped.png'), fileLinkPath, 'file');
+      createdFileSymlink = true;
+    } catch {
+      // Unprivileged Windows without Developer Mode may disallow file symlinks; junction above is always tested.
+    }
+    if (createdFileSymlink) {
+      const linkRes = await world.invokeTrainer('GET', '/runs/:id/samples/:file', {
+        params: { id: runA.id, file: 'link_escape.png' },
+      });
+      expect(linkRes.status).toBe(403);
+    }
+
+    // 5. Cross-run, cross-plugin & bad runId access blocked
+    expect((await world.invokeTrainer('GET', '/runs/:id/samples/:file', { params: { id: runB.id, file: 'step100.png' } })).status).toBe(404);
+    expect((await world.invokeTrainer('GET', '/runs/:id/samples/:file', { params: { id: foreignRun.id, file: 'secret.png' } })).status).toBe(404);
+    expect((await world.invokeTrainer('GET', '/runs/:id/samples/:file', { params: { id: '../run-sample-a', file: 'step100.png' } })).status).toBe(400);
+  });
+
+  it('executes graceful-stop normal path with ignoreCancel=true, verified recovery, train.artifact.delivered, and strict G4 / RTX PRO 6000 / reused session protection', async () => {
+    const world = await createRealPluginWorld({
+      computeBehavior: {
+        liveSessions: [
+          {
+            id: 'sess-rtx6000',
+            name: 'live-rtx-pro-6000',
+            providerId: 'mock.compute',
+            hardware: 'L4',
+            gpuName: 'NVIDIA RTX PRO 6000',
+            status: 'running',
+            reused: true,
+          },
+          {
+            id: 'sess-reused-l4',
+            name: 'live-reused-l4',
+            providerId: 'mock.compute',
+            hardware: 'L4',
+            status: 'running',
+            reused: true,
+          },
+        ],
+      },
+    });
+    world.createDatasetOnDisk('p09_gstop_ds', [
+      { name: '01.png', content: createValidPngBuffer() },
+      { name: '01.txt', content: 'sks_gs' },
+    ]);
+    const cat = await world.invokeTrainer<CatalogResponse>('GET', '/catalog');
+    const anima = cat.body.profiles.find((p) => p.id === 'anima')!;
+
+    const runGracefulNormalCase = async (opts: {
+      jobName: string;
+      hardware: 'L4' | 'G4';
+      reuseSession?: string;
+      expectedReleaseCalls: number;
+      expectedAutoStopped: boolean;
+    }) => {
+      world.compute.resetCounters();
+      world.clearEmittedEvents();
+      let gracefulTriggered = false;
+      let releasePollWait: (() => void) | null = null;
+
+      world.compute.setBehavior({
+        onExec: async (_session, script, execOpts) => {
+          if (script.includes('.nova_graceful_stop')) {
+            expect(execOpts?.ignoreCancel).toBe(true);
+            expect(execOpts?.timeoutMs).toBe(120_000);
+            gracefulTriggered = true;
+            releasePollWait?.();
+            return { ok: true, exitCode: 0, stdout: 'saved ckpt', stderr: '' };
+          }
+          if (script.includes('NOVA_POLL:')) {
+            if (!gracefulTriggered) {
+              const line = 'step 40/200 [00:10<00:40, 2.0s/it, loss: 0.123, VRAM: 17.5GB]\n';
+              const bytes = Buffer.byteLength(line, 'utf8');
+              if (!releasePollWait) {
+                return makePollOutput({ offset: bytes, size: bytes, alive: true, rc: null, chunk: line });
+              }
+              await new Promise<void>((resolve) => {
+                releasePollWait = resolve;
+                execOpts?.signal?.addEventListener('abort', () => resolve(), { once: true });
+              });
+            }
+            const exitLine = 'step 50/200 [00:12<00:36, 2.0s/it, loss: 0.111]\n';
+            return makePollOutput({ offset: 256, size: 256, alive: false, rc: 0, chunk: exitLine });
+          }
+          return null;
+        },
+        onDownloadDir: async (_session, _remoteDir, localDir) => {
+          fs.mkdirSync(localDir, { recursive: true });
+          fs.writeFileSync(path.join(localDir, 'step_0050.safetensors'), makeExactSizeMiniSafetensors(256, 0x42));
+          return { downloadedBytes: 256, fileCount: 1 };
+        },
+      });
+
+      const state = applyProfileDefaultsRespectingDirty(
+        createDefaultWizardState({
+          datasetId: 'p09_gstop_ds',
+          datasetProviderId: 'nova.dataset-studio',
+          jobName: opts.jobName,
+          hardware: opts.hardware,
+          reuseSession: opts.reuseSession ?? '',
+          autoStopOnFinish: true,
+        }),
+        anima,
+        ['jobName'],
+      );
+      const started = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
+        body: { ...buildStartTrainRequest(state), autoStopOnFinish: true },
+      });
+      expect(started.status).toBe(200);
+      await world.compute.waitUntilPollStarted();
+      const gsRes = await world.invokeTrainer<{ ok: boolean; gracefulStopRequested: boolean }>(
+        'POST',
+        '/runs/:id/graceful-stop',
+        { params: { id: started.body.run.id } },
+      );
+      expect(gsRes.status, opts.jobName).toBe(200);
+      expect(gsRes.body.gracefulStopRequested).toBe(true);
+
+      const done = await world.waitForRunTerminal(started.body.run.id);
+      expect(done.status, opts.jobName).toBe('completed');
+      expect(done.metrics.autoStopped, opts.jobName).toBe(opts.expectedAutoStopped);
+      expect(world.compute.releaseCalls, opts.jobName).toBe(opts.expectedReleaseCalls);
+      const delivered = world.emittedEvents.filter(
+        (e): e is Extract<NovaEvent, { type: 'train.artifact.delivered' }> =>
+          e.type === 'train.artifact.delivered' && e.runId === done.id,
+      );
+      expect(delivered, opts.jobName).toHaveLength(1);
+      expect(delivered[0]?.loraFiles).toContain('step_0050.safetensors');
+    };
+
+    await runGracefulNormalCase({ jobName: 'gs_l4_new', hardware: 'L4', expectedReleaseCalls: 1, expectedAutoStopped: true });
+    await runGracefulNormalCase({ jobName: 'gs_g4_protected', hardware: 'G4', expectedReleaseCalls: 0, expectedAutoStopped: false });
+    await runGracefulNormalCase({
+      jobName: 'gs_rtx6000_alias',
+      hardware: 'L4',
+      reuseSession: 'live-rtx-pro-6000',
+      expectedReleaseCalls: 0,
+      expectedAutoStopped: false,
+    });
+    await runGracefulNormalCase({
+      jobName: 'gs_reused_l4',
+      hardware: 'L4',
+      reuseSession: 'live-reused-l4',
+      expectedReleaseCalls: 0,
+      expectedAutoStopped: false,
+    });
+  });
+
+  it('never releases GPU or falsely reports completed across graceful-stop failure modes and races, and protects G4/reused sessions on force cancel with kill -TERM ignoreCancel=true', async () => {
+    const world = await createRealPluginWorld({
+      computeBehavior: {
+        liveSessions: [
+          {
+            id: 'sess-cancel-rtx6000',
+            name: 'cancel-rtx-pro-6000',
+            providerId: 'mock.compute',
+            hardware: 'L4',
+            gpuName: 'NVIDIA RTX PRO 6000',
+            status: 'running',
+            reused: true,
+          },
+          {
+            id: 'sess-cancel-reused',
+            name: 'cancel-reused-l4',
+            providerId: 'mock.compute',
+            hardware: 'L4',
+            status: 'running',
+            reused: true,
+          },
+        ],
+      },
+    });
+    world.createDatasetOnDisk('p09_gs_fail_ds', [
+      { name: '01.png', content: createValidPngBuffer() },
+      { name: '01.txt', content: 'sks_gsf' },
+    ]);
+    const cat = await world.invokeTrainer<CatalogResponse>('GET', '/catalog');
+    const anima = cat.body.profiles.find((p) => p.id === 'anima')!;
+
+    const startLiveL4Run = async (jobName: string): Promise<string> => {
+      const res = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
+        body: buildStartTrainRequest(
+          applyProfileDefaultsRespectingDirty(
+            createDefaultWizardState({
+              datasetId: 'p09_gs_fail_ds',
+              datasetProviderId: 'nova.dataset-studio',
+              jobName,
+              hardware: 'L4',
+              autoStopOnFinish: true,
+            }),
+            anima,
+            ['jobName'],
+          ),
+        ),
+      });
+      expect(res.status).toBe(200);
+      await world.compute.waitUntilPollStarted();
+      return res.body.run.id;
+    };
+
+    // 0. Engine lacking buildGracefulStopScript -> 400 without releasing GPU or degrading to blind stop
+    world.compute.resetCounters();
+    world.compute.setBehavior({ holdPollUntilAbort: true, onExec: undefined });
+    const noGsEngineDisp = world.registry.registerTrainingEngine({
+      id: 'mock.engine-no-graceful',
+      displayName: 'Engine Without Graceful Stop',
+      description: 'Test engine lacking buildGracefulStopScript',
+      getVersionInfo: async () => ({ pinnedRef: 'v1', mode: 'custom' }),
+      listRecipes: async () => [
+        {
+          id: 'no-gs-recipe',
+          engineId: 'mock.engine-no-graceful',
+          name: 'No Graceful Recipe',
+          modelArch: 'custom',
+          description: 'test',
+          recommendedGpu: 'L4',
+          minVramGb: 12,
+          estimatedSecPerStepL4: 2.0,
+          schemaVersion: 1,
+          isBuiltin: true,
+          defaultConfig: { steps: 100, learningRate: 0.0001, loraRank: 16, batchSize: 1, gradAccum: 1, saveEvery: 50, resolution: 512, disableSampling: true, cacheTextEmbeddings: false },
+          advancedFields: [],
+          warnings: [],
+        },
+      ],
+      importRecipe: async (r) => r,
+      buildInstallScript: () => 'echo ok',
+      buildJobFiles: () => [],
+      buildLaunchScript: () => 'echo train',
+      parseLogLine: () => null,
+    });
+    const noGsStart = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
+      body: buildStartTrainRequest(
+        createDefaultWizardState({
+          engineId: 'mock.engine-no-graceful',
+          recipeId: 'no-gs-recipe',
+          profileId: 'no-gs-recipe',
+          datasetId: 'p09_gs_fail_ds',
+          datasetProviderId: 'nova.dataset-studio',
+          jobName: 'gs_unsupported_engine',
+          hardware: 'L4',
+          quantizeMode: 'none',
+          resolution: 512,
+        }),
+      ),
+    });
+    expect(noGsStart.status).toBe(200);
+    await world.compute.waitUntilPollStarted();
+    const noGsRes = await world.invokeTrainer('POST', '/runs/:id/graceful-stop', { params: { id: noGsStart.body.run.id } });
+    expect(noGsRes.status).toBe(400);
+    expect(world.compute.releaseCalls).toBe(0);
+    expect(world.runs.getRun(noGsStart.body.run.id)?.status).toBe('running');
+    await world.invokeTrainer('POST', '/cancel', { body: { runId: noGsStart.body.run.id, stopSession: false } });
+    await world.waitForRunTerminal(noGsStart.body.run.id);
+    noGsEngineDisp.dispose();
+
+    // 1. Timeout on graceful-stop script -> 504, status: 'failed', releaseCalls === 0, 0 artifact.delivered
+    world.compute.resetCounters();
+    world.clearEmittedEvents();
+    world.compute.setBehavior({
+      holdPollUntilAbort: true,
+      onExec: async (_session, script) => {
+        if (script.includes('.nova_graceful_stop')) {
+          const err = new Error('graceful stop timed out');
+          err.name = 'TimeoutError';
+          throw err;
+        }
+        return null;
+      },
+    });
+    const runTimeout = await startLiveL4Run('gs_timeout');
+    const resTimeout = await world.invokeTrainer('POST', '/runs/:id/graceful-stop', { params: { id: runTimeout } });
+    expect(resTimeout.status).toBe(504);
+    const doneTimeout = await world.waitForRunTerminal(runTimeout);
+    expect(doneTimeout.status).toBe('failed');
+    expect(doneTimeout.metrics.autoStopped).toBe(false);
+    expect(world.compute.releaseCalls).toBe(0);
+    expect(world.emittedEvents.filter((e) => e.type === 'train.artifact.delivered' && e.runId === runTimeout)).toHaveLength(0);
+
+    // 2. Non-zero exit on graceful-stop script -> 502, status: 'failed', releaseCalls === 0
+    world.compute.resetCounters();
+    world.clearEmittedEvents();
+    world.compute.setBehavior({
+      holdPollUntilAbort: true,
+      onExec: async (_session, script) => {
+        if (script.includes('.nova_graceful_stop')) {
+          return { ok: false, exitCode: 1, stdout: '', stderr: 'disk full', error: 'disk full' };
+        }
+        return null;
+      },
+    });
+    const runExit1 = await startLiveL4Run('gs_exit1');
+    const resExit1 = await world.invokeTrainer('POST', '/runs/:id/graceful-stop', { params: { id: runExit1 } });
+    expect(resExit1.status).toBe(502);
+    const doneExit1 = await world.waitForRunTerminal(runExit1);
+    expect(doneExit1.status).toBe('failed');
+    expect(doneExit1.metrics.autoStopped).toBe(false);
+    expect(world.compute.releaseCalls).toBe(0);
+
+    // 3. Graceful-stop script succeeds, recovery throws downloadError -> failed, releaseCalls === 0
+    world.compute.resetCounters();
+    world.clearEmittedEvents();
+    let gs3Done = false;
+    world.compute.setBehavior({
+      holdPollUntilAbort: false,
+      downloadError: 'network reset during recovery',
+      onExec: async (_session, script) => {
+        if (script.includes('.nova_graceful_stop')) {
+          gs3Done = true;
+          return { ok: true, exitCode: 0, stdout: '', stderr: '' };
+        }
+        if (script.includes('NOVA_POLL:')) {
+          return gs3Done
+            ? makePollOutput({ offset: 32, size: 32, alive: false, rc: 0, chunk: 'step 10/100 loss=0.2\n' })
+            : makePollOutput({ offset: 0, size: 0, alive: true, rc: null, chunk: '' });
+        }
+        return null;
+      },
+    });
+    const runDlErr = await startLiveL4Run('gs_dl_err');
+    const resDlErr = await world.invokeTrainer('POST', '/runs/:id/graceful-stop', { params: { id: runDlErr } });
+    expect(resDlErr.status).toBe(200);
+    const doneDlErr = await world.waitForRunTerminal(runDlErr);
+    expect(doneDlErr.status).toBe('failed');
+    expect(doneDlErr.metrics.autoStopped).toBe(false);
+    expect(world.compute.releaseCalls).toBe(0);
+    expect(world.emittedEvents.filter((e) => e.type === 'train.artifact.delivered' && e.runId === runDlErr)).toHaveLength(0);
+
+    // 4. Graceful-stop script succeeds, remote returns ONLY 0-byte empty weight -> failed, releaseCalls === 0
+    world.compute.resetCounters();
+    world.clearEmittedEvents();
+    let gs4Done = false;
+    world.compute.setBehavior({
+      downloadError: undefined,
+      onExec: async (_session, script) => {
+        if (script.includes('.nova_graceful_stop')) {
+          gs4Done = true;
+          return { ok: true, exitCode: 0, stdout: '', stderr: '' };
+        }
+        if (script.includes('NOVA_POLL:')) {
+          return gs4Done
+            ? makePollOutput({ offset: 32, size: 32, alive: false, rc: 0, chunk: 'step 10/100 loss=0.2\n' })
+            : makePollOutput({ offset: 0, size: 0, alive: true, rc: null, chunk: '' });
+        }
+        return null;
+      },
+      onDownloadDir: async (_session, _remoteDir, localDir) => {
+        fs.mkdirSync(localDir, { recursive: true });
+        fs.writeFileSync(path.join(localDir, 'corrupt_empty.safetensors'), Buffer.alloc(0));
+        return { downloadedBytes: 512, fileCount: 1 };
+      },
+    });
+    const runEmptyWt = await startLiveL4Run('gs_empty_wt');
+    const resEmptyWt = await world.invokeTrainer('POST', '/runs/:id/graceful-stop', { params: { id: runEmptyWt } });
+    expect(resEmptyWt.status).toBe(200);
+    const doneEmptyWt = await world.waitForRunTerminal(runEmptyWt);
+    expect(doneEmptyWt.status).toBe('failed');
+    expect(doneEmptyWt.metrics.autoStopped).toBe(false);
+    expect(world.compute.releaseCalls).toBe(0);
+    expect(world.emittedEvents.filter((e) => e.type === 'train.artifact.delivered' && e.runId === runEmptyWt)).toHaveLength(0);
+
+    // 5. Duplicate concurrent graceful-stop click & concurrent cancel while in-flight -> 409, no spurious release
+    world.compute.resetCounters();
+    const gsGate: { release: (() => void) | null } = { release: null };
+    let gs5Done = false;
+    world.compute.setBehavior({
+      onDownloadDir: async (_session, _remoteDir, localDir) => {
+        fs.mkdirSync(localDir, { recursive: true });
+        fs.writeFileSync(path.join(localDir, 'ok_ckpt.safetensors'), makeMiniSafetensors({ fillByte: 0x33 }));
+        return { downloadedBytes: 96, fileCount: 1 };
+      },
+      onExec: async (_session, script) => {
+        if (script.includes('.nova_graceful_stop')) {
+          await new Promise<void>((resolve) => { gsGate.release = resolve; });
+          gs5Done = true;
+          return { ok: true, exitCode: 0, stdout: '', stderr: '' };
+        }
+        if (script.includes('NOVA_POLL:')) {
+          return gs5Done
+            ? makePollOutput({ offset: 32, size: 32, alive: false, rc: 0, chunk: 'step 15/100 loss=0.18\n' })
+            : makePollOutput({ offset: 0, size: 0, alive: true, rc: null, chunk: '' });
+        }
+        return null;
+      },
+    });
+    const runRace = await startLiveL4Run('gs_race');
+    const firstGs = world.invokeTrainer('POST', '/runs/:id/graceful-stop', { params: { id: runRace } });
+    await new Promise((r) => setTimeout(r, 20));
+    const dupGs = await world.invokeTrainer('POST', '/runs/:id/graceful-stop', { params: { id: runRace } });
+    const cancelDuringGs = await world.invokeTrainer('POST', '/cancel', { body: { runId: runRace, stopSession: true } });
+    expect(dupGs.status).toBe(409);
+    expect(cancelDuringGs.status).toBe(409);
+    expect(world.compute.releaseCalls).toBe(0);
+    gsGate.release?.();
+    expect((await firstGs).status).toBe(200);
+    expect((await world.waitForRunTerminal(runRace)).status).toBe('completed');
+
+    // 6. Force stop on G4 / RTX PRO 6000 & reused session with stopSession: true -> kill -TERM ignoreCancel:true, releaseCalls === 0
+    for (const [jobName, hardware, reuseSession, expectedReason] of [
+      ['cancel_g4_direct', 'G4', '', 'protected_gpu'],
+      ['cancel_rtx6000', 'L4', 'cancel-rtx-pro-6000', 'protected_gpu'],
+      ['cancel_reused_l4', 'L4', 'cancel-reused-l4', 'reused_session'],
+    ] as const) {
+      world.compute.resetCounters();
+      world.compute.setBehavior({ holdPollUntilAbort: true, onExec: undefined, onDownloadDir: undefined });
+      const st = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
+        body: buildStartTrainRequest(
+          applyProfileDefaultsRespectingDirty(
+            createDefaultWizardState({
+              datasetId: 'p09_gs_fail_ds',
+              datasetProviderId: 'nova.dataset-studio',
+              jobName,
+              hardware,
+              reuseSession,
+            }),
+            anima,
+            ['jobName'],
+          ),
+        ),
+      });
+      expect(st.status, jobName).toBe(200);
+      await world.compute.waitUntilPollStarted();
+      const cancelRes = await world.invokeTrainer<{
+        ok: boolean;
+        stopSessionRequested: boolean;
+        sessionProtected: boolean;
+        protectedReason?: string;
+      }>('POST', '/cancel', { body: { runId: st.body.run.id, stopSession: true } });
+      expect(cancelRes.status, jobName).toBe(200);
+      expect(cancelRes.body.stopSessionRequested, jobName).toBe(false);
+      expect(cancelRes.body.sessionProtected, jobName).toBe(true);
+      expect(cancelRes.body.protectedReason, jobName).toBe(expectedReason);
+      const stopped = await world.waitForRunTerminal(st.body.run.id);
+      expect(stopped.status, jobName).toBe('stopped');
+      expect(stopped.metrics.autoStopped, jobName).toBe(false);
+      expect(world.compute.releaseCalls, jobName).toBe(0);
+      expect(world.compute.execCalls.some((c) => c.script.includes('kill -TERM') && c.opts?.ignoreCancel === true), jobName).toBe(true);
+    }
+  });
+
+  it('lists history, selects latest valid non-empty checkpoint skipping 0-byte & symlink escape, blocks unsupported/empty resume, and preserves seed: 0 and explicit false toggles', async () => {
+    const world = await createRealPluginWorld();
+    world.createDatasetOnDisk('p09_hist_ds', [
+      { name: '01.png', content: createValidPngBuffer() },
+      { name: '01.txt', content: 'sks_hist' },
+    ]);
+    const cat = await world.invokeTrainer<CatalogResponse>('GET', '/catalog');
+    const anima = cat.body.profiles.find((p) => p.id === 'anima')!;
+
+    // 1. Run with seed: 0, gradientCheckpointing: false, cacheTextEmbeddings: false, disableSampling: false
+    const histState = {
+      ...applyProfileDefaultsRespectingDirty(
+        createDefaultWizardState({
+          datasetId: 'p09_hist_ds',
+          datasetProviderId: 'nova.dataset-studio',
+          jobName: 'hist_fidelity_job',
+          triggerWord: 'sks_hist',
+          hardware: 'L4',
+        }),
+        anima,
+        ['jobName', 'triggerWord'],
+      ),
+      steps: 1400,
+      loraRank: 32,
+      seed: 0,
+      quantizeMode: 'fp8',
+      gradientCheckpointing: false,
+      cacheTextEmbeddings: false,
+      disableSampling: false,
+      sampleEvery: 200,
+      samplePrompts: ['sks_hist neon rain'],
+      extraConfig: { noiseScheduler: 'ddpm', quantizeTe: false },
+    };
+    const started = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
+      body: buildStartTrainRequest(histState),
+    });
+    expect(started.status).toBe(200);
+    const done = await world.waitForRunTerminal(started.body.run.id);
+    expect(done.status).toBe('completed');
+    const outDir = done.metrics.localOutputPath!;
+    expect(outDir).toBeTruthy();
+
+    // Populate older non-empty, newer non-empty, newest 0-byte, and outside junction checkpoint
+    fs.rmSync(path.join(outDir, 'lora_final.safetensors'), { force: true });
+    const ckpt100 = path.join(outDir, 'step_0100.safetensors');
+    const ckpt200 = path.join(outDir, 'step_0200.safetensors');
+    const ckpt300Empty = path.join(outDir, 'step_0300.safetensors');
+    const outsideCkptDir = path.join(world.rootDir, 'escaped-ckpts');
+    fs.mkdirSync(outsideCkptDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideCkptDir, 'step_0999.safetensors'), makeExactSizeMiniSafetensors(512, 0x77));
+    fs.symlinkSync(outsideCkptDir, path.join(outDir, 'escaped_sub'), 'junction');
+
+    fs.writeFileSync(ckpt100, makeExactSizeMiniSafetensors(128, 0x11));
+    fs.writeFileSync(ckpt200, makeExactSizeMiniSafetensors(256, 0x22));
+    fs.writeFileSync(ckpt300Empty, Buffer.alloc(0));
+    const tOld = new Date(Date.now() - 30_000);
+    const tMid = new Date(Date.now() - 10_000);
+    const tNew = new Date(Date.now() - 1_000);
+    fs.utimesSync(ckpt100, tOld, tOld);
+    fs.utimesSync(ckpt200, tMid, tMid);
+    fs.utimesSync(ckpt300Empty, tNew, tNew);
+    fs.utimesSync(path.join(outsideCkptDir, 'step_0999.safetensors'), new Date(), new Date());
+
+    // GET /runs/history selects step_0200.safetensors (skips 0-byte step_0300 and junction step_0999)
+    const histRes = await world.invokeTrainer<{ ok: boolean; runs: RunHistoryItem[] }>('GET', '/runs/history');
+    expect(histRes.status).toBe(200);
+    const item = histRes.body.runs.find((r) => r.id === done.id);
+    expect(item).toBeDefined();
+    expect(item?.canResume).toBe(true);
+    expect(item?.supportsResume).toBe(true);
+    expect(item?.supportsMidSampling).toBe(true);
+    expect(item?.supportsGracefulStop).toBe(true);
+    expect(item?.latestCheckpoint?.fileName).toBe('step_0200.safetensors');
+    expect(item?.latestCheckpoint?.sizeBytes).toBe(256);
+
+    // POST /runs/:id/resume selects step_0200.safetensors and preserves seed: 0 + all explicit false switches
+    const resumeRes = await world.invokeTrainer<{
+      ok: boolean;
+      mode: string;
+      resumeCheckpointPath: string;
+      wizardPatch: RunWizardPatch;
+    }>('POST', '/runs/:id/resume', { params: { id: done.id } });
+    expect(resumeRes.status).toBe(200);
+    expect(resumeRes.body.mode).toBe('resume');
+    expect(path.basename(resumeRes.body.resumeCheckpointPath)).toBe('step_0200.safetensors');
+    expect(resumeRes.body.wizardPatch.resumeCheckpointPath).toBe(resumeRes.body.resumeCheckpointPath);
+    expect(resumeRes.body.wizardPatch.seed).toBe(0);
+    expect(resumeRes.body.wizardPatch.gradientCheckpointing).toBe(false);
+    expect(resumeRes.body.wizardPatch.cacheTextEmbeddings).toBe(false);
+    expect(resumeRes.body.wizardPatch.disableSampling).toBe(false);
+    expect(resumeRes.body.wizardPatch.quantizeMode).toBe('fp8');
+    expect(resumeRes.body.wizardPatch.extraConfig.seed).toBe(0);
+    expect(resumeRes.body.wizardPatch.extraConfig.gradientCheckpointing).toBe(false);
+    expect(resumeRes.body.wizardPatch.extraConfig.noiseScheduler).toBe('ddpm');
+    expect(resumeRes.body.wizardPatch.extraConfig.quantizeTe).toBe(false);
+
+    // GET /runs/:id/reproduce and POST /runs/:id/resume { mode: 'reproduce' } omit resumeCheckpointPath & preserve seed: 0 / false
+    for (const reproRes of [
+      await world.invokeTrainer<{ ok: boolean; mode: string; wizardPatch: RunWizardPatch }>('GET', '/runs/:id/reproduce', {
+        params: { id: done.id },
+      }),
+      await world.invokeTrainer<{ ok: boolean; mode: string; wizardPatch: RunWizardPatch }>('POST', '/runs/:id/resume', {
+        params: { id: done.id },
+        body: { mode: 'reproduce' },
+      }),
+    ]) {
+      expect(reproRes.status).toBe(200);
+      expect(reproRes.body.mode).toBe('reproduce');
+      expect('resumeCheckpointPath' in reproRes.body.wizardPatch).toBe(false);
+      expect('resumeCheckpointPath' in reproRes.body.wizardPatch.extraConfig).toBe(false);
+      expect(reproRes.body.wizardPatch.seed).toBe(0);
+      expect(reproRes.body.wizardPatch.gradientCheckpointing).toBe(false);
+      expect(reproRes.body.wizardPatch.cacheTextEmbeddings).toBe(false);
+      expect(reproRes.body.wizardPatch.disableSampling).toBe(false);
+    }
+
+    // Remove valid weights (leave only 0-byte + escaped junction) -> POST /runs/:id/resume returns 400
+    fs.rmSync(ckpt100, { force: true });
+    fs.rmSync(ckpt200, { force: true });
+    const resumeEmpty = await world.invokeTrainer('POST', '/runs/:id/resume', { params: { id: done.id } });
+    expect(resumeEmpty.status).toBe(400);
+
+    // Profile with supportsResume: false -> POST /runs/:id/resume returns 400 even with valid non-empty checkpoint
+    const noResumeProfile = createRestrictedNoMidNoResumeProfile(anima, 'p09-no-resume');
+    const impNoRes = await world.invokeTrainer<{ ok: boolean; profile: ModelProfile }>('POST', '/profiles/import', {
+      body: { engineId: 'nova.engine-headless-lora', profile: noResumeProfile },
+    });
+    expect(impNoRes.status).toBe(200);
+    const noResStart = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
+      body: buildStartTrainRequest(
+        applyProfileDefaultsRespectingDirty(
+          createDefaultWizardState({
+            datasetId: 'p09_hist_ds',
+            datasetProviderId: 'nova.dataset-studio',
+            jobName: 'no_resume_job',
+            hardware: 'L4',
+          }),
+          { ...impNoRes.body.profile, engineId: 'nova.engine-headless-lora' },
+          ['jobName'],
+        ),
+      ),
+    });
+    expect(noResStart.status).toBe(200);
+    const noResDone = await world.waitForRunTerminal(noResStart.body.run.id);
+    expect(noResDone.status).toBe('completed');
+    const resumeUnsupported = await world.invokeTrainer('POST', '/runs/:id/resume', { params: { id: noResDone.id } });
+    expect(resumeUnsupported.status).toBe(400);
+  });
+});
+
+describe('P09 regression: frontend monitorTypes pure functions & React SSR (FocusMonitor, SampleGallery, RunHistoryDrawer)', () => {
+  const webRequire = createRequire(path.resolve(TRAINER_PLUGIN_ROOT, '..', '..', 'apps', 'web', 'package.json'));
+  const { renderToStaticMarkup } = webRequire('react-dom/server') as {
+    renderToStaticMarkup: (element: React.ReactElement) => string;
+  };
+
+  function createMockClientHost(): PluginClientHost {
+    return {
+      apiBase: '',
+      fetchJson: async <T,>() => ({} as T),
+      toast: () => undefined,
+      pickDirectory: async () => null,
+      pickFile: async () => null,
+      openExternal: async () => undefined,
+      subscribe: () => () => undefined,
+      navigate: () => undefined,
+    };
+  }
+
+  function makeSampleRun(overrides: Partial<RunRecord> = {}): RunRecord {
+    const now = Date.now();
+    return {
+      id: 'run-ui-1',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'cyber_lora_ui',
+      status: 'running',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: {
+        id: 'sess-ui-1',
+        name: 'gpu-l4-ui',
+        providerId: 'mock.compute',
+        hardware: 'L4',
+        status: 'running',
+        reused: false,
+      },
+      remoteRunDir: '/content/runs/run-ui-1',
+      logOffset: 1024,
+      config: { hardware: 'L4', profileId: 'anima', jobName: 'cyber_lora_ui' },
+      metrics: {
+        step: 850,
+        totalSteps: 2000,
+        loss: 0.0384,
+        speedText: '6.2 s/it',
+        message: '训练中：850/2000 (6.2 s/it)',
+        lossHistory: [
+          { step: 100, loss: 0.12, ts: now - 3000 },
+          { step: 500, loss: 0.061, ts: now - 2000 },
+          { step: 850, loss: 0.0384, ts: now - 1000 },
+        ],
+        vramUsedGb: 18.4,
+        gpuVramGb: 22.5,
+      } as RunRecord['metrics'],
+      autoStop: true,
+      startedAt: now - 60_000,
+      updatedAt: now,
+      finishedAt: null,
+      ...overrides,
+    };
+  }
+
+  it('validates monitorTypes pure functions: 6 pipeline stages, metric/ETA/VRAM formatting, 200-point sparkline cap, run-isolated step-grouped samples, and applyRunConfigToWizardState fidelity for seed: 0 and explicit false switches', () => {
+    expect(TRAIN_PIPELINE_STAGES.map((s) => s.label)).toEqual(['抢卡', '预检', '下载', '安装', '训练', '交付']);
+    const runningStages = resolvePipelineStages(makeSampleRun({ status: 'running' }));
+    expect(runningStages.map((s) => s.state)).toEqual(['completed', 'completed', 'completed', 'completed', 'active', 'pending']);
+    const completedStages = resolvePipelineStages(makeSampleRun({ status: 'completed' }));
+    expect(completedStages.every((s) => s.state === 'completed')).toBe(true);
+    const failedDeliveryStages = resolvePipelineStages(
+      makeSampleRun({ status: 'failed', metrics: { message: '产物回传失败（已保留云卡）' } }),
+    );
+    expect(failedDeliveryStages[5]?.state).toBe('error');
+
+    expect(formatStepMetric(850, 2000)).toBe('850 / 2000');
+    expect(formatLossMetric(0.0384)).toBe('0.0384');
+    const speedFmt = formatSpeedMetric('6.2 s/it', 850, 2000);
+    expect(speedFmt.primary).toBe('6.2 s/it');
+    expect(speedFmt.etaText).toBe('剩 1h59m');
+    expect(formatVramMetric(18.4, 22.5)).toBe('18.4 / 22.5 GB');
+
+    expect(isProtectedRunSession(makeSampleRun({ session: { id: 's', name: 'g4', providerId: 'p', hardware: 'G4', status: 'running', reused: false } })).isG4).toBe(true);
+    expect(isProtectedRunSession(makeSampleRun({ session: { id: 's', name: 'rtx', providerId: 'p', hardware: 'L4', gpuName: 'NVIDIA RTX PRO 6000', status: 'running', reused: false } })).isG4).toBe(true);
+    expect(isProtectedRunSession(makeSampleRun({ session: { id: 's', name: 'reused', providerId: 'p', hardware: 'L4', status: 'running', reused: true } })).isReused).toBe(true);
+
+    // 200-point sparkline cap
+    const raw250 = Array.from({ length: 250 }, (_, i) => ({ step: i + 1, loss: 0.5 - i * 0.001, ts: i }));
+    const capped = toSparklinePoints(raw250);
+    expect(capped).toHaveLength(200);
+    expect(capped[0]?.x).toBe(51);
+    expect(capped[199]?.x).toBe(250);
+
+    // Run-isolated samples, dedupe & step grouping
+    const runA = makeSampleRun({
+      id: 'run-iso-a',
+      metrics: {
+        samples: [
+          { step: 500, promptIndex: 0, remotePath: '/r/s500_0.png', localPreviewPath: '/api/plugins/nova.trainer-studio/runs/run-iso-a/samples/s500_0.png', createdAt: 20 },
+          { step: 250, promptIndex: 1, remotePath: '/r/s250_1.png', localPreviewPath: '/api/plugins/nova.trainer-studio/runs/run-iso-a/samples/s250_1.png', createdAt: 11 },
+          { step: 250, promptIndex: 0, remotePath: '/r/s250_0.png', localPreviewPath: '/api/plugins/nova.trainer-studio/runs/run-iso-a/samples/s250_0.png', createdAt: 10 },
+          { step: 250, promptIndex: 0, remotePath: '/r/s250_0.png', localPreviewPath: '/api/plugins/nova.trainer-studio/runs/run-iso-a/samples/s250_0.png', createdAt: 10 },
+        ],
+      },
+    });
+    const runB = makeSampleRun({ id: 'run-iso-b', metrics: { samples: [] } });
+    const samplesA = extractRunSamples(runA, '', 'nova.trainer-studio');
+    const samplesB = extractRunSamples(runB, '', 'nova.trainer-studio');
+    expect(samplesA).toHaveLength(3);
+    expect(samplesB).toHaveLength(0);
+    const dedupedA = appendSampleFromEvent(
+      samplesA,
+      { runId: 'run-iso-a', step: 250, previewUrl: '/api/plugins/nova.trainer-studio/runs/run-iso-a/samples/s250_0.png' },
+      '',
+      'nova.trainer-studio',
+    );
+    expect(dedupedA).toHaveLength(3);
+    const groupsA = groupSamplesByStep(dedupedA);
+    expect(groupsA.map((g) => [g.step, g.items.length])).toEqual([[250, 2], [500, 1]]);
+
+    // applyRunConfigToWizardState preserves seed: 0 and all explicit false toggles verbatim
+    const rawConfig: Record<string, unknown> = {
+      datasetId: 'ds-fidelity',
+      engineId: 'nova.engine-headless-lora',
+      profileId: 'anima',
+      jobName: 'fidelity_repro',
+      triggerWord: 'sks_fid',
+      steps: 1500,
+      loraRank: 32,
+      learningRate: 0.0001,
+      resolution: 1024,
+      seed: 0,
+      quantizeMode: 'fp8',
+      gradientCheckpointing: false,
+      cacheTextEmbeddings: false,
+      disableSampling: false,
+      sampleEvery: 250,
+      samplePrompts: ['sks_fid neon portrait'],
+      resumeCheckpointPath: '/old/should_clear_on_repro.safetensors',
+      hardware: 'L4',
+      useDrive: false,
+      autoStopOnFinish: false,
+      extraConfig: { seed: 0, gradientCheckpointing: false, noiseScheduler: 'ddpm', quantizeTe: false },
+    };
+    const reproState = applyRunConfigToWizardState(createDefaultWizardState(), rawConfig, { mode: 'reproduce' });
+    expect(reproState.seed).toBe(0);
+    expect(reproState.gradientCheckpointing).toBe(false);
+    expect(reproState.cacheTextEmbeddings).toBe(false);
+    expect(reproState.disableSampling).toBe(false);
+    expect(reproState.quantizeMode).toBe('fp8');
+    expect(reproState.resumeCheckpointPath).toBe('');
+    expect(reproState.useDrive).toBe(false);
+    expect(reproState.autoStopOnFinish).toBe(false);
+    expect(reproState.extraConfig.noiseScheduler).toBe('ddpm');
+    expect(reproState.extraConfig.quantizeTe).toBe(false);
+
+    const resumeState = applyRunConfigToWizardState(createDefaultWizardState(), rawConfig, {
+      mode: 'resume',
+      resumeCheckpointPath: '/output/step_0200.safetensors',
+    });
+    expect(resumeState.resumeCheckpointPath).toBe('/output/step_0200.safetensors');
+    expect(resumeState.seed).toBe(0);
+    expect(resumeState.gradientCheckpointing).toBe(false);
+    expect(resumeState.cacheTextEmbeddings).toBe(false);
+    expect(resumeState.disableSampling).toBe(false);
+  });
+
+  it('renders FocusMonitor, SampleGallery, and RunHistoryDrawer via React SSR with 6 pipeline stages, 4 metric capsules, step-grouped gallery, history states, and Drive auth banner', () => {
+    const host = createMockClientHost();
+    const run = makeSampleRun();
+    const logs: RunEventRecord[] = [
+      { id: 1, runId: run.id, seq: 1, level: 'info', message: '[+] 启动训练', step: null, loss: null, createdAt: Date.now() },
+      { id: 2, runId: run.id, seq: 2, level: 'metric', message: 'step 850/2000 loss=0.0384', step: 850, loss: 0.0384, createdAt: Date.now() },
+    ];
+    const samples = [
+      {
+        key: `${run.id}:s250_0.png`,
+        runId: run.id,
+        step: 250,
+        promptIndex: 0,
+        file: 's250_0.png',
+        url: `/api/plugins/nova.trainer-studio/runs/${run.id}/samples/s250_0.png`,
+        remotePath: '/r/s250_0.png',
+        createdAt: 10,
+      },
+      {
+        key: `${run.id}:s500_0.png`,
+        runId: run.id,
+        step: 500,
+        promptIndex: 0,
+        file: 's500_0.png',
+        url: `/api/plugins/nova.trainer-studio/runs/${run.id}/samples/s500_0.png`,
+        remotePath: '/r/s500_0.png',
+        createdAt: 20,
+      },
+    ];
+
+    // 1. FocusMonitor active running view: 6 pipeline stages, 4 tabular-nums capsules, sparkline, collapsed logs, action buttons
+    const focusHtml = renderToStaticMarkup(
+      React.createElement(FocusMonitor, {
+        host,
+        run,
+        logs,
+        samples,
+        latestCheckpoint: 'step_0500.safetensors',
+        deliveredLoraFiles: [],
+        canSampleNow: true,
+        canGracefulStop: true,
+        canResume: false,
+        sampling: false,
+        gracefulStopping: false,
+        cancelling: false,
+        confirmingDrive: false,
+        resuming: false,
+        onSampleNow: () => undefined,
+        onGracefulStop: async () => true,
+        onCancel: async () => true,
+        onConfirmDrive: () => undefined,
+        onReproduceRun: () => undefined,
+        onResumeRun: () => undefined,
+      }),
+    );
+    for (const stageId of ['grabbing', 'preflight', 'downloading', 'installing', 'running', 'finishing']) {
+      expect(focusHtml, `stage ${stageId}`).toContain(`data-testid="pipeline-stage-${stageId}"`);
+    }
+    for (const label of ['抢卡', '预检', '下载', '安装', '训练', '交付']) {
+      expect(focusHtml).toContain(label);
+    }
+    expect(focusHtml).toContain('data-testid="focus-metric-capsules"');
+    expect(focusHtml).toContain('850 / 2000');
+    expect(focusHtml).toContain('0.0384');
+    expect(focusHtml).toContain('6.2 s/it');
+    expect(focusHtml).toContain('18.4 / 22.5 GB');
+    expect(focusHtml).toContain('<svg');
+    expect(focusHtml).toContain('max-h-[196px]');
+    expect(focusHtml).toContain('立即采样');
+    expect(focusHtml).toContain('优雅早停（保存当前权重）');
+    expect(focusHtml).toContain('强制停止');
+    expect(focusHtml).toContain('data-testid="sample-group-250"');
+    expect(focusHtml).toContain('data-testid="sample-group-500"');
+    expect(focusHtml).toContain('双步对比');
+
+    // 2. FocusMonitor with disabled mid-sampling & Drive awaiting_auth banner
+    const authRun = makeSampleRun({
+      status: 'awaiting_auth',
+      metrics: {
+        ...run.metrics,
+        authUrl: 'https://accounts.google.com/o/oauth2/auth?mock=1',
+        authAccountEmail: 'user@example.com',
+      },
+    });
+    const authHtml = renderToStaticMarkup(
+      React.createElement(FocusMonitor, {
+        host,
+        run: authRun,
+        logs: [],
+        samples: [],
+        canSampleNow: false,
+        sampleDisabledReason: '仅训练运行中支持立即采样',
+        canGracefulStop: false,
+        gracefulStopDisabledReason: '仅训练运行中支持优雅早停',
+        canResume: false,
+        sampling: false,
+        gracefulStopping: false,
+        cancelling: false,
+        confirmingDrive: false,
+        resuming: false,
+        onSampleNow: () => undefined,
+        onGracefulStop: async () => true,
+        onCancel: async () => true,
+        onConfirmDrive: () => undefined,
+        onReproduceRun: () => undefined,
+        onResumeRun: () => undefined,
+      }),
+    );
+    expect(authHtml).toContain('data-testid="drive-auth-banner"');
+    expect(authHtml).toContain('data-testid="sample-disabled-hint"');
+    expect(authHtml).toContain('仅训练运行中支持立即采样');
+
+    // 3. Standalone SampleGallery renders step-grouped images and disabled prompt input when unsupported
+    const galleryHtml = renderToStaticMarkup(
+      React.createElement(SampleGallery, {
+        runId: run.id,
+        samples,
+        canSampleNow: false,
+        sampling: false,
+        sampleDisabledReason: '当前引擎或模型不支持中途采样',
+        onSampleNow: () => undefined,
+      }),
+    );
+    expect(galleryHtml).toContain('Step 250');
+    expect(galleryHtml).toContain('Step 500');
+    expect(galleryHtml).toContain(`/api/plugins/nova.trainer-studio/runs/${run.id}/samples/s250_0.png`);
+    expect(galleryHtml).toContain('当前引擎或模型不支持中途采样');
+
+    // 4. RunHistoryDrawer shows selected run switch state, reproduce button, and enabled vs blocked resume buttons
+    const completedRun = makeSampleRun({ id: 'run-hist-ok', title: 'hist_ok', status: 'completed' });
+    const failedRun = makeSampleRun({
+      id: 'run-hist-fail',
+      title: 'hist_fail',
+      status: 'failed',
+      metrics: { message: '产物回传失败（已保留云卡）', lossHistory: [] },
+    });
+    const historyItems: UiRunHistoryItem[] = [
+      {
+        run: completedRun,
+        localOutputPath: 'C:/output/hist_ok',
+        localOutputExists: true,
+        latestCheckpoint: { path: 'C:/output/hist_ok/step_0200.safetensors', fileName: 'step_0200.safetensors', sizeBytes: 256, mtimeMs: Date.now() },
+        canResume: true,
+        supportsResume: true,
+        sampleCount: 2,
+        lossHistory: completedRun.metrics.lossHistory ?? [],
+      },
+      {
+        run: failedRun,
+        localOutputPath: null,
+        localOutputExists: false,
+        latestCheckpoint: null,
+        canResume: false,
+        resumeBlockedReason: '本地产物目录中未找到有效的非空权重文件',
+        supportsResume: true,
+        sampleCount: 0,
+        lossHistory: [],
+      },
+    ];
+    const drawerHtml = renderToStaticMarkup(
+      React.createElement(RunHistoryDrawer, {
+        open: true,
+        onClose: () => undefined,
+        items: historyItems,
+        selectedRunId: 'run-hist-ok',
+        loading: false,
+        resumingRunId: null,
+        onRefresh: () => undefined,
+        onSelectRun: () => undefined,
+        onReproduceRun: () => undefined,
+        onResumeRun: () => undefined,
+      }),
+    );
+    expect(drawerHtml).toContain('data-testid="run-history-drawer"');
+    expect(drawerHtml).toContain('data-testid="history-item-run-hist-ok"');
+    expect(drawerHtml).toContain('aria-pressed="true"');
+    expect(drawerHtml).toContain('data-testid="history-item-run-hist-fail"');
+    expect(drawerHtml).toContain('aria-pressed="false"');
+    expect(drawerHtml).toContain('data-testid="history-reproduce-run-hist-ok"');
+    expect(drawerHtml).toContain('data-testid="history-resume-run-hist-ok"');
+    expect(drawerHtml).toContain('data-testid="history-resume-run-hist-fail"');
+    expect(drawerHtml).toContain('本地产物目录中未找到有效的非空权重文件');
+    expect(drawerHtml).toMatch(/data-testid="history-resume-run-hist-fail"[^>]*\sdisabled=""/);
+    expect(drawerHtml).not.toMatch(/data-testid="history-resume-run-hist-ok"[^>]*\sdisabled=""/);
+  });
+
+  it('closes #612 audit defects: blocks pendingSampleTasks graceful-stop/sample-now race & AbortError overwrite, blocks 0-byte/symlink resumeCheckpointPath in POST /start, and refreshes history on React 18 batched SSE terminal transitions', async () => {
+    const world = await createRealPluginWorld();
+    world.createDatasetOnDisk('p09_audit_ds', [
+      { name: '01.png', content: createValidPngBuffer() },
+      { name: '01.txt', content: 'sks_audit' },
+    ]);
+    const cat = await world.invokeTrainer<CatalogResponse>('GET', '/catalog');
+    const anima = cat.body.profiles.find((p) => p.id === 'anima')!;
+
+    // Defect 1A: pendingSampleTasks window blocks late graceful-stop & sample-now with 409 (zero 502-after-release race)
+    const sampleDlStarted: { resolve: (() => void) | null } = { resolve: null };
+    const sampleDlStartedPromise = new Promise<void>((r) => { sampleDlStarted.resolve = r; });
+    const sampleDlGate: { release: (() => void) | null } = { release: null };
+    let polledRace = false;
+    const validPng = createValidPngBuffer(128, 128);
+    world.compute.setBehavior({
+      onExec: (_session, script) => {
+        if (script.includes('NOVA_POLL:') && !polledRace) {
+          polledRace = true;
+          const chunk = 'step 20/20 [00:05<00:00, 1.0s/it, loss: 0.08]\nSaved sample /content/runs/race/s20.png\n';
+          const bytes = Buffer.byteLength(chunk, 'utf8');
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: `NOVA_POLL:${JSON.stringify({ offset: bytes, size: bytes, alive: false, rc: 0, chunk, partial: false })}`,
+            stderr: '',
+          };
+        }
+        return null;
+      },
+      onDownloadFile: async (_session, _remotePath, localPath) => {
+        sampleDlStarted.resolve?.();
+        await new Promise<void>((r) => { sampleDlGate.release = r; });
+        fs.writeFileSync(localPath, validPng);
+      },
+    });
+    const raceStart = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
+      body: buildStartTrainRequest(
+        applyProfileDefaultsRespectingDirty(
+          createDefaultWizardState({
+            datasetId: 'p09_audit_ds',
+            datasetProviderId: 'nova.dataset-studio',
+            jobName: 'audit_pending_sample_race',
+            hardware: 'L4',
+            autoStopOnFinish: true,
+          }),
+          anima,
+          ['jobName'],
+        ),
+      ),
+    });
+    expect(raceStart.status).toBe(200);
+    await sampleDlStartedPromise;
+    await new Promise((r) => setTimeout(r, 20));
+    const lateGs = await world.invokeTrainer('POST', '/runs/:id/graceful-stop', { params: { id: raceStart.body.run.id } });
+    const lateSample = await world.invokeTrainer('POST', '/runs/:id/sample-now', {
+      params: { id: raceStart.body.run.id },
+      body: { prompt: 'late' },
+    });
+    expect(lateGs.status).toBe(409);
+    expect(lateSample.status).toBe(409);
+    expect(world.compute.execCalls.some((c) => c.script.includes('.nova_graceful_stop'))).toBe(false);
+    sampleDlGate.release?.();
+    const raceDone = await world.waitForRunTerminal(raceStart.body.run.id);
+    expect(raceDone.status).toBe('completed');
+    expect(world.compute.releaseCalls).toBe(1);
+
+    // Defect 1B: graceful-stop failure aborting an active poll with AbortError must NOT overwrite Chinese failure message or release GPU
+    world.compute.resetCounters();
+    world.compute.setBehavior({
+      onDownloadFile: undefined,
+      onExec: async (_session, script, execOpts) => {
+        if (script.includes('.nova_graceful_stop')) {
+          return { ok: false, exitCode: 1, stdout: '', stderr: 'save_ckpt_failed', error: 'save_ckpt_failed' };
+        }
+        if (script.includes('NOVA_POLL:')) {
+          return await new Promise<ExecResult>((_resolve, reject) => {
+            const failAbort = () => {
+              const err = new Error('The operation was aborted');
+              err.name = 'AbortError';
+              reject(err);
+            };
+            if (execOpts?.signal?.aborted) { failAbort(); return; }
+            execOpts?.signal?.addEventListener('abort', failAbort, { once: true });
+          });
+        }
+        return null;
+      },
+    });
+    const abortStart = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
+      body: buildStartTrainRequest(
+        applyProfileDefaultsRespectingDirty(
+          createDefaultWizardState({
+            datasetId: 'p09_audit_ds',
+            datasetProviderId: 'nova.dataset-studio',
+            jobName: 'audit_abort_msg_keep',
+            hardware: 'L4',
+            autoStopOnFinish: true,
+          }),
+          anima,
+          ['jobName'],
+        ),
+      ),
+    });
+    expect(abortStart.status).toBe(200);
+    await world.compute.waitUntilPollStarted();
+    const abortGs = await world.invokeTrainer('POST', '/runs/:id/graceful-stop', { params: { id: abortStart.body.run.id } });
+    expect(abortGs.status).toBe(502);
+    const abortDone = await world.waitForRunTerminal(abortStart.body.run.id);
+    await new Promise((r) => setTimeout(r, 20));
+    const latestAbortRun = world.runs.getRun(abortStart.body.run.id);
+    expect(abortDone.status).toBe('failed');
+    expect(latestAbortRun?.metrics.autoStopped).toBe(false);
+    expect(latestAbortRun?.metrics.message).toContain('优雅早停保存权重失败');
+    expect(latestAbortRun?.metrics.message).not.toContain('The operation was aborted');
+    expect(world.compute.releaseCalls).toBe(0);
+
+    // Defect 2: POST /start blocks 0-byte empty checkpoint & symlink/junction resumeCheckpointPath before acquire
+    world.compute.resetCounters();
+    world.compute.setBehavior({ onExec: undefined });
+    const zeroCkpt = path.join(world.rootDir, 'zero_resume.safetensors');
+    const validCkpt = path.join(world.rootDir, 'valid_resume_nonempty.safetensors');
+    const targetDir = path.join(world.rootDir, 'junction_target_dir');
+    const junctionPath = path.join(world.rootDir, 'junction_resume.safetensors');
+    fs.writeFileSync(zeroCkpt, Buffer.alloc(0));
+    fs.writeFileSync(validCkpt, makeExactSizeMiniSafetensors(128, 0x55));
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.symlinkSync(targetDir, junctionPath, 'junction');
+
+    const badResumePaths: string[] = [zeroCkpt, junctionPath];
+    const fileLinkCkpt = path.join(world.rootDir, 'symlink_resume.safetensors');
+    try {
+      fs.symlinkSync(validCkpt, fileLinkCkpt, 'file');
+      badResumePaths.push(fileLinkCkpt);
+    } catch {
+      // Unprivileged Windows without Developer Mode may disallow file symlinks; 0-byte & junction are always verified.
+    }
+    for (const badPath of badResumePaths) {
+      const startBad = await world.invokeTrainer('POST', '/start', {
+        body: buildStartTrainRequest(
+          applyProfileDefaultsRespectingDirty(
+            createDefaultWizardState({
+              datasetId: 'p09_audit_ds',
+              datasetProviderId: 'nova.dataset-studio',
+              jobName: 'audit_bad_resume',
+              hardware: 'L4',
+              resumeCheckpointPath: badPath,
+            }),
+            anima,
+            ['jobName'],
+          ),
+        ),
+      });
+      expect(startBad.status, `POST /start must reject ${path.basename(badPath)}`).toBe(400);
+    }
+    expect(world.compute.acquireCalls).toBe(0);
+
+    // Real non-empty regular checkpoint still passes POST /start cleanly
+    const startGoodResume = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
+      body: buildStartTrainRequest(
+        applyProfileDefaultsRespectingDirty(
+          createDefaultWizardState({
+            datasetId: 'p09_audit_ds',
+            datasetProviderId: 'nova.dataset-studio',
+            jobName: 'audit_good_resume',
+            hardware: 'L4',
+            resumeCheckpointPath: validCkpt,
+          }),
+          anima,
+          ['jobName'],
+        ),
+      ),
+    });
+    expect(startGoodResume.status).toBe(200);
+    expect((await world.waitForRunTerminal(startGoodResume.body.run.id)).status).toBe('completed');
+
+    // Defect 3: React 18 automatic batching (deferred setState updaters) on SSE terminal transition MUST refresh history & canResume,
+    //           and engine-custom-script must keep canGracefulStop=true before history loads, while isolating cross-run SSE logs/samples.
+    vi.resetModules();
+    const stateSlots: unknown[] = [];
+    const refSlots: Array<{ current: unknown }> = [];
+    const memoSlots: Array<{ deps?: readonly unknown[]; value: unknown }> = [];
+    const effectSlots: Array<{ deps?: readonly unknown[]; fn: () => void | (() => void); cleanup?: () => void }> = [];
+    const queuedUpdaters: Array<{ idx: number; next: unknown }> = [];
+    let stateCursor = 0;
+    let refCursor = 0;
+    let memoCursor = 0;
+    let effectCursor = 0;
+
+    const flushQueuedStates = () => {
+      while (queuedUpdaters.length > 0) {
+        const op = queuedUpdaters.shift()!;
+        stateSlots[op.idx] = typeof op.next === 'function' ? (op.next as (p: unknown) => unknown)(stateSlots[op.idx]) : op.next;
+      }
+    };
+    const depsChanged = (prev?: readonly unknown[], next?: readonly unknown[]): boolean => {
+      if (!prev || !next || prev.length !== next.length) return true;
+      return prev.some((v, i) => !Object.is(v, next[i]));
+    };
+
+    vi.doMock('react', () => ({
+      useState: <T,>(initial: T | (() => T)) => {
+        const idx = stateCursor++;
+        if (idx >= stateSlots.length) {
+          stateSlots[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
+        }
+        const setter = (next: T | ((prev: T) => T)) => {
+          // Defer updater execution just like React 18 createRoot automatic batching!
+          queuedUpdaters.push({ idx, next });
+        };
+        return [stateSlots[idx] as T, setter] as const;
+      },
+      useRef: <T,>(initial: T) => {
+        const idx = refCursor++;
+        if (idx >= refSlots.length) refSlots[idx] = { current: initial };
+        return refSlots[idx] as { current: T };
+      },
+      useCallback: <T extends (...args: never[]) => unknown>(fn: T, deps?: readonly unknown[]) => {
+        const idx = memoCursor++;
+        const prev = memoSlots[idx];
+        if (!prev || depsChanged(prev.deps, deps)) memoSlots[idx] = { deps, value: fn };
+        return memoSlots[idx]!.value as T;
+      },
+      useMemo: <T,>(fn: () => T, deps?: readonly unknown[]) => {
+        const idx = memoCursor++;
+        const prev = memoSlots[idx];
+        if (!prev || depsChanged(prev.deps, deps)) memoSlots[idx] = { deps, value: fn() };
+        return memoSlots[idx]!.value as T;
+      },
+      useEffect: (fn: () => void | (() => void), deps?: readonly unknown[]) => {
+        const idx = effectCursor++;
+        const prev = effectSlots[idx];
+        if (!prev || depsChanged(prev.deps, deps)) {
+          prev?.cleanup?.();
+          const cleanup = fn();
+          effectSlots[idx] = { deps, fn, cleanup: typeof cleanup === 'function' ? cleanup : undefined };
+        }
+      },
+    }));
+
+    try {
+      const { useTrainerMonitor } = await import('../src/ui/useTrainerMonitor.js');
+      const subscribers = new Set<(ev: NovaEvent) => void>();
+      let historyCalls = 0;
+      let serverCanResume = false;
+      const customRunRunning = makeSampleRun({
+        id: 'run-sse-batch-1',
+        engineId: 'nova.engine-custom-script',
+        status: 'running',
+      });
+      const customRunFailed: RunRecord = {
+        ...customRunRunning,
+        status: 'failed',
+        updatedAt: customRunRunning.updatedAt + 5000,
+        finishedAt: customRunRunning.updatedAt + 5000,
+        metrics: { ...customRunRunning.metrics, message: '回传失败（已保留云卡）' },
+      };
+
+      const mockHost: PluginClientHost = {
+        ...createMockClientHost(),
+        fetchJson: async <T,>(url: string) => {
+          if (url.includes('/runs/history')) {
+            historyCalls += 1;
+            const currentRec = serverCanResume ? customRunFailed : customRunRunning;
+            return {
+              ok: true,
+              runs: [
+                {
+                  run: currentRec,
+                  canResume: serverCanResume,
+                  latestCheckpoint: serverCanResume
+                    ? { path: 'C:/out/step_0200.safetensors', fileName: 'step_0200.safetensors', sizeBytes: 256, mtimeMs: Date.now() }
+                    : null,
+                  supportsResume: true,
+                  supportsMidSampling: false,
+                  supportsGracefulStop: true,
+                  sampleCount: 0,
+                  lossHistory: currentRec.metrics.lossHistory ?? [],
+                },
+              ],
+            } as T;
+          }
+          if (url.includes('/logs')) return { logs: [] } as T;
+          return {} as T;
+        },
+        subscribe: (fn) => {
+          subscribers.add(fn);
+          return () => { subscribers.delete(fn); };
+        },
+      };
+
+      const onSwitchToRunView = () => undefined;
+      const onApplyRunConfig = () => undefined;
+      const renderHook = () => {
+        flushQueuedStates();
+        stateCursor = 0;
+        refCursor = 0;
+        memoCursor = 0;
+        effectCursor = 0;
+        return useTrainerMonitor({
+          host: mockHost,
+          pluginId: 'nova.trainer-studio',
+          catalog: cat.body,
+          hasUrlDataset: false,
+          onSwitchToRunView,
+          onApplyRunConfig,
+        });
+      };
+
+      // Initial mount triggers loadHistory(true) -> selects customRunRunning
+      renderHook();
+      await new Promise((r) => setTimeout(r, 15));
+      let hook = renderHook();
+      expect(historyCalls).toBe(1);
+      expect(hook.selectedRun?.id).toBe('run-sse-batch-1');
+      expect(hook.canGracefulStop).toBe(true);
+      expect(hook.canSampleNow).toBe(false);
+      expect(hook.canResume).toBe(false);
+
+      // Fire SSE run.updated (running -> failed) under deferred React 18 batching:
+      // loadHistory(false) MUST fire synchronously even before queued setState updaters flush!
+      serverCanResume = true;
+      for (const fn of subscribers) fn({ type: 'run.updated', run: customRunFailed });
+      expect(historyCalls).toBe(2);
+      await new Promise((r) => setTimeout(r, 15));
+      hook = renderHook();
+      expect(hook.selectedRun?.status).toBe('failed');
+      expect(hook.canResume).toBe(true);
+      expect(hook.latestCheckpoint).toBe('step_0200.safetensors');
+
+      // Cross-run SSE isolation: events for another runId must NOT pollute selected run's logs or samples
+      for (const fn of subscribers) {
+        fn({
+          type: 'run.log',
+          runId: 'run-other-isolated',
+          entry: { id: 99, runId: 'run-other-isolated', seq: 1, level: 'info', message: 'other run log', createdAt: Date.now() },
+        });
+        fn({
+          type: 'train.sample.ready',
+          runId: 'run-other-isolated',
+          step: 100,
+          previewUrl: '/api/plugins/nova.trainer-studio/runs/run-other-isolated/samples/other.png',
+        });
+      }
+      hook = renderHook();
+      expect(hook.logs).toHaveLength(0);
+      expect(hook.samples).toHaveLength(0);
+    } finally {
+      for (const eff of effectSlots) eff.cleanup?.();
+      vi.doUnmock('react');
+      vi.resetModules();
+    }
+  });
+});
+
+describe('0029 P09 regressions: strict artifact verification, engine graceful-stop exit states, and per-run history isolation', () => {
+  const makePollStdout = (payload: {
+    offset: number;
+    size?: number;
+    alive: boolean;
+    rc: number | null;
+    chunk: string;
+    partial?: boolean;
+  }): ExecResult => ({
+    ok: true,
+    exitCode: 0,
+    stdout: `NOVA_POLL:${JSON.stringify(payload)}`,
+    stderr: '',
+  });
+
+  it('verifies full finish.cjs 11-case artifact matrix plus RTX PRO 6000 and simulated Drive target verification', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
+    try {
+      interface FinishProbeOpts {
+        normal?: boolean;
+        g4?: boolean;
+        rtx6000?: boolean;
+        reuse?: boolean;
+        stale?: boolean;
+        staleSameName?: boolean;
+        missing?: boolean;
+        useDrive?: boolean;
+        driveExecResult?: ExecResult;
+      }
+
+      const staleSameBuf = makeMiniSafetensors({ fillByte: 0x15 });
+      const runFinishProbe = async (
+        name: string,
+        files: Record<string, string | Buffer> | null,
+        opts: FinishProbeOpts = {},
+      ) => {
+        const localOutputDir = path.join(tmpRoot, name);
+        let finalStatus: RunRecord['status'] | null = null;
+        let finalAutoStopped: boolean | undefined;
+        let finalMessage = '';
+        let releases = 0;
+        const delivered: string[][] = [];
+
+        const run: RunRecord = {
+          id: `run-0029-${name}`,
+          pluginId: 'nova.trainer-studio',
+          kind: 'train',
+          title: name,
+          status: 'running',
+          providerId: 'mock.compute',
+          engineId: 'nova.engine-headless-lora',
+          session: null,
+          remoteRunDir: `/mock/runs/${name}`,
+          logOffset: 0,
+          config: { jobName: 'case' },
+          metrics: { step: 300, latestCheckpoint: 'model_300.safetensors' } as TrainerRunMetrics,
+          autoStop: true,
+          startedAt: Date.now() - 10_000,
+          updatedAt: Date.now(),
+          finishedAt: null,
+        };
+        const ctrl: ActiveRunControl = {
+          runId: run.id,
+          abort: new AbortController(),
+          cancelled: false,
+          stopSessionRequested: false,
+          gracefulStopRequested: !opts.normal,
+          gracefulStopSucceeded: !opts.normal,
+          gracefulStopCommandSent: !opts.normal,
+          gracefulStopOutcome: opts.normal ? undefined : 'exited_gracefully',
+        };
+        const session: ComputeSession = {
+          id: `sess-${name}`,
+          name: `sim-${name}`,
+          providerId: 'mock.compute',
+          hardware: opts.g4 ? 'G4' : 'L4',
+          gpuName: opts.rtx6000 ? 'NVIDIA RTX PRO 6000' : undefined,
+          status: 'running',
+          reused: Boolean(opts.reuse),
+        };
+
+        if (opts.stale) {
+          fs.mkdirSync(localOutputDir, { recursive: true });
+          fs.writeFileSync(path.join(localOutputDir, 'model_100.safetensors'), makeMiniSafetensors({ fillByte: 0x10 }));
+        }
+        if (opts.staleSameName) {
+          fs.mkdirSync(localOutputDir, { recursive: true });
+          const sameFile = path.join(localOutputDir, 'model_300.safetensors');
+          fs.writeFileSync(sameFile, staleSameBuf);
+        }
+
+        const provider: ComputeProvider = {
+          id: 'mock.compute',
+          displayName: 'Mock Finish Compute',
+          getOverview: async () => ({
+            providerId: 'mock.compute',
+            connected: true,
+            canMutate: true,
+            accounts: [],
+            sessions: [],
+            forwards: [],
+          }),
+          acquire: async () => session,
+          release: async () => {
+            releases += 1;
+          },
+          extend: async () => ({ ok: true }),
+          exec: async () => opts.driveExecResult ?? { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_EMPTY', stderr: '' },
+          uploadFile: async () => undefined,
+          downloadFile: async () => undefined,
+          openPortForward: async () => {
+            throw new Error('unused');
+          },
+          closePortForward: async () => undefined,
+          downloadAndExtractDir: async (_s, _src, dst) => {
+            if (files === null) throw new Error('simulated download failure');
+            if (!opts.missing) {
+              fs.mkdirSync(dst, { recursive: true });
+              for (const [fileName, content] of Object.entries(files)) {
+                const target = path.join(dst, fileName);
+                if (typeof content === 'string') fs.writeFileSync(target, content, 'utf8');
+                else fs.writeFileSync(target, content);
+                if (opts.staleSameName && fileName === 'model_300.safetensors') {
+                  const bumped = new Date(Date.now() + 60_000);
+                  fs.utimesSync(target, bumped, bumped);
+                }
+              }
+            }
+            return { fileCount: Object.keys(files).length, downloadedBytes: 1024 };
+          },
+        };
+
+        const ctx = {
+          pluginId: 'nova.trainer-studio',
+          runs: {
+            getRun: () => run,
+            appendLog: () => ({
+              id: 1,
+              runId: run.id,
+              seq: 1,
+              level: 'info' as const,
+              message: '',
+              step: null,
+              loss: null,
+              createdAt: Date.now(),
+            }),
+            updateRun: (_id: string, patch: { status?: RunRecord['status']; metrics?: Record<string, unknown> }) => {
+              if (patch.status) finalStatus = patch.status;
+              if (patch.metrics && 'autoStopped' in patch.metrics) {
+                finalAutoStopped = patch.metrics.autoStopped as boolean | undefined;
+              }
+              if (patch.metrics && typeof patch.metrics.message === 'string') {
+                finalMessage = patch.metrics.message;
+              }
+              return run;
+            },
+          },
+          events: {
+            emit: (ev: NovaEvent) => {
+              if (ev.type === 'train.artifact.delivered') delivered.push([...ev.loraFiles]);
+            },
+          },
+        } as unknown as PluginContext;
+
+        await finishCompletedOrGracefulRun({
+          ctx,
+          run,
+          ctrl,
+          provider,
+          session,
+          remoteOutputDir: '/mock/out',
+          localOutputDir,
+          useDrive: Boolean(opts.useDrive),
+          driveOutputDir: opts.useDrive ? `/content/drive/MyDrive/ai-toolkit/output/case__${run.id}` : undefined,
+          requireVerifiedRecovery: true,
+        });
+        return { name, status: finalStatus, autoStopped: finalAutoStopped, releases, delivered, message: finalMessage };
+      };
+
+      const good = { 'model_300.safetensors': makeMiniSafetensors({ fillByte: 0x20 }) };
+      const logOnly = { 'metrics.json': '{"step":300}' };
+
+      // Positive & protected controls (exact match with finish.cjs first 5 + RTX PRO 6000 + normal valid)
+      const valid = await runFinishProbe('valid', good);
+      const validNormal = await runFinishProbe('valid-normal', good, { normal: true });
+      const g4 = await runFinishProbe('g4', good, { g4: true });
+      const rtx6000 = await runFinishProbe('rtx6000', good, { rtx6000: true });
+      const reuse = await runFinishProbe('reuse', good, { reuse: true });
+      const dlErr = await runFinishProbe('download-error', null);
+      const zeroOnly = await runFinishProbe('zero', { 'model_300.safetensors': '' });
+
+      expect(valid).toMatchObject({ status: 'completed', autoStopped: true, releases: 1 });
+      expect(valid.delivered).toEqual([['model_300.safetensors']]);
+      expect(validNormal).toMatchObject({ status: 'completed', autoStopped: true, releases: 1 });
+      expect(g4).toMatchObject({ status: 'completed', autoStopped: false, releases: 0 });
+      expect(g4.delivered).toEqual([['model_300.safetensors']]);
+      expect(rtx6000).toMatchObject({ status: 'completed', autoStopped: false, releases: 0 });
+      expect(rtx6000.delivered).toEqual([['model_300.safetensors']]);
+      expect(reuse).toMatchObject({ status: 'completed', autoStopped: false, releases: 0 });
+      expect(reuse.delivered).toEqual([['model_300.safetensors']]);
+      expect([valid, g4, reuse, dlErr, zeroOnly].map((r) => r.releases)).toEqual([1, 0, 0, 0, 0]);
+
+      // All 6 finish.cjs failure vectors + unchanged same-name stale hash -> failed, releases=0, autoStopped=false, 0 delivered
+      const failureCases = [
+        dlErr,
+        zeroOnly,
+        await runFinishProbe('log-only', logOnly),
+        await runFinishProbe('normal-log', logOnly, { normal: true }),
+        await runFinishProbe('zero-and-log', { ...logOnly, 'model_300.safetensors': '' }),
+        await runFinishProbe('stale-and-log', logOnly, { stale: true }),
+        await runFinishProbe('stale-same-name-unchanged', { ...logOnly, 'model_300.safetensors': staleSameBuf }, { staleSameName: true }),
+        await runFinishProbe('missing-dir', good, { missing: true }),
+        await runFinishProbe('older-only', { 'model_100.safetensors': makeMiniSafetensors({ fillByte: 0x21 }) }),
+        await runFinishProbe('older-299', { 'model_299.safetensors': makeMiniSafetensors({ fillByte: 0x22 }) }),
+      ];
+      for (const row of failureCases) {
+        expect(row.status, row.name).toBe('failed');
+        expect(row.releases, row.name).toBe(0);
+        expect(row.autoStopped, row.name).toBe(false);
+        expect(row.delivered, row.name).toHaveLength(0);
+      }
+
+      // Simulated Drive target verification (local download fails -> depends strictly on Drive verification)
+      const driveBadCases = [
+        await runFinishProbe('drive-empty', null, {
+          useDrive: true,
+          driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_EMPTY\n', stderr: '' },
+        }),
+        await runFinishProbe('drive-target-missing', null, {
+          useDrive: true,
+          driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_TARGET_EMPTY\n', stderr: '' },
+        }),
+        await runFinishProbe('drive-log-only', null, {
+          useDrive: true,
+          driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_WEIGHTS:metrics.json\nNOVA_DRIVE_SYNCED\n', stderr: '' },
+        }),
+        await runFinishProbe('drive-silent-zero-no-weights', null, {
+          useDrive: true,
+          driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_SYNCED\n', stderr: '' },
+        }),
+        await runFinishProbe('drive-graceful-old-step', null, {
+          useDrive: true,
+          driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_WEIGHTS:model_100.safetensors\nNOVA_DRIVE_SYNCED\n', stderr: '' },
+        }),
+      ];
+      for (const row of driveBadCases) {
+        expect(row.status, row.name).toBe('failed');
+        expect(row.releases, row.name).toBe(0);
+        expect(row.autoStopped, row.name).toBe(false);
+        expect(row.delivered, row.name).toHaveLength(0);
+      }
+
+      // Valid Drive current-step weight succeeds & respects L4 auto-stop vs G4 protection
+      const driveOkL4 = await runFinishProbe('drive-ok-l4', null, {
+        useDrive: true,
+        driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_WEIGHTS:model_300.safetensors\nNOVA_DRIVE_SYNCED\n', stderr: '' },
+      });
+      expect(driveOkL4).toMatchObject({ status: 'completed', autoStopped: true, releases: 1 });
+      expect(driveOkL4.delivered).toEqual([['model_300.safetensors']]);
+
+      const driveOkG4 = await runFinishProbe('drive-ok-g4', null, {
+        useDrive: true,
+        g4: true,
+        driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_WEIGHTS:model_300.safetensors\nNOVA_DRIVE_SYNCED\n', stderr: '' },
+      });
+      expect(driveOkG4).toMatchObject({ status: 'completed', autoStopped: false, releases: 0 });
+      expect(driveOkG4.delivered).toEqual([['model_300.safetensors']]);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('separates graceful-stop sent vs saved across both engines, blocks forced_kill (124) / not_running (2) / monitor 143-137-124-null exits, passes delayed current-step write, and keeps kill -TERM ignoreCancel=true', async () => {
+    const world = await createRealPluginWorld();
+    world.createDatasetOnDisk('p09_0029_gs_ds', [
+      { name: '01.png', content: createValidPngBuffer() },
+      { name: '01.txt', content: 'sks_0029' },
+    ]);
+    const cat = await world.invokeTrainer<CatalogResponse>('GET', '/catalog');
+    const anima = cat.body.profiles.find((p) => p.id === 'anima')!;
+
+    const startEngineRun = async (engineKind: 'headless' | 'custom', jobName: string): Promise<string> => {
+      const payload = engineKind === 'headless'
+        ? buildStartTrainRequest(
+            applyProfileDefaultsRespectingDirty(
+              createDefaultWizardState({
+                datasetId: 'p09_0029_gs_ds',
+                datasetProviderId: 'nova.dataset-studio',
+                jobName,
+                hardware: 'L4',
+                autoStopOnFinish: true,
+              }),
+              anima,
+              ['jobName'],
+            ),
+          )
+        : buildStartTrainRequest(
+            createDefaultWizardState({
+              engineId: 'nova.engine-custom-script',
+              profileId: 'custom-script-default',
+              recipeId: 'custom-script-default',
+              datasetId: 'p09_0029_gs_ds',
+              datasetProviderId: 'nova.dataset-studio',
+              jobName,
+              hardware: 'L4',
+              quantizeMode: 'none',
+              autoStopOnFinish: true,
+            }),
+          );
+      const res = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', { body: payload });
+      expect(res.status, `${engineKind}/${jobName}`).toBe(200);
+      await world.compute.waitUntilPollStarted();
+      return res.body.run.id;
+    };
+
+    // 1. Both engine-headless-lora and engine-custom-script: exit 124 + forced_kill -> 504, exit 2 + not_running -> 502 (all releases=0)
+    for (const engineKind of ['headless', 'custom'] as const) {
+      for (const [label, execRes, expectedHttp, expectedOutcome] of [
+        [
+          'forced-kill-124',
+          { ok: false, exitCode: 124, stdout: 'NOVA_GRACEFUL_STOP_STATUS=forced_kill\n', stderr: '' },
+          504,
+          'forced_kill',
+        ],
+        [
+          'not-running-2',
+          { ok: false, exitCode: 2, stdout: 'NOVA_GRACEFUL_STOP_STATUS=not_running\n', stderr: '' },
+          502,
+          'not_running',
+        ],
+      ] as const) {
+        world.compute.resetCounters();
+        world.clearEmittedEvents();
+        world.compute.setBehavior({
+          holdPollUntilAbort: true,
+          onExec: async (_session, script) => {
+            if (script.includes('.nova_graceful_stop')) {
+              return { ...execRes };
+            }
+            return null;
+          },
+        });
+        const runId = await startEngineRun(engineKind, `gs_${engineKind}_${label}`);
+        const gsRes = await world.invokeTrainer<{ ok: boolean; gracefulStopOutcome?: string; error?: string }>(
+          'POST',
+          '/runs/:id/graceful-stop',
+          { params: { id: runId } },
+        );
+        expect(gsRes.status, `${engineKind}/${label}`).toBe(expectedHttp);
+        expect(gsRes.body.gracefulStopOutcome, `${engineKind}/${label}`).toBe(expectedOutcome);
+        const done = await world.waitForRunTerminal(runId);
+        expect(done.status, `${engineKind}/${label}`).toBe('failed');
+        expect(done.metrics.autoStopped, `${engineKind}/${label}`).toBe(false);
+        expect(world.compute.releaseCalls, `${engineKind}/${label}`).toBe(0);
+        expect(
+          world.emittedEvents.filter((e) => e.type === 'train.artifact.delivered' && e.runId === runId),
+          `${engineKind}/${label}`,
+        ).toHaveLength(0);
+      }
+    }
+
+    // 2. monitor.ts exitCode=143 / 137 / 124 on graceful-stop NEVER skip verification -> failed, releases=0, 0 delivered
+    for (const badExitCode of [143, 137, 124] as const) {
+      world.compute.resetCounters();
+      world.clearEmittedEvents();
+      let gsCalled = false;
+      world.compute.setBehavior({
+        holdPollUntilAbort: false,
+        onExec: async (_session, script) => {
+          if (script.includes('.nova_graceful_stop')) {
+            gsCalled = true;
+            return { ok: true, exitCode: 0, stdout: 'NOVA_GRACEFUL_STOP_STATUS=exited_gracefully\n', stderr: '' };
+          }
+          if (script.includes('NOVA_POLL:')) {
+            if (!gsCalled) {
+              const line = 'step 120/300 [00:10<00:20, 1.0s/it, loss: 0.14]\n';
+              return makePollStdout({ offset: Buffer.byteLength(line, 'utf8'), size: Buffer.byteLength(line, 'utf8'), alive: true, rc: null, chunk: line });
+            }
+            return makePollStdout({ offset: 64, size: 64, alive: false, rc: badExitCode, chunk: '' });
+          }
+          return null;
+        },
+        onDownloadDir: async (_session, _remoteDir, localDir) => {
+          fs.mkdirSync(localDir, { recursive: true });
+          fs.writeFileSync(path.join(localDir, 'model_120.safetensors'), makeExactSizeMiniSafetensors(128, 0x41));
+          return { downloadedBytes: 128, fileCount: 1 };
+        },
+      });
+      const runId = await startEngineRun('headless', `gs_bad_rc_${badExitCode}`);
+      const gsRes = await world.invokeTrainer<{ ok: boolean; message?: string }>('POST', '/runs/:id/graceful-stop', {
+        params: { id: runId },
+      });
+      expect(gsRes.status, `rc=${badExitCode}`).toBe(200);
+      expect(gsRes.body.message, `rc=${badExitCode}`).not.toContain('已保存');
+      const done = await world.waitForRunTerminal(runId);
+      expect(done.status, `rc=${badExitCode}`).toBe('failed');
+      expect(done.metrics.autoStopped, `rc=${badExitCode}`).toBe(false);
+      expect(world.compute.releaseCalls, `rc=${badExitCode}`).toBe(0);
+      expect(
+        world.emittedEvents.filter((e) => e.type === 'train.artifact.delivered' && e.runId === runId),
+        `rc=${badExitCode}`,
+      ).toHaveLength(0);
+    }
+
+    // 3. monitor.ts missing train.exit (exitCode=null) during graceful-stop -> failed, releases=0, 0 delivered
+    {
+      world.compute.resetCounters();
+      world.clearEmittedEvents();
+      const nullRunDir = path.join(world.rootDir, 'monitor-null-rc-out');
+      const nullRun = world.runs.createRun({
+        id: 'run-0029-null-rc',
+        pluginId: 'nova.trainer-studio',
+        kind: 'train',
+        title: 'null_rc_graceful',
+        status: 'running',
+        providerId: 'mock.compute',
+        engineId: 'nova.engine-headless-lora',
+        session: { id: 'sess-null-rc', name: 'gpu-null-rc', providerId: 'mock.compute', hardware: 'L4', status: 'running', reused: false },
+        remoteRunDir: '/content/runs/run-0029-null-rc',
+        config: { jobName: 'null_rc_graceful' },
+        metrics: { step: 200 },
+        autoStop: true,
+      });
+      const ctrl: ActiveRunControl = {
+        runId: nullRun.id,
+        abort: new AbortController(),
+        cancelled: false,
+        stopSessionRequested: false,
+        gracefulStopRequested: true,
+        gracefulStopCommandSent: true,
+        gracefulStopSucceeded: true,
+        gracefulStopOutcome: 'exited_gracefully',
+        gracefulStopStep: 200,
+      };
+      world.compute.setBehavior({
+        onExec: async (_session, script) =>
+          script.includes('NOVA_POLL:')
+            ? makePollStdout({ offset: 0, size: 0, alive: false, rc: null, chunk: '' })
+            : null,
+        onDownloadDir: async (_session, _remoteDir, localDir) => {
+          fs.mkdirSync(localDir, { recursive: true });
+          fs.writeFileSync(path.join(localDir, 'model_200.safetensors'), makeExactSizeMiniSafetensors(128, 0x42));
+          return { downloadedBytes: 128, fileCount: 1 };
+        },
+      });
+      await monitorRemoteAndFinish({
+        ctx: {
+          pluginId: 'nova.trainer-studio',
+          runs: world.runs,
+          events: world.events,
+        } as unknown as PluginContext,
+        run: nullRun,
+        ctrl,
+        provider: world.compute.provider,
+        engine: world.registry.getTrainingEngine('nova.engine-headless-lora')!,
+        session: nullRun.session!,
+        remoteRunDir: nullRun.remoteRunDir!,
+        remoteOutputDir: `${nullRun.remoteRunDir!}/output`,
+        useDrive: false,
+        localOutputDir: nullRunDir,
+        pollIntervalMs: 15,
+        requireVerifiedRecovery: true,
+      });
+      const doneNull = world.runs.getRun(nullRun.id)!;
+      expect(doneNull.status).toBe('failed');
+      expect(doneNull.metrics.autoStopped).toBe(false);
+      expect(world.compute.releaseCalls).toBe(0);
+      expect(world.emittedEvents.filter((e) => e.type === 'train.artifact.delivered' && e.runId === nullRun.id)).toHaveLength(0);
+    }
+
+    // 4. Delayed write of current-step weight after graceful stop: honest 200 message, then verifies model_150 (not older model_100) and delivers
+    {
+      world.compute.resetCounters();
+      world.clearEmittedEvents();
+      let gsSent = false;
+      let postGsPollCount = 0;
+      world.compute.setBehavior({
+        holdPollUntilAbort: false,
+        onExec: async (_session, script) => {
+          if (script.includes('.nova_graceful_stop')) {
+            gsSent = true;
+            return { ok: true, exitCode: 0, stdout: 'NOVA_GRACEFUL_STOP_STATUS=exited_gracefully\n', stderr: '' };
+          }
+          if (script.includes('NOVA_POLL:')) {
+            if (!gsSent) {
+              const line = 'step 150/300 [00:10<00:10, 1.0s/it, loss: 0.09]\nSaved checkpoint /content/out/model_100.safetensors\n';
+              return makePollStdout({ offset: Buffer.byteLength(line, 'utf8'), size: Buffer.byteLength(line, 'utf8'), alive: true, rc: null, chunk: line });
+            }
+            postGsPollCount += 1;
+            const tail = 'Saved checkpoint /content/out/model_150.safetensors\n';
+            return makePollStdout({
+              offset: 256 + postGsPollCount,
+              size: 256 + postGsPollCount,
+              alive: false,
+              rc: 0,
+              chunk: tail,
+            });
+          }
+          return null;
+        },
+        onDownloadDir: async (_session, _remoteDir, localDir) => {
+          await new Promise((r) => setTimeout(r, 25));
+          fs.mkdirSync(localDir, { recursive: true });
+          fs.writeFileSync(path.join(localDir, 'model_100.safetensors'), makeMiniSafetensors({ fillByte: 0x11 }));
+          fs.writeFileSync(path.join(localDir, 'model_150.safetensors'), makeExactSizeMiniSafetensors(256, 0x22));
+          return { downloadedBytes: 352, fileCount: 2 };
+        },
+      });
+      const runId = await startEngineRun('headless', 'gs_delayed_write_ok');
+      const gsRes = await world.invokeTrainer<{ ok: boolean; gracefulStopOutcome?: string; message?: string }>(
+        'POST',
+        '/runs/:id/graceful-stop',
+        { params: { id: runId } },
+      );
+      expect(gsRes.status).toBe(200);
+      expect(gsRes.body.gracefulStopOutcome).toBe('exited_gracefully');
+      expect(gsRes.body.message).toContain('核验当前步权重');
+      expect(gsRes.body.message).not.toContain('已保存');
+
+      const done = await world.waitForRunTerminal(runId);
+      expect(done.status).toBe('completed');
+      expect(done.metrics.autoStopped).toBe(true);
+      expect(world.compute.releaseCalls).toBe(1);
+      const delivered = world.emittedEvents.filter(
+        (e): e is Extract<NovaEvent, { type: 'train.artifact.delivered' }> =>
+          e.type === 'train.artifact.delivered' && e.runId === runId,
+      );
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]?.loraFiles).toEqual(['model_150.safetensors']);
+    }
+
+    // 5. Force stop keeps kill -TERM with ignoreCancel: true
+    {
+      world.compute.resetCounters();
+      world.compute.setBehavior({ holdPollUntilAbort: true, onExec: undefined, onDownloadDir: undefined });
+      const runId = await startEngineRun('headless', 'force_stop_keep_term');
+      const cancelRes = await world.invokeTrainer('POST', '/cancel', { body: { runId, stopSession: false } });
+      expect(cancelRes.status).toBe(200);
+      const stopped = await world.waitForRunTerminal(runId);
+      expect(stopped.status).toBe('stopped');
+      expect(world.compute.releaseCalls).toBe(0);
+      expect(world.compute.execCalls.some((c) => c.script.includes('kill -TERM') && c.opts?.ignoreCancel === true)).toBe(true);
+    }
+  });
+
+  it('isolates same-name runs by jobName__runId, passes full same-name.cjs scenarios, blocks shared legacy dir without altering originals, prioritizes numeric step over inverted mtime, and preserves seed: 0 and explicit false switches', async () => {
+    const world = await createRealPluginWorld();
+    world.createDatasetOnDisk('p09_iso_ds', [
+      { name: '01.png', content: createValidPngBuffer() },
+      { name: '01.txt', content: 'sks_iso' },
+    ]);
+    const cat = await world.invokeTrainer<CatalogResponse>('GET', '/catalog');
+    const anima = cat.body.profiles.find((p) => p.id === 'anima')!;
+
+    // 1. Two new jobs with IDENTICAL jobName under the SAME output root get isolated jobName__runId dirs and zero weight cross-talk
+    const startSameName = async (weightTag: string) => {
+      world.compute.setBehavior({
+        onDownloadDir: async (_session, _remoteDir, localDir) => {
+          fs.mkdirSync(localDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(localDir, `same_step_${weightTag === 'A' ? '100' : '050'}.safetensors`),
+            makeMiniSafetensors({ fillByte: weightTag === 'A' ? 0x41 : 0x42, tag: `OWNER_${weightTag}` }),
+          );
+          return { downloadedBytes: 128, fileCount: 1 };
+        },
+      });
+      const res = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
+        body: buildStartTrainRequest(
+          applyProfileDefaultsRespectingDirty(
+            createDefaultWizardState({
+              datasetId: 'p09_iso_ds',
+              datasetProviderId: 'nova.dataset-studio',
+              jobName: 'same_iso_job',
+              hardware: 'L4',
+            }),
+            anima,
+            ['jobName'],
+          ),
+        ),
+      });
+      expect(res.status).toBe(200);
+      return world.waitForRunTerminal(res.body.run.id);
+    };
+
+    const isoA = await startSameName('A');
+    const isoB = await startSameName('B');
+    expect(isoA.status).toBe('completed');
+    expect(isoB.status).toBe('completed');
+    const isoDirA = isoA.metrics.localOutputPath!;
+    const isoDirB = isoB.metrics.localOutputPath!;
+    expect(path.basename(isoDirA)).toBe(`same_iso_job__${isoA.id}`);
+    expect(path.basename(isoDirB)).toBe(`same_iso_job__${isoB.id}`);
+    expect(isoDirA).not.toBe(isoDirB);
+
+    const isoResA = await world.invokeTrainer<{ ok: boolean; resumeCheckpointPath: string }>('POST', '/runs/:id/resume', {
+      params: { id: isoA.id },
+    });
+    const isoResB = await world.invokeTrainer<{ ok: boolean; resumeCheckpointPath: string }>('POST', '/runs/:id/resume', {
+      params: { id: isoB.id },
+    });
+    expect(isoResA.status).toBe(200);
+    expect(isoResB.status).toBe(200);
+    expect(readMiniSafetensorsTag(isoResA.body.resumeCheckpointPath)).toBe('OWNER_A');
+    expect(readMiniSafetensorsTag(isoResB.body.resumeCheckpointPath)).toBe('OWNER_B');
+
+    // 2. Changed output root (same-name.cjs): A in past/same, B in current outputDir/same, failed C without artifacts
+    const pastSameDir = path.join(world.rootDir, 'past', 'same');
+    const currentSameDir = path.join(world.appDataRoot, 'output', 'same');
+    fs.mkdirSync(pastSameDir, { recursive: true });
+    fs.mkdirSync(currentSameDir, { recursive: true });
+    const fileA = path.join(pastSameDir, 'same_step_024.safetensors');
+    const fileAZero = path.join(pastSameDir, 'same_step_025.safetensors');
+    const fileB = path.join(currentSameDir, 'same_step_010.safetensors');
+    fs.writeFileSync(fileA, makeMiniSafetensors({ fillByte: 0x41, tag: 'A' }));
+    fs.writeFileSync(fileAZero, '', 'utf8');
+    fs.writeFileSync(fileB, makeMiniSafetensors({ fillByte: 0x42, tag: 'B' }));
+    fs.utimesSync(fileA, 1_700_000_001, 1_700_000_001);
+    fs.utimesSync(fileAZero, 1_700_000_002, 1_700_000_002);
+    fs.utimesSync(fileB, 1_700_000_003, 1_700_000_003);
+
+    const fidelityConfig: Record<string, unknown> = {
+      datasetId: 'p09_iso_ds',
+      engineId: 'nova.engine-headless-lora',
+      profileId: 'anima',
+      jobName: 'same',
+      steps: 100,
+      seed: 0,
+      cacheTextEmbeddings: false,
+      gradientCheckpointing: false,
+      autoStopOnFinish: false,
+      disableSampling: false,
+      useDrive: false,
+      resumeCheckpointPath: 'input.safetensors',
+      extraConfig: { seed: 0, gradientCheckpointing: false, quantizeTe: false },
+    };
+    const runPastA = world.runs.createRun({
+      id: 'run-same-past-a',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'same',
+      status: 'completed',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: null,
+      config: fidelityConfig,
+      metrics: { localOutputPath: pastSameDir },
+      autoStop: false,
+    });
+    const runCurB = world.runs.createRun({
+      id: 'run-same-cur-b',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'same',
+      status: 'completed',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: null,
+      config: { ...fidelityConfig, seed: 42 },
+      metrics: { localOutputPath: currentSameDir },
+      autoStop: false,
+    });
+    const runFailC = world.runs.createRun({
+      id: 'run-same-fail-c',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'same',
+      status: 'failed',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: null,
+      config: fidelityConfig,
+      metrics: {},
+      autoStop: false,
+    });
+
+    // End-to-end replay through applyRunConfigToWizardState -> buildStartTrainRequest verifying seed: 0 & all explicit false switches
+    const buildFinalReq = async (id: string, mode: 'resume' | 'reproduce') => {
+      const q = await world.invokeTrainer<{
+        ok: boolean;
+        resumeCheckpointPath?: string;
+        wizardPatch: RunWizardPatch;
+      }>('POST', '/runs/:id/resume', { params: { id }, body: { mode } });
+      if (q.status !== 200 || !q.body.ok) return { status: q.status, request: null };
+      const state = applyRunConfigToWizardState(createDefaultWizardState({}), q.body.wizardPatch as unknown as Record<string, unknown>, {
+        mode,
+        resumeCheckpointPath: q.body.resumeCheckpointPath,
+      });
+      return { status: 200, request: buildStartTrainRequest(state) };
+    };
+
+    const resA = await buildFinalReq(runPastA.id, 'resume');
+    const reproA = await buildFinalReq(runPastA.id, 'reproduce');
+    const resB = await buildFinalReq(runCurB.id, 'resume');
+    const resC = await buildFinalReq(runFailC.id, 'resume');
+
+    expect(resA.status).toBe(200);
+    expect(readMiniSafetensorsTag(resA.request!.resumeCheckpointPath!)).toBe('A');
+    expect(path.basename(resA.request!.resumeCheckpointPath!)).toBe('same_step_024.safetensors');
+    expect(reproA.status).toBe(200);
+    expect(reproA.request!.resumeCheckpointPath).toBeUndefined();
+    for (const req of [resA.request!, reproA.request!]) {
+      expect(req.seed).toBe(0);
+      expect(req.cacheTextEmbeddings).toBe(false);
+      expect(req.gradientCheckpointing).toBe(false);
+      expect(req.autoStopOnFinish).toBe(false);
+      expect(req.disableSampling).toBe(false);
+      expect(req.useDrive).toBe(false);
+    }
+    expect(resB.status).toBe(200);
+    expect(readMiniSafetensorsTag(resB.request!.resumeCheckpointPath!)).toBe('B');
+    expect(resC.status).toBe(400);
+
+    // 3. Legacy shared same-root same-name dir (ownership ambiguous) -> both 400 & canResume: false, originals untouched!
+    const sharedLegacyDir = path.join(world.rootDir, 'legacy', 'shared_same');
+    fs.mkdirSync(sharedLegacyDir, { recursive: true });
+    const sharedWeight = path.join(sharedLegacyDir, 'shared_step_100.safetensors');
+    const sharedWeightBuf = makeMiniSafetensors({ fillByte: 0x60, tag: 'LEGACY_ORIGINAL_UNTOUCHED' });
+    fs.writeFileSync(sharedWeight, sharedWeightBuf);
+    const legacy1 = world.runs.createRun({
+      id: 'run-legacy-shared-1',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'shared_same',
+      status: 'completed',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: null,
+      config: { ...fidelityConfig, jobName: 'shared_same' },
+      metrics: { localOutputPath: sharedLegacyDir },
+      autoStop: false,
+    });
+    const legacy2 = world.runs.createRun({
+      id: 'run-legacy-shared-2',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'shared_same',
+      status: 'completed',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: null,
+      config: { ...fidelityConfig, jobName: 'shared_same' },
+      metrics: { localOutputPath: `${sharedLegacyDir.replace(/\\/g, '/')}/` },
+      autoStop: false,
+    });
+
+    const histAll = await world.invokeTrainer<{ ok: boolean; runs: RunHistoryItem[] }>('GET', '/runs/history');
+    expect(histAll.status).toBe(200);
+    const histFailC = histAll.body.runs.find((r) => r.id === runFailC.id)!;
+    expect(histFailC.canResume).toBe(false);
+    expect(histFailC.localOutputPath).toBeNull();
+    expect(histFailC.latestCheckpoint).toBeNull();
+
+    for (const lid of [legacy1.id, legacy2.id]) {
+      const hItem = histAll.body.runs.find((r) => r.id === lid)!;
+      expect(hItem.canResume, lid).toBe(false);
+      expect(hItem.latestCheckpoint, lid).toBeNull();
+      expect(hItem.resumeBlockedReason, lid).toContain('归属不明');
+      const blockedRes = await world.invokeTrainer('POST', '/runs/:id/resume', { params: { id: lid } });
+      expect(blockedRes.status, lid).toBe(400);
+    }
+    expect(fs.readFileSync(sharedWeight).equals(sharedWeightBuf)).toBe(true);
+    expect(readMiniSafetensorsTag(sharedWeight)).toBe('LEGACY_ORIGINAL_UNTOUCHED');
+
+    // 4. Inverted mtime ordering: step 200 has OLDER mtime than step 100 (and 0-byte step 300 is newest) -> picks step 200!
+    const invertedDir = path.join(world.rootDir, 'inverted_run_dir');
+    fs.mkdirSync(invertedDir, { recursive: true });
+    const step200OldMtime = path.join(invertedDir, 'model_step_0200.safetensors');
+    const step100NewMtime = path.join(invertedDir, 'model_step_0100.safetensors');
+    const step300ZeroNewest = path.join(invertedDir, 'model_step_0300.safetensors');
+    fs.writeFileSync(step200OldMtime, makeMiniSafetensors({ fillByte: 0x71, tag: 'STEP_200_WEIGHT' }));
+    fs.writeFileSync(step100NewMtime, makeMiniSafetensors({ fillByte: 0x72, tag: 'STEP_100_WEIGHT' }));
+    fs.writeFileSync(step300ZeroNewest, '', 'utf8');
+    fs.utimesSync(step200OldMtime, 1_700_000_010, 1_700_000_010);
+    fs.utimesSync(step100NewMtime, 1_700_009_999, 1_700_009_999);
+    fs.utimesSync(step300ZeroNewest, 1_700_019_999, 1_700_019_999);
+
+    const runInverted = world.runs.createRun({
+      id: 'run-inverted-mtime',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'inverted_mtime_job',
+      status: 'completed',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: null,
+      config: { ...fidelityConfig, jobName: 'inverted_mtime_job' },
+      metrics: { localOutputPath: invertedDir },
+      autoStop: false,
+    });
+    const invHist = await world.invokeTrainer<{ ok: boolean; runs: RunHistoryItem[] }>('GET', '/runs/history');
+    const invItem = invHist.body.runs.find((r) => r.id === runInverted.id)!;
+    expect(invItem.canResume).toBe(true);
+    expect(invItem.latestCheckpoint?.fileName).toBe('model_step_0200.safetensors');
+    const invResume = await world.invokeTrainer<{ ok: boolean; resumeCheckpointPath: string }>('POST', '/runs/:id/resume', {
+      params: { id: runInverted.id },
+    });
+    expect(invResume.status).toBe(200);
+    expect(path.basename(invResume.body.resumeCheckpointPath)).toBe('model_step_0200.safetensors');
+    expect(readMiniSafetensorsTag(invResume.body.resumeCheckpointPath)).toBe('STEP_200_WEIGHT');
+
+    // 5. #653 D1 audit regressions: epoch_XX_step_YYY, X_of_Y, pure epoch_NN under inverted mtime, and non-step seed/rank suffixes
+    const checkInvertedVariant = async (
+      id: string,
+      olderName: string,
+      newerName: string,
+      expectedWinner: string,
+      expectedStep: number | undefined,
+    ) => {
+      const variantDir = path.join(world.rootDir, `d1_${id}`);
+      fs.mkdirSync(variantDir, { recursive: true });
+      const fOlder = path.join(variantDir, olderName);
+      const fNewer = path.join(variantDir, newerName);
+      fs.writeFileSync(fOlder, makeMiniSafetensors({ fillByte: 0x81, tag: `OLDER_${olderName}` }));
+      fs.writeFileSync(fNewer, makeMiniSafetensors({ fillByte: 0x82, tag: `NEWER_${newerName}` }));
+      fs.utimesSync(fOlder, 1_700_000_010, 1_700_000_010);
+      fs.utimesSync(fNewer, 1_700_009_999, 1_700_009_999);
+      world.runs.createRun({
+        id: `run-d1-${id}`,
+        pluginId: 'nova.trainer-studio',
+        kind: 'train',
+        title: `d1_${id}`,
+        status: 'completed',
+        providerId: 'mock.compute',
+        engineId: 'nova.engine-headless-lora',
+        session: null,
+        config: { ...fidelityConfig, jobName: `d1_${id}` },
+        metrics: { localOutputPath: variantDir },
+        autoStop: false,
+      });
+      const hist = await world.invokeTrainer<{ ok: boolean; runs: RunHistoryItem[] }>('GET', '/runs/history');
+      const found = hist.body.runs.find((r) => r.id === `run-d1-${id}`)!;
+      expect(found.canResume, id).toBe(true);
+      expect(found.latestCheckpoint?.fileName, id).toBe(expectedWinner);
+      expect(found.latestCheckpoint?.step, id).toBe(expectedStep);
+      const res = await world.invokeTrainer<{ ok: boolean; resumeCheckpointPath: string }>('POST', '/runs/:id/resume', {
+        params: { id: `run-d1-${id}` },
+      });
+      expect(res.status, id).toBe(200);
+      expect(path.basename(res.body.resumeCheckpointPath), id).toBe(expectedWinner);
+    };
+
+    await checkInvertedVariant(
+      'epoch-step',
+      'lora_epoch_01_step_200.safetensors',
+      'lora_epoch_01_step_100.safetensors',
+      'lora_epoch_01_step_200.safetensors',
+      200,
+    );
+    await checkInvertedVariant(
+      'x-of-y',
+      'model_000200_of_001000.safetensors',
+      'model_000100_of_001000.safetensors',
+      'model_000200_of_001000.safetensors',
+      200,
+    );
+    await checkInvertedVariant(
+      'pure-epoch',
+      'model_epoch_02.safetensors',
+      'model_epoch_01.safetensors',
+      'model_epoch_02.safetensors',
+      2,
+    );
+    await checkInvertedVariant(
+      'non-step-seed-rank',
+      'model_rank_16.safetensors',
+      'model_seed_0.safetensors',
+      'model_seed_0.safetensors',
+      undefined,
+    );
+  });
+
+  it('renders honest graceful-stop title and ownership-blocked history notice in SSR without premature saved wording', () => {
+    const webReq = createRequire(path.resolve(TRAINER_PLUGIN_ROOT, '..', '..', 'apps', 'web', 'package.json'));
+    const { renderToStaticMarkup } = webReq('react-dom/server') as {
+      renderToStaticMarkup: (element: React.ReactElement) => string;
+    };
+    const host: PluginClientHost = {
+      apiBase: '',
+      fetchJson: async <T,>() => ({} as T),
+      toast: () => undefined,
+      pickDirectory: async () => null,
+      pickFile: async () => null,
+      openExternal: async () => undefined,
+      subscribe: () => () => undefined,
+      navigate: () => undefined,
+    };
+    const activeRun: RunRecord = {
+      id: 'run-ui-0029-gs',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'honest_gs_ui',
+      status: 'running',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: { id: 's1', name: 'gpu-l4-1', providerId: 'mock.compute', hardware: 'L4', status: 'running', reused: false },
+      remoteRunDir: '/content/runs/run-ui-0029-gs',
+      logOffset: 0,
+      config: { hardware: 'L4' },
+      metrics: { step: 50, totalSteps: 200, message: '已发送优雅早停指令，正在等待训练进程落盘当前步权重...' },
+      autoStop: true,
+      startedAt: Date.now() - 5000,
+      updatedAt: Date.now(),
+      finishedAt: null,
+    };
+    const monitorHtml = renderToStaticMarkup(
+      React.createElement(FocusMonitor, {
+        host,
+        run: activeRun,
+        logs: [],
+        samples: [],
+        canSampleNow: true,
+        canGracefulStop: true,
+        canResume: false,
+        sampling: false,
+        gracefulStopping: false,
+        cancelling: false,
+        confirmingDrive: false,
+        resuming: false,
+        onSampleNow: () => undefined,
+        onGracefulStop: async () => true,
+        onCancel: async () => true,
+        onConfirmDrive: () => undefined,
+        onReproduceRun: () => undefined,
+        onResumeRun: () => undefined,
+      }),
+    );
+    expect(monitorHtml).toContain('发送优雅早停指令，等待进程落盘并核验当前步权重');
+    expect(monitorHtml).toContain('已发送优雅早停指令，正在等待训练进程落盘当前步权重...');
+
+    const blockedItem: UiRunHistoryItem = {
+      run: { ...activeRun, id: 'run-ui-blocked-own', status: 'completed' },
+      localOutputPath: 'C:/output/shared',
+      localOutputExists: true,
+      latestCheckpoint: null,
+      canResume: false,
+      resumeBlockedReason: '检测到多个历史任务共用同一产物目录且归属不明，已禁止自动续训以防串权重',
+      supportsResume: true,
+      sampleCount: 0,
+      lossHistory: [],
+    };
+    const drawerHtml = renderToStaticMarkup(
+      React.createElement(RunHistoryDrawer, {
+        open: true,
+        onClose: () => undefined,
+        items: [blockedItem],
+        selectedRunId: null,
+        loading: false,
+        resumingRunId: null,
+        onRefresh: () => undefined,
+        onSelectRun: () => undefined,
+        onReproduceRun: () => undefined,
+        onResumeRun: () => undefined,
+      }),
+    );
+    expect(drawerHtml).toContain('data-testid="history-resume-blocked-run-ui-blocked-own"');
+    expect(drawerHtml).toContain('归属不明');
+    expect(drawerHtml).toMatch(/data-testid="history-resume-run-ui-blocked-own"[^>]*\sdisabled=""/);
+  });
+});
+
+describe('0030 P09 regression: delivery credentials, model policy, real Bash Drive readback & resume guards', () => {
+  const resolveBashExe = (): string => {
+    if (process.platform === 'win32') {
+      for (const candidate of [
+        'C:\\Program Files\\Git\\bin\\bash.exe',
+        'C:\\Program Files\\Git\\usr\\bin\\bash.exe',
+      ]) {
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
+    return 'bash';
+  };
+  const toPosixPath = (p: string): string => p.replace(/\\/g, '/');
+
+  const createSingleEntryZipBuffer = async (
+    entryName: string,
+    payload: Buffer,
+    method: 0 | 8,
+  ): Promise<Buffer> => {
+    const zlib = await import('node:zlib');
+    const nameBuf = Buffer.from(entryName, 'utf8');
+    const comp = method === 8 ? zlib.deflateRawSync(payload) : payload;
+    const crc = crc32(payload);
+
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0, 6);
+    lfh.writeUInt16LE(method, 8);
+    lfh.writeUInt32LE(crc, 14);
+    lfh.writeUInt32LE(comp.length, 18);
+    lfh.writeUInt32LE(payload.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+
+    const localRecord = Buffer.concat([lfh, nameBuf, comp]);
+
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(0, 8);
+    cdh.writeUInt16LE(method, 10);
+    cdh.writeUInt32LE(crc, 16);
+    cdh.writeUInt32LE(comp.length, 20);
+    cdh.writeUInt32LE(payload.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt32LE(0, 42);
+
+    const centralDir = Buffer.concat([cdh, nameBuf]);
+
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(centralDir.length, 12);
+    eocd.writeUInt32LE(localRecord.length, 16);
+
+    return Buffer.concat([localRecord, centralDir, eocd]);
+  };
+
+  it('blocks unchanged resume input (same-name/renamed/subdir), blocks full optimizer/state matrix & pure-optimizer ZIPs on normal+early paths, and allows overwritten new content & legitimate .pt models', async () => {
+    const policy = await import('../src/artifactPolicy.js');
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
+    try {
+      const oldWeight = makeMiniSafetensors({ fillByte: 0x01 });
+      const newWeight = makeMiniSafetensors({ fillByte: 0x02 });
+      const resumeInputPath = path.join(tmpRoot, 'input', 'case_100.safetensors');
+      fs.mkdirSync(path.dirname(resumeInputPath), { recursive: true });
+      fs.writeFileSync(resumeInputPath, oldWeight);
+      const resumeFp = policy.computeWeightFingerprint(resumeInputPath, 'case/case_100.safetensors');
+      expect(resumeFp).not.toBeNull();
+
+      const pureOptPkl = Buffer.from('\x80\x02}q\x00(X\x0c\x00\x00\x00param_groupsq\x01]X\x07\x00\x00\x00exp_avgq\x02}X\x0a\x00\x00\x00exp_avg_sqq\x03}u.', 'latin1');
+      const modelAndOptPkl = Buffer.from('\x80\x02}q\x00(X\x0c\x00\x00\x00param_groupsq\x01]X\x10\x00\x00\x00lora_down.weightq\x02u.', 'latin1');
+      const pureOptZipStored = await createSingleEntryZipBuffer('archive/data.pkl', pureOptPkl, 0);
+      const pureOptZipDeflated = await createSingleEntryZipBuffer('archive/data.pkl', pureOptPkl, 8);
+      const modelZipDeflated = await createSingleEntryZipBuffer('archive/data.pkl', modelAndOptPkl, 8);
+
+      const runCase = async (
+        id: string,
+        kind: 'normal' | 'early',
+        files: Record<string, string | Buffer>,
+        opts: {
+          useResumePath?: boolean;
+          useCtrlFp?: boolean;
+          prior?: string;
+        } = {},
+      ) => {
+        const localOutputDir = path.join(tmpRoot, id, 'local');
+        let status = '';
+        let message = '';
+        let autoStopped: boolean | undefined;
+        let releases = 0;
+        const delivered: string[][] = [];
+
+        const run: RunRecord = {
+          id,
+          pluginId: 'nova.trainer-studio',
+          kind: 'train',
+          title: id,
+          status: 'running',
+          providerId: 'mock.compute',
+          engineId: 'nova.engine-headless-lora',
+          session: null,
+          logOffset: 0,
+          config: {
+            jobName: 'case',
+            ...(opts.useResumePath ? { resumeCheckpointPath: resumeInputPath } : {}),
+          },
+          metrics: {
+            step: 300,
+            ...(opts.prior ? { latestCheckpoint: opts.prior } : {}),
+          },
+          autoStop: true,
+          startedAt: Date.now() - 1000,
+          updatedAt: Date.now(),
+          finishedAt: null,
+        };
+        const ctrl: ActiveRunControl = {
+          runId: id,
+          abort: new AbortController(),
+          cancelled: false,
+          stopSessionRequested: false,
+          gracefulStopRequested: kind === 'early',
+          ...(kind === 'early'
+            ? {
+                gracefulStopOutcome: 'exited_gracefully' as const,
+                gracefulStopCommandSent: true,
+                gracefulStopSucceeded: true,
+                gracefulStopStep: 300,
+                preGracefulCheckpoints: new Set(opts.prior ? [opts.prior] : []),
+              }
+            : {}),
+          ...(opts.useCtrlFp && resumeFp ? { resumeInputFingerprint: resumeFp } : {}),
+        };
+        const session: ComputeSession = {
+          id: `sess-${id}`,
+          name: `gpu-${id}`,
+          providerId: 'mock.compute',
+          hardware: 'L4',
+          status: 'running',
+          reused: false,
+        };
+        const provider = {
+          id: 'mock.compute',
+          displayName: 'Mock',
+          release: async () => { releases += 1; },
+          downloadAndExtractDir: async (_s: ComputeSession, _src: string, dst: string) => {
+            fs.mkdirSync(dst, { recursive: true });
+            for (const [rel, data] of Object.entries(files)) {
+              const target = path.join(dst, rel);
+              fs.mkdirSync(path.dirname(target), { recursive: true });
+              fs.writeFileSync(target, data);
+            }
+            return { fileCount: Object.keys(files).length, downloadedBytes: 1024 };
+          },
+        } as unknown as ComputeProvider;
+        const ctx = {
+          pluginId: 'nova.trainer-studio',
+          runs: {
+            getRun: () => run,
+            appendLog: () => undefined,
+            updateRun: (_rid: string, patch: { status?: string; metrics?: TrainerRunMetrics }) => {
+              if (patch.status) status = patch.status;
+              if (patch.metrics?.message) message = patch.metrics.message;
+              if (patch.metrics?.autoStopped !== undefined) autoStopped = patch.metrics.autoStopped;
+            },
+          },
+          events: {
+            emit: (ev: NovaEvent) => {
+              if (ev.type === 'train.artifact.delivered') delivered.push(ev.loraFiles);
+            },
+          },
+        } as unknown as PluginContext;
+
+        await finishCompletedOrGracefulRun({
+          ctx,
+          run,
+          ctrl,
+          provider,
+          session,
+          remoteOutputDir: '/mock/out',
+          localOutputDir,
+          useDrive: false,
+          requireVerifiedRecovery: true,
+        });
+        return { id, status, message, autoStopped, releases, delivered };
+      };
+
+      // 1. Unchanged resume input returned under same name, renamed to current step, or nested subdir -> ALL failed & card preserved
+      for (const [label, rel, useCtrlFp] of [
+        ['resume-same-name-fallback', 'case/case_100.safetensors', false],
+        ['resume-renamed-current-step', 'case/case_300.safetensors', false],
+        ['resume-nested-subdir-ctrlfp', 'nested/sub/final_lora.safetensors', true],
+      ] as const) {
+        const res = await runCase(label, 'normal', { [rel]: oldWeight, 'train.log': 'STEP=300' }, {
+          useResumePath: !useCtrlFp,
+          useCtrlFp,
+        });
+        expect(res.status, label).toBe('failed');
+        expect(res.releases, label).toBe(0);
+        expect(res.autoStopped, label).toBe(false);
+        expect(res.delivered, label).toEqual([]);
+        expect(res.message, label).toContain('未变更续训输入');
+      }
+
+      // 2. Overwritten same filename with SAME byte length (96B oldWeight -> 96B newWeight, different SHA-256) -> allowed!
+      const overwritten = await runCase(
+        'resume-overwritten-same-len',
+        'normal',
+        { 'case/case_100.safetensors': newWeight, 'train.log': 'STEP=300' },
+        { useResumePath: true, useCtrlFp: true },
+      );
+      expect(overwritten).toMatchObject({ status: 'completed', releases: 1, autoStopped: true });
+      expect(overwritten.delivered).toEqual([['case/case_100.safetensors']]);
+
+      // 3. Full non-model optimizer / training-state matrix on BOTH normal and early-stop paths -> ALL failed & card preserved
+      const nonModelMatrix: readonly [string, string | Buffer][] = [
+        ['optimizer.pt', 'opt-bytes'],
+        ['optim_state.pt', 'opt-bytes'],
+        ['scheduler.pt', 'sched-bytes'],
+        ['lr_scheduler.pt', 'sched-bytes'],
+        ['scaler.pt', 'scaler-bytes'],
+        ['grad_scaler.pt', 'scaler-bytes'],
+        ['amp_scaler.pt', 'scaler-bytes'],
+        ['trainer_state.pt', 'state-bytes'],
+        ['training_state.pt', 'state-bytes'],
+        ['rng_state.pt', 'rng-bytes'],
+        ['rng_state_0.pt', 'rng-bytes'],
+        ['random_states_0.pt', 'rng-bytes'],
+        ['zero_pp_rank_0_optim_states.pt', 'ds-opt-bytes'],
+        ['state.pt', 'state-bytes'],
+        ['meta.pt', 'meta-bytes'],
+        ['args.pt', 'args-bytes'],
+        ['config.pt', 'cfg-bytes'],
+        ['optimizer_states/rank0.pt', 'dir-opt-bytes'],
+        ['trainer_state/case_300.pt', 'dir-state-bytes'],
+        ['resume_input/case_300.safetensors', makeMiniSafetensors({ fillByte: 0x03 })],
+        ['samples/case_300.safetensors', makeMiniSafetensors({ fillByte: 0x04 })],
+        ['logs/case_300.pt', 'dir-log-bytes'],
+        ['disguised_stored_300.pt', pureOptZipStored],
+        ['disguised_deflated_300.pt', pureOptZipDeflated],
+      ];
+      for (const kind of ['normal', 'early'] as const) {
+        for (const [rel, payload] of nonModelMatrix) {
+          const safeId = `nonmodel-${kind}-${rel.replace(/[^a-zA-Z0-9]/g, '_')}`;
+          const res = await runCase(safeId, kind, { [rel]: payload, 'train.log': 'STEP=300' }, { prior: 'case_100.safetensors' });
+          expect(res.status, `${kind}/${rel}`).toBe('failed');
+          expect(res.releases, `${kind}/${rel}`).toBe(0);
+          expect(res.autoStopped, `${kind}/${rel}`).toBe(false);
+          expect(res.delivered, `${kind}/${rel}`).toEqual([]);
+        }
+      }
+
+      // 4. Legitimate .pt model weights (text stub + real PyTorch ZIP with model weights) -> compatible & allowed on normal & early paths!
+      for (const [rel, payload, kind] of [
+        ['lora_model.pt', 'model-weight-bytes', 'normal'],
+        ['case_300.pt', 'model-weight-bytes', 'early'],
+        ['adapter_model.pt', 'model-weight-bytes', 'normal'],
+        ['my_style_step_300.pt', 'model-weight-bytes', 'early'],
+        ['optimal_lora_300.pt', 'model-weight-bytes', 'early'],
+        ['estate_300.pt', 'model-weight-bytes', 'early'],
+        ['full_model_ckpt_300.pt', modelZipDeflated, 'early'],
+      ] as const) {
+        const safeId = `legit-pt-${rel.replace(/[^a-zA-Z0-9]/g, '_')}`;
+        const res = await runCase(safeId, kind, { [rel]: payload, 'train.log': 'STEP=300' });
+        expect(res.status, rel).toBe('completed');
+        expect(res.releases, rel).toBe(1);
+        expect(res.autoStopped, rel).toBe(true);
+        expect(res.delivered, rel).toEqual([[rel]]);
+      }
+
+      // 5. knownStepBeforeStop (case_300.safetensors already recorded at step=300, non-resume new content) stays allowed
+      const knownStep = await runCase(
+        'known-step-before-stop',
+        'early',
+        { 'case_300.safetensors': makeMiniSafetensors({ fillByte: 0x05 }) },
+        { prior: 'case_300.safetensors' },
+      );
+      expect(knownStep).toMatchObject({ status: 'completed', releases: 1, autoStopped: true });
+      expect(knownStep.delivered).toEqual([['case_300.safetensors']]);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('executes real generated driveSync script in Git Bash covering stale-mtime overwrite, readback mismatch, copy failure, optimizer/resume filtering, early-stop steps, and G4/RTX-PRO-6000/reuse protection', async () => {
+    const { spawnSync } = await import('node:child_process');
+    const policy = await import('../src/artifactPolicy.js');
+    const driveSync = await import('../src/driveSync.js');
+    const bashExe = resolveBashExe();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
+    try {
+      // Static invariants on generated script: 0 cp -u / cp -ru; flush_and_unmount only when !reusedSession
+      const sampleReuseScript = driveSync.buildDriveSyncScript({
+        remoteOutputDir: '/content/out',
+        driveOutputDir: '/content/drive/out',
+        reusedSession: true,
+      });
+      const sampleFreshScript = driveSync.buildDriveSyncScript({
+        remoteOutputDir: '/content/out',
+        driveOutputDir: '/content/drive/out',
+        reusedSession: false,
+      });
+      expect(sampleReuseScript).not.toMatch(/\bcp\s+-[a-zA-Z]*u/);
+      expect(sampleFreshScript).not.toMatch(/\bcp\s+-[a-zA-Z]*u/);
+      expect(sampleReuseScript).not.toContain('flush_and_unmount');
+      expect(sampleFreshScript).toContain('flush_and_unmount');
+
+      const oldDriveWeight = makeMiniSafetensors({ fillByte: 0x01 });
+      const newDriveWeight = makeMiniSafetensors({ fillByte: 0x02 });
+      const resumeInputFile = path.join(tmpRoot, 'resume_src', 'case_100.safetensors');
+      fs.mkdirSync(path.dirname(resumeInputFile), { recursive: true });
+      fs.writeFileSync(resumeInputFile, oldDriveWeight);
+      const resumeFp = policy.computeWeightFingerprint(resumeInputFile, 'case/case_100.safetensors')!;
+      const pureOptPkl = Buffer.from('\x80\x02}q\x00(X\x0c\x00\x00\x00param_groupsq\x01]X\x07\x00\x00\x00exp_avgq\x02}u.', 'latin1');
+      const pureOptZip = await createSingleEntryZipBuffer('archive/data.pkl', pureOptPkl, 8);
+
+      const runRealDriveCase = async (
+        id: string,
+        opts: {
+          kind: 'normal' | 'early';
+          sourceFiles: Record<string, string | Buffer>;
+          preDriveSetup?: (driveDir: string) => void;
+          mutateBeforeReadbackBash?: string;
+          useResume?: boolean;
+          hardware?: ComputeSession['hardware'];
+          gpuName?: string;
+          reused?: boolean;
+        },
+      ) => {
+        const caseDir = path.join(tmpRoot, id);
+        const sourceDir = path.join(caseDir, 'source');
+        const driveDir = path.join(caseDir, 'drive');
+        const localDir = path.join(caseDir, 'local');
+        fs.mkdirSync(sourceDir, { recursive: true });
+        fs.mkdirSync(driveDir, { recursive: true });
+        for (const [rel, data] of Object.entries(opts.sourceFiles)) {
+          const full = path.join(sourceDir, rel);
+          fs.mkdirSync(path.dirname(full), { recursive: true });
+          fs.writeFileSync(full, data);
+        }
+        opts.preDriveSetup?.(driveDir);
+
+        let status = '';
+        let message = '';
+        let autoStopped: boolean | undefined;
+        let releases = 0;
+        let capturedStdout = '';
+        const delivered: string[][] = [];
+
+        const run: RunRecord = {
+          id,
+          pluginId: 'nova.trainer-studio',
+          kind: 'train',
+          title: id,
+          status: 'running',
+          providerId: 'mock.compute',
+          engineId: 'nova.engine-headless-lora',
+          session: null,
+          logOffset: 0,
+          config: {
+            jobName: 'case',
+            ...(opts.useResume ? { resumeCheckpointPath: resumeInputFile } : {}),
+          },
+          metrics: { step: 300 },
+          autoStop: true,
+          startedAt: Date.now() - 1000,
+          updatedAt: Date.now(),
+          finishedAt: null,
+        };
+        const ctrl: ActiveRunControl = {
+          runId: id,
+          abort: new AbortController(),
+          cancelled: false,
+          stopSessionRequested: false,
+          gracefulStopRequested: opts.kind === 'early',
+          ...(opts.kind === 'early'
+            ? {
+                gracefulStopOutcome: 'exited_gracefully' as const,
+                gracefulStopCommandSent: true,
+                gracefulStopSucceeded: true,
+                gracefulStopStep: 300,
+                preGracefulCheckpoints: new Set<string>(),
+              }
+            : {}),
+          ...(opts.useResume ? { resumeInputFingerprint: resumeFp } : {}),
+        };
+        const session: ComputeSession = {
+          id: `sess-${id}`,
+          name: `gpu-${id}`,
+          providerId: 'mock.compute',
+          hardware: opts.hardware ?? 'L4',
+          gpuName: opts.gpuName,
+          status: 'running',
+          reused: Boolean(opts.reused),
+        };
+        const provider = {
+          id: 'mock.compute',
+          displayName: 'Mock',
+          release: async () => { releases += 1; },
+          downloadAndExtractDir: async () => { throw new Error('local download failed (force drive path)'); },
+          exec: async (_s: ComputeSession, script: string): Promise<ExecResult> => {
+            const stripped = script
+              .replace(/python3 - <<'PY'[\s\S]*?\nPY\n/, '')
+              .replace(/^sync$/gm, opts.mutateBeforeReadbackBash ?? ':');
+            const res = spawnSync(bashExe, ['--noprofile', '--norc', '-c', stripped], {
+              cwd: caseDir,
+              encoding: 'utf8',
+              timeout: 20_000,
+            });
+            capturedStdout = res.stdout ?? '';
+            return {
+              ok: res.status === 0,
+              exitCode: res.status,
+              stdout: capturedStdout,
+              stderr: res.stderr ?? '',
+            };
+          },
+        } as unknown as ComputeProvider;
+        const ctx = {
+          pluginId: 'nova.trainer-studio',
+          runs: {
+            getRun: () => run,
+            appendLog: () => undefined,
+            updateRun: (_rid: string, patch: { status?: string; metrics?: TrainerRunMetrics }) => {
+              if (patch.status) status = patch.status;
+              if (patch.metrics?.message) message = patch.metrics.message;
+              if (patch.metrics?.autoStopped !== undefined) autoStopped = patch.metrics.autoStopped;
+            },
+          },
+          events: {
+            emit: (ev: NovaEvent) => {
+              if (ev.type === 'train.artifact.delivered') delivered.push(ev.loraFiles);
+            },
+          },
+        } as unknown as PluginContext;
+
+        await finishCompletedOrGracefulRun({
+          ctx,
+          run,
+          ctrl,
+          provider,
+          session,
+          remoteOutputDir: toPosixPath(sourceDir),
+          driveOutputDir: toPosixPath(driveDir),
+          localOutputDir: localDir,
+          useDrive: true,
+          requireVerifiedRecovery: true,
+        });
+        return { id, status, message, autoStopped, releases, delivered, stdout: capturedStdout, sourceDir, driveDir };
+      };
+
+      // 1. Stale target with SAME size (96B oldDriveWeight vs 96B newDriveWeight) and FUTURE mtime (+10m) + spaced subdir -> overwritten & verified!
+      const staleRes = await runRealDriveCase('drive-stale-same-size', {
+        kind: 'early',
+        sourceFiles: { 'sub dir/case_300.safetensors': newDriveWeight, 'train.log': 'STEP=300' },
+        preDriveSetup: (driveDir) => {
+          const dst = path.join(driveDir, 'sub dir', 'case_300.safetensors');
+          fs.mkdirSync(path.dirname(dst), { recursive: true });
+          fs.writeFileSync(dst, oldDriveWeight);
+          const future = new Date(Date.now() + 600_000);
+          fs.utimesSync(dst, future, future);
+        },
+      });
+      expect(staleRes).toMatchObject({ status: 'completed', releases: 1, autoStopped: true });
+      expect(staleRes.delivered).toEqual([['sub dir/case_300.safetensors']]);
+      expect(fs.readFileSync(path.join(staleRes.driveDir, 'sub dir', 'case_300.safetensors')).equals(newDriveWeight)).toBe(true);
+      expect(fs.readdirSync(path.join(staleRes.driveDir, 'sub dir')).some((n) => n.includes('.nova.tmp.'))).toBe(false);
+
+      // 2. Target content mismatch during readback (tampered target before cmp -s + re-hash) -> blocked & card preserved!
+      const mismatchRes = await runRealDriveCase('drive-content-mismatch', {
+        kind: 'normal',
+        sourceFiles: { 'case_300.safetensors': newDriveWeight },
+        mutateBeforeReadbackBash: 'printf "TAMPERED" > "$D/case_300.safetensors"',
+      });
+      expect(mismatchRes).toMatchObject({ status: 'failed', releases: 0, autoStopped: false, delivered: [] });
+      expect(mismatchRes.stdout).toContain('NOVA_DRIVE_CONTENT_MISMATCH:case_300.safetensors');
+      expect(mismatchRes.message).toContain('不一致');
+
+      // 3. Copy failure (target path blocked by existing directory / parent blocked by file) -> blocked & 0 tmp leftovers!
+      const copyFailRes = await runRealDriveCase('drive-copy-failed-dir-collision', {
+        kind: 'normal',
+        sourceFiles: { 'case_300.safetensors': newDriveWeight },
+        preDriveSetup: (driveDir) => {
+          fs.mkdirSync(path.join(driveDir, 'case_300.safetensors'), { recursive: true });
+        },
+      });
+      expect(copyFailRes).toMatchObject({ status: 'failed', releases: 0, autoStopped: false, delivered: [] });
+      expect(copyFailRes.stdout).toContain('NOVA_DRIVE_COPY_FAILED:case_300.safetensors');
+      expect(fs.readdirSync(copyFailRes.driveDir).some((n) => n.includes('.nova.tmp.'))).toBe(false);
+
+      // 4. Only optimizer / pure-optimizer ZIP / large multiline (>256KB, SIGPIPE-safe) ZIP / unchanged resume input -> blocked & card preserved!
+      const optOnlyDrive = await runRealDriveCase('drive-optimizer-only', {
+        kind: 'normal',
+        sourceFiles: { 'optimizer.pt': 'opt', 'zero_pp_rank_0_optim_states.pt': 'ds', 'disguised_300.pt': pureOptZip },
+      });
+      expect(optOnlyDrive).toMatchObject({ status: 'failed', releases: 0, autoStopped: false, delivered: [] });
+
+      const bigPad = `${'x'.repeat(63)}\n`.repeat(4096);
+      const largeOptZip = await createSingleEntryZipBuffer(
+        'archive/data.pkl',
+        Buffer.from(`\x80\x02}q\x00(X\x0c\x00\x00\x00param_groupsq\x01]X\x07\x00\x00\x00exp_avgq\x02}\n${bigPad}u.`, 'latin1'),
+        8,
+      );
+      const largeModelOptZip = await createSingleEntryZipBuffer(
+        'archive/data.pkl',
+        Buffer.from(`\x80\x02}q\x00(X\x0a\x00\x00\x00fc1.weightq\x01\n${bigPad}X\x0c\x00\x00\x00param_groupsq\x02]X\x07\x00\x00\x00exp_avgq\x03}u.`, 'latin1'),
+        8,
+      );
+      const largeOptDrive = await runRealDriveCase('drive-large-opt-sigpipe', {
+        kind: 'normal',
+        sourceFiles: { 'case_300.pt': largeOptZip },
+      });
+      expect(largeOptDrive).toMatchObject({ status: 'failed', releases: 0, autoStopped: false, delivered: [] });
+
+      const largeModelDrive = await runRealDriveCase('drive-large-model-sigpipe', {
+        kind: 'normal',
+        sourceFiles: { 'model_large_300.pt': largeModelOptZip },
+      });
+      expect(largeModelDrive).toMatchObject({ status: 'completed', releases: 1, autoStopped: true });
+      expect(largeModelDrive.delivered).toEqual([['model_large_300.pt']]);
+
+      // Malformed NOVA_DRIVE_VERIFIED line mixed with a valid line fails closed (syncedDrive=false)
+      const malformedDriveRes = await driveSync.syncOutputsToDrive({
+        ctx: {
+          pluginId: 'nova.trainer-studio',
+          runs: { appendLog: () => undefined },
+        } as unknown as PluginContext,
+        run: { id: 'drive-malformed-line', config: {}, metrics: {} } as unknown as RunRecord,
+        ctrl: { runId: 'drive-malformed-line', abort: new AbortController(), cancelled: false, stopSessionRequested: false },
+        provider: {
+          exec: async (): Promise<ExecResult> => ({
+            ok: true,
+            exitCode: 0,
+            stdout: `NOVA_DRIVE_VERIFIED:${'a'.repeat(64)}:128:case_300.safetensors\nNOVA_DRIVE_VERIFIED:badhash:0:../escape.safetensors\nNOVA_DRIVE_SYNCED\n`,
+            stderr: '',
+          }),
+        } as unknown as ComputeProvider,
+        session: { id: 's-mal', name: 'gpu-mal', providerId: 'mock.compute', hardware: 'L4', status: 'running', reused: false },
+        remoteOutputDir: '/content/out',
+        driveOutputDir: '/content/drive/out',
+        useDrive: true,
+      });
+      expect(malformedDriveRes.syncedDrive).toBe(false);
+      expect(malformedDriveRes.driveWeights).toEqual([]);
+
+      const resumeOnlyDrive = await runRealDriveCase('drive-resume-only-renamed', {
+        kind: 'normal',
+        sourceFiles: { 'case/case_300.safetensors': oldDriveWeight },
+        useResume: true,
+      });
+      expect(resumeOnlyDrive).toMatchObject({ status: 'failed', releases: 0, autoStopped: false, delivered: [] });
+      expect(resumeOnlyDrive.stdout).toContain('NOVA_DRIVE_SKIPPED_RESUME:case/case_300.safetensors');
+
+      // 5. Graceful stop early old step vs current step (legitimate .pt model)
+      const earlyOldDrive = await runRealDriveCase('drive-early-old-step', {
+        kind: 'early',
+        sourceFiles: { 'case_100.pt': 'old-step-model' },
+      });
+      expect(earlyOldDrive).toMatchObject({ status: 'failed', releases: 0, autoStopped: false, delivered: [] });
+
+      const earlyCurPtDrive = await runRealDriveCase('drive-early-current-pt', {
+        kind: 'early',
+        sourceFiles: { 'case_300.pt': 'current-step-model' },
+      });
+      expect(earlyCurPtDrive).toMatchObject({ status: 'completed', releases: 1, autoStopped: true });
+      expect(earlyCurPtDrive.delivered).toEqual([['case_300.pt']]);
+
+      // 6. Normal Drive model delivery respects G4 / RTX PRO 6000 / reused card protection (releases=0, autoStopped=false)
+      const protectedDriveCases: readonly {
+        label: string;
+        hardware: ComputeSession['hardware'];
+        gpuName?: string;
+        reused?: boolean;
+      }[] = [
+        { label: 'drive-g4-protect', hardware: 'G4' },
+        { label: 'drive-rtx6000-protect', hardware: 'L4', gpuName: 'NVIDIA RTX PRO 6000' },
+        { label: 'drive-reuse-protect', hardware: 'L4', reused: true },
+      ];
+      for (const { label, hardware, gpuName, reused } of protectedDriveCases) {
+        const prot = await runRealDriveCase(label, {
+          kind: 'normal',
+          sourceFiles: { 'lora_final.safetensors': makeMiniSafetensors({ fillByte: 0x09 }) },
+          hardware,
+          gpuName,
+          reused,
+        });
+        expect(prot.status, label).toBe('completed');
+        expect(prot.releases, label).toBe(0);
+        expect(prot.autoStopped, label).toBe(false);
+        expect(prot.delivered, label).toEqual([['lora_final.safetensors']]);
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  it('filters non-model states & unchanged resume input from runHistory, supports legitimate .pt models with same-name isolation, strips internal fingerprint, and blocks non-model resumeCheckpointPath on POST /start', async () => {
+    const policy = await import('../src/artifactPolicy.js');
+    const world = await createRealPluginWorld();
+    world.createDatasetOnDisk('p09_0030_hist_ds', [
+      { name: '01.png', content: createValidPngBuffer() },
+      { name: '01.txt', content: 'sks_0030' },
+    ]);
+    const cat = await world.invokeTrainer<CatalogResponse>('GET', '/catalog');
+    const anima = cat.body.profiles.find((p) => p.id === 'anima')!;
+
+    const pureOptPkl = Buffer.from('\x80\x02}q\x00(X\x0c\x00\x00\x00param_groupsq\x01]X\x07\x00\x00\x00exp_avgq\x02}u.', 'latin1');
+    const pureOptZip = await createSingleEntryZipBuffer('archive/data.pkl', pureOptPkl, 8);
+
+    const baseCfg: Record<string, unknown> = {
+      datasetId: 'p09_0030_hist_ds',
+      engineId: 'nova.engine-headless-lora',
+      profileId: 'anima',
+      jobName: 'same_0030_job',
+      steps: 300,
+      seed: 0,
+      cacheTextEmbeddings: false,
+      gradientCheckpointing: false,
+      autoStopOnFinish: false,
+      disableSampling: false,
+      useDrive: false,
+      extraConfig: { seed: 0, gradientCheckpointing: false, [policy.INTERNAL_RESUME_FINGERPRINT_KEY]: { size: 8, sha256: 'a'.repeat(64), baseName: 'leak.pt' } },
+    };
+
+    // 1. Run with ONLY optimizer/training-state files + disguised pure-optimizer ZIP -> canResume=false, /resume 400
+    const optOnlyDir = path.join(world.rootDir, 'out_opt_only__run-0030-opt-only');
+    fs.mkdirSync(optOnlyDir, { recursive: true });
+    fs.writeFileSync(path.join(optOnlyDir, 'optimizer.pt'), 'opt-state', 'utf8');
+    fs.writeFileSync(path.join(optOnlyDir, 'scheduler.pt'), 'sched-state', 'utf8');
+    fs.writeFileSync(path.join(optOnlyDir, 'zero_pp_rank_0_optim_states.pt'), 'ds-opt', 'utf8');
+    fs.writeFileSync(path.join(optOnlyDir, 'disguised_300.pt'), pureOptZip);
+    world.runs.createRun({
+      id: 'run-0030-opt-only',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'same_0030_job',
+      status: 'completed',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: null,
+      config: baseCfg,
+      metrics: { localOutputPath: optOnlyDir },
+      autoStop: false,
+    });
+
+    // 2. Run with ONLY unchanged resume input matching recorded fingerprint -> canResume=false, /resume 400
+    const resumeSrc = path.join(world.rootDir, 'src_resume_input.safetensors');
+    fs.writeFileSync(resumeSrc, makeMiniSafetensors({ fillByte: 0x0a }));
+    const resumeFp = policy.computeWeightFingerprint(resumeSrc)!;
+    const resumeOnlyDir = path.join(world.rootDir, 'out_resume_only__run-0030-resume-only');
+    fs.mkdirSync(resumeOnlyDir, { recursive: true });
+    fs.copyFileSync(resumeSrc, path.join(resumeOnlyDir, 'case_300.safetensors'));
+    world.runs.createRun({
+      id: 'run-0030-resume-only',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'same_0030_job',
+      status: 'completed',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: null,
+      config: { ...baseCfg, resumeCheckpointPath: resumeSrc, [policy.INTERNAL_RESUME_FINGERPRINT_KEY]: resumeFp },
+      metrics: { localOutputPath: resumeOnlyDir },
+      autoStop: false,
+    });
+
+    // 3. Same-name run with newer optimizer.pt + older legitimate .pt model case_300.pt -> picks case_300.pt, strips internal fp, preserves seed: 0 & false switches
+    const validPtDir = path.join(world.rootDir, 'same_0030_job__run-0030-valid-pt');
+    fs.mkdirSync(validPtDir, { recursive: true });
+    const legitPt = path.join(validPtDir, 'case_300.pt');
+    const newerOpt = path.join(validPtDir, 'optimizer.pt');
+    fs.writeFileSync(legitPt, 'LEGIT_PT_MODEL_BYTES', 'utf8');
+    fs.writeFileSync(newerOpt, 'NEWER_OPTIMIZER_BYTES', 'utf8');
+    fs.utimesSync(legitPt, 1_700_000_010, 1_700_000_010);
+    fs.utimesSync(newerOpt, 1_700_009_999, 1_700_009_999);
+    world.runs.createRun({
+      id: 'run-0030-valid-pt',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'same_0030_job',
+      status: 'completed',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: null,
+      config: { ...baseCfg, [policy.INTERNAL_RESUME_FINGERPRINT_KEY]: resumeFp },
+      metrics: { localOutputPath: validPtDir },
+      autoStop: false,
+    });
+
+    const hist = await world.invokeTrainer<{ ok: boolean; runs: RunHistoryItem[] }>('GET', '/runs/history');
+    expect(hist.status).toBe(200);
+    const optItem = hist.body.runs.find((r) => r.id === 'run-0030-opt-only')!;
+    expect(optItem.canResume).toBe(false);
+    expect(optItem.latestCheckpoint).toBeNull();
+    expect(optItem.resumeBlockedReason).toContain('优化器');
+    expect((await world.invokeTrainer('POST', '/runs/:id/resume', { params: { id: 'run-0030-opt-only' } })).status).toBe(400);
+
+    const resOnlyItem = hist.body.runs.find((r) => r.id === 'run-0030-resume-only')!;
+    expect(resOnlyItem.canResume).toBe(false);
+    expect(resOnlyItem.latestCheckpoint).toBeNull();
+    expect((await world.invokeTrainer('POST', '/runs/:id/resume', { params: { id: 'run-0030-resume-only' } })).status).toBe(400);
+
+    const ptItem = hist.body.runs.find((r) => r.id === 'run-0030-valid-pt')!;
+    expect(ptItem.canResume).toBe(true);
+    expect(ptItem.latestCheckpoint?.fileName).toBe('case_300.pt');
+    expect(ptItem.latestCheckpoint?.step).toBe(300);
+
+    const ptResume = await world.invokeTrainer<{ ok: boolean; resumeCheckpointPath: string; wizardPatch: RunWizardPatch }>(
+      'POST',
+      '/runs/:id/resume',
+      { params: { id: 'run-0030-valid-pt' }, body: { mode: 'resume' } },
+    );
+    expect(ptResume.status).toBe(200);
+    expect(path.basename(ptResume.body.resumeCheckpointPath)).toBe('case_300.pt');
+    expect(policy.INTERNAL_RESUME_FINGERPRINT_KEY in ptResume.body.wizardPatch.extraConfig).toBe(false);
+    const replayedReq = buildStartTrainRequest(
+      applyRunConfigToWizardState(createDefaultWizardState({}), ptResume.body.wizardPatch as unknown as Record<string, unknown>, {
+        mode: 'resume',
+        resumeCheckpointPath: ptResume.body.resumeCheckpointPath,
+      }),
+    );
+    expect(replayedReq.seed).toBe(0);
+    expect(replayedReq.gradientCheckpointing).toBe(false);
+    expect(replayedReq.cacheTextEmbeddings).toBe(false);
+    expect(replayedReq.autoStopOnFinish).toBe(false);
+    expect(replayedReq.disableSampling).toBe(false);
+
+    // 4. POST /start blocks non-model / pure-optimizer ZIP / 0-byte / missing resumeCheckpointPath BEFORE acquiring GPU
+    const startWithResume = async (resumeCheckpointPath: string) =>
+      world.invokeTrainer<{ ok: boolean; error?: string; run?: RunRecord }>('POST', '/start', {
+        body: buildStartTrainRequest(
+          applyProfileDefaultsRespectingDirty(
+            createDefaultWizardState({
+              datasetId: 'p09_0030_hist_ds',
+              datasetProviderId: 'nova.dataset-studio',
+              jobName: 'start_resume_guard',
+              hardware: 'L4',
+              resumeCheckpointPath,
+            }),
+            anima,
+            ['jobName', 'resumeCheckpointPath'],
+          ),
+        ),
+      });
+
+    const zeroWeight = path.join(world.rootDir, 'empty_300.safetensors');
+    fs.writeFileSync(zeroWeight, '', 'utf8');
+    world.compute.resetCounters();
+    for (const badPath of [
+      path.join(optOnlyDir, 'optimizer.pt'),
+      path.join(optOnlyDir, 'scheduler.pt'),
+      path.join(optOnlyDir, 'zero_pp_rank_0_optim_states.pt'),
+      path.join(optOnlyDir, 'disguised_300.pt'),
+      zeroWeight,
+      path.join(world.rootDir, 'does_not_exist.safetensors'),
+    ]) {
+      const badRes = await startWithResume(badPath);
+      expect(badRes.status, badPath).toBe(400);
+    }
+    expect(world.compute.acquireCalls).toBe(0);
+
+    // Legitimate .pt model passes POST /start and persists internal resume fingerprint
+    world.compute.setBehavior({
+      onDownloadDir: async (_s, _remote, localDir) => {
+        fs.mkdirSync(localDir, { recursive: true });
+        fs.writeFileSync(path.join(localDir, 'new_model_300.pt'), 'FRESH_MODEL_AFTER_RESUME', 'utf8');
+        return { fileCount: 1, downloadedBytes: 256 };
+      },
+    });
+    const okStart = await startWithResume(legitPt);
+    expect(okStart.status).toBe(200);
+    expect(okStart.body.run?.config?.[policy.INTERNAL_RESUME_FINGERPRINT_KEY]).toMatchObject({
+      baseName: 'case_300.pt',
+      size: Buffer.byteLength('LEGIT_PT_MODEL_BYTES', 'utf8'),
+    });
+    const finishedPtRun = await world.waitForRunTerminal(okStart.body.run!.id);
+    expect(finishedPtRun.status).toBe('completed');
+  });
+
+  it('renders 0030 failure card-preserved banner without artifact banner and shows legitimate .pt weight vs optimizer-blocked hint in history drawer SSR', () => {
+    const webReq = createRequire(path.resolve(TRAINER_PLUGIN_ROOT, '..', '..', 'apps', 'web', 'package.json'));
+    const { renderToStaticMarkup } = webReq('react-dom/server') as {
+      renderToStaticMarkup: (element: React.ReactElement) => string;
+    };
+    const host: PluginClientHost = {
+      apiBase: '',
+      fetchJson: async <T,>() => ({} as T),
+      toast: () => undefined,
+      pickDirectory: async () => null,
+      pickFile: async () => null,
+      openExternal: async () => undefined,
+      subscribe: () => () => undefined,
+      navigate: () => undefined,
+    };
+    const failedRun: RunRecord = {
+      id: 'run-ui-0030-fail',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'verify_failed_case',
+      status: 'failed',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: { id: 's-fail', name: 'gpu-l4-keep', providerId: 'mock.compute', hardware: 'L4', status: 'running', reused: false },
+      remoteRunDir: '/content/runs/run-ui-0030-fail',
+      logOffset: 0,
+      config: { hardware: 'L4' },
+      metrics: {
+        step: 300,
+        totalSteps: 300,
+        autoStopped: false,
+        message: '产物核验未通过：仅检测到未变更续训输入，未产出新模型权重（已保留云卡）',
+      },
+      autoStop: true,
+      startedAt: Date.now() - 5000,
+      updatedAt: Date.now(),
+      finishedAt: Date.now(),
+    };
+    const monitorHtml = renderToStaticMarkup(
+      React.createElement(FocusMonitor, {
+        host,
+        run: failedRun,
+        logs: [],
+        samples: [],
+        deliveredLoraFiles: ['should_be_hidden.safetensors'],
+        canSampleNow: false,
+        canGracefulStop: false,
+        canResume: false,
+        sampling: false,
+        gracefulStopping: false,
+        cancelling: false,
+        confirmingDrive: false,
+        resuming: false,
+        onSampleNow: () => undefined,
+        onGracefulStop: async () => true,
+        onCancel: async () => true,
+        onConfirmDrive: () => undefined,
+        onReproduceRun: () => undefined,
+        onResumeRun: () => undefined,
+      }),
+    );
+    expect(monitorHtml).toContain('data-testid="run-failure-banner"');
+    expect(monitorHtml).toContain('data-testid="failure-card-preserved-badge"');
+    expect(monitorHtml).toContain('云卡已保留，未自动释放');
+    expect(monitorHtml).not.toContain('data-testid="artifact-banner"');
+
+    const ptResumableItem: UiRunHistoryItem = {
+      run: { ...failedRun, id: 'run-ui-0030-pt', status: 'completed', metrics: { step: 300, totalSteps: 300 } },
+      localOutputPath: 'C:/output/case__run-ui-0030-pt',
+      localOutputExists: true,
+      latestCheckpoint: { path: 'C:/output/case__run-ui-0030-pt/case_300.pt', fileName: 'case_300.pt', sizeBytes: 4096, mtimeMs: Date.now(), step: 300 },
+      canResume: true,
+      supportsResume: true,
+      sampleCount: 0,
+      lossHistory: [],
+    };
+    const optBlockedItem: UiRunHistoryItem = {
+      run: { ...failedRun, id: 'run-ui-0030-opt', status: 'completed', metrics: { step: 300, totalSteps: 300 } },
+      localOutputPath: 'C:/output/case__run-ui-0030-opt',
+      localOutputExists: true,
+      latestCheckpoint: null,
+      canResume: false,
+      resumeBlockedReason: '本地产物目录中未找到有效的非空权重文件（已排除优化器/训练状态或未变更续训输入）',
+      supportsResume: true,
+      sampleCount: 0,
+      lossHistory: [],
+    };
+    const drawerHtml = renderToStaticMarkup(
+      React.createElement(RunHistoryDrawer, {
+        open: true,
+        onClose: () => undefined,
+        items: [ptResumableItem, optBlockedItem],
+        selectedRunId: null,
+        loading: false,
+        resumingRunId: null,
+        onRefresh: () => undefined,
+        onSelectRun: () => undefined,
+        onReproduceRun: () => undefined,
+        onResumeRun: () => undefined,
+      }),
+    );
+    expect(drawerHtml).toContain('data-testid="history-checkpoint-run-ui-0030-pt"');
+    expect(drawerHtml).toContain('case_300.pt');
+    expect(drawerHtml).toContain('step 300');
+    expect(drawerHtml).toContain('data-testid="history-resume-blocked-run-ui-0030-opt"');
+    expect(drawerHtml).toContain('优化器');
+    expect(drawerHtml).toMatch(/data-testid="history-resume-run-ui-0030-opt"[^>]*\sdisabled=""/);
+  });
+});
+
+describe('0031 P09 regression: safetensors binary integrity, Drive flush failure, mixed recovery, history & SSR', () => {
+  const resolveBashExe0031 = (): string => {
+    if (process.platform === 'win32') {
+      for (const candidate of [
+        'C:\\Program Files\\Git\\bin\\bash.exe',
+        'C:\\Program Files\\Git\\usr\\bin\\bash.exe',
+      ]) {
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
+    return 'bash';
+  };
+  const toPosix0031 = (p: string): string => p.replace(/\\/g, '/');
+
+  const buildCustomSafetensors = (headerJson: string, body: Buffer): Buffer => {
+    const hBuf = Buffer.from(headerJson, 'utf8');
+    const lenBuf = Buffer.alloc(8);
+    lenBuf.writeBigUInt64LE(BigInt(hBuf.length));
+    return Buffer.concat([lenBuf, hBuf, body]);
+  };
+
+  const makeZipBuffer0031 = async (entryName: string, payload: Buffer, method: 0 | 8 = 8): Promise<Buffer> => {
+    const zlib = await import('node:zlib');
+    const nameBuf = Buffer.from(entryName, 'utf8');
+    const comp = method === 8 ? zlib.deflateRawSync(payload) : payload;
+    const crc = crc32(payload);
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(method, 8);
+    lfh.writeUInt32LE(crc, 14);
+    lfh.writeUInt32LE(comp.length, 18);
+    lfh.writeUInt32LE(payload.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    const localRecord = Buffer.concat([lfh, nameBuf, comp]);
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(method, 10);
+    cdh.writeUInt32LE(crc, 16);
+    cdh.writeUInt32LE(comp.length, 20);
+    cdh.writeUInt32LE(payload.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    const centralDir = Buffer.concat([cdh, nameBuf]);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(centralDir.length, 12);
+    eocd.writeUInt32LE(localRecord.length, 16);
+    return Buffer.concat([localRecord, centralDir, eocd]);
+  };
+
+  it('validates safetensors binary format matrix without full-file read, rejects truncated ZIP .pt/.ckpt while preserving valid models, and matches Git Bash snippet', async () => {
+    const { spawnSync } = await import('node:child_process');
+    const stCheck = await import('../src/safetensorsCheck.js');
+    const policy = await import('../src/artifactPolicy.js');
+    const bashExe = resolveBashExe0031();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
+    const readFileSyncSpy = vi.spyOn(fs, 'readFileSync');
+    try {
+      const writeCase = (name: string, buf: Buffer): string => {
+        const filePath = path.join(tmpRoot, name);
+        fs.writeFileSync(filePath, buf);
+        return filePath;
+      };
+
+      // Exact recover.cjs complete (96B) and truncated (84B)
+      let recoverHdr = JSON.stringify({ 'lora_down.weight': { dtype: 'F32', shape: [2, 2], data_offsets: [0, 16] } });
+      recoverHdr = recoverHdr.padEnd(Math.ceil(recoverHdr.length / 8) * 8, ' ');
+      const complete96 = buildCustomSafetensors(recoverHdr, Buffer.alloc(16, 1));
+      expect(complete96.length).toBe(96);
+
+      // Oversized declared header (> 100 MiB & u64 max) must fail header_too_large WITHOUT OOM or reading whole file
+      const hugeLenOver = Buffer.alloc(16);
+      hugeLenOver.writeBigUInt64LE(BigInt(stCheck.MAX_SAFETENSORS_HEADER_BYTES + 1), 0);
+      const hugeLenMax = Buffer.alloc(16);
+      hugeLenMax.writeBigUInt64LE(0xffffffffffffffffn, 0);
+
+      // Truncated header (declares 200B, only 32B total)
+      const truncHeaderBuf = Buffer.alloc(32);
+      truncHeaderBuf.writeBigUInt64LE(200n, 0);
+      Buffer.from('{"a":{"dtype":"F32"').copy(truncHeaderBuf, 8);
+
+      // Invalid header lengths (0, 1)
+      const zeroHdrLen = Buffer.alloc(16);
+      zeroHdrLen.writeBigUInt64LE(0n, 0);
+      const oneHdrLen = Buffer.alloc(16);
+      oneHdrLen.writeBigUInt64LE(1n, 0);
+
+      // Negative safetensors matrix
+      const negativeCases: readonly [string, Buffer, string][] = [
+        ['empty.safetensors', Buffer.alloc(0), 'empty'],
+        ['short_5b.safetensors', Buffer.from('12345'), 'short_header'],
+        ['short_9b.safetensors', Buffer.alloc(9, 1), 'short_header'],
+        ['hdr_len_0.safetensors', zeroHdrLen, 'short_header'],
+        ['hdr_len_1.safetensors', oneHdrLen, 'short_header'],
+        ['trunc_hdr.safetensors', truncHeaderBuf, 'short_header'],
+        ['huge_hdr_over_100m.safetensors', hugeLenOver, 'header_too_large'],
+        ['huge_hdr_u64max.safetensors', hugeLenMax, 'header_too_large'],
+        ['bad_json.safetensors', buildCustomSafetensors('{not-json', Buffer.alloc(0)), 'invalid_json'],
+        ['bad_utf8.safetensors', Buffer.concat([(() => { const b = Buffer.alloc(8); b.writeBigUInt64LE(4n); return b; })(), Buffer.from([0x7b, 0xff, 0xfe, 0x7d])]), 'invalid_json'],
+        ['json_array.safetensors', buildCustomSafetensors('[]', Buffer.alloc(0)), 'invalid_json'],
+        ['bad_meta_non_str.safetensors', buildCustomSafetensors(JSON.stringify({ __metadata__: { step: 100 }, w: { dtype: 'F32', shape: [1], data_offsets: [0, 4] } }), Buffer.alloc(4)), 'invalid_json'],
+        ['no_tensors_empty_obj.safetensors', buildCustomSafetensors('{}', Buffer.alloc(0)), 'no_tensors'],
+        ['no_tensors_meta_only.safetensors', buildCustomSafetensors(JSON.stringify({ __metadata__: { format: 'pt' } }), Buffer.alloc(0)), 'no_tensors'],
+        ['bad_dtype.safetensors', buildCustomSafetensors(JSON.stringify({ w: { dtype: 'FLOAT32', shape: [2], data_offsets: [0, 8] } }), Buffer.alloc(8)), 'invalid_tensor'],
+        ['proto_dtype.safetensors', buildCustomSafetensors(JSON.stringify({ w: { dtype: 'toString', shape: [2], data_offsets: [0, 8] } }), Buffer.alloc(8)), 'invalid_tensor'],
+        ['neg_shape.safetensors', buildCustomSafetensors(JSON.stringify({ w: { dtype: 'F32', shape: [-1, 4], data_offsets: [0, 16] } }), Buffer.alloc(16)), 'invalid_tensor'],
+        ['float_shape.safetensors', buildCustomSafetensors(JSON.stringify({ w: { dtype: 'F32', shape: [1.5], data_offsets: [0, 6] } }), Buffer.alloc(6)), 'invalid_tensor'],
+        ['reversed_offsets.safetensors', buildCustomSafetensors(JSON.stringify({ w: { dtype: 'F32', shape: [2], data_offsets: [8, 0] } }), Buffer.alloc(8)), 'invalid_offsets'],
+        ['mismatch_offsets.safetensors', buildCustomSafetensors(JSON.stringify({ w: { dtype: 'F32', shape: [2, 2], data_offsets: [0, 8] } }), Buffer.alloc(8)), 'invalid_offsets'],
+        ['overflow_shape.safetensors', buildCustomSafetensors(JSON.stringify({ w: { dtype: 'F32', shape: [1000000, 1000000, 1000000], data_offsets: [0, 16] } }), Buffer.alloc(16)), 'invalid_offsets'],
+        ['overlap_offsets.safetensors', buildCustomSafetensors(JSON.stringify({ a: { dtype: 'F32', shape: [4], data_offsets: [0, 16] }, b: { dtype: 'F32', shape: [4], data_offsets: [8, 24] } }), Buffer.alloc(24)), 'invalid_offsets'],
+        ['truncated_84b.safetensors', complete96.subarray(0, 84), 'truncated'],
+        ['truncated_95b.safetensors', complete96.subarray(0, 95), 'truncated'],
+        ['trailing_extra_1b.safetensors', Buffer.concat([complete96, Buffer.from([0x00])]), 'trailing_mismatch'],
+        ['trailing_extra_16b.safetensors', Buffer.concat([complete96, Buffer.alloc(16, 0xff)]), 'trailing_mismatch'],
+      ];
+
+      readFileSyncSpy.mockClear();
+      for (const [name, buf, expectedCode] of negativeCases) {
+        const fp = writeCase(name, buf);
+        const res = stCheck.validateSafetensorsFile(fp);
+        expect(res.ok, name).toBe(false);
+        if (!res.ok) expect(res.code, name).toBe(expectedCode);
+        const cls = policy.classifyArtifactPath(name, { fullPath: fp });
+        expect(cls.ok, `classify:${name}`).toBe(false);
+        expect(cls.kind, `classify:${name}`).toBe('corrupt_safetensors');
+      }
+
+      // Directory rejected as io_error
+      const dirCase = path.join(tmpRoot, 'dir_as_file.safetensors');
+      fs.mkdirSync(dirCase, { recursive: true });
+      const dirRes = stCheck.validateSafetensorsFile(dirCase);
+      expect(dirRes.ok).toBe(false);
+      if (!dirRes.ok) expect(dirRes.code).toBe('io_error');
+
+      // Positive safetensors matrix: recover.cjs 96B, multi-tensor with all 16 dtypes + __metadata__, scalar shape:[], zero-dim shape:[0,4]
+      const validRecoverPath = writeCase('valid_recover_96.safetensors', complete96);
+      const resRecover = stCheck.validateSafetensorsFile(validRecoverPath);
+      expect(resRecover).toMatchObject({ ok: true, tensorCount: 1, dataBytes: 16, fileBytes: 96 });
+
+      const allDtypeHeader: Record<string, unknown> = { __metadata__: { format: 'pt', author: 'nova-0031' } };
+      let cursor = 0;
+      for (const [dtype, width] of Object.entries(stCheck.SAFETENSORS_DTYPE_BYTES)) {
+        const end = cursor + width * 2;
+        allDtypeHeader[`t_${dtype}`] = { dtype, shape: [2], data_offsets: [cursor, end] };
+        cursor = end;
+      }
+      allDtypeHeader.scalar_t = { dtype: 'F32', shape: [], data_offsets: [cursor, cursor + 4] };
+      cursor += 4;
+      allDtypeHeader.zero_dim_t = { dtype: 'BF16', shape: [0, 4], data_offsets: [cursor, cursor] };
+      const multiValidBuf = buildCustomSafetensors(JSON.stringify(allDtypeHeader), Buffer.alloc(cursor, 0x3c));
+      const multiValidPath = writeCase('valid_multi_all_dtypes.safetensors', multiValidBuf);
+      const resMulti = stCheck.validateSafetensorsFile(multiValidPath);
+      expect(resMulti).toMatchObject({ ok: true, tensorCount: 18, dataBytes: cursor, fileBytes: multiValidBuf.length });
+      expect(policy.classifyArtifactPath('valid_multi_all_dtypes.safetensors', { fullPath: multiValidPath })).toMatchObject({
+        ok: true,
+        kind: 'model_weight',
+      });
+
+      // Confirm validateSafetensorsFile NEVER called fs.readFileSync (bounded fd read only)
+      expect(readFileSyncSpy).not.toHaveBeenCalled();
+
+      // PyTorch ZIP .pt/.ckpt integrity: truncated ZIP -> corrupt_archive; pure-optimizer ZIP -> optimizer_archive; valid ZIP & raw .pt/.ckpt -> ok
+      const modelPkl = Buffer.from('\x80\x02}q\x00(X\x10\x00\x00\x00lora_down.weightq\x01u.', 'latin1');
+      const pureOptPkl = Buffer.from('\x80\x02}q\x00(X\x0c\x00\x00\x00param_groupsq\x01]X\x07\x00\x00\x00exp_avgq\x02}u.', 'latin1');
+      const validModelZip = await makeZipBuffer0031('archive/data.pkl', modelPkl, 8);
+      const pureOptZip = await makeZipBuffer0031('archive/data.pkl', pureOptPkl, 8);
+      const truncZipPt = writeCase('trunc_zip.pt', validModelZip.subarray(0, validModelZip.length - 10));
+      const shortPkCkpt = writeCase('short_pk.ckpt', Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00]));
+      const pureOptPt = writeCase('pure_opt_300.pt', pureOptZip);
+      const okZipPt = writeCase('ok_zip_300.pt', validModelZip);
+      const okRawPt = writeCase('ok_raw_300.pt', Buffer.from('RAW_PYTORCH_LEGACY_PICKLE_WEIGHTS', 'utf8'));
+      const okRawCkpt = writeCase('ok_raw_300.ckpt', Buffer.from('RAW_CKPT_MODEL_WEIGHTS', 'utf8'));
+
+      expect(policy.classifyArtifactPath('trunc_zip.pt', { fullPath: truncZipPt })).toMatchObject({ ok: false, kind: 'corrupt_archive' });
+      expect(policy.classifyArtifactPath('short_pk.ckpt', { fullPath: shortPkCkpt })).toMatchObject({ ok: false, kind: 'corrupt_archive' });
+      expect(policy.classifyArtifactPath('pure_opt_300.pt', { fullPath: pureOptPt })).toMatchObject({ ok: false, kind: 'optimizer_archive' });
+      expect(policy.classifyArtifactPath('ok_zip_300.pt', { fullPath: okZipPt })).toMatchObject({ ok: true, kind: 'model_weight' });
+      expect(policy.classifyArtifactPath('ok_raw_300.pt', { fullPath: okRawPt })).toMatchObject({ ok: true, kind: 'model_weight' });
+      expect(policy.classifyArtifactPath('ok_raw_300.ckpt', { fullPath: okRawCkpt })).toMatchObject({ ok: true, kind: 'model_weight' });
+
+      // Git Bash buildBashSafetensorsCheckSnippet parity check (and zero forbidden heredoc markers)
+      const bashSnippet = stCheck.buildBashSafetensorsCheckSnippet();
+      expect(bashSnippet).not.toContain("python3 - <<'PY'");
+      const bashPairs: readonly [string, boolean][] = [
+        [validRecoverPath, true],
+        [multiValidPath, true],
+        [path.join(tmpRoot, 'empty.safetensors'), false],
+        [path.join(tmpRoot, 'short_5b.safetensors'), false],
+        [path.join(tmpRoot, 'huge_hdr_over_100m.safetensors'), false],
+        [path.join(tmpRoot, 'no_tensors_meta_only.safetensors'), false],
+        [path.join(tmpRoot, 'overlap_offsets.safetensors'), false],
+        [path.join(tmpRoot, 'truncated_84b.safetensors'), false],
+        [path.join(tmpRoot, 'trailing_extra_1b.safetensors'), false],
+      ];
+      const bashDriver = [
+        bashSnippet,
+        ...bashPairs.map(([fp], i) => `nova_check_safetensors "${toPosix0031(fp)}" && echo "R${i}=OK" || echo "R${i}=FAIL"`),
+      ].join('\n');
+      const bashRun = spawnSync(bashExe, ['--noprofile', '--norc', '-c', bashDriver], {
+        cwd: tmpRoot,
+        encoding: 'utf8',
+        timeout: 20_000,
+      });
+      expect(bashRun.status).toBe(0);
+      for (let i = 0; i < bashPairs.length; i += 1) {
+        expect(bashRun.stdout, bashPairs[i]![0]).toContain(`R${i}=${bashPairs[i]![1] ? 'OK' : 'FAIL'}`);
+      }
+    } finally {
+      readFileSyncSpy.mockRestore();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('passes all 6 recover.cjs scenarios and 0031 extended delivery/flush/mixed/G4/RTX-PRO-6000/reuse scenarios in real Git Bash', async () => {
+    const { spawnSync } = await import('node:child_process');
+    const driveSync = await import('../src/driveSync.js');
+    const bashExe = resolveBashExe0031();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
+    try {
+      // Static script-size budget check: < 7900B after PY-strip even with long path + 64B sha256, and zero cp -u
+      const longScript = driveSync.buildDriveSyncScript({
+        remoteOutputDir: '/content/nova_workspace/runs/run-long-0031-abcdef123456/output',
+        driveOutputDir: '/content/drive/MyDrive/ai-toolkit/output/character_style_job__run-long-0031-abcdef123456',
+        reusedSession: false,
+        resumeInputSha256: 'a'.repeat(64),
+      });
+      const strippedLong = longScript.replace(/python3 - <<'PY'[\s\S]*?\nPY\n/, '');
+      expect(Buffer.byteLength(strippedLong, 'utf8')).toBeLessThan(7900);
+      expect(longScript).not.toMatch(/\bcp\s+-[a-zA-Z]*u/);
+
+      const complete96 = makeMiniSafetensors({ fillByte: 1 });
+      const truncated84 = complete96.subarray(0, complete96.length - 12);
+      expect(complete96.length).toBe(96);
+      expect(truncated84.length).toBe(84);
+
+      interface RecoverCaseOpts {
+        sourceFiles?: Record<string, Buffer>;
+        localFail?: boolean;
+        useDrive?: boolean;
+        flushFail?: boolean;
+        syncFail?: boolean;
+        early?: boolean;
+        resumeSameFile?: string;
+        preGraceful?: string[];
+        hardware?: ComputeSession['hardware'];
+        gpuName?: string;
+        reused?: boolean;
+      }
+
+      const runRecoverCase = async (id: string, opts: RecoverCaseOpts = {}) => {
+        const cwd = path.join(tmpRoot, id);
+        const srcDir = path.join(cwd, 'source');
+        const driveDir = path.join(cwd, 'drive');
+        const localOutputDir = path.join(cwd, 'local');
+        fs.mkdirSync(srcDir, { recursive: true });
+        fs.mkdirSync(driveDir, { recursive: true });
+        const filesToWrite = opts.sourceFiles ?? { 'case_300.safetensors': complete96 };
+        for (const [rel, buf] of Object.entries(filesToWrite)) {
+          const target = path.join(srcDir, rel);
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          fs.writeFileSync(target, buf);
+        }
+
+        let finalStatus: RunRecord['status'] | null = null;
+        let finalMessage = '';
+        let finalAutoStopped: boolean | undefined;
+        let finalLocalPath: string | undefined;
+        let finalDrivePath: string | undefined;
+        let releases = 0;
+        let capturedStdout = '';
+        const delivered: string[][] = [];
+        const logs: string[] = [];
+
+        const run: RunRecord = {
+          id: `run-0031-${id}`,
+          pluginId: 'nova.trainer-studio',
+          kind: 'train',
+          title: id,
+          status: 'running',
+          providerId: 'mock.compute',
+          engineId: 'nova.engine-headless-lora',
+          session: null,
+          logOffset: 0,
+          config: {
+            jobName: 'case',
+            useDrive: Boolean(opts.useDrive),
+            ...(opts.resumeSameFile ? { resumeCheckpointPath: path.join(srcDir, opts.resumeSameFile) } : {}),
+          },
+          metrics: { step: 300 },
+          autoStop: true,
+          startedAt: Date.now() - 1000,
+          updatedAt: Date.now(),
+          finishedAt: null,
+        };
+        const ctrl: ActiveRunControl = {
+          runId: run.id,
+          abort: new AbortController(),
+          cancelled: false,
+          stopSessionRequested: false,
+          gracefulStopRequested: Boolean(opts.early),
+          gracefulStopSucceeded: Boolean(opts.early),
+          gracefulStopCommandSent: Boolean(opts.early),
+          gracefulStopStep: 300,
+          ...(opts.preGraceful ? { preGracefulCheckpoints: new Set(opts.preGraceful) } : {}),
+        };
+        const session: ComputeSession = {
+          id: `sess-${id}`,
+          name: `gpu-${id}`,
+          providerId: 'mock.compute',
+          hardware: opts.hardware ?? 'L4',
+          gpuName: opts.gpuName,
+          status: 'running',
+          reused: Boolean(opts.reused),
+        };
+        const provider = {
+          id: 'mock.compute',
+          displayName: 'Mock 0031',
+          release: async () => { releases += 1; },
+          downloadAndExtractDir: async (_s: ComputeSession, _remote: string, dst: string) => {
+            if (opts.localFail) throw new Error('simulated offline download failure');
+            fs.cpSync(srcDir, dst, { recursive: true });
+            return { fileCount: Object.keys(filesToWrite).length, downloadedBytes: 1024 };
+          },
+          exec: async (_s: ComputeSession, script: string): Promise<ExecResult> => {
+            let localScript = script.replace(/^sync$/gm, opts.syncFail ? 'false' : ':');
+            if (!opts.reused) {
+              localScript = localScript
+                .replace("python3 - <<'PY'", "python -I - <<'PY'")
+                .replace(
+                  'from google.colab import drive',
+                  'class drive:\n        @staticmethod\n        def flush_and_unmount(): '
+                    + (opts.flushFail ? 'raise OSError("Mock flush failed: disk full")' : 'pass'),
+                );
+              expect(localScript).not.toContain('google.colab');
+              expect(localScript).toContain('class drive:');
+            } else {
+              expect(localScript).not.toContain('flush_and_unmount');
+              expect(localScript).not.toContain('google.colab');
+            }
+            const res = spawnSync(bashExe, ['--noprofile', '--norc', '-c', localScript], {
+              cwd,
+              encoding: 'utf8',
+              env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+              timeout: 20_000,
+            });
+            capturedStdout = res.stdout ?? '';
+            return {
+              ok: res.status === 0,
+              exitCode: res.status,
+              stdout: capturedStdout,
+              stderr: res.stderr ?? '',
+            };
+          },
+        } as unknown as ComputeProvider;
+        const ctx = {
+          pluginId: 'nova.trainer-studio',
+          runs: {
+            getRun: () => run,
+            appendLog: (_rid: string, _lvl: string, msg: string) => { logs.push(msg); },
+            updateRun: (_rid: string, patch: { status?: RunRecord['status']; metrics?: TrainerRunMetrics }) => {
+              if (patch.status) finalStatus = patch.status;
+              if (patch.metrics && 'message' in patch.metrics && typeof patch.metrics.message === 'string') {
+                finalMessage = patch.metrics.message;
+              }
+              if (patch.metrics && 'autoStopped' in patch.metrics) finalAutoStopped = patch.metrics.autoStopped;
+              if (patch.metrics && 'localOutputPath' in patch.metrics) finalLocalPath = patch.metrics.localOutputPath;
+              if (patch.metrics && 'driveOutputPath' in patch.metrics) finalDrivePath = patch.metrics.driveOutputPath;
+            },
+          },
+          events: {
+            emit: (ev: NovaEvent) => {
+              if (ev.type === 'train.artifact.delivered') delivered.push([...ev.loraFiles]);
+            },
+          },
+        } as unknown as PluginContext;
+
+        await finishCompletedOrGracefulRun({
+          ctx,
+          run,
+          ctrl,
+          provider,
+          session,
+          remoteOutputDir: 'source',
+          driveOutputDir: 'drive',
+          localOutputDir,
+          useDrive: Boolean(opts.useDrive),
+          requireVerifiedRecovery: true,
+        });
+        return {
+          id,
+          status: finalStatus,
+          message: finalMessage,
+          autoStopped: finalAutoStopped,
+          localOutputPath: finalLocalPath,
+          driveOutputPath: finalDrivePath,
+          releases,
+          delivered,
+          stdout: capturedStdout,
+          logs,
+          driveDir,
+        };
+      };
+
+      // 1. Exact 6 recover.cjs scenarios
+      const recOk = await runRecoverCase('rec-ok');
+      const recResume = await runRecoverCase('rec-resume', { resumeSameFile: 'case_300.safetensors' });
+      const recShort = await runRecoverCase('rec-short', { sourceFiles: { 'case_300.safetensors': truncated84 } });
+      const recShortEarly = await runRecoverCase('rec-short-early', { sourceFiles: { 'case_300.safetensors': truncated84 }, early: true });
+      const recDriveOk = await runRecoverCase('rec-drive-ok', { localFail: true, useDrive: true });
+      const recDriveFail = await runRecoverCase('rec-drive-fail', { localFail: true, useDrive: true, flushFail: true });
+
+      expect(recOk).toMatchObject({ status: 'completed', releases: 1, autoStopped: true, driveOutputPath: undefined });
+      expect(recOk.localOutputPath).toBeTruthy();
+      expect(recOk.delivered).toEqual([['case_300.safetensors']]);
+
+      expect(recDriveOk).toMatchObject({ status: 'completed', releases: 1, autoStopped: true, localOutputPath: undefined, driveOutputPath: 'drive' });
+      expect(recDriveOk.delivered).toEqual([['case_300.safetensors']]);
+      expect(recDriveOk.message).toContain('仅 Drive 副本');
+
+      for (const bad of [recResume, recShort, recShortEarly, recDriveFail]) {
+        expect(bad.status, bad.id).toBe('failed');
+        expect(bad.releases, bad.id).toBe(0);
+        expect(bad.autoStopped, bad.id).toBe(false);
+        expect(bad.delivered, bad.id).toEqual([]);
+        expect(bad.localOutputPath, bad.id).toBeUndefined();
+        expect(bad.driveOutputPath, bad.id).toBeUndefined();
+      }
+      expect(recDriveFail.stdout).not.toContain('NOVA_DRIVE_SYNCED');
+      expect(recDriveFail.stdout).toContain('NOVA_DRIVE_FLUSH_FAILED:');
+      expect(recDriveFail.stdout).toContain('NOVA_DRIVE_FLUSH_ABORTED');
+      expect(recDriveFail.message).toContain('刷新失败');
+      expect(recShort.message).toContain('截断或损坏');
+
+      // 2. Local download succeeds while Drive final flush fails -> completed, localOutputPath set, driveOutputPath=undefined, releases=1 (L4), explicit local copy feedback
+      const localOkDriveFlushFail = await runRecoverCase('local-ok-drive-flush-fail', {
+        localFail: false,
+        useDrive: true,
+        flushFail: true,
+      });
+      expect(localOkDriveFlushFail).toMatchObject({
+        status: 'completed',
+        autoStopped: true,
+        releases: 1,
+        driveOutputPath: undefined,
+      });
+      expect(localOkDriveFlushFail.localOutputPath).toBeTruthy();
+      expect(localOkDriveFlushFail.delivered).toEqual([['case_300.safetensors']]);
+      expect(localOkDriveFlushFail.message).toContain('本机副本');
+      expect(localOkDriveFlushFail.message).toContain('请以本机副本为准');
+      expect(localOkDriveFlushFail.stdout).not.toContain('NOVA_DRIVE_SYNCED');
+
+      // 3. Both copies succeed -> both localOutputPath & driveOutputPath set
+      const dualOk = await runRecoverCase('dual-copy-ok', { localFail: false, useDrive: true });
+      expect(dualOk).toMatchObject({ status: 'completed', autoStopped: true, releases: 1, driveOutputPath: 'drive' });
+      expect(dualOk.localOutputPath).toBeTruthy();
+      expect(dualOk.message).toContain('本机与 Drive 双副本');
+
+      // 4. Mixed complete + truncated files -> ONLY complete file delivered (both local & Drive), truncated skipped
+      const mixedFiles = {
+        'good_300.safetensors': complete96,
+        'trunc_300.safetensors': truncated84,
+        'empty_300.safetensors': Buffer.alloc(0),
+      };
+      const mixedLocal = await runRecoverCase('mixed-local', { sourceFiles: mixedFiles });
+      expect(mixedLocal).toMatchObject({ status: 'completed', releases: 1, autoStopped: true });
+      expect(mixedLocal.delivered).toEqual([['good_300.safetensors']]);
+
+      const mixedDrive = await runRecoverCase('mixed-drive', { sourceFiles: mixedFiles, localFail: true, useDrive: true });
+      expect(mixedDrive).toMatchObject({ status: 'completed', releases: 1, autoStopped: true, localOutputPath: undefined, driveOutputPath: 'drive' });
+      expect(mixedDrive.delivered).toEqual([['good_300.safetensors']]);
+      expect(mixedDrive.stdout).toContain('NOVA_DRIVE_SKIPPED_CORRUPT:trunc_300.safetensors');
+      expect(fs.existsSync(path.join(mixedDrive.driveDir, 'good_300.safetensors'))).toBe(true);
+      expect(fs.existsSync(path.join(mixedDrive.driveDir, 'trunc_300.safetensors'))).toBe(false);
+
+      // Graceful stop with truncated current step (300) + valid pre-graceful old step (100) -> MUST FAIL (no fallback to old step!)
+      const earlyTruncCurWithOld = await runRecoverCase('early-trunc-cur-with-old', {
+        sourceFiles: {
+          'case_100.safetensors': complete96,
+          'case_300.safetensors': truncated84,
+        },
+        early: true,
+        preGraceful: ['case_100.safetensors'],
+      });
+      expect(earlyTruncCurWithOld).toMatchObject({ status: 'failed', releases: 0, autoStopped: false, delivered: [] });
+
+      // 5. Protected cards & reused session: G4 / RTX PRO 6000 / reused -> releases=0, reused does NOT call flush_and_unmount (only sync)
+      const g4DriveFail = await runRecoverCase('g4-local-ok-drive-fail', { useDrive: true, flushFail: true, hardware: 'G4' });
+      const rtxDriveFail = await runRecoverCase('rtx6000-local-ok-drive-fail', { useDrive: true, flushFail: true, hardware: 'L4', gpuName: 'NVIDIA RTX PRO 6000' });
+      const reuseDriveOnly = await runRecoverCase('reuse-drive-only-ok', { localFail: true, useDrive: true, reused: true });
+      const reuseSyncFail = await runRecoverCase('reuse-drive-sync-fail', { localFail: true, useDrive: true, reused: true, syncFail: true });
+
+      expect(g4DriveFail).toMatchObject({ status: 'completed', releases: 0, autoStopped: false, driveOutputPath: undefined });
+      expect(rtxDriveFail).toMatchObject({ status: 'completed', releases: 0, autoStopped: false, driveOutputPath: undefined });
+      expect(reuseDriveOnly).toMatchObject({ status: 'completed', releases: 0, autoStopped: false, localOutputPath: undefined, driveOutputPath: 'drive' });
+      expect(reuseDriveOnly.stdout).toContain('NOVA_DRIVE_FLUSH_SKIPPED_REUSED');
+      expect(reuseDriveOnly.stdout).toContain('NOVA_DRIVE_SYNCED');
+      expect(reuseSyncFail).toMatchObject({ status: 'failed', releases: 0, autoStopped: false, delivered: [] });
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  it('skips truncated higher-step safetensors in runHistory, blocks corrupt-only runs, preserves same-name isolation & seed: 0/false, and blocks truncated models on POST /start', async () => {
+    const world = await createRealPluginWorld();
+    world.createDatasetOnDisk('p09_0031_hist_ds', [
+      { name: '01.png', content: createValidPngBuffer() },
+      { name: '01.txt', content: 'sks_0031' },
+    ]);
+    const cat = await world.invokeTrainer<CatalogResponse>('GET', '/catalog');
+    const anima = cat.body.profiles.find((p) => p.id === 'anima')!;
+
+    const complete96A = makeMiniSafetensors({ fillByte: 0x11, tag: 'STEP_200_COMPLETE' });
+    const truncated84 = complete96A.subarray(0, complete96A.length - 12);
+    const truncZipPtBuf = (await makeZipBuffer0031('archive/data.pkl', Buffer.from('lora_down.weight'), 8)).subarray(0, 20);
+
+    const fidelityCfg: Record<string, unknown> = {
+      datasetId: 'p09_0031_hist_ds',
+      engineId: 'nova.engine-headless-lora',
+      profileId: 'anima',
+      jobName: 'same_0031_job',
+      steps: 300,
+      seed: 0,
+      cacheTextEmbeddings: false,
+      gradientCheckpointing: false,
+      autoStopOnFinish: false,
+      disableSampling: false,
+      useDrive: false,
+      extraConfig: { seed: 0, gradientCheckpointing: false },
+    };
+
+    // 1. Mixed dir: truncated step 300 (newer mtime) + complete step 200 -> skips 300 and picks 200!
+    const mixedDir = path.join(world.rootDir, 'same_0031_job__run-0031-mixed');
+    fs.mkdirSync(mixedDir, { recursive: true });
+    const step200File = path.join(mixedDir, 'case_step_0200.safetensors');
+    const step300Trunc = path.join(mixedDir, 'case_step_0300.safetensors');
+    fs.writeFileSync(step200File, complete96A);
+    fs.writeFileSync(step300Trunc, truncated84);
+    fs.utimesSync(step200File, 1_700_000_010, 1_700_000_010);
+    fs.utimesSync(step300Trunc, 1_700_009_999, 1_700_009_999);
+    world.runs.createRun({
+      id: 'run-0031-mixed',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'same_0031_job',
+      status: 'completed',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: null,
+      config: fidelityCfg,
+      metrics: { localOutputPath: mixedDir },
+      autoStop: false,
+    });
+
+    // 2. Corrupt-only same-name run (truncated safetensors + truncated ZIP .pt) -> canResume: false, 400, zero leakage from run-0031-mixed!
+    const corruptOnlyDir = path.join(world.rootDir, 'same_0031_job__run-0031-corrupt-only');
+    fs.mkdirSync(corruptOnlyDir, { recursive: true });
+    fs.writeFileSync(path.join(corruptOnlyDir, 'case_step_0300.safetensors'), truncated84);
+    fs.writeFileSync(path.join(corruptOnlyDir, 'case_step_0250.pt'), truncZipPtBuf);
+    world.runs.createRun({
+      id: 'run-0031-corrupt-only',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'same_0031_job',
+      status: 'completed',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: null,
+      config: fidelityCfg,
+      metrics: { localOutputPath: corruptOnlyDir },
+      autoStop: false,
+    });
+
+    // 3. Failed run with run-isolated config.localOutputDir containing only truncated safetensors -> canResume: false with corrupt reason, 400
+    const failedTruncDir = path.join(world.rootDir, 'same_0031_job__run-0031-fail-trunc');
+    fs.mkdirSync(failedTruncDir, { recursive: true });
+    fs.writeFileSync(path.join(failedTruncDir, 'case_step_0300.safetensors'), truncated84);
+    world.runs.createRun({
+      id: 'run-0031-fail-trunc',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'same_0031_job',
+      status: 'failed',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: null,
+      config: { ...fidelityCfg, localOutputDir: failedTruncDir },
+      metrics: {},
+      autoStop: false,
+    });
+
+    const histRes = await world.invokeTrainer<{ ok: boolean; runs: RunHistoryItem[] }>('GET', '/runs/history');
+    expect(histRes.status).toBe(200);
+    const mixedItem = histRes.body.runs.find((r) => r.id === 'run-0031-mixed')!;
+    expect(mixedItem.canResume).toBe(true);
+    expect(mixedItem.latestCheckpoint?.fileName).toBe('case_step_0200.safetensors');
+    expect(mixedItem.latestCheckpoint?.step).toBe(200);
+
+    const mixedResume = await world.invokeTrainer<{ ok: boolean; resumeCheckpointPath: string; wizardPatch: RunWizardPatch }>(
+      'POST',
+      '/runs/:id/resume',
+      { params: { id: 'run-0031-mixed' }, body: { mode: 'resume' } },
+    );
+    expect(mixedResume.status).toBe(200);
+    expect(path.basename(mixedResume.body.resumeCheckpointPath)).toBe('case_step_0200.safetensors');
+    expect(readMiniSafetensorsTag(mixedResume.body.resumeCheckpointPath)).toBe('STEP_200_COMPLETE');
+    const replayedReq = buildStartTrainRequest(
+      applyRunConfigToWizardState(createDefaultWizardState({}), mixedResume.body.wizardPatch as unknown as Record<string, unknown>, {
+        mode: 'resume',
+        resumeCheckpointPath: mixedResume.body.resumeCheckpointPath,
+      }),
+    );
+    expect(replayedReq.seed).toBe(0);
+    expect(replayedReq.gradientCheckpointing).toBe(false);
+    expect(replayedReq.cacheTextEmbeddings).toBe(false);
+    expect(replayedReq.autoStopOnFinish).toBe(false);
+    expect(replayedReq.disableSampling).toBe(false);
+    expect(replayedReq.useDrive).toBe(false);
+
+    for (const blockedId of ['run-0031-corrupt-only', 'run-0031-fail-trunc']) {
+      const bItem = histRes.body.runs.find((r) => r.id === blockedId)!;
+      expect(bItem.canResume, blockedId).toBe(false);
+      expect(bItem.latestCheckpoint, blockedId).toBeNull();
+      expect(bItem.resumeBlockedReason, blockedId).toContain('截断或损坏');
+      const bResume = await world.invokeTrainer<{ ok: boolean; error?: string }>('POST', '/runs/:id/resume', {
+        params: { id: blockedId },
+      });
+      expect(bResume.status, blockedId).toBe(400);
+      expect(bResume.body.error, blockedId).toContain('截断或损坏');
+    }
+
+    // 4. POST /start blocks truncated/corrupt safetensors & truncated ZIP .pt BEFORE acquire (400, acquireCalls=0)
+    const noTensorFile = path.join(world.rootDir, 'no_tensor.safetensors');
+    const trailingFile = path.join(world.rootDir, 'trailing.safetensors');
+    fs.writeFileSync(noTensorFile, buildCustomSafetensors('{}', Buffer.alloc(0)));
+    fs.writeFileSync(trailingFile, Buffer.concat([complete96A, Buffer.from([1, 2, 3])]));
+
+    const startWithPath = async (resumeCheckpointPath: string) =>
+      world.invokeTrainer<{ ok: boolean; error?: string; run?: RunRecord }>('POST', '/start', {
+        body: buildStartTrainRequest(
+          applyProfileDefaultsRespectingDirty(
+            createDefaultWizardState({
+              datasetId: 'p09_0031_hist_ds',
+              datasetProviderId: 'nova.dataset-studio',
+              jobName: 'start_0031_guard',
+              hardware: 'L4',
+              resumeCheckpointPath,
+            }),
+            anima,
+            ['jobName', 'resumeCheckpointPath'],
+          ),
+        ),
+      });
+
+    world.compute.resetCounters();
+    for (const badPath of [
+      step300Trunc,
+      noTensorFile,
+      trailingFile,
+      path.join(corruptOnlyDir, 'case_step_0250.pt'),
+    ]) {
+      const badRes = await startWithPath(badPath);
+      expect(badRes.status, badPath).toBe(400);
+    }
+    expect(world.compute.acquireCalls).toBe(0);
+
+    // Valid safetensors passes POST /start cleanly
+    const okRes = await startWithPath(step200File);
+    expect(okRes.status).toBe(200);
+    const doneRun = await world.waitForRunTerminal(okRes.body.run!.id);
+    expect(doneRun.status).toBe('completed');
+  });
+
+  it('renders 0031 FocusMonitor copy-source badges, Drive flush-failure fallback note, failure card-preserved banner, and RunHistoryDrawer truncated-model blocked hint in SSR', () => {
+    const webReq = createRequire(path.resolve(TRAINER_PLUGIN_ROOT, '..', '..', 'apps', 'web', 'package.json'));
+    const { renderToStaticMarkup } = webReq('react-dom/server') as {
+      renderToStaticMarkup: (element: React.ReactElement) => string;
+    };
+    const host: PluginClientHost = {
+      apiBase: '',
+      fetchJson: async <T,>() => ({} as T),
+      toast: () => undefined,
+      pickDirectory: async () => null,
+      pickFile: async () => null,
+      openExternal: async () => undefined,
+      subscribe: () => () => undefined,
+      navigate: () => undefined,
+    };
+    const baseRun: RunRecord = {
+      id: 'run-ui-0031',
+      pluginId: 'nova.trainer-studio',
+      kind: 'train',
+      title: 'copy_verify_0031',
+      status: 'completed',
+      providerId: 'mock.compute',
+      engineId: 'nova.engine-headless-lora',
+      session: { id: 's-0031', name: 'gpu-l4-0031', providerId: 'mock.compute', hardware: 'L4', status: 'running', reused: false },
+      remoteRunDir: '/content/runs/run-ui-0031',
+      logOffset: 0,
+      config: { hardware: 'L4', useDrive: true },
+      metrics: { step: 300, totalSteps: 300 },
+      autoStop: true,
+      startedAt: Date.now() - 5000,
+      updatedAt: Date.now(),
+      finishedAt: Date.now(),
+    };
+    const renderMonitor = (run: RunRecord, deliveredLoraFiles?: string[]) =>
+      renderToStaticMarkup(
+        React.createElement(FocusMonitor, {
+          host,
+          run,
+          logs: [],
+          samples: [],
+          deliveredLoraFiles,
+          canSampleNow: false,
+          canGracefulStop: false,
+          canResume: false,
+          sampling: false,
+          gracefulStopping: false,
+          cancelling: false,
+          confirmingDrive: false,
+          resuming: false,
+          onSampleNow: () => undefined,
+          onGracefulStop: async () => true,
+          onCancel: async () => true,
+          onConfirmDrive: () => undefined,
+          onReproduceRun: () => undefined,
+          onResumeRun: () => undefined,
+        }),
+      );
+
+    // 1. Local OK + Drive flush failed -> local badge, no Drive path, explicit fallback warning
+    const localOnlyHtml = renderMonitor(
+      {
+        ...baseRun,
+        metrics: {
+          step: 300,
+          totalSteps: 300,
+          localOutputPath: 'C:/output/case__run-ui-0031',
+          driveOutputPath: undefined,
+          message: '训练完成，本机副本已核验并回传（Drive 同步或最终刷新失败，请以本机副本为准）',
+        },
+      },
+      ['case_300.safetensors'],
+    );
+    expect(localOnlyHtml).toContain('data-testid="artifact-banner"');
+    expect(localOnlyHtml).toContain('本机副本');
+    expect(localOnlyHtml).toContain('1 个权重');
+    expect(localOnlyHtml).toContain('data-testid="artifact-local-path"');
+    expect(localOnlyHtml).not.toContain('data-testid="artifact-drive-path"');
+    expect(localOnlyHtml).toContain('data-testid="artifact-drive-fallback-note"');
+    expect(localOnlyHtml).toContain('Drive 同步或最终刷新失败，请以本机副本为准');
+
+    // 2. Drive-only OK -> Drive badge, no local path, local fallback note
+    const driveOnlyHtml = renderMonitor(
+      {
+        ...baseRun,
+        metrics: {
+          step: 300,
+          totalSteps: 300,
+          localOutputPath: undefined,
+          driveOutputPath: '/content/drive/MyDrive/ai-toolkit/output/case__run-ui-0031',
+          message: '训练完成，仅 Drive 副本已核验并落盘（本地回传未成功，请以 Drive 副本为准）',
+        },
+      },
+      ['case_300.safetensors'],
+    );
+    expect(driveOnlyHtml).toContain('Drive 副本');
+    expect(driveOnlyHtml).toContain('data-testid="artifact-drive-path"');
+    expect(driveOnlyHtml).not.toContain('data-testid="artifact-local-path"');
+    expect(driveOnlyHtml).toContain('data-testid="artifact-local-fallback-note"');
+
+    // 3. Dual copies OK -> both paths & dual badge
+    const dualHtml = renderMonitor(
+      {
+        ...baseRun,
+        metrics: {
+          step: 300,
+          totalSteps: 300,
+          localOutputPath: 'C:/output/case__run-ui-0031',
+          driveOutputPath: '/content/drive/MyDrive/ai-toolkit/output/case__run-ui-0031',
+          message: '训练完成，本机与 Drive 双副本均已核验并落盘',
+        },
+      },
+      ['case_300.safetensors'],
+    );
+    expect(dualHtml).toContain('本机 + Drive 双副本');
+    expect(dualHtml).toContain('data-testid="artifact-local-path"');
+    expect(dualHtml).toContain('data-testid="artifact-drive-path"');
+
+    // 4. Truncated safetensors / Drive flush failure -> red failure banner, card preserved badge, artifact-banner suppressed
+    const flushFailHtml = renderMonitor(
+      {
+        ...baseRun,
+        status: 'failed',
+        metrics: {
+          step: 300,
+          totalSteps: 300,
+          autoStopped: false,
+          message: '本地分片下载失败：offline；目标文件已读回一致，但 Drive 最终落盘刷新失败（Mock flush failed: disk full），未计入有效回传（已保留云卡）',
+        },
+      },
+      ['should_never_show.safetensors'],
+    );
+    expect(flushFailHtml).toContain('data-testid="run-failure-banner"');
+    expect(flushFailHtml).toContain('data-testid="failure-card-preserved-badge"');
+    expect(flushFailHtml).toContain('云卡已保留，未自动释放');
+    expect(flushFailHtml).toContain('Mock flush failed: disk full');
+    expect(flushFailHtml).not.toContain('data-testid="artifact-banner"');
+
+    // 5. RunHistoryDrawer: truncated-model blocked item + Drive-only item
+    const truncBlockedItem: UiRunHistoryItem = {
+      run: { ...baseRun, id: 'run-ui-0031-trunc', status: 'failed' },
+      localOutputPath: null,
+      localOutputExists: false,
+      latestCheckpoint: null,
+      canResume: false,
+      resumeBlockedReason: '本地产物目录中的模型文件已截断或损坏，无法自动续训',
+      supportsResume: true,
+      sampleCount: 0,
+      lossHistory: [],
+    };
+    const driveOnlyHistItem: UiRunHistoryItem = {
+      run: {
+        ...baseRun,
+        id: 'run-ui-0031-drive',
+        status: 'completed',
+        metrics: { step: 300, totalSteps: 300, driveOutputPath: '/content/drive/MyDrive/case__run-ui-0031-drive' },
+      },
+      localOutputPath: null,
+      localOutputExists: false,
+      latestCheckpoint: null,
+      canResume: false,
+      supportsResume: true,
+      sampleCount: 0,
+      lossHistory: [],
+    };
+    const drawerHtml = renderToStaticMarkup(
+      React.createElement(RunHistoryDrawer, {
+        open: true,
+        onClose: () => undefined,
+        items: [truncBlockedItem, driveOnlyHistItem],
+        selectedRunId: null,
+        loading: false,
+        resumingRunId: null,
+        onRefresh: () => undefined,
+        onSelectRun: () => undefined,
+        onReproduceRun: () => undefined,
+        onResumeRun: () => undefined,
+      }),
+    );
+    expect(drawerHtml).toContain('data-testid="history-resume-blocked-run-ui-0031-trunc"');
+    expect(drawerHtml).toContain('截断或损坏');
+    expect(drawerHtml).toMatch(/data-testid="history-resume-run-ui-0031-trunc"[^>]*\sdisabled=""/);
+    expect(drawerHtml).toContain('Drive 副本');
+    expect(drawerHtml).toContain('/content/drive/MyDrive/case__run-ui-0031-drive');
   });
 });

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ModelProfile, PluginClientHost, RunEventRecord, RunRecord, TrainingRecipe } from '@nova/plugin-sdk';
-import { ACTIVE_TRAIN_STATUSES } from '../TrainerRunPanel.js';
+import type { ModelProfile, PluginClientHost, RunRecord, TrainingRecipe } from '@nova/plugin-sdk';
+import { applyRunConfigToWizardState, type ApplyRunConfigOptions } from './monitorTypes.js';
 import {
   applyAutoFixPatch,
   applyPresetToState,
@@ -27,8 +27,12 @@ const EMPTY_CATALOG: CatalogResponse = {
   datasetManagePath: null, gpuTiers: [...DEFAULT_GPU_TIERS],
 };
 
-const isActiveStatus = (status: string): boolean =>
-  ACTIVE_TRAIN_STATUSES.includes(status) || status === 'preflight' || status === 'downloading';
+const RESTORED_DIRTY_KEYS: readonly string[] = [
+  'jobName', 'triggerWord', 'steps', 'loraRank', 'learningRate', 'resolution',
+  'batchSize', 'gradAccum', 'optimizer', 'scheduler', 'dtype', 'seed',
+  'quantizeMode', 'cacheTextEmbeddings', 'gradientCheckpointing', 'saveEvery',
+  'disableSampling', 'sampleEvery', 'samplePrompts', 'resumeCheckpointPath', 'modelNameOrPath',
+];
 
 export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPath?: string) {
   const [catalog, setCatalog] = useState<CatalogResponse>(EMPTY_CATALOG);
@@ -36,19 +40,13 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
   const [estimate, setEstimate] = useState<EstimateResponse | null>(null);
   const [estimating, setEstimating] = useState(false);
   const [estimateError, setEstimateError] = useState<string | null>(null);
-  const [activeRun, setActiveRun] = useState<RunRecord | null>(null);
-  const [viewMode, setViewMode] = useState<'wizard' | 'run'>('wizard');
-  const [logs, setLogs] = useState<RunEventRecord[]>([]);
   const [starting, setStarting] = useState(false);
-  const [cancelling, setCancelling] = useState(false);
   const [savingPreset, setSavingPreset] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [updateMsg, setUpdateMsg] = useState('');
 
   const dirtyRef = useRef<Set<string>>(new Set());
-  const activeRunIdRef = useRef<string | null>(null);
-  activeRunIdRef.current = activeRun?.id ?? null;
   const pendingDatasetRef = useRef('');
   const lastUrlDatasetRef = useRef('');
   const estimateSeqRef = useRef(0);
@@ -63,6 +61,11 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
     }
     return id;
   }, []);
+
+  const hasUrlDataset = useMemo(
+    () => (typeof window !== 'undefined' ? Boolean(extractDatasetIdFromUrl(window.location.search, window.location.hash)) : false),
+    [],
+  );
 
   const loadCatalog = useCallback(async () => {
     try {
@@ -99,22 +102,9 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
   }, [host, pluginId, syncDatasetFromLocation]);
 
   useEffect(() => {
-    let cancelled = false;
-    const urlDs = syncDatasetFromLocation();
+    syncDatasetFromLocation();
     void loadCatalog();
-    host.fetchJson<{ runs: RunRecord[] }>(`/api/core/runs?kind=train&pluginId=${encodeURIComponent(pluginId)}&limit=1`)
-      .then((res) => {
-        const latest = res.runs[0];
-        if (cancelled || !latest) return;
-        setActiveRun((prev) => (!prev || latest.startedAt >= prev.startedAt ? latest : prev));
-        if (isActiveStatus(latest.status) && !urlDs) setViewMode('run');
-        host.fetchJson<{ logs: RunEventRecord[] }>(`/api/core/runs/${encodeURIComponent(latest.id)}/logs?limit=400`)
-          .then((l) => { if (!cancelled && (!activeRunIdRef.current || activeRunIdRef.current === latest.id)) setLogs(l.logs); })
-          .catch(() => {});
-      })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [host, pluginId, loadCatalog, syncDatasetFromLocation]);
+  }, [loadCatalog, syncDatasetFromLocation]);
 
   useEffect(() => {
     const applyUrl = () => {
@@ -135,17 +125,13 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
   }, [subPath, catalog.datasets, syncDatasetFromLocation]);
 
   useEffect(() => host.subscribe((ev) => {
-    if (ev.type === 'run.updated' && ev.run.pluginId === pluginId) {
-      setActiveRun((prev) => (!prev || ev.run.id === prev.id || ev.run.startedAt >= prev.startedAt ? ev.run : prev));
-    } else if (ev.type === 'run.log' && activeRunIdRef.current && ev.runId === activeRunIdRef.current) {
-      setLogs((prev) => [...prev.slice(-399), ev.entry]);
-    } else if (ev.type === 'dataset.ready_for_train') {
+    if (ev.type === 'dataset.ready_for_train') {
       pendingDatasetRef.current = ev.datasetId;
       void loadCatalog();
     } else if (ev.type === 'dataset.changed' || ev.type === 'plugin.changed') {
       void loadCatalog();
     }
-  }), [host, pluginId, loadCatalog]);
+  }), [host, loadCatalog]);
 
   const estimateBody = useMemo(
     () => (form.engineId && (form.profileId || form.recipeId) ? serializeTrainJson(buildEstimateRequest(form)) : ''),
@@ -205,6 +191,16 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
     host.toast('success', '已应用推荐修复');
   }, [host]);
 
+  const applyRunSnapshot = useCallback((rawConfig: Record<string, unknown>, opts: ApplyRunConfigOptions) => {
+    immediateEstimateRef.current = true;
+    setForm((prev) => {
+      const next = applyRunConfigToWizardState(prev, rawConfig, opts);
+      dirtyRef.current = new Set(RESTORED_DIRTY_KEYS);
+      for (const k of Object.keys(next.extraConfig)) dirtyRef.current.add(`extraConfig.${k}`);
+      return next;
+    });
+  }, []);
+
   const onSavePreset = useCallback(async (name: string): Promise<boolean> => {
     if (savingPreset) return false;
     setSavingPreset(true);
@@ -255,29 +251,19 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
     finally { setCheckingUpdate(false); }
   }, [checkingUpdate, form.engineId, host, pluginId]);
 
-  const onStart = useCallback(async () => {
-    if (starting) return;
+  const onStart = useCallback(async (): Promise<RunRecord | null> => {
+    if (starting) return null;
     setStarting(true);
-    setLogs([]);
     try {
       const body = buildStartTrainRequest(form, { supportsStorageMount: currentProvider?.supportsStorageMount ?? false, hasStorageCloud: catalog.hasStorageCloud });
       const res = await host.fetchJson<{ run: RunRecord }>(`/api/plugins/${pluginId}/start`, { method: 'POST', body: serializeTrainJson(body) });
-      setActiveRun(res.run);
-      setViewMode('run');
       host.toast('success', '训练已启动', res.run.title);
-    } catch (err) { host.toast('error', '启动训练失败', err instanceof Error ? err.message : String(err)); }
-    finally { setStarting(false); }
+      return res.run;
+    } catch (err) {
+      host.toast('error', '启动训练失败', err instanceof Error ? err.message : String(err));
+      return null;
+    } finally { setStarting(false); }
   }, [catalog.hasStorageCloud, currentProvider, form, host, pluginId, starting]);
-
-  const onCancel = useCallback(async (stopSession: boolean) => {
-    if (!activeRun || cancelling) return;
-    setCancelling(true);
-    try {
-      await host.fetchJson(`/api/plugins/${pluginId}/cancel`, { method: 'POST', body: JSON.stringify({ runId: activeRun.id, stopSession }) });
-      host.toast('info', stopSession ? '正在停训并释放云卡' : '正在停止训练进程');
-    } catch (err) { host.toast('error', '中止失败', err instanceof Error ? err.message : String(err)); }
-    finally { setCancelling(false); }
-  }, [activeRun, cancelling, host, pluginId]);
 
   const onProfileImported = useCallback(async (prof: ModelProfile, engId: string) => {
     await loadCatalog();
@@ -285,12 +271,11 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
   }, [loadCatalog]);
 
   return {
-    catalog, form, estimate, estimating, estimateError, activeRun, viewMode, setViewMode, logs,
-    starting, cancelling, savingPreset, checkingUpdate, deletingId, updateMsg,
+    catalog, form, estimate, estimating, estimateError, hasUrlDataset,
+    starting, savingPreset, checkingUpdate, deletingId, updateMsg,
     currentProvider, currentEngine, currentProfile, currentRecipe,
-    isRunning: Boolean(activeRun && isActiveStatus(activeRun.status)),
     updateField, updateExtraField, onSelectDataset, onSelectEngine, onSelectProfile, onSelectRecipe,
-    onSelectPreset, onApplyAutoFix, onSavePreset, onDeleteProfile, onDeletePreset,
-    onCheckUpdate, onStart, onCancel, onProfileImported,
+    onSelectPreset, onApplyAutoFix, applyRunSnapshot, onSavePreset, onDeleteProfile, onDeletePreset,
+    onCheckUpdate, onStart, onProfileImported,
   };
 }

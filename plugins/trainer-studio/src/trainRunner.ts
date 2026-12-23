@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import {
   VALID_GPU_TIERS,
   type DatasetProvider,
@@ -8,22 +7,18 @@ import {
   type PluginContext,
   type RunRecord,
 } from '@nova/plugin-sdk';
+import {
+  INTERNAL_RESUME_FINGERPRINT_KEY,
+  resolveResumeInputFingerprint,
+  validateResumeCheckpointFile,
+  type WeightFingerprint,
+} from './artifactPolicy.js';
 import { readDatasetHealth, resolveEngineProfile } from './datasetHealth.js';
 import { monitorRemoteAndFinish, type ActiveRunControl } from './monitor.js';
-import {
-  isProtectedGpu,
-  resolveSafeLocalOutputDir,
-  sanitizeJobName,
-  shQuote,
-} from './policy.js';
+import { isProtectedGpu, sanitizeJobName, shQuote } from './policy.js';
 import { validateStartExtraConfig } from './fieldGuards.js';
-import { executeTrainPipeline } from './trainLaunch.js';
-import {
-  evaluateTrainingEstimate,
-  resolveGpuVramGb,
-  StartTrainPayloadSchema,
-  type StartTrainPayload,
-} from './validator.js';
+import { buildIsolatedOutputSegment, executeTrainPipeline, resolveIsolatedLocalOutputDir, resolveReattachLocalOutputDir } from './trainLaunch.js';
+import { evaluateTrainingEstimate, resolveGpuVramGb, StartTrainPayloadSchema, type StartTrainPayload } from './validator.js';
 
 const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -33,26 +28,14 @@ export function mergeStartConfigForEstimate(payload: StartTrainPayload): Record<
     if (!FORBIDDEN_KEYS.has(k)) merged[k] = v;
   }
   const fields: ReadonlyArray<[string, unknown]> = [
-    ['steps', payload.steps],
-    ['learningRate', payload.learningRate],
-    ['loraRank', payload.loraRank],
-    ['resolution', payload.resolution],
-    ['batchSize', payload.batchSize],
-    ['gradAccum', payload.gradAccum],
-    ['saveEvery', payload.saveEvery],
-    ['optimizer', payload.optimizer],
-    ['scheduler', payload.scheduler],
-    ['dtype', payload.dtype],
-    ['seed', payload.seed],
-    ['quantizeMode', payload.quantizeMode],
-    ['quantize', payload.quantize],
-    ['cacheTextEmbeddings', payload.cacheTextEmbeddings],
-    ['gradientCheckpointing', payload.gradientCheckpointing],
-    ['disableSampling', payload.disableSampling],
-    ['sampleEvery', payload.sampleEvery],
-    ['samplePrompts', payload.samplePrompts],
-    ['resumeCheckpointPath', payload.resumeCheckpointPath],
-    ['modelNameOrPath', payload.modelNameOrPath],
+    ['steps', payload.steps], ['learningRate', payload.learningRate], ['loraRank', payload.loraRank],
+    ['resolution', payload.resolution], ['batchSize', payload.batchSize], ['gradAccum', payload.gradAccum],
+    ['saveEvery', payload.saveEvery], ['optimizer', payload.optimizer], ['scheduler', payload.scheduler],
+    ['dtype', payload.dtype], ['seed', payload.seed], ['quantizeMode', payload.quantizeMode],
+    ['quantize', payload.quantize], ['cacheTextEmbeddings', payload.cacheTextEmbeddings],
+    ['gradientCheckpointing', payload.gradientCheckpointing], ['disableSampling', payload.disableSampling],
+    ['sampleEvery', payload.sampleEvery], ['samplePrompts', payload.samplePrompts],
+    ['resumeCheckpointPath', payload.resumeCheckpointPath], ['modelNameOrPath', payload.modelNameOrPath],
   ];
   for (const [k, v] of fields) {
     if (v !== undefined) merged[k] = v;
@@ -62,6 +45,7 @@ export function mergeStartConfigForEstimate(payload: StartTrainPayload): Record<
 
 const STRIPPED_EXTRA_KEYS: ReadonlySet<string> = new Set([
   'qtype', 'resumeCheckpointPath', 'disableSampling', 'cacheTextEmbeddings',
+  INTERNAL_RESUME_FINGERPRINT_KEY, 'resumeInputFingerprint',
 ]);
 
 export function buildEngineExtraConfig(
@@ -73,16 +57,8 @@ export function buildEngineExtraConfig(
     if (!FORBIDDEN_KEYS.has(k) && !STRIPPED_EXTRA_KEYS.has(k)) extra[k] = v;
   }
   for (const k of [
-    'optimizer',
-    'scheduler',
-    'dtype',
-    'quantize',
-    'quantizeMode',
-    'gradientCheckpointing',
-    'sampleEvery',
-    'samplePrompts',
-    'noiseScheduler',
-    'quantizeTe',
+    'optimizer', 'scheduler', 'dtype', 'quantize', 'quantizeMode',
+    'gradientCheckpointing', 'sampleEvery', 'samplePrompts', 'noiseScheduler', 'quantizeTe',
   ]) {
     if (resolvedConfig[k] !== undefined) extra[k] = resolvedConfig[k];
   }
@@ -145,22 +121,37 @@ export function createReattachHandler(
     );
     if (!probe.ok) throw new Error('云端未检测到 train.pid 或 train.exit，无法确认训练已启动');
 
-    const ctrl: ActiveRunControl = { runId: run.id, abort: new AbortController(), cancelled: false, stopSessionRequested: false };
+    const safeName = sanitizeJobName(String(run.config.jobName || ''), run.id);
+    const localOutputDir = resolveReattachLocalOutputDir(run, getLocalOutputRoot(), safeName);
+    const remoteOutputDir = `${run.remoteRunDir}/output`;
+    const driveOutputDir = typeof run.config.driveOutputDir === 'string' ? run.config.driveOutputDir : undefined;
+    const session = { ...live, reused: Boolean(run.session?.reused) };
+    const profileId =
+      typeof run.config.profileId === 'string' && run.config.profileId.trim()
+        ? run.config.profileId.trim()
+        : typeof run.config.recipeId === 'string' && run.config.recipeId.trim()
+          ? run.config.recipeId.trim()
+          : undefined;
+    const reattachedResumeFp = resolveResumeInputFingerprint(run) ?? undefined;
+    const ctrl: ActiveRunControl = {
+      runId: run.id, abort: new AbortController(), cancelled: false, stopSessionRequested: false,
+      provider, engine, session, remoteRunDir: run.remoteRunDir,
+      remoteDatasetDir: `${run.remoteRunDir}/dataset`, remoteOutputDir,
+      remoteSecretsPath: `${run.remoteRunDir}/secrets.env`, driveOutputDir, localOutputDir,
+      profileId, sampleDedupeSet: new Set<string>(),
+      ...(reattachedResumeFp ? { resumeInputFingerprint: reattachedResumeFp } : {}),
+    };
     controls.set(run.id, ctrl);
     ctx.runs.appendLog(run.id, 'info', `[+] 服务重启后已自动重附着云端会话 ${live.name}，继续监控与 15m 自动续期`);
-    const safeName = sanitizeJobName(String(run.config.jobName || ''), run.id);
-    const localOutputDir = resolveSafeLocalOutputDir(getLocalOutputRoot(), safeName);
     const protectedRun: RunRecord = isProtectedGpu(live.hardware, live.gpuName) ? { ...run, autoStop: false } : run;
     void monitorRemoteAndFinish({
-      ctx, run: protectedRun, ctrl, provider, engine,
-      session: { ...live, reused: Boolean(run.session?.reused) },
-      remoteRunDir: run.remoteRunDir, remoteOutputDir: `${run.remoteRunDir}/output`,
+      ctx, run: protectedRun, ctrl, provider, engine, session,
+      remoteRunDir: run.remoteRunDir, remoteOutputDir,
       useDrive: Boolean(run.config.useDrive && provider.mountStorage),
-      driveOutputDir: typeof run.config.driveOutputDir === 'string' ? run.config.driveOutputDir : undefined,
-      localOutputDir,
+      driveOutputDir, localOutputDir, requireVerifiedRecovery: true,
     })
       .catch((err) => {
-        if (ctrl.pluginDisposing) return;
+        if (ctrl.pluginDisposing || ctrl.gracefulStopFailed) return;
         ctx.runs.updateRun(run.id, {
           status: 'failed',
           metrics: { message: err instanceof Error ? err.message : String(err), authUrl: undefined, authAccountEmail: undefined },
@@ -239,10 +230,11 @@ export function registerTrainRoutes(
 
       const rc = estimate.resolvedConfig;
       const resumePath = typeof rc.resumeCheckpointPath === 'string' ? rc.resumeCheckpointPath : '';
+      let resumeFingerprint: WeightFingerprint | undefined;
       if (resumePath) {
-        let isFile = false;
-        try { isFile = fs.existsSync(resumePath) && fs.statSync(resumePath).isFile(); } catch { isFile = false; }
-        if (!isFile) return { status: 400, body: { ok: false, error: `找不到有效的断点续训检查点文件：${resumePath}` } };
+        const resumeCheck = validateResumeCheckpointFile(resumePath);
+        if (!resumeCheck.ok) return { status: 400, body: { ok: false, error: resumeCheck.error } };
+        resumeFingerprint = resumeCheck.fingerprint;
       }
 
       const runId = `train-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
@@ -260,21 +252,30 @@ export function registerTrainRoutes(
       const remoteOutputDir = `${remoteRunDir}/output`;
       const remoteSecretsPath = `${remoteRunDir}/secrets.env`;
       const driveSubdir = (body.driveSubdir || 'ai-toolkit').replace(/[^a-zA-Z0-9_-]/g, '_');
-      const driveOutputDir = effectiveUseDrive ? `/content/drive/MyDrive/${driveSubdir}/output/${safeJobName}` : undefined;
+      const driveOutputDir = effectiveUseDrive ? `/content/drive/MyDrive/${driveSubdir}/output/${buildIsolatedOutputSegment(safeJobName, runId)}` : undefined;
 
       let localOutputDir: string;
       let run: RunRecord;
       let ctrl: ActiveRunControl;
       try {
-        localOutputDir = resolveSafeLocalOutputDir(getLocalOutputRoot(), safeJobName);
+        localOutputDir = resolveIsolatedLocalOutputDir(getLocalOutputRoot(), safeJobName, runId);
         run = ctx.runs.createRun({
           id: runId, pluginId: ctx.pluginId, kind: 'train', title: safeJobName, status: 'grabbing',
           providerId: provider.id, engineId: engine.id, session: null, remoteRunDir,
-          config: { ...effectiveBody, ...rc, extraConfig, useDrive: effectiveUseDrive, jobName: safeJobName, driveOutputDir, autoStopOnFinish: effectiveAutoStop },
+          config: {
+            ...effectiveBody, ...rc, extraConfig, useDrive: effectiveUseDrive, jobName: safeJobName,
+            localOutputDir, driveOutputDir, autoStopOnFinish: effectiveAutoStop,
+            ...(resumeFingerprint ? { [INTERNAL_RESUME_FINGERPRINT_KEY]: resumeFingerprint } : {}),
+          },
           metrics: { message: '正在抢占/连接云端 GPU...' },
           autoStop: effectiveAutoStop,
         });
-        ctrl = { runId, abort: new AbortController(), cancelled: false, stopSessionRequested: false };
+        ctrl = {
+          runId, abort: new AbortController(), cancelled: false, stopSessionRequested: false,
+          provider, engine, remoteRunDir, remoteDatasetDir, remoteOutputDir, remoteSecretsPath,
+          driveOutputDir, localOutputDir, profileId: profileResolved.profile.id, sampleDedupeSet: new Set<string>(),
+          ...(resumeFingerprint ? { resumeInputFingerprint: resumeFingerprint } : {}),
+        };
         controls.set(runId, ctrl);
       } catch (err) {
         grabLock.dispose();

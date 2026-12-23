@@ -122,13 +122,13 @@ export default defineServerPlugin({
       deleteModelProfile: async (profileId) => profileStore.deleteProfile(profileId),
       estimateVramGb: (profile, config) => estimateProfileVramGb(profile, config),
       buildInstallScript: () =>
-        buildInstallScriptText(
-          versionStore.getRepoUrl(),
-          versionStore.getPinnedRef(),
-          versionStore.getLastKnownGoodRef(),
-          getUvTimeout(),
-        ),
-      resolveCheckpointRemoteDir: (spec, runCtx) => `${runCtx.remoteOutputDir}/${spec.jobName}`,
+        buildInstallScriptText(versionStore.getRepoUrl(), versionStore.getPinnedRef(), versionStore.getLastKnownGoodRef(), getUvTimeout()),
+      // ai-toolkit auto-resumes from <training_folder>/<jobName>; isolate to <remoteRunDir>/resume when not resuming.
+      // trainLaunch records resumeInputFingerprint so unchanged inputs inside remoteOutputDir never count as delivered output.
+      resolveCheckpointRemoteDir: (spec, runCtx) => {
+        const safeJob = String(spec.jobName || '').replace(/[\\/]+/g, '_').replace(/\.{2,}/g, '_').replace(/^\.+/, '').trim() || 'job';
+        return spec.resumeCheckpointPath?.trim() ? `${runCtx.remoteOutputDir}/${safeJob}` : `${runCtx.remoteRunDir}/resume`;
+      },
       buildJobFiles: (spec, runCtx): RemoteFilePayload[] => {
         const profile = profileStore.getProfile(spec.recipeId);
         if (profile) {
@@ -163,33 +163,22 @@ export default defineServerPlugin({
     });
 
     ctx.registerRoute({
-      method: 'GET',
-      path: '/check-update',
+      method: 'GET', path: '/check-update',
       handler: async () => {
-        try {
-          return { body: await engine.checkUpstreamUpdate!() };
-        } catch (err) {
-          return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
-        }
+        try { return { body: await engine.checkUpstreamUpdate!() }; }
+        catch (err) { return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } }; }
       },
     });
+    ctx.registerRoute({ method: 'GET', path: '/version', handler: () => ({ body: { ...versionStore.getVersionInfo(), ...versionStore.getState() } }) });
     ctx.registerRoute({
-      method: 'GET',
-      path: '/version',
-      handler: () => ({ body: { ...versionStore.getVersionInfo(), ...versionStore.getState() } }),
-    });
-    ctx.registerRoute({
-      method: 'POST',
-      path: '/pin-ref',
+      method: 'POST', path: '/pin-ref',
       handler: (req) => {
         const body = (req.body ?? {}) as { ref?: string };
         if (!body.ref?.trim()) return { status: 400, body: { ok: false, error: '请填写有效的分支或 Commit' } };
         try {
           const versionInfo = versionStore.setPinnedRef(body.ref.trim());
           return { body: { ok: true, versionInfo, lastKnownGoodRef: versionStore.getLastKnownGoodRef() } };
-        } catch (err) {
-          return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
-        }
+        } catch (err) { return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } }; }
       },
     });
     ctx.registerRoute({

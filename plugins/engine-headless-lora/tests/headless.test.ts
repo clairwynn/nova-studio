@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,7 +18,7 @@ import {
   type TrainingEngine,
   type TrainJobSpec,
 } from '@nova/plugin-sdk';
-import { buildLaunchScriptText } from '../src/scriptBuilder.js';
+import { buildGracefulStopScriptText, buildLaunchScriptText } from '../src/scriptBuilder.js';
 import plugin, {
   applyAutoFixSafely,
   buildHeadlessYamlConfig,
@@ -1986,6 +1987,161 @@ describe('0027 regressions: gradientCheckpointing, seed (including 0), capabilit
       for (const field of profile.advancedFields) {
         expect(consumedKeys.has(field.key), `builtin ${profile.id} advancedField ${field.key}`).toBe(true);
       }
+    }
+  });
+});
+
+describe('0029 P09 regression: graceful stop script status markers and exit codes', () => {
+  const resolveBashExe = (): string => {
+    if (process.platform === 'win32') {
+      for (const candidate of [
+        'C:\\Program Files\\Git\\bin\\bash.exe',
+        'C:\\Program Files\\Git\\usr\\bin\\bash.exe',
+      ]) {
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
+    return 'bash';
+  };
+  const toSlash = (p: string): string => p.replace(/\\/g, '/');
+
+  it('emits explicit status markers and non-zero exit codes (0/124/2) without letting cleanup mask failures', () => {
+    const script = buildGracefulStopScriptText(BASE_RUN_CTX, 15);
+    expect(script).toContain('NOVA_GRACEFUL_STOP_STATUS=not_running');
+    expect(script).toContain('exit 2');
+    expect(script).toContain('NOVA_GRACEFUL_STOP_STATUS=exited_gracefully');
+    expect(script).toContain('exit 0');
+    expect(script).toContain('NOVA_GRACEFUL_STOP_STATUS=forced_kill');
+    expect(script).toContain('exit 124');
+    expect(script).toContain('trap cleanup EXIT');
+    expect(script).toContain('seq 1 15');
+    expect(script).toContain('kill -USR1');
+    expect(script).toContain('kill -TERM');
+    expect(script).toContain('kill -KILL');
+    expect(script.indexOf('NOVA_GRACEFUL_STOP_STATUS=forced_kill')).toBeLessThan(script.lastIndexOf('exit 124'));
+    expect(buildGracefulStopScriptText(BASE_RUN_CTX, 999)).toContain('seq 1 300');
+  });
+
+  it('executes graceful stop script in real bash across not_running (exit 2), exited_gracefully (exit 0), and forced_kill (exit 124)', () => {
+    const bashExe = resolveBashExe();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
+    try {
+      const makeCtx = (sub: string): { dir: string; ctx: RemoteTrainContext } => {
+        const dir = path.join(tmpRoot, sub);
+        fs.mkdirSync(dir, { recursive: true });
+        return {
+          dir,
+          ctx: {
+            runId: `run-${sub}`,
+            remoteRunDir: toSlash(dir),
+            remoteDatasetDir: toSlash(path.join(dir, 'dataset')),
+            remoteOutputDir: toSlash(path.join(dir, 'output')),
+            remoteSecretsPath: toSlash(path.join(dir, 'secrets.env')),
+          },
+        };
+      };
+
+      // 1. not_running: missing train.pid, non-numeric pid, pid=1, and dead pid -> exit 2 + NOVA_GRACEFUL_STOP_STATUS=not_running
+      for (const [label, pidContent] of [
+        ['missing-pid', null],
+        ['non-numeric-pid', 'not-a-pid\n'],
+        ['init-pid', '1\n'],
+        ['dead-pid', '999999\n'],
+      ] as const) {
+        const { dir, ctx } = makeCtx(`headless-${label}`);
+        if (pidContent !== null) fs.writeFileSync(path.join(dir, 'train.pid'), pidContent, 'utf8');
+        const stopFile = path.join(dir, 'stop.sh');
+        fs.writeFileSync(stopFile, buildGracefulStopScriptText(ctx, 1), 'utf8');
+        const res = spawnSync(bashExe, [toSlash(stopFile)], { encoding: 'utf8', timeout: 10_000 });
+        expect(res.status, label).toBe(2);
+        expect(res.stdout, label).toContain('NOVA_GRACEFUL_STOP_STATUS=not_running');
+        expect(fs.existsSync(path.join(dir, '.nova_graceful_stop')), label).toBe(false);
+      }
+
+      // 2. exited_gracefully: live process responds to USR1 / run stop flag and exits within window -> exit 0
+      {
+        const { dir, ctx } = makeCtx('headless-graceful-ok');
+        const stopFile = path.join(dir, 'stop.sh');
+        fs.writeFileSync(stopFile, buildGracefulStopScriptText(ctx, 5), 'utf8');
+        const dirPosix = toSlash(dir);
+        const driver = [
+          `bash -c 'trap "exit 0" USR1; echo $$ > "${dirPosix}/train.pid"; for _ in $(seq 1 100); do [ -f "${dirPosix}/.nova_graceful_stop" ] && exit 0; sleep 0.05; done' >/dev/null 2>&1 &`,
+          'DPID=$!',
+          `for _ in $(seq 1 60); do [ -s "${dirPosix}/train.pid" ] && break; sleep 0.05; done`,
+          `bash "${toSlash(stopFile)}"`,
+          'RC=$?',
+          'wait "$DPID" 2>/dev/null || true',
+          'exit "$RC"',
+        ].join('\n');
+        const res = spawnSync(bashExe, ['-c', driver], { encoding: 'utf8', timeout: 15_000 });
+        expect(res.status, res.stderr).toBe(0);
+        expect(res.stdout).toContain('NOVA_GRACEFUL_STOP_STATUS=exited_gracefully');
+        expect(fs.existsSync(path.join(dir, '.nova_graceful_stop'))).toBe(false);
+      }
+
+      // 3. forced_kill: live process ignores USR1 and outlives graceSec=1 -> kill -TERM/-KILL, exit 124 + forced_kill
+      {
+        const { dir, ctx } = makeCtx('headless-forced-kill');
+        const stopFile = path.join(dir, 'stop.sh');
+        fs.writeFileSync(stopFile, buildGracefulStopScriptText(ctx, 1), 'utf8');
+        const dirPosix = toSlash(dir);
+        const driver = [
+          `bash -c 'trap "" USR1; echo $$ > "${dirPosix}/train.pid"; sleep 30' >/dev/null 2>&1 &`,
+          'DPID=$!',
+          `for _ in $(seq 1 60); do [ -s "${dirPosix}/train.pid" ] && break; sleep 0.05; done`,
+          `bash "${toSlash(stopFile)}"`,
+          'RC=$?',
+          'kill -KILL "$DPID" 2>/dev/null || true',
+          'wait "$DPID" 2>/dev/null || true',
+          'exit "$RC"',
+        ].join('\n');
+        const res = spawnSync(bashExe, ['-c', driver], { encoding: 'utf8', timeout: 15_000 });
+        expect(res.status, res.stderr).toBe(124);
+        expect(res.stdout).toContain('NOVA_GRACEFUL_STOP_STATUS=forced_kill');
+        expect(fs.existsSync(path.join(dir, '.nova_graceful_stop'))).toBe(false);
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+describe('0030 P09 regression: resume checkpoint remote dir ownership isolation', () => {
+  it('sanitizes jobName for ai-toolkit resume and isolates non-resume paths outside remoteOutputDir', () => {
+    const h = createFakeContext();
+    try {
+      plugin.activate(h.ctx);
+      const eng = h.getEngine();
+      expect(typeof eng.resolveCheckpointRemoteDir).toBe('function');
+
+      const withResume = eng.resolveCheckpointRemoteDir!(
+        makeSpec({ jobName: 'my_lora_job', resumeCheckpointPath: 'C:\\weights\\case_100.safetensors' }),
+        BASE_RUN_CTX,
+      );
+      expect(withResume).toBe('/content/runs/r1/output/my_lora_job');
+
+      const traversalResume = eng.resolveCheckpointRemoteDir!(
+        makeSpec({ jobName: '../../evil\\job', resumeCheckpointPath: 'C:\\weights\\case_100.pt' }),
+        BASE_RUN_CTX,
+      );
+      expect(traversalResume.startsWith('/content/runs/r1/output/')).toBe(true);
+      expect(traversalResume).not.toContain('..');
+      expect(traversalResume).not.toContain('\\');
+
+      const withoutResume = eng.resolveCheckpointRemoteDir!(
+        makeSpec({ jobName: 'my_lora_job', resumeCheckpointPath: undefined }),
+        BASE_RUN_CTX,
+      );
+      expect(withoutResume).toBe('/content/runs/r1/resume');
+      expect(withoutResume.startsWith(BASE_RUN_CTX.remoteOutputDir)).toBe(false);
+
+      const blankResume = eng.resolveCheckpointRemoteDir!(
+        makeSpec({ jobName: 'my_lora_job', resumeCheckpointPath: '   ' }),
+        BASE_RUN_CTX,
+      );
+      expect(blankResume).toBe('/content/runs/r1/resume');
+    } finally {
+      h.cleanup();
     }
   });
 });

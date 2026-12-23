@@ -114,7 +114,8 @@ PY
 echo "[+] NOVA_SMOKE_TEST_OK"`;
 }
 
-export function buildGracefulStopScriptText(runCtx: RemoteTrainContext): string {
+export function buildGracefulStopScriptText(runCtx: RemoteTrainContext, graceSec = GRACEFUL_STOP_WAIT_SEC): string {
+  const waitSec = Number.isFinite(graceSec) && graceSec > 0 ? Math.min(300, Math.round(graceSec)) : GRACEFUL_STOP_WAIT_SEC;
   const qGlobalFlag = shQuote(GRACEFUL_STOP_MARKER);
   const qRunFlag = shQuote(`${runCtx.remoteRunDir}/.nova_graceful_stop`);
   const qPid = shQuote(`${runCtx.remoteRunDir}/train.pid`);
@@ -122,28 +123,51 @@ export function buildGracefulStopScriptText(runCtx: RemoteTrainContext): string 
   return `#!/usr/bin/env bash
 # Executed with ignoreCancel: true so cancellation never aborts graceful checkpoint save.
 set -u
-printf '%s\\n' ${qRunId} > ${qGlobalFlag}
-printf '%s\\n' ${qRunId} > ${qRunFlag} 2>/dev/null || true
+cleanup() {
+  rm -f ${qGlobalFlag} ${qRunFlag} 2>/dev/null || true
+}
+trap cleanup EXIT
+P=""
 if [ -f ${qPid} ]; then
   P=$(cat ${qPid} 2>/dev/null | tr -dc '0-9')
-  if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then
-    kill -USR1 -- -"$P" 2>/dev/null || kill -USR1 "$P" 2>/dev/null || true
-    for _i in $(seq 1 ${GRACEFUL_STOP_WAIT_SEC}); do
-      if ! kill -0 "$P" 2>/dev/null; then
-        break
-      fi
-      sleep 1
-    done
-    if kill -0 "$P" 2>/dev/null; then
-      kill -TERM -- -"$P" 2>/dev/null || kill -TERM "$P" 2>/dev/null || true
-      sleep 5
-      if kill -0 "$P" 2>/dev/null; then
-        kill -KILL -- -"$P" 2>/dev/null || kill -KILL "$P" 2>/dev/null || true
-      fi
-    fi
-  fi
 fi
-rm -f ${qGlobalFlag}`;
+if [ -z "$P" ] || [ "$P" -le 1 ] 2>/dev/null || ! kill -0 "$P" 2>/dev/null; then
+  cleanup
+  echo "NOVA_GRACEFUL_STOP_STATUS=not_running"
+  exit 2
+fi
+printf '%s\\n' ${qRunId} > ${qGlobalFlag} 2>/dev/null || true
+printf '%s\\n' ${qRunId} > ${qRunFlag} 2>/dev/null || true
+kill -USR1 -- -"$P" 2>/dev/null || kill -USR1 "$P" 2>/dev/null || true
+exited=0
+for _i in $(seq 1 ${waitSec}); do
+  if ! kill -0 "$P" 2>/dev/null; then
+    exited=1
+    break
+  fi
+  sleep 1
+done
+if [ "$exited" -eq 0 ] && ! kill -0 "$P" 2>/dev/null; then
+  exited=1
+fi
+if [ "$exited" -eq 1 ]; then
+  cleanup
+  echo "NOVA_GRACEFUL_STOP_STATUS=exited_gracefully"
+  exit 0
+fi
+kill -TERM -- -"$P" 2>/dev/null || kill -TERM "$P" 2>/dev/null || true
+for _j in 1 2 3 4 5; do
+  if ! kill -0 "$P" 2>/dev/null; then
+    break
+  fi
+  sleep 1
+done
+if kill -0 "$P" 2>/dev/null; then
+  kill -KILL -- -"$P" 2>/dev/null || kill -KILL "$P" 2>/dev/null || true
+fi
+cleanup
+echo "NOVA_GRACEFUL_STOP_STATUS=forced_kill"
+exit 124`;
 }
 
 export function buildOnDemandSampleScriptText(runCtx: RemoteTrainContext, prompt: string): string {

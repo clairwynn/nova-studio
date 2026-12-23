@@ -1711,3 +1711,142 @@ describe('P07 0023 regression: template-aware weight detection & trainer state e
     h.dispose();
   }, 40_000);
 });
+
+describe('0029 P09 regression: graceful stop script status markers and exit codes', () => {
+  it('emits explicit status markers and exit codes (0/124/2) while keeping stop file cleanup and kill fallbacks', () => {
+    const runCtx = makeRunCtx({ remoteRunDir: "/content/runs/r '0029" });
+    const script = buildCustomGracefulStopScript(runCtx, 12);
+    expect(script).toContain('NOVA_GRACEFUL_STOP_STATUS=not_running');
+    expect(script).toContain('exit 2');
+    expect(script).toContain('NOVA_GRACEFUL_STOP_STATUS=exited_gracefully');
+    expect(script).toContain('exit 0');
+    expect(script).toContain('NOVA_GRACEFUL_STOP_STATUS=forced_kill');
+    expect(script).toContain('exit 124');
+    expect(script).toContain('trap cleanup EXIT');
+    expect(script).toContain('-lt 12');
+    expect(script).toContain('kill -TERM');
+    expect(script).toContain('kill -KILL');
+    expect(script.indexOf('NOVA_GRACEFUL_STOP_STATUS=forced_kill')).toBeLessThan(script.lastIndexOf('exit 124'));
+    expect(buildCustomGracefulStopScript(runCtx, 999)).toContain('-lt 300');
+  });
+
+  it('executes custom graceful stop script in real bash across not_running (exit 2), exited_gracefully (exit 0), and forced_kill (exit 124)', () => {
+    const root = createTempDir('0029-gstop');
+    const makeCase = (label: string): { dir: string; ctx: RemoteTrainContext } => {
+      const dir = path.join(root, label);
+      fs.mkdirSync(dir, { recursive: true });
+      return {
+        dir,
+        ctx: makeRunCtx({
+          runId: `run-${label}`,
+          remoteRunDir: toSlashPath(dir),
+          remoteDatasetDir: toSlashPath(path.join(dir, 'dataset')),
+          remoteOutputDir: toSlashPath(path.join(dir, 'output')),
+          remoteSecretsPath: toSlashPath(path.join(dir, '.secrets.env')),
+        }),
+      };
+    };
+
+    // 1. not_running: missing train.pid, non-numeric pid, pid=1, and dead pid -> exit 2 + not_running
+    for (const [label, pidContent] of [
+      ['missing-pid', null],
+      ['bad-pid', 'xyz\n'],
+      ['pid-one', '1\n'],
+      ['dead-pid', '999999\n'],
+    ] as const) {
+      const { dir, ctx } = makeCase(label);
+      if (pidContent !== null) fs.writeFileSync(path.join(dir, 'train.pid'), pidContent, 'utf8');
+      const stopScript = path.join(dir, 'stop.sh');
+      fs.writeFileSync(stopScript, buildCustomGracefulStopScript(ctx, 1), 'utf8');
+      const res = spawnSync(BASH_EXE, [toSlashPath(stopScript)], { encoding: 'utf8', timeout: 10_000 });
+      expect(res.status, label).toBe(2);
+      expect(res.stdout, label).toContain('NOVA_GRACEFUL_STOP_STATUS=not_running');
+      expect(fs.existsSync(path.join(dir, '.nova_graceful_stop')), label).toBe(false);
+    }
+
+    // 2. exited_gracefully: process observes .nova_graceful_stop and exits cleanly -> exit 0 + exited_gracefully
+    {
+      const { dir, ctx } = makeCase('graceful-ok');
+      const stopScript = path.join(dir, 'stop.sh');
+      fs.writeFileSync(stopScript, buildCustomGracefulStopScript(ctx, 5), 'utf8');
+      const dirPosix = toSlashPath(dir);
+      const driver = [
+        `bash -c 'echo $$ > "${dirPosix}/train.pid"; for _ in $(seq 1 100); do [ -f "${dirPosix}/.nova_graceful_stop" ] && exit 0; sleep 0.05; done' >/dev/null 2>&1 &`,
+        'DPID=$!',
+        `for _ in $(seq 1 60); do [ -s "${dirPosix}/train.pid" ] && break; sleep 0.05; done`,
+        `bash "${toSlashPath(stopScript)}"`,
+        'RC=$?',
+        'wait "$DPID" 2>/dev/null || true',
+        'exit "$RC"',
+      ].join('\n');
+      const res = spawnSync(BASH_EXE, ['-c', driver], { encoding: 'utf8', timeout: 15_000 });
+      expect(res.status, res.stderr).toBe(0);
+      expect(res.stdout).toContain('NOVA_GRACEFUL_STOP_STATUS=exited_gracefully');
+      expect(fs.existsSync(path.join(dir, '.nova_graceful_stop'))).toBe(false);
+    }
+
+    // 3. forced_kill: process ignores stop file past graceSec=1 -> forced kill, exit 124 + forced_kill
+    {
+      const { dir, ctx } = makeCase('forced-kill');
+      const stopScript = path.join(dir, 'stop.sh');
+      fs.writeFileSync(stopScript, buildCustomGracefulStopScript(ctx, 1), 'utf8');
+      const dirPosix = toSlashPath(dir);
+      const driver = [
+        `bash -c 'echo $$ > "${dirPosix}/train.pid"; sleep 30' >/dev/null 2>&1 &`,
+        'DPID=$!',
+        `for _ in $(seq 1 60); do [ -s "${dirPosix}/train.pid" ] && break; sleep 0.05; done`,
+        `bash "${toSlashPath(stopScript)}"`,
+        'RC=$?',
+        'kill -KILL "$DPID" 2>/dev/null || true',
+        'wait "$DPID" 2>/dev/null || true',
+        'exit "$RC"',
+      ].join('\n');
+      const res = spawnSync(BASH_EXE, ['-c', driver], { encoding: 'utf8', timeout: 15_000 });
+      expect(res.status, res.stderr).toBe(124);
+      expect(res.stdout).toContain('NOVA_GRACEFUL_STOP_STATUS=forced_kill');
+      expect(fs.existsSync(path.join(dir, '.nova_graceful_stop'))).toBe(false);
+    }
+  }, 30_000);
+});
+
+describe('0030 P09 regression: custom-script resume input isolation outside remoteOutputDir', () => {
+  it('isolates resume checkpoint uploads and NOVA_RESUME_PATH to remoteRunDir/resume away from remoteOutputDir', async () => {
+    const { resolveRemoteResumePath, resolveResumeInputRemoteDir } = await import('../src/envBuilder.js');
+    const h = createHarness(createTempDir('0030-resume-iso'), {
+      launchTemplate: 'python3 train.py --out {{OUTPUT_DIR}} --resume {{RESUME_PATH}}',
+    });
+    try {
+      const engine = h.getEngine();
+      const runCtx = makeRunCtx();
+      expect(resolveResumeInputRemoteDir(runCtx)).toBe('/content/runs/run-p07-demo-01/resume');
+      expect(engine.resolveCheckpointRemoteDir?.(makeSpec(), runCtx)).toBe('/content/runs/run-p07-demo-01/resume');
+      expect(engine.resolveCheckpointRemoteDir?.(makeSpec(), runCtx)?.startsWith(runCtx.remoteOutputDir)).toBe(false);
+
+      // Local Windows path & relative filename map to isolated remoteRunDir/resume/<base>, never remoteOutputDir
+      const winLocalSpec = makeSpec({ resumeCheckpointPath: 'C:\\local\\weights\\case_100.pt' });
+      expect(resolveRemoteResumePath(winLocalSpec, runCtx)).toBe('/content/runs/run-p07-demo-01/resume/case_100.pt');
+      const vars = buildStandardEnvVars(winLocalSpec, runCtx, { hasStorageProvider: false });
+      expect(vars.NOVA_RESUME_PATH).toBe('/content/runs/run-p07-demo-01/resume/case_100.pt');
+      expect(vars.NOVA_RESUME_PATH?.startsWith(runCtx.remoteOutputDir)).toBe(false);
+
+      const script = engine.buildLaunchScript(winLocalSpec, runCtx);
+      expect(script).toContain(`export NOVA_RESUME_PATH=${shQuote('/content/runs/run-p07-demo-01/resume/case_100.pt')}`);
+      expect(script).toContain(`--resume ${shQuote('/content/runs/run-p07-demo-01/resume/case_100.pt')}`);
+
+      // Explicit safe remote POSIX absolute path preserved; unsafe traversal or newline rejected
+      expect(resolveRemoteResumePath(makeSpec({ resumeCheckpointPath: '/content/runs/prev/step_250.safetensors' }), runCtx)).toBe(
+        '/content/runs/prev/step_250.safetensors',
+      );
+      expect(resolveRemoteResumePath(makeSpec({ resumeCheckpointPath: 'bad\npath.pt' }), runCtx)).toBe('');
+      expect(resolveRemoteResumePath(makeSpec({ resumeCheckpointPath: 'bad\0path.pt' }), runCtx)).toBe('');
+
+      // job_spec.json continues omitting local resumeCheckpointPath
+      const jobFiles = engine.buildJobFiles(winLocalSpec, runCtx);
+      expect(jobFiles).toHaveLength(1);
+      const parsedSpec = JSON.parse(jobFiles[0]!.content) as Record<string, unknown>;
+      expect('resumeCheckpointPath' in parsedSpec).toBe(false);
+    } finally {
+      h.dispose();
+    }
+  });
+});

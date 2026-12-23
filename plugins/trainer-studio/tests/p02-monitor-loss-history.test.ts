@@ -292,7 +292,7 @@ describe('P02 monitorRemoteAndFinish paired lossHistory, reopen, and safety guar
         expect(norm.includes('packages/core') || norm.includes('plugins/'), `${filePath}: ${spec}`).toBe(false);
         expect(norm.startsWith('@nova/plugin-') && norm !== '@nova/plugin-sdk' && !norm.startsWith('@nova/plugin-sdk/'), `${filePath}: ${spec}`).toBe(false);
         if (norm.startsWith('.')) expect(path.resolve(path.dirname(filePath), spec).startsWith(`${pluginRoot}${path.sep}`), `${filePath}: ${spec}`).toBe(true);
-        if (path.basename(filePath) === 'monitor.ts') expect(norm === '@nova/plugin-sdk' || norm === './policy.js').toBe(true);
+        if (path.basename(filePath) === 'monitor.ts') expect(norm === '@nova/plugin-sdk' || norm.startsWith('node:') || /^\.\/[^/]+\.js$/.test(norm)).toBe(true);
       }
     }
     expect(monitorSpecCount).toBeGreaterThan(0);

@@ -67,15 +67,23 @@ export function resolveGracefulStopFile(runCtx: Pick<RemoteTrainContext, 'remote
   return `${runCtx.remoteRunDir}/.nova_graceful_stop`;
 }
 
+export function resolveResumeInputRemoteDir(runCtx: Pick<RemoteTrainContext, 'remoteRunDir'>): string {
+  return `${runCtx.remoteRunDir}/resume`;
+}
+
 export function resolveRemoteResumePath(
   spec: Pick<TrainJobSpec, 'resumeCheckpointPath'>,
-  runCtx: Pick<RemoteTrainContext, 'remoteOutputDir'>,
+  runCtx: Partial<Pick<RemoteTrainContext, 'remoteRunDir' | 'remoteOutputDir'>>,
 ): string {
   const raw = typeof spec.resumeCheckpointPath === 'string' ? spec.resumeCheckpointPath.trim() : '';
   if (!raw || raw.includes('\0') || /[\r\n]/.test(raw)) return '';
   if (raw.startsWith('/') && !raw.includes('..') && !raw.includes('\\')) return raw;
   const base = path.posix.basename(raw.replace(/\\/g, '/'));
-  return !base || base === '.' || base === '..' ? '' : `${runCtx.remoteOutputDir}/${base}`;
+  if (!base || base === '.' || base === '..') return '';
+  const resumeDir = runCtx.remoteRunDir
+    ? resolveResumeInputRemoteDir({ remoteRunDir: runCtx.remoteRunDir })
+    : runCtx.remoteOutputDir ? `${path.posix.dirname(runCtx.remoteOutputDir)}/resume` : '/content/resume';
+  return `${resumeDir}/${base}`;
 }
 
 export function resolveModelsDir(spec: Pick<TrainJobSpec, 'extraConfig'>, hasStorageProvider: boolean): string {
@@ -247,23 +255,38 @@ export function buildCustomGracefulStopScript(runCtx: RemoteTrainContext, graceS
   return `#!/usr/bin/env bash
 set -euo pipefail
 export NOVA_GRACEFUL_STOP_FILE=${qStop}
+cleanup() { rm -f ${qStop} 2>/dev/null || true; }
+trap cleanup EXIT
+P=""
+if [ -f ${qPid} ]; then
+  P=$(cat ${qPid} 2>/dev/null | tr -dc '0-9' || true)
+fi
+if [ -z "$P" ] || [ "$P" -le 1 ] 2>/dev/null || ! kill -0 "$P" 2>/dev/null; then
+  cleanup
+  echo "NOVA_GRACEFUL_STOP_STATUS=not_running"
+  exit 2
+fi
 mkdir -p ${qRunDir}
 printf 'stop\\n' > ${qStop}
-if [ -f ${qPid} ]; then
-  P=$(cat ${qPid} 2>/dev/null | tr -dc '0-9')
-  if [ -n "$P" ]; then
-    waited=0
-    while [ "$waited" -lt ${waitSec} ] && kill -0 "$P" 2>/dev/null; do
-      sleep 1
-      waited=$((waited + 1))
-    done
-    if kill -0 "$P" 2>/dev/null; then
-      kill -TERM -- -"$P" 2>/dev/null || kill -TERM "$P" 2>/dev/null || true
-      sleep 5
-      if kill -0 "$P" 2>/dev/null; then
-        kill -KILL -- -"$P" 2>/dev/null || kill -KILL "$P" 2>/dev/null || true
-      fi
-    fi
-  fi
-fi`;
+waited=0
+while [ "$waited" -lt ${waitSec} ] && kill -0 "$P" 2>/dev/null; do
+  sleep 1
+  waited=$((waited + 1))
+done
+if ! kill -0 "$P" 2>/dev/null; then
+  cleanup
+  echo "NOVA_GRACEFUL_STOP_STATUS=exited_gracefully"
+  exit 0
+fi
+kill -TERM -- -"$P" 2>/dev/null || kill -TERM "$P" 2>/dev/null || true
+for _j in 1 2 3 4 5; do
+  if ! kill -0 "$P" 2>/dev/null; then break; fi
+  sleep 1
+done
+if kill -0 "$P" 2>/dev/null; then
+  kill -KILL -- -"$P" 2>/dev/null || kill -KILL "$P" 2>/dev/null || true
+fi
+cleanup
+echo "NOVA_GRACEFUL_STOP_STATUS=forced_kill"
+exit 124`;
 }

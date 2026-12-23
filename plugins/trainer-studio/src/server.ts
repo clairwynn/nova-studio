@@ -4,9 +4,19 @@ import { defineServerPlugin, type PluginContext } from '@nova/plugin-sdk';
 import { registerCatalogRoutes } from './catalogRoutes.js';
 import type { ActiveRunControl } from './monitor.js';
 import { createUserPresetStore } from './profileImport.js';
+import { registerHistoryRoutes } from './runHistory.js';
+import { registerInterventionRoutes } from './runIntervention.js';
+import { registerSampleRoutes } from './sampleRoutes.js';
 import { createReattachHandler, registerTrainRoutes } from './trainRunner.js';
 
 export { parseModelProfileInput, createUserPresetStore, type UserTrainingPreset } from './profileImport.js';
+export {
+  buildWizardPatchFromRunConfig,
+  scanRunLocalArtifacts,
+  type LocalCheckpointInfo,
+  type RunHistoryItem,
+  type RunWizardPatch,
+} from './runHistory.js';
 export {
   EstimateRequestSchema,
   StartTrainPayloadSchema,
@@ -57,6 +67,9 @@ export default defineServerPlugin({
 
     registerCatalogRoutes(ctx, presetStore);
     registerTrainRoutes(ctx, controls, cleanupControl, getLocalOutputRoot);
+    registerHistoryRoutes(ctx, getLocalOutputRoot);
+    registerSampleRoutes(ctx);
+    registerInterventionRoutes(ctx, controls);
 
     ctx.registerRoute({
       method: 'POST',
@@ -78,25 +91,6 @@ export default defineServerPlugin({
             authUrl: undefined,
             authAccountEmail: undefined,
           },
-        });
-        return { body: { ok: true } };
-      },
-    });
-
-    ctx.registerRoute({
-      method: 'POST',
-      path: '/cancel',
-      handler: async (req) => {
-        const body = (req.body ?? {}) as { runId?: string; stopSession?: boolean };
-        if (!body.runId) return { status: 400, body: { ok: false, error: '缺少 runId' } };
-        const ctrl = controls.get(body.runId);
-        if (!ctrl) return { status: 404, body: { ok: false, error: '未找到活跃中的该训练任务' } };
-        ctrl.cancelled = true;
-        ctrl.stopSessionRequested = Boolean(body.stopSession);
-        ctrl.abort.abort();
-        ctx.runs.updateRun(body.runId, {
-          status: 'cancelling',
-          metrics: { message: '正在安全中止训练...', authUrl: undefined, authAccountEmail: undefined },
         });
         return { body: { ok: true } };
       },

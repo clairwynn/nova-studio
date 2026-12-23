@@ -21,6 +21,7 @@ import {
   resolveGracefulStopFile,
   resolveModelsDir,
   resolveRemoteResumePath,
+  resolveResumeInputRemoteDir,
   shQuote,
   STANDARD_ENV_VAR_NAMES,
   type EnvPreviewRequest,
@@ -54,6 +55,7 @@ export {
   resolveGracefulStopFile,
   resolveModelsDir,
   resolveRemoteResumePath,
+  resolveResumeInputRemoteDir,
   shQuote,
   STANDARD_ENV_VAR_NAMES,
   type EnvPreviewRequest,
@@ -155,6 +157,7 @@ export default defineServerPlugin({
       },
       buildInstallScript: (_runCtx, spec) =>
         buildCustomInstallScript(ctx.settings.get<string>('installScript', 'echo "ready"'), spec, resolveTemplateForSpec(spec)),
+      resolveCheckpointRemoteDir: (_spec, runCtx) => resolveResumeInputRemoteDir(runCtx),
       buildJobFiles: (spec, runCtx): RemoteFilePayload[] => {
         const { datasetLocalPath: _omitLocal, resumeCheckpointPath: _omitCkpt, ...remoteSafeSpec } = spec;
         const sanitized = sanitizeForRemoteSpec(remoteSafeSpec);
