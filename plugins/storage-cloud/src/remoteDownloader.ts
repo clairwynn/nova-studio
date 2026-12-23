@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
-import type { CloudDownloadProgress, EnsureAssetsResult } from '@nova/plugin-sdk';
+import type { CloudDownloadProgress, EnsureAssetsRequest, EnsureAssetsResult } from '@nova/plugin-sdk';
 import {
   PROGRESS_MARKER,
   type ParsedDownloadProgressEvent,
@@ -19,14 +19,26 @@ import {
 } from './downloadScript.js';
 
 export {
+  DEFAULT_REMOTE_CACHE_DIR,
   buildCleanupScript,
   buildIsolatedSecretsPayload,
   buildRemoteDownloadScript,
   clampConcurrency,
   normalizeTaskTargetPath,
   resolveBatchDownloadTargets,
+  validateRemoteCacheDir,
   validateRemoteTargetDir,
 } from './downloadScript.js';
+
+export interface RemoteCacheOverride {
+  remoteCacheEnabled?: boolean;
+  remoteCacheDir?: string;
+  remoteCacheWriteBack?: boolean;
+}
+export type EnsureAssetsRequestWithCache = EnsureAssetsRequest & RemoteCacheOverride;
+export interface ExecuteRemoteDownloadOptions extends Omit<RemoteDownloadOptions, 'request'> {
+  request: EnsureAssetsRequestWithCache;
+}
 
 const RawProgressPayloadSchema = z.object({
   role: z.string().trim().min(1).max(64),
@@ -138,7 +150,7 @@ export function parseDownloadProgressLines(lines: readonly string[]): ParsedDown
   return out;
 }
 
-export async function executeRemoteDownload(opts: RemoteDownloadOptions): Promise<EnsureAssetsResult> {
+export async function executeRemoteDownload(opts: ExecuteRemoteDownloadOptions): Promise<EnsureAssetsResult> {
   const startedAt = Date.now();
   const { computeProvider, request } = opts;
   const secrets = [request.hfToken, request.civitaiToken, opts.modelscopeToken];
@@ -162,11 +174,18 @@ export async function executeRemoteDownload(opts: RemoteDownloadOptions): Promis
       civitaiToken: request.civitaiToken,
       modelscopeToken: opts.modelscopeToken,
     });
+    const rawCacheEnabled = opts.remoteCacheEnabled ?? request.remoteCacheEnabled ?? false;
+    const effectiveCacheEnabled = Boolean(rawCacheEnabled) && request.useRemoteCache !== false;
+    const effectiveCacheWriteBack =
+      effectiveCacheEnabled && Boolean(opts.remoteCacheWriteBack ?? request.remoteCacheWriteBack ?? false);
     built = buildRemoteDownloadScript({
       taskId: opts.taskId ?? crypto.randomBytes(6).toString('hex'),
       plans,
       remoteTargetDir: request.remoteTargetDir,
       concurrency: opts.concurrency,
+      remoteCacheEnabled: effectiveCacheEnabled,
+      remoteCacheDir: opts.remoteCacheDir ?? request.remoteCacheDir,
+      remoteCacheWriteBack: effectiveCacheWriteBack,
     });
   } catch (err) {
     return failResult(startedAt, sanitizeSecretText(err instanceof Error ? err.message : String(err), secrets));

@@ -1,11 +1,14 @@
 import type { ComputeSession, ModelAssetSource, PluginContext } from '@nova/plugin-sdk';
+import { inspectCacheVolume } from './cacheIndex.js';
 import { clampConcurrency } from './remoteDownloader.js';
 import { resolveHfEndpoint, sanitizeSecretText } from './sources.js';
 import {
   DEFAULT_DOWNLOAD_CONCURRENCY,
   DEFAULT_HF_ENDPOINT,
+  DEFAULT_REMOTE_CACHE_DIR,
   HF_MIRROR_ENDPOINT,
   type ActiveSessionBrief,
+  type CacheStatusResponse,
   type SourceProviderStatus,
   type StorageCloudSettings,
 } from './types.js';
@@ -21,12 +24,72 @@ export function readStorageSettings(ctx: PluginContext): StorageCloudSettings {
     }
   }
   const rawConc = Number(ctx.settings.get<number>('downloadConcurrency', DEFAULT_DOWNLOAD_CONCURRENCY));
+  const rawCacheDir = String(ctx.settings.get<string>('remoteCacheDir', DEFAULT_REMOTE_CACHE_DIR) ?? '').trim();
   return {
     hfEndpoint,
     civitaiToken: String(ctx.settings.get<string>('civitaiToken', '') ?? '').trim(),
     modelscopeToken: String(ctx.settings.get<string>('modelscopeToken', '') ?? '').trim(),
     downloadConcurrency: clampConcurrency(rawConc),
+    remoteCacheEnabled: ctx.settings.get<boolean>('remoteCacheEnabled', false) === true,
+    remoteCacheDir: rawCacheDir || DEFAULT_REMOTE_CACHE_DIR,
+    remoteCacheWriteBack: ctx.settings.get<boolean>('remoteCacheWriteBack', false) === true,
+    localCacheVolumeDir: String(ctx.settings.get<string>('localCacheVolumeDir', '') ?? '').trim(),
+    cloudArchiveRootDir: String(ctx.settings.get<string>('cloudArchiveRootDir', '') ?? '').trim(),
+    comfyLoraDir: String(ctx.settings.get<string>('comfyLoraDir', '') ?? '').trim(),
   };
+}
+
+export function resolveManageableCacheRoot(settings: StorageCloudSettings): {
+  cacheDir: string;
+  shouldInspect: boolean;
+} {
+  if (settings.localCacheVolumeDir) {
+    return { cacheDir: settings.localCacheVolumeDir, shouldInspect: true };
+  }
+  if (settings.remoteCacheEnabled) {
+    return { cacheDir: settings.remoteCacheDir, shouldInspect: true };
+  }
+  return { cacheDir: settings.remoteCacheDir, shouldInspect: false };
+}
+
+export function buildCacheStatusResponse(ctx: PluginContext): CacheStatusResponse {
+  const settings = readStorageSettings(ctx);
+  const { cacheDir, shouldInspect } = resolveManageableCacheRoot(settings);
+  if (!shouldInspect) {
+    return {
+      ok: true,
+      enabled: settings.remoteCacheEnabled,
+      mounted: false,
+      cacheDir,
+      writeBack: settings.remoteCacheWriteBack,
+      totalBytes: 0,
+      entryCount: 0,
+      invalidCount: 0,
+      lastHitAt: null,
+      entries: [],
+    };
+  }
+  const summary = inspectCacheVolume(cacheDir);
+  return {
+    ok: true,
+    enabled: settings.remoteCacheEnabled,
+    mounted: summary.mounted,
+    cacheDir,
+    writeBack: settings.remoteCacheWriteBack,
+    totalBytes: summary.totalBytes,
+    entryCount: summary.entryCount,
+    invalidCount: summary.invalidCount,
+    lastHitAt: summary.lastHitAt ?? null,
+    entries: summary.entries,
+  };
+}
+
+export function formatByteSummary(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${Math.round(bytes)} B`;
 }
 
 export function readCoreHfToken(ctx: PluginContext): string {
@@ -82,6 +145,8 @@ export async function buildSourceProviderStatus(ctx: PluginContext): Promise<Sou
     downloadConcurrency: settings.downloadConcurrency,
     computeAvailable,
     activeSessions,
+    remoteCacheEnabled: settings.remoteCacheEnabled,
+    remoteCacheWriteBack: settings.remoteCacheWriteBack,
   };
 }
 

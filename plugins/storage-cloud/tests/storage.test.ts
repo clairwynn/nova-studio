@@ -22,6 +22,17 @@ import {
   type PluginRouteDefinition,
   type StorageCloudProvider,
 } from '@nova/plugin-sdk';
+import {
+  ARCHIVE_MANIFEST_FILENAME,
+  archiveArtifacts,
+} from '../src/artifactArchiver.js';
+import {
+  CACHE_MODELS_DIRNAME,
+  computeModelCacheKey,
+  evictCacheEntry,
+  verifyCacheEntry,
+  writeCacheEntryAtomic,
+} from '../src/cacheIndex.js';
 import { createModelLibrary, ModelLibraryError, toModelAssetSource } from '../src/modelLibrary.js';
 import {
   buildCleanupScript,
@@ -46,7 +57,6 @@ import {
 import {
   DEFAULT_HF_ENDPOINT,
   HF_MIRROR_ENDPOINT,
-  P12_ARCHIVE_UNAVAILABLE_ERROR,
   STORAGE_PLUGIN_ID,
 } from '../src/types.js';
 
@@ -592,7 +602,7 @@ describe('P11 progress parsing, missing compute, and no fake P12 archive', () =>
     expect(emitted[0]!.runId).toBe('run-42');
   });
 
-  it('fails explicitly without compute provider or running session, and never fakes P12 archive', async () => {
+  it('fails explicitly without compute provider or running session, and guards empty/valid P12 cache & archive entrypoints', async () => {
     const noCompute = await executeRemoteDownload({
       computeProvider: null,
       request: { session: makeSession(), assets: [makeAsset()], remoteTargetDir: '/content/models' },
@@ -609,9 +619,11 @@ describe('P11 progress parsing, missing compute, and no fake P12 archive', () =>
     expect(stopped.error).toMatch(/运行中/);
 
     const dataDir = makeTmp('nova-p11-p12-');
+    const emptyArt = path.join(dataDir, 'empty-art');
     const localArt = path.join(dataDir, 'art');
     const outDir = path.join(dataDir, 'out');
     const comfyDir = path.join(dataDir, 'comfy');
+    fs.mkdirSync(emptyArt, { recursive: true });
     fs.mkdirSync(localArt, { recursive: true });
     fs.writeFileSync(path.join(localArt, 'model.safetensors'), 'dummy');
 
@@ -620,15 +632,30 @@ describe('P11 progress parsing, missing compute, and no fake P12 archive', () =>
     const sp = h.storageProviders.get(STORAGE_PLUGIN_ID)!;
     expect(await sp.listCachedModels()).toEqual([]);
     expect(await sp.evictCacheEntry('some-key')).toBe(false);
+
+    // Empty artifact directory is still strictly rejected without creating target directories
+    const emptyArc = await sp.archiveArtifacts({
+      localArtifactDir: emptyArt,
+      runId: 'r0',
+      jobName: 'empty-job',
+      targets: { localOutputDir: outDir, comfyLoraDir: comfyDir },
+    });
+    expect(emptyArc.ok).toBe(false);
+    expect(emptyArc.destinations).toEqual([]);
+    expect(fs.existsSync(outDir)).toBe(false);
+    expect(fs.existsSync(comfyDir)).toBe(false);
+
+    // Valid artifact directory archives atomically isolated by jobName in P12
     const arc = await sp.archiveArtifacts({
       localArtifactDir: localArt,
       runId: 'r1',
       jobName: 'job1',
       targets: { localOutputDir: outDir, comfyLoraDir: comfyDir },
     });
-    expect(arc).toEqual({ ok: false, destinations: [], error: P12_ARCHIVE_UNAVAILABLE_ERROR });
-    expect(fs.existsSync(outDir)).toBe(false);
-    expect(fs.existsSync(comfyDir)).toBe(false);
+    expect(arc.ok).toBe(true);
+    expect(arc.destinations).toHaveLength(2);
+    expect(fs.readFileSync(path.join(outDir, 'job1', 'model.safetensors'), 'utf8')).toBe('dummy');
+    expect(fs.readFileSync(path.join(comfyDir, 'nova', 'job1', 'model.safetensors'), 'utf8')).toBe('dummy');
   });
 });
 
@@ -703,7 +730,7 @@ describe('P11 modelLibrary, checkSourceAccess, plugin lifecycle & client invaria
     assertNoSecrets(sanitizeSecretText(`url?token=${FAKE_HF} ${FAKE_MS}`, ALL_SECRETS));
   });
 
-  it('registers manifest, provider, 5 routes, diagnostics, supports hot reload, and validates client constraints', async () => {
+  it('registers manifest, provider, 8 routes, diagnostics, supports hot reload, and validates client constraints', async () => {
     const dataDir = makeTmp('nova-p11-srv-');
     const fake = makeFakeCompute();
     const h = createHarness({
@@ -721,8 +748,11 @@ describe('P11 modelLibrary, checkSourceAccess, plugin lifecycle & client invaria
     serverPlugin.activate(h.ctx);
     expect(h.storageProviders.has(STORAGE_PLUGIN_ID)).toBe(true);
     expect(h.routes.map((r) => `${r.method} ${r.path}`).sort()).toEqual([
+      'DELETE /cache/:key',
       'DELETE /sources/:id',
+      'GET /cache',
       'GET /sources',
+      'POST /archive',
       'POST /check-access',
       'POST /download-to-session',
       'POST /sources',
@@ -801,15 +831,23 @@ describe('P11 modelLibrary, checkSourceAccess, plugin lifecycle & client invaria
     const delMiss = await h2.findRoute('DELETE', '/sources/:id').handler(makeReq({ method: 'DELETE', params: { id: 'flux-main' } }));
     expect(delMiss.status).toBe(404);
 
-    // Client static invariants against P02 allowlists
+    // Client static invariants against P02 allowlists (client.tsx + CacheTab.tsx)
     const clientPath = path.join(PLUGIN_ROOT, 'src', 'client.tsx');
+    const cacheTabPath = path.join(PLUGIN_ROOT, 'src', 'CacheTab.tsx');
     const clientText = fs.readFileSync(clientPath, 'utf8');
-    expect(clientText.includes('\r')).toBe(false);
-    expect(clientText).not.toMatch(/\bsetInterval\b/);
+    const cacheTabText = fs.readFileSync(cacheTabPath, 'utf8');
+    for (const [label, srcText] of [['client.tsx', clientText], ['CacheTab.tsx', cacheTabText]] as const) {
+      expect(srcText.includes('\r'), label).toBe(false);
+      expect(srcText, label).not.toMatch(/\bsetInterval\b/);
+      expect(srcText, label).not.toMatch(/from\s+['"]zod['"]/);
+    }
     expect(clientText).toContain('模型与存储');
-    expect(clientText).toContain('Phase 12');
+    expect(clientText).toContain('CacheTab');
+    expect(clientText).toContain('缓存命中');
     expect(clientText).toContain('storage.download.progress');
-    expect(clientText).not.toMatch(/from\s+['"]zod['"]/);
+    expect(clientText).toContain('storage.cache.changed');
+    expect(cacheTabText).toContain('总占用');
+    expect(cacheTabText).toContain('清理缓存');
 
     const buildScript = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'build-plugins.mjs'), 'utf8');
     const extractList = (pkg: string): Set<string> => {
@@ -817,16 +855,18 @@ describe('P11 modelLibrary, checkSourceAccess, plugin lifecycle & client invaria
       expect(m, pkg).not.toBeNull();
       return new Set(m![1]!.split(',').map((s) => s.trim()).filter(Boolean));
     };
-    const checkImports = (pkg: string) => {
+    const checkImports = (pkg: string, srcText: string, fileLabel: string) => {
       const allowed = extractList(pkg);
-      const m = new RegExp(`import\\s*\\{([^}]+)\\}\\s*from\\s*['"]${pkg}['"]`).exec(clientText);
-      expect(m, pkg).not.toBeNull();
+      const m = new RegExp(`import\\s*\\{([^}]+)\\}\\s*from\\s*['"]${pkg}['"]`).exec(srcText);
+      expect(m, `${fileLabel}:${pkg}`).not.toBeNull();
       for (const sym of m![1]!.split(',').map((s) => s.trim()).filter(Boolean)) {
-        expect(allowed.has(sym), `${pkg} missing export ${sym}`).toBe(true);
+        expect(allowed.has(sym), `${fileLabel} -> ${pkg} missing export ${sym}`).toBe(true);
       }
     };
-    checkImports('@nova/ui');
-    checkImports('lucide-react');
+    checkImports('@nova/ui', clientText, 'client.tsx');
+    checkImports('lucide-react', clientText, 'client.tsx');
+    checkImports('@nova/ui', cacheTabText, 'CacheTab.tsx');
+    checkImports('lucide-react', cacheTabText, 'CacheTab.tsx');
   });
 });
 
@@ -1913,4 +1953,63 @@ describe('P11 0023 targeted repair regressions', () => {
     expect(fs.readFileSync(path.join(rollbackBatch!.modelsDir, 'b.bin'), 'utf8')).toBe('old-b');
     expect(rollbackBatch!.leftovers).toEqual([]);
   }, 45_000);
+});
+
+describe('P12 core entry gate regressions (cacheKey, .complete.json, archiveArtifacts & evictCacheEntry)', () => {
+  it('enforces deterministic cacheKey, rejects missing .complete.json, evicts safely, and archives multi-target with overwrite protection', async () => {
+    const k1 = computeModelCacheKey({ sourceType: 'huggingface', repoOrUrl: 'org/flux', revision: 'main', filename: 'flux.safetensors' });
+    const k2 = computeModelCacheKey({ sourceType: 'huggingface', repoOrUrl: 'https://hf-mirror.com/org/flux', revision: 'main', filename: 'flux.safetensors' });
+    const k3 = computeModelCacheKey({ sourceType: 'huggingface', repoOrUrl: 'org/flux', revision: 'v2', filename: 'flux.safetensors' });
+    expect(k1).toMatch(/^[0-9a-f]{64}$/);
+    expect(k1).toBe(k2);
+    expect(k3).not.toBe(k1);
+
+    const vol = makeTmp('nova-p12-gate-');
+    const missDir = path.join(vol, CACHE_MODELS_DIRNAME, k1);
+    fs.mkdirSync(missDir, { recursive: true });
+    fs.writeFileSync(path.join(missDir, 'flux.safetensors'), 'UNFINISHED_WEIGHTS', 'utf8');
+    expect(verifyCacheEntry(vol, k1).valid).toBe(false);
+
+    const seed = path.join(makeTmp('nova-p12-gate-seed-'), 'flux.safetensors');
+    fs.writeFileSync(seed, 'VERIFIED_WEIGHTS', 'utf8');
+    const written = writeCacheEntryAtomic({
+      cacheRoot: vol,
+      keyInput: { sourceType: 'huggingface', repoOrUrl: 'org/flux', revision: 'main', filename: 'flux.safetensors' },
+      mode: 'file',
+      sourcePath: seed,
+      entryFileRelPath: 'flux.safetensors',
+    });
+    expect(written.written).toBe(true);
+    expect(verifyCacheEntry(vol, k1).valid).toBe(true);
+    expect(evictCacheEntry(vol, '../escape')).toBe(false);
+    expect(evictCacheEntry(vol, k1)).toBe(true);
+    expect(verifyCacheEntry(vol, k1).valid).toBe(false);
+
+    const arcRoot = makeTmp('nova-p12-gate-arc-');
+    const srcArt = path.join(arcRoot, 'src');
+    const localOut = path.join(arcRoot, 'local');
+    const comfyOut = path.join(arcRoot, 'comfy');
+    fs.mkdirSync(srcArt, { recursive: true });
+    fs.writeFileSync(path.join(srcArt, 'lora.safetensors'), 'LORA_V1', 'utf8');
+    const first = await archiveArtifacts({
+      localArtifactDir: srcArt,
+      runId: 'gate-r1',
+      jobName: 'gate-job',
+      targets: { localOutputDir: localOut, comfyLoraDir: comfyOut },
+    });
+    expect(first.ok).toBe(true);
+    expect(fs.existsSync(path.join(localOut, 'gate-job', ARCHIVE_MANIFEST_FILENAME))).toBe(true);
+    expect(fs.readFileSync(path.join(comfyOut, 'nova', 'gate-job', 'lora.safetensors'), 'utf8')).toBe('LORA_V1');
+
+    fs.writeFileSync(path.join(srcArt, 'lora.safetensors'), 'LORA_V2_DIFFERENT', 'utf8');
+    const conflict = await archiveArtifacts({
+      localArtifactDir: srcArt,
+      runId: 'gate-r2',
+      jobName: 'gate-job',
+      targets: { localOutputDir: localOut },
+    });
+    expect(conflict.ok).toBe(false);
+    expect(conflict.failures[0]?.code).toBe('conflict_preserved');
+    expect(fs.readFileSync(path.join(localOut, 'gate-job', 'lora.safetensors'), 'utf8')).toBe('LORA_V1');
+  });
 });

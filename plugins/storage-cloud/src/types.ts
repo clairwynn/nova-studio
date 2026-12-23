@@ -18,6 +18,7 @@ export const STORAGE_PLUGIN_ID = 'nova.storage-cloud';
 export const STORAGE_DISPLAY_NAME = '模型与云端存储';
 export const DEFAULT_HF_ENDPOINT = 'https://huggingface.co';
 export const HF_MIRROR_ENDPOINT = 'https://hf-mirror.com';
+export const DEFAULT_REMOTE_CACHE_DIR = '/content/drive/MyDrive/NovaCache';
 export const DEFAULT_DOWNLOAD_CONCURRENCY = 8;
 export const MIN_DOWNLOAD_CONCURRENCY = 1;
 export const MAX_DOWNLOAD_CONCURRENCY = 16;
@@ -27,33 +28,15 @@ export const P12_ARCHIVE_UNAVAILABLE_ERROR = '产物多目标归档将在 Phase 
 const emptyToUndefined = <T extends z.ZodTypeAny>(schema: T) =>
   z.preprocess((val) => (typeof val === 'string' && val.trim() === '' ? undefined : val), schema);
 
-export const CloudSourceTypeSchema = z.enum([
-  'huggingface',
-  'modelscope',
-  'civitai',
-  'direct_url',
-]);
+export const CloudSourceTypeSchema = z.enum(['huggingface', 'modelscope', 'civitai', 'direct_url']);
 export type CloudSourceType = z.infer<typeof CloudSourceTypeSchema>;
 
-export const ModelSourceCategorySchema = z.enum([
-  'base_model',
-  'vae',
-  'lora',
-  'text_encoder',
-  'controlnet',
-  'other',
-]);
+export const ModelSourceCategorySchema = z.enum(['base_model', 'vae', 'lora', 'text_encoder', 'controlnet', 'other']);
 export type ModelSourceCategory = z.infer<typeof ModelSourceCategorySchema>;
 
-export const SourceIdSchema = z
-  .string()
-  .trim()
-  .regex(/^[a-z0-9][a-z0-9._-]{0,63}$/, '源 ID 仅允许小写字母、数字、点、下划线和连字符');
+export const SourceIdSchema = z.string().trim().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/, '源 ID 仅允许小写字母、数字、点、下划线和连字符');
 
-export const Sha256Schema = z
-  .string()
-  .trim()
-  .regex(/^[0-9a-f]{64}$/i, 'SHA-256 必须为 64 位十六进制字符');
+export const Sha256Schema = z.string().trim().regex(/^[0-9a-f]{64}$/i, 'SHA-256 必须为 64 位十六进制字符');
 
 export const ModelSourceEntrySchema = z.object({
   id: SourceIdSchema,
@@ -123,84 +106,59 @@ export const DownloadToSessionRequestSchema = z
     assets: z.array(ModelAssetSourceSchema).max(16).optional(),
     remoteTargetDir: z.string().trim().min(1).max(512).default('/content/models'),
     preferMirror: z.boolean().optional(),
+    useRemoteCache: z.boolean().optional(),
     concurrency: z.number().int().min(MIN_DOWNLOAD_CONCURRENCY).max(MAX_DOWNLOAD_CONCURRENCY).optional(),
   })
   .superRefine((data, ctx) => {
-    const hasIds = (data.sourceIds?.length ?? 0) > 0;
-    const hasAssets = (data.assets?.length ?? 0) > 0;
-    if (!hasIds && !hasAssets) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: '请至少指定一个模型源（sourceIds 或 assets）',
-      });
+    if ((data.sourceIds?.length ?? 0) === 0 && (data.assets?.length ?? 0) === 0) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: '请至少指定一个模型源（sourceIds 或 assets）' });
     }
   });
 export type DownloadToSessionRequest = z.infer<typeof DownloadToSessionRequestSchema>;
 
+export const ArchiveArtifactTargetsSchema = z.object({
+  localOutputDir: emptyToUndefined(z.string().trim().min(1).max(1024).optional()),
+  comfyLoraDir: emptyToUndefined(z.string().trim().min(1).max(1024).optional()),
+  cloudDriveSubdir: emptyToUndefined(z.string().trim().min(1).max(256).optional()),
+});
+export const ArchiveArtifactRequestSchema = z.object({
+  localArtifactDir: z.string().trim().min(1, '请提供本地训练产物目录').max(1024),
+  runId: z.string().trim().min(1, '请提供任务 runId').max(128),
+  jobName: z.string().trim().min(1, '请提供任务名称 jobName').max(128),
+  targets: ArchiveArtifactTargetsSchema,
+  useDefaultComfyLoraDir: z.boolean().optional(),
+});
+export type ArchiveArtifactHttpRequest = z.infer<typeof ArchiveArtifactRequestSchema>;
+
+export interface CacheEntryItem {
+  key: string; sourceType: CloudSourceType; repoOrUrl: string; revision: string; filename: string;
+  mode: 'file' | 'repo'; name: string; sizeBytes: number; location: string; fileCount: number;
+  valid: boolean; totalBytes: number; sha256?: string; updatedAt: number; lastHitAt?: number;
+}
+export interface CacheStatusResponse {
+  ok: true; enabled: boolean; mounted: boolean; cacheDir: string; writeBack: boolean;
+  totalBytes: number; entryCount: number; invalidCount?: number; lastHitAt: number | null; entries: CacheEntryItem[];
+}
+export interface EvictCacheResponse { ok: true; key: string; evicted: boolean; }
+
 export interface StorageCloudSettings {
-  hfEndpoint: string;
-  civitaiToken: string;
-  modelscopeToken: string;
-  downloadConcurrency: number;
+  hfEndpoint: string; civitaiToken: string; modelscopeToken: string; downloadConcurrency: number;
+  remoteCacheEnabled: boolean; remoteCacheDir: string; remoteCacheWriteBack: boolean;
+  localCacheVolumeDir: string; cloudArchiveRootDir: string; comfyLoraDir: string;
 }
-
-export interface ActiveSessionBrief {
-  id: string;
-  name: string;
-  providerId: string;
-  hardware: string;
-  status: string;
-}
-
+export interface ActiveSessionBrief { id: string; name: string; providerId: string; hardware: string; status: string; }
 export interface SourceProviderStatus {
-  hfEndpoint: string;
-  usingMirror: boolean;
-  hfTokenConfigured: boolean;
-  modelscopeTokenConfigured: boolean;
-  civitaiTokenConfigured: boolean;
-  downloadConcurrency: number;
-  computeAvailable: boolean;
-  activeSessions: ActiveSessionBrief[];
+  hfEndpoint: string; usingMirror: boolean; hfTokenConfigured: boolean; modelscopeTokenConfigured: boolean;
+  civitaiTokenConfigured: boolean; downloadConcurrency: number; computeAvailable: boolean; activeSessions: ActiveSessionBrief[];
+  remoteCacheEnabled?: boolean; remoteCacheWriteBack?: boolean;
 }
-
-export interface ListSourcesResponse {
-  ok: true;
-  sources: ModelSourceEntry[];
-  status: SourceProviderStatus;
-}
-
-export interface CreateSourceResponse {
-  ok: true;
-  source: ModelSourceEntry;
-}
-
-export interface DeleteSourceResponse {
-  ok: true;
-  id: string;
-}
-
-export interface CheckAccessResponse extends SourceAccessCheckResult {
-  statusCode?: number;
-  endpoint?: string;
-}
-
-export interface DownloadToSessionResponse extends EnsureAssetsResult {
-  sessionId?: string;
-  sessionName?: string;
-}
-
-export interface ModelLibraryOptions {
-  dataDir: string;
-  fileName?: string;
-  logger?: Pick<ScopedLogger, 'info' | 'warn' | 'error'>;
-}
-
-export interface ModelLibraryFilter {
-  category?: ModelSourceCategory;
-  sourceType?: CloudSourceType;
-  query?: string;
-}
-
+export interface ListSourcesResponse { ok: true; sources: ModelSourceEntry[]; status: SourceProviderStatus; }
+export interface CreateSourceResponse { ok: true; source: ModelSourceEntry; }
+export interface DeleteSourceResponse { ok: true; id: string; }
+export interface CheckAccessResponse extends SourceAccessCheckResult { statusCode?: number; endpoint?: string; }
+export interface DownloadToSessionResponse extends EnsureAssetsResult { sessionId?: string; sessionName?: string; }
+export interface ModelLibraryOptions { dataDir: string; fileName?: string; logger?: Pick<ScopedLogger, 'info' | 'warn' | 'error'>; }
+export interface ModelLibraryFilter { category?: ModelSourceCategory; sourceType?: CloudSourceType; query?: string; }
 export interface ModelLibrary {
   readonly filePath: string;
   list(filter?: ModelLibraryFilter): ModelSourceEntry[];
@@ -208,20 +166,9 @@ export interface ModelLibrary {
   add(input: CreateModelSourceInput): ModelSourceEntry;
   remove(id: string): boolean;
 }
-
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
-
-export interface SourceCredentials {
-  hfToken?: string;
-  modelscopeToken?: string;
-  civitaiToken?: string;
-}
-
-export interface SourceResolveOptions {
-  hfEndpoint?: string;
-  preferMirror?: boolean;
-}
-
+export interface SourceCredentials { hfToken?: string; modelscopeToken?: string; civitaiToken?: string; }
+export interface SourceResolveOptions { hfEndpoint?: string; preferMirror?: boolean; }
 export type SourceDownloadMode = 'file' | 'repo';
 
 export interface ResolvedSourcePlan {
@@ -274,6 +221,9 @@ export interface RemoteDownloadOptions {
   hfEndpoint?: string;
   modelscopeToken?: string;
   concurrency?: number;
+  remoteCacheEnabled?: boolean;
+  remoteCacheDir?: string;
+  remoteCacheWriteBack?: boolean;
   runId?: string;
   onEmitEvent?: (event: Extract<NovaEvent, { type: 'storage.download.progress' }>) => void;
   logger?: Pick<ScopedLogger, 'info' | 'warn' | 'error'>;

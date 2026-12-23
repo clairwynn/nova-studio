@@ -4,20 +4,21 @@ import {
   type PluginDiagnosticItem,
   type StorageCloudProvider,
 } from '@nova/plugin-sdk';
+import { archiveArtifacts } from './artifactArchiver.js';
+import { evictCacheEntry, listCachedModels } from './cacheIndex.js';
 import { createModelLibrary } from './modelLibrary.js';
 import { executeRemoteDownload } from './remoteDownloader.js';
 import { registerStorageRoutes } from './routes.js';
 import {
+  buildCacheStatusResponse,
+  formatByteSummary,
   pickTokenForSource,
   readCoreHfToken,
   readStorageSettings,
+  resolveManageableCacheRoot,
 } from './runtimeContext.js';
 import { checkSourceAccess } from './sources.js';
-import {
-  P12_ARCHIVE_UNAVAILABLE_ERROR,
-  STORAGE_DISPLAY_NAME,
-  STORAGE_PLUGIN_ID,
-} from './types.js';
+import { STORAGE_DISPLAY_NAME, STORAGE_PLUGIN_ID } from './types.js';
 
 const activeAbortCleanups = new Set<() => void>();
 
@@ -41,7 +42,7 @@ export default defineServerPlugin({
         const computeProvider =
           ctx.registry.getComputeProvider(req.session?.providerId) ??
           ctx.registry.getComputeProvider();
-        return executeRemoteDownload({
+        const result = await executeRemoteDownload({
           computeProvider,
           request: {
             ...req,
@@ -51,17 +52,41 @@ export default defineServerPlugin({
           hfEndpoint: settings.hfEndpoint,
           modelscopeToken: settings.modelscopeToken || undefined,
           concurrency: settings.downloadConcurrency,
+          remoteCacheEnabled: settings.remoteCacheEnabled,
+          remoteCacheDir: settings.remoteCacheDir,
+          remoteCacheWriteBack: settings.remoteCacheWriteBack,
           onEmitEvent: (ev) => ctx.events.emit(ev),
           logger: ctx.logger,
         });
+        if (
+          result.ok &&
+          (result.cacheHits > 0 ||
+            (settings.remoteCacheEnabled && settings.remoteCacheWriteBack && req.useRemoteCache !== false))
+        ) {
+          ctx.events.emit({ type: 'storage.cache.changed' });
+        }
+        return result;
       },
-      listCachedModels: async () => [],
-      evictCacheEntry: async () => false,
-      archiveArtifacts: async () => ({
-        ok: false,
-        destinations: [],
-        error: P12_ARCHIVE_UNAVAILABLE_ERROR,
-      }),
+      listCachedModels: async () => {
+        const { cacheDir, shouldInspect } = resolveManageableCacheRoot(readStorageSettings(ctx));
+        return shouldInspect ? listCachedModels(cacheDir) : [];
+      },
+      evictCacheEntry: async (key) => {
+        const { cacheDir, shouldInspect } = resolveManageableCacheRoot(readStorageSettings(ctx));
+        if (!shouldInspect) return false;
+        const evicted = evictCacheEntry(cacheDir, key);
+        if (evicted) ctx.events.emit({ type: 'storage.cache.changed' });
+        return evicted;
+      },
+      archiveArtifacts: async (req) => {
+        const settings = readStorageSettings(ctx);
+        return archiveArtifacts(req, {
+          cloudArchiveRootDir: settings.cloudArchiveRootDir || undefined,
+          defaultComfyLoraDir: settings.comfyLoraDir || undefined,
+          useDefaultComfyLoraDir: false,
+          logger: ctx.logger,
+        });
+      },
       checkSourceAccess: async (opts) => {
         const settings = readStorageSettings(ctx);
         const token = opts.token ?? pickTokenForSource(opts.sourceType, ctx, settings);
@@ -79,6 +104,11 @@ export default defineServerPlugin({
       const msReady = settings.modelscopeToken.length > 0 ? '已配置' : '公开模式';
       const civReady = settings.civitaiToken.length > 0 ? '已配置' : '未配置 Token';
       const computeProviders = ctx.registry.listComputeProviders();
+      const cacheState = buildCacheStatusResponse(ctx);
+      const invalidNote =
+        cacheState.invalidCount && cacheState.invalidCount > 0
+          ? ` · 忽略 ${cacheState.invalidCount} 条损坏项`
+          : '';
       return [
         {
           id: `${STORAGE_PLUGIN_ID}:sources`,
@@ -86,6 +116,18 @@ export default defineServerPlugin({
           ok: true,
           severity: 'ok',
           detail: `端点 ${settings.hfEndpoint} · 收藏 ${sourcesCount} 个源 · 并发 ${settings.downloadConcurrency} · HF(${hfReady}) / MS(${msReady}) / Civitai(${civReady})`,
+        },
+        {
+          id: `${STORAGE_PLUGIN_ID}:cache`,
+          label: '云端持久化缓存',
+          ok: true,
+          severity:
+            cacheState.invalidCount && cacheState.invalidCount > 0
+              ? 'warning'
+              : cacheState.mounted
+                ? 'ok'
+                : 'info',
+          detail: `缓存${cacheState.enabled ? '已启用' : '已关闭'} · 写回${cacheState.writeBack ? '开启' : '关闭'} · 卷${cacheState.mounted ? '已挂载' : '未挂载'} · ${cacheState.entryCount} 项（${formatByteSummary(cacheState.totalBytes)}）${invalidNote}`,
         },
         {
           id: `${STORAGE_PLUGIN_ID}:compute`,

@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Download, Globe, HardDrive, Loader2, Plus, RefreshCw, Search, ShieldCheck, Trash2, XCircle } from 'lucide-react';
+import { CheckCircle2, Download, Globe, HardDrive, Loader2, Plus, RefreshCw, Search, ShieldCheck, Trash2, XCircle, Zap } from 'lucide-react';
 import type { CloudDownloadProgress, ModelAssetRole, PluginClientHost } from '@nova/plugin-sdk';
 import { Badge, Button, Card, CardContent, EmptyState, Input, Modal, ProgressBar, Select, Switch, Tabs } from '@nova/ui';
+import { CacheTab, fmtBytes } from './CacheTab.js';
 import type { CheckAccessResponse, CloudSourceType, CreateSourceResponse, DownloadToSessionResponse, ListSourcesResponse, ModelSourceCategory, ModelSourceEntry, SourceProviderStatus } from './types.js';
 
 const DEFAULT_HF_ENDPOINT = 'https://huggingface.co';
@@ -13,7 +14,6 @@ const REV_RE = /^[A-Za-z0-9._/-]{1,128}$/;
 const SAFE_SEG_RE = /^[A-Za-z0-9._@+-]+$/;
 const SHA_RE = /^[0-9a-f]{64}$/i;
 const BLOCKED_HOSTS = new Set(['localhost', 'localhost.localdomain', 'ip6-localhost', 'ip6-loopback', 'metadata', 'metadata.google.internal', 'metadata.goog', 'instance-data']);
-
 const CATEGORY_LABELS: Record<ModelSourceCategory, string> = { base_model: '底模', vae: 'VAE', lora: 'LoRA', text_encoder: '文本编码器', controlnet: 'ControlNet', other: '其他' };
 const SOURCE_LABELS: Record<CloudSourceType, string> = { huggingface: 'HuggingFace', modelscope: 'ModelScope', civitai: 'Civitai', direct_url: '直链' };
 const ROLE_LABELS: Record<ModelAssetRole, string> = { transformer: 'Transformer', unet: 'UNet', vae: 'VAE', text_encoder: 'Text Encoder', text_encoder_2: 'Text Encoder 2', lora_base: 'LoRA', repo: '完整仓库', auxiliary: '辅助文件' };
@@ -45,12 +45,10 @@ function isPrivateHost(hostname: string): boolean {
   const l = halves[0] ? halves[0].split(':') : [], r = halves[1] ? halves[1].split(':') : [], miss = halves.length === 2 ? 8 - l.length - r.length : 0;
   const all = miss < 0 || (halves.length === 1 && l.length !== 8) ? null : [...l, ...Array.from({ length: miss }, () => '0'), ...r];
   if (!all || all.some((s) => !/^[0-9a-f]{1,4}$/.test(s))) return true;
-  const g = all.map((s) => Number.parseInt(s, 16));
-  const g0 = g[0]!, g5 = g[5]!, g6 = g[6]!, g7 = g[7]!;
+  const g = all.map((s) => Number.parseInt(s, 16)), g0 = g[0]!, g5 = g[5]!, g6 = g[6]!, g7 = g[7]!;
   if ((g.slice(0, 6).every((n) => n === 0) && g6 === 0 && g7 <= 1) || (g0 & 0xfe00) === 0xfc00 || (g0 & 0xffc0) === 0xfe80 || (g0 & 0xff00) === 0xff00) return true;
   return g.slice(0, 5).every((n) => n === 0) && (g5 === 0xffff || g5 === 0) && isBlockedV4([(g6 >> 8) & 255, g6 & 255, (g7 >> 8) & 255, g7 & 255]);
 }
-
 function validateUrl(raw: string, allowed?: readonly string[], requireHttps?: boolean): string | null {
   try {
     const u = new URL(raw);
@@ -63,7 +61,6 @@ function validateUrl(raw: string, allowed?: readonly string[], requireHttps?: bo
     return badPath ? '链接路径禁止包含穿越段' : null;
   } catch { return '请输入合法的 URL'; }
 }
-
 function validateDraft(form: DraftForm): string | null {
   const name = form.name.trim(), id = form.id.trim(), target = form.repoOrUrl.trim(), rev = form.revision.trim(), file = form.filename.trim(), sha = form.sha256.trim();
   if (!name) return '请填写模型名称';
@@ -91,7 +88,6 @@ function validateDraft(form: DraftForm): string | null {
   return sha && !SHA_RE.test(sha) ? 'SHA-256 必须为 64 位十六进制字符' : null;
 }
 
-const fmtBytes = (b: number): string => (!Number.isFinite(b) || b <= 0 ? '0 B' : b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(2)} GB` : b >= 1024 ** 2 ? `${(b / 1024 ** 2).toFixed(1)} MB` : b >= 1024 ? `${(b / 1024).toFixed(0)} KB` : `${b} B`);
 const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 const renderOptions = (map: Record<string, string>) => Object.entries(map).map(([k, v]) => <option key={k} value={k}>{v}</option>);
 const Field: React.FC<{ label: string; children: React.ReactNode }> = ({ label, children }) => <div className="space-y-1"><label className="text-xs font-medium">{label}</label>{children}</div>;
@@ -110,6 +106,8 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const [deleting, setDeleting] = useState<ModelSourceEntry | null>(null);
   const [accessMap, setAccessMap] = useState<Record<string, CheckAccessResponse>>({});
   const [progressMap, setProgressMap] = useState<Record<string, CloudDownloadProgress>>({});
+  const [cacheHitMap, setCacheHitMap] = useState<Record<string, number>>({});
+  const [cacheRefreshSeq, setCacheRefreshSeq] = useState(0);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const busyRef = useRef(false);
   const patchForm = (patch: Partial<DraftForm>) => { setFormTouched(true); setForm((prev) => ({ ...prev, ...patch })); };
@@ -126,8 +124,11 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   useEffect(() => {
     void loadSources();
     return host.subscribe((ev) => {
-      if (ev.type === 'storage.download.progress') setProgressMap((prev) => ({ ...prev, [`${ev.progress.taskId}:${ev.progress.assetRole}`]: ev.progress }));
-      else if (ev.type === 'plugin.changed' || ev.type === 'compute.changed' || (ev.type === 'settings.changed' && ev.scope === pluginId)) void loadSources();
+      if (ev.type === 'storage.download.progress') {
+        setProgressMap((prev) => ({ ...prev, [`${ev.progress.taskId}:${ev.progress.assetRole}`]: ev.progress }));
+        if (ev.progress.stage === 'done' && ev.progress.cacheHit) setCacheRefreshSeq((n) => n + 1);
+      } else if (ev.type === 'storage.cache.changed') setCacheRefreshSeq((n) => n + 1);
+      else if (ev.type === 'plugin.changed' || ev.type === 'compute.changed' || (ev.type === 'settings.changed' && ev.scope === pluginId)) { void loadSources(); setCacheRefreshSeq((n) => n + 1); }
     });
   }, [host, loadSources, pluginId]);
 
@@ -190,7 +191,8 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     if (!sess) { host.toast('warning', '暂无活跃云端会话'); return; }
     try {
       const res = await host.fetchJson<DownloadToSessionResponse>(`/api/plugins/${pluginId}/download-to-session`, { method: 'POST', body: JSON.stringify({ sourceIds: [entry.id], providerId: sess.providerId, sessionId: sess.id, sessionName: sess.name, preferMirror: usingMirror }) });
-      host.toast(res.ok ? 'success' : 'error', res.ok ? '云端直下完成' : '云端直下失败', res.ok ? `${entry.name} · ${fmtBytes(res.downloadedBytes)}` : res.error || '请检查会话与源站凭据');
+      if (res.ok && res.cacheHits > 0) { setCacheHitMap((prev) => ({ ...prev, [entry.id]: res.cacheHits })); setCacheRefreshSeq((n) => n + 1); }
+      host.toast(res.ok ? 'success' : 'error', res.ok ? (res.cacheHits > 0 ? '云端直下完成（缓存命中）' : '云端直下完成') : '云端直下失败', res.ok ? (res.cacheHits > 0 ? `${entry.name} · 缓存命中 ${res.cacheHits} 项` : `${entry.name} · ${fmtBytes(res.downloadedBytes)}`) : res.error || '请检查会话与源站凭据');
     } catch (err) { host.toast('error', '云端直下失败', errMsg(err)); }
   });
 
@@ -208,14 +210,12 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           </div>
         </div>
         <div className="flex items-center gap-2">
-          <Button variant="secondary" disabled={isBusy} onClick={() => void loadSources()}><RefreshCw className="w-3.5 h-3.5" />刷新</Button>
+          <Button variant="secondary" disabled={isBusy} onClick={() => { void loadSources(); setCacheRefreshSeq((n) => n + 1); }}><RefreshCw className="w-3.5 h-3.5" />刷新</Button>
           <Button variant="primary" disabled={isBusy} onClick={openAddModal}><Plus className="w-3.5 h-3.5" />添加模型源</Button>
         </div>
       </div>
       <Tabs value={tab} onChange={setTab} options={[{ value: 'sources', label: '模型源' }, { value: 'cache', label: '云端缓存' }]} />
-      {tab === 'cache' ? (
-        <Card elevated><EmptyState title="云端缓存暂未启用" description="云端缓存复用与产物归档将在 Phase 12 启用" /></Card>
-      ) : (
+      {tab === 'cache' ? <CacheTab host={host} pluginId={pluginId} refreshSeq={cacheRefreshSeq} disabled={isBusy} /> : (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
@@ -237,10 +237,10 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
               {progressList.map((p) => (
                 <div key={`${p.taskId}:${p.assetRole}`} className="space-y-1.5">
                   <div className="flex items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-2 min-w-0"><Badge tone={p.stage === 'failed' ? 'danger' : p.stage === 'done' ? 'success' : 'accent'}>{STAGE_LABELS[p.stage]}</Badge><span className="font-medium truncate">{p.sourceLabel}</span></div>
-                    <span className="tabular-nums flex-shrink-0" style={{ color: 'var(--nova-text-secondary)' }}>{fmtBytes(p.downloadedBytes)}{p.totalBytes > 0 ? ` / ${fmtBytes(p.totalBytes)} (${Math.min(100, Math.round((p.downloadedBytes / p.totalBytes) * 100))}%)` : ''} · {fmtBytes(p.speedBytesPerSec)}/s</span>
+                    <div className="flex items-center gap-2 min-w-0"><Badge tone={p.stage === 'failed' ? 'danger' : p.stage === 'done' ? 'success' : 'accent'}>{STAGE_LABELS[p.stage]}</Badge>{p.cacheHit ? <Badge tone="success"><Zap className="w-3 h-3" />缓存命中</Badge> : null}<span className="font-medium truncate">{p.sourceLabel}</span></div>
+                    <span className="tabular-nums flex-shrink-0" style={{ color: 'var(--nova-text-secondary)' }}>{p.cacheHit ? `${fmtBytes(p.totalBytes)} · 零流量复用` : `${fmtBytes(p.downloadedBytes)}${p.totalBytes > 0 ? ` / ${fmtBytes(p.totalBytes)} (${Math.min(100, Math.round((p.downloadedBytes / p.totalBytes) * 100))}%)` : ''} · ${fmtBytes(p.speedBytesPerSec)}/s`}</span>
                   </div>
-                  <ProgressBar value={p.totalBytes > 0 ? p.downloadedBytes : (p.stage === 'done' ? 100 : 15)} max={p.totalBytes > 0 ? p.totalBytes : 100} />
+                  <ProgressBar value={p.cacheHit && p.stage === 'done' ? 100 : (p.totalBytes > 0 ? p.downloadedBytes : (p.stage === 'done' ? 100 : 15))} max={p.cacheHit && p.stage === 'done' ? 100 : (p.totalBytes > 0 ? p.totalBytes : 100)} />
                 </div>
               ))}
             </CardContent></Card>
@@ -250,7 +250,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {filteredSources.map((entry) => {
-                const check = accessMap[entry.id];
+                const check = accessMap[entry.id], hitCount = cacheHitMap[entry.id] ?? 0;
                 return (
                   <Card key={entry.id} elevated><CardContent className="space-y-3">
                     <div className="flex items-start justify-between gap-2">
@@ -262,6 +262,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Badge tone="accent">{CATEGORY_LABELS[entry.category]}</Badge><Badge tone="neutral">{SOURCE_LABELS[entry.sourceType]}</Badge><Badge tone="neutral">{entry.revision}</Badge>
+                      {hitCount > 0 ? <Badge tone="success"><Zap className="w-3 h-3" />缓存命中</Badge> : null}
                       {entry.tags.map((tag) => <Badge key={tag} tone="neutral">{tag}</Badge>)}
                     </div>
                     {check ? <div className="flex items-center gap-1.5 text-xs" style={{ color: check.ok ? 'var(--nova-green)' : 'var(--nova-red)' }}>{check.ok ? <CheckCircle2 className="w-3.5 h-3.5 flex-shrink-0" /> : <XCircle className="w-3.5 h-3.5 flex-shrink-0" />}<span className="truncate tabular-nums" title={check.detail}>{check.statusCode ? `[${check.statusCode}] ` : ''}{check.detail}</span></div> : null}
