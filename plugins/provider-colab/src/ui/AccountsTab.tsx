@@ -1,13 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Plus, Trash2, Key, ExternalLink, Copy, AlertTriangle, CheckCircle2 } from 'lucide-react';
-import type { ComputeAccount, ComputeSession, PluginClientHost } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, Input, Modal, StatusDot } from '@nova/ui';
+import { AlertTriangle, CheckCircle2, Copy, ExternalLink, Key, Plus, Sparkles, Trash2 } from 'lucide-react';
+import type { ComputeSession, PluginClientHost } from '@nova/plugin-sdk';
+import { Badge, Button, Card, CardContent, CardHeader, EmptyState, InfoTooltip, Input, Modal, StatusDot } from '@nova/ui';
+import { formatCooldownBadge, type AccountWithCooldown, type AutoSelectResponseView, type CooldownEntryView } from './TopbarWidget.js';
 import type { KeyringSlotStatus, PendingOAuthState, SwitchImpactView } from './types.js';
 
 interface AccountsTabProps {
   host: PluginClientHost;
   pluginId: string;
-  accounts: ComputeAccount[];
+  accounts: AccountWithCooldown[];
+  cooldowns?: Record<string, CooldownEntryView>;
   sessions: ComputeSession[];
   totalBalanceCu?: number | null;
   totalBurnRateCuPerHour?: number | null;
@@ -22,97 +24,72 @@ interface AccountsTabProps {
 }
 
 export const AccountsTab: React.FC<AccountsTabProps> = ({
-  host,
-  pluginId,
-  accounts,
-  sessions,
-  totalBalanceCu,
-  totalBurnRateCuPerHour,
-  slotStatus,
-  pendingOAuth,
-  addModalOpen,
-  forceReplaceOAuth = false,
-  onOpenAddModal,
-  onCloseAddModal,
-  onRefresh,
-  onRequestSwitch,
+  host, pluginId, accounts, cooldowns, sessions, totalBalanceCu, totalBurnRateCuPerHour,
+  slotStatus, pendingOAuth, addModalOpen, forceReplaceOAuth = false,
+  onOpenAddModal, onCloseAddModal, onRefresh, onRequestSwitch,
 }) => {
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(false); const [selecting, setSelecting] = useState(false);
   const [oauthLocal, setOauthLocal] = useState<PendingOAuthState | null>(pendingOAuth);
-  const [authCode, setAuthCode] = useState('');
-  const [removeTarget, setRemoveTarget] = useState<ComputeAccount | null>(null);
-  const wasAddOpenRef = useRef(false);
-  const oauthSeqRef = useRef(0);
+  const [authCode, setAuthCode] = useState(''); const [removeTarget, setRemoveTarget] = useState<AccountWithCooldown | null>(null);
+  const wasAddOpenRef = useRef(false); const oauthSeqRef = useRef(0);
 
-  // Sync server-driven OAuth transitions (e.g. background exit -> failed or cleared)
   useEffect(() => {
-    if (!addModalOpen) {
-      setOauthLocal(null);
-      return;
-    }
-    if (pendingOAuth?.phase === 'failed') {
-      setOauthLocal(pendingOAuth);
-    }
+    if (!addModalOpen) { setOauthLocal(null); return; }
+    if (pendingOAuth?.phase === 'failed') setOauthLocal(pendingOAuth);
   }, [pendingOAuth, addModalOpen]);
 
   const activeOAuth = oauthLocal ?? pendingOAuth;
 
-  const startOAuth = useCallback(
-    async (forceReplace = forceReplaceOAuth) => {
-      const seq = ++oauthSeqRef.current;
-      setBusy(true);
-      setAuthCode('');
-      setOauthLocal({ phase: 'starting', authUrl: null });
-      onOpenAddModal(forceReplace);
-      try {
-        const res = await host.fetchJson<{ state: PendingOAuthState }>(`/api/plugins/${pluginId}/accounts/oauth/start`, {
-          method: 'POST',
-          body: JSON.stringify({ forceReplaceUnadopted: forceReplace }),
-        });
-        if (oauthSeqRef.current === seq) {
-          setOauthLocal(res.state);
-        }
-      } catch (err) {
-        if (oauthSeqRef.current !== seq) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        setOauthLocal({ phase: 'failed', authUrl: null, error: msg });
-        host.toast('error', '启动 OAuth 登录失败', msg);
-      } finally {
-        if (oauthSeqRef.current === seq) {
-          setBusy(false);
-        }
-      }
-    },
-    [host, pluginId, onOpenAddModal, forceReplaceOAuth],
-  );
+  const startOAuth = useCallback(async (forceReplace = forceReplaceOAuth) => {
+    const seq = ++oauthSeqRef.current;
+    setBusy(true); setAuthCode(''); setOauthLocal({ phase: 'starting', authUrl: null }); onOpenAddModal(forceReplace);
+    try {
+      const res = await host.fetchJson<{ state: PendingOAuthState }>(`/api/plugins/${pluginId}/accounts/oauth/start`, {
+        method: 'POST', body: JSON.stringify({ forceReplaceUnadopted: forceReplace }),
+      });
+      if (oauthSeqRef.current === seq) setOauthLocal(res.state);
+    } catch (err) {
+      if (oauthSeqRef.current !== seq) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      setOauthLocal({ phase: 'failed', authUrl: null, error: msg });
+      host.toast('error', '启动登录失败', msg);
+    } finally {
+      if (oauthSeqRef.current === seq) setBusy(false);
+    }
+  }, [host, pluginId, onOpenAddModal, forceReplaceOAuth]);
 
   useEffect(() => {
     const justOpened = addModalOpen && !wasAddOpenRef.current;
     wasAddOpenRef.current = addModalOpen;
-    if (justOpened && !busy && (!pendingOAuth || pendingOAuth.phase === 'failed')) {
-      void startOAuth(forceReplaceOAuth);
-    }
+    if (justOpened && !busy && (!pendingOAuth || pendingOAuth.phase === 'failed')) void startOAuth(forceReplaceOAuth);
   }, [addModalOpen, pendingOAuth, busy, startOAuth, forceReplaceOAuth]);
 
-  const submitOAuth = async () => {
-    if (!authCode.trim()) return;
+  const postAction = async (path: string, body: Record<string, unknown>, okMsg: string, failMsg: string, after?: () => void) => {
+    if (busy) return;
     setBusy(true);
-    setOauthLocal((prev) => (prev ? { ...prev, phase: 'verifying' } : { phase: 'verifying', authUrl: null }));
+    try {
+      await host.fetchJson(`/api/plugins/${pluginId}${path}`, { method: 'POST', body: JSON.stringify(body) });
+      host.toast('success', okMsg); after?.(); onRefresh();
+    } catch (err) {
+      host.toast('error', failMsg, err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitOAuth = async () => {
+    if (!authCode.trim() || busy) return;
+    setBusy(true); setOauthLocal((p) => (p ? { ...p, phase: 'verifying' } : { phase: 'verifying', authUrl: null }));
     try {
       const res = await host.fetchJson<{ account: { email: string } }>(`/api/plugins/${pluginId}/accounts/oauth/submit`, {
-        method: 'POST',
-        body: JSON.stringify({ code: authCode.trim() }),
+        method: 'POST', body: JSON.stringify({ code: authCode.trim() }),
       });
-      host.toast('success', 'Google 账号登录成功', res.account.email);
-      oauthSeqRef.current++;
-      setOauthLocal(null);
-      setAuthCode('');
-      onCloseAddModal();
-      onRefresh();
+      host.toast('success', '登录成功', res.account.email);
+      oauthSeqRef.current++; setOauthLocal(null); setAuthCode(''); onCloseAddModal(); onRefresh();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setOauthLocal({ phase: 'failed', authUrl: null, error: msg });
-      host.toast('error', '授权验证失败', msg);
+      host.toast('error', '验证失败', msg);
     } finally {
       setBusy(false);
     }
@@ -122,213 +99,97 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
     if (activeOAuth?.phase === 'verifying' && busy) return;
     oauthSeqRef.current++;
     await host.fetchJson(`/api/plugins/${pluginId}/accounts/oauth/cancel`, { method: 'POST', body: '{}' }).catch(() => {});
-    setOauthLocal(null);
-    setAuthCode('');
-    setBusy(false);
-    onCloseAddModal();
+    setOauthLocal(null); setAuthCode(''); setBusy(false); onCloseAddModal();
   };
 
-  const clearLegacyToken = async () => {
-    setBusy(true);
+  const handleAutoSelect = async () => {
+    if (selecting || busy) return;
+    setSelecting(true);
     try {
-      await host.fetchJson(`/api/plugins/${pluginId}/accounts/clear-legacy`, { method: 'POST', body: '{}' });
-      host.toast('success', '已清理旧版 token.json');
-      onRefresh();
+      const res = await host.fetchJson<AutoSelectResponseView>(`/api/plugins/${pluginId}/accounts/auto-select`, { method: 'POST', body: '{}' });
+      if (res.ok) { host.toast('success', res.switched ? '已切至最优账号' : '当前已是最佳账号', res.reason); onRefresh(); }
+      else host.toast('warning', '未切换账号', res.reason);
     } catch (err) {
-      host.toast('error', '清理失败', err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      host.toast(msg.includes('隧道') ? 'warning' : 'error', '智能选号失败', msg);
     } finally {
-      setBusy(false);
+      setSelecting(false);
     }
   };
 
-  const adoptCli = async () => {
-    setBusy(true);
-    try {
-      const res = await host.fetchJson<{ account: { email: string } }>(`/api/plugins/${pluginId}/accounts/adopt`, {
-        method: 'POST',
-        body: '{}',
-      });
-      host.toast('success', '已认领标准 colab-cli 账号', res.account.email);
-      onRefresh();
-    } catch (err) {
-      host.toast('error', '认领失败', err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const confirmRemove = async () => {
-    if (!removeTarget) return;
-    setBusy(true);
-    try {
-      await host.fetchJson(`/api/plugins/${pluginId}/accounts/remove`, {
-        method: 'POST',
-        body: JSON.stringify({ accountId: removeTarget.id }),
-      });
-      host.toast('success', '已移除账号', removeTarget.email || removeTarget.label);
-      setRemoveTarget(null);
-      onRefresh();
-    } catch (err) {
-      host.toast('error', '移除账号失败', err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const locked = busy || selecting;
 
   return (
     <div className="space-y-4">
       {slotStatus && !slotStatus.keyringAvailable ? (
-        <div
-          style={{ background: 'rgba(255,59,48,0.09)', color: 'var(--nova-red)' }}
-          className="rounded-xl p-3.5 text-xs flex items-start gap-2.5"
-        >
-          <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
-          <div>WSL 系统密钥环（SecretService）当前不可用或已锁定：{slotStatus.error}</div>
+        <div style={{ background: 'rgba(255,59,48,0.09)', color: 'var(--nova-red)' }} className="rounded-xl px-3.5 py-2.5 text-xs flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" /><span className="truncate">系统密钥环不可用：{slotStatus.error}</span>
+          <InfoTooltip content="WSL SecretService 未就绪或已锁定，请前往环境配置修复" />
         </div>
       ) : null}
 
       {slotStatus?.legacyTokenPresent ? (
-        <div
-          style={{ background: 'rgba(255,149,0,0.09)', color: 'var(--nova-amber)' }}
-          className="rounded-xl p-3.5 text-xs flex flex-wrap items-center justify-between gap-3"
-        >
-          <div className="flex items-start gap-2">
-            <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
-            <span>
-              检测到旧版明文令牌 <code className="font-mono">~/.config/colab-cli/token.json</code>，清理后方可添加多账号 OAuth 凭证。
-            </span>
-          </div>
-          <Button variant="secondary" size="sm" disabled={busy} onClick={clearLegacyToken}>
-            清理旧版令牌
-          </Button>
+        <div style={{ background: 'rgba(255,149,0,0.09)', color: 'var(--nova-amber)' }} className="rounded-xl px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2"><AlertTriangle className="w-4 h-4 shrink-0" /><span>检测到旧版 token.json</span><InfoTooltip content="清理旧版 ~/.config/colab-cli/token.json 后方可启用多账号凭证库" /></div>
+          <Button variant="secondary" size="sm" disabled={locked} onClick={() => void postAction('/accounts/clear-legacy', {}, '已清理旧令牌', '清理失败')}>清理旧令牌</Button>
         </div>
       ) : null}
 
       {slotStatus?.unadoptedEmail ? (
-        <div
-          style={{ background: 'var(--nova-accent-soft)', border: '1px solid var(--nova-border)' }}
-          className="rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3"
-        >
-          <div className="text-xs">
-            检测到 WSL 标准 <code className="font-mono">google-colab-cli</code> 已有账号凭据{' '}
-            <strong>{slotStatus.unadoptedEmail}</strong>
-            {slotStatus.emailErrorDetail ? `（状态：${slotStatus.emailErrorDetail}）` : '，可一键认领纳入 Nova Studio 独立凭证库。'}
-          </div>
+        <div style={{ background: 'var(--nova-accent-soft)', border: '1px solid var(--nova-border)' }} className="rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="truncate">发现 CLI 账号 <strong>{slotStatus.unadoptedEmail}</strong>{slotStatus.emailErrorDetail ? `（${slotStatus.emailErrorDetail}）` : ''}</span>
           <div className="flex items-center gap-2">
-            {slotStatus.emailError !== 'auth_expired' ? (
-              <Button variant="primary" size="sm" disabled={busy} onClick={adoptCli}>
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                认领此账号
-              </Button>
-            ) : null}
-            <Button variant="secondary" size="sm" disabled={busy} onClick={() => void startOAuth(true)}>
-              跳过旧凭据重新登录
-            </Button>
+            {slotStatus.emailError !== 'auth_expired' ? <Button variant="primary" size="sm" disabled={locked} onClick={() => void postAction('/accounts/adopt', {}, '已认领账号', '认领失败')}><CheckCircle2 className="w-3.5 h-3.5" />认领账号</Button> : null}
+            <Button variant="secondary" size="sm" disabled={locked} onClick={() => void startOAuth(true)}>重新登录</Button>
           </div>
         </div>
       ) : null}
 
-      {/* Combined CU Summary Card */}
       <Card elevated>
         <CardContent className="flex flex-wrap items-center justify-between gap-4 py-4">
           <div className="flex items-center gap-6 tabular-nums">
-            <div>
-              <div className="text-[11px]" style={{ color: 'var(--nova-text-muted)' }}>
-                全部账号总余额
-              </div>
-              <div className="text-xl font-semibold">
-                {typeof totalBalanceCu === 'number' ? `${totalBalanceCu.toFixed(1)} CU` : '—'}
-              </div>
-            </div>
-            <div>
-              <div className="text-[11px]" style={{ color: 'var(--nova-text-muted)' }}>
-                合计消耗速率
-              </div>
-              <div className="text-xl font-semibold">
-                {typeof totalBurnRateCuPerHour === 'number' ? `${totalBurnRateCuPerHour.toFixed(2)} CU/h` : '0.00 CU/h'}
-              </div>
-            </div>
-            <div>
-              <div className="text-[11px]" style={{ color: 'var(--nova-text-muted)' }}>
-                已保存账号
-              </div>
-              <div className="text-xl font-semibold">{accounts.length}</div>
-            </div>
+            <Metric label="总余额" value={typeof totalBalanceCu === 'number' ? `${totalBalanceCu.toFixed(1)} CU` : '—'} />
+            <Metric label="速率" value={typeof totalBurnRateCuPerHour === 'number' ? `${totalBurnRateCuPerHour.toFixed(2)} CU/h` : '0.00 CU/h'} />
+            <Metric label="账号" value={String(accounts.length)} />
           </div>
-          <Button variant="primary" disabled={busy} onClick={() => void startOAuth(false)}>
-            <Plus className="w-3.5 h-3.5" />
-            添加 Google 账号
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button variant="secondary" disabled={locked || accounts.length === 0} onClick={() => void handleAutoSelect()}><Sparkles className="w-3.5 h-3.5" />{selecting ? '选号中...' : '智能选号'}</Button>
+            <Button variant="primary" disabled={locked} onClick={() => void startOAuth(false)}><Plus className="w-3.5 h-3.5" />添加账号</Button>
+          </div>
         </CardContent>
       </Card>
 
       {accounts.length === 0 ? (
-        <Card elevated>
-          <EmptyState
-            title="尚未添加任何 Google Colab 账号"
-            description="所有 OAuth 凭证均安全存储于 WSL 系统 Keyring 的独立 `nova-studio` 空间，明文令牌永不落盘。"
-            action={
-              <Button variant="primary" disabled={busy} onClick={() => void startOAuth(false)}>
-                <Key className="w-3.5 h-3.5" />
-                立即登录首个账号
-              </Button>
-            }
-          />
-        </Card>
+        <Card elevated><EmptyState title="暂无账号" description="凭证安全隔离于本地系统密钥环" action={<Button variant="primary" disabled={locked} onClick={() => void startOAuth(false)}><Key className="w-3.5 h-3.5" />登录账号</Button>} /></Card>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
           {accounts.map((acc) => {
             const liveCount = sessions.filter((s) => s.accountId === acc.id).length;
+            const cd = formatCooldownBadge(cooldowns?.[acc.id]?.untilMs ?? acc.cooldownUntilMs);
             return (
               <Card key={acc.id} elevated style={acc.active ? { borderColor: 'var(--nova-accent)' } : undefined}>
                 <CardHeader>
                   <div className="flex items-center gap-2 min-w-0">
-                    <StatusDot tone={acc.active ? 'active' : 'idle'} />
+                    <StatusDot tone={acc.active ? 'active' : cd ? 'warning' : 'idle'} />
                     <span className="text-[13px] font-semibold truncate">{acc.email || acc.label}</span>
-                    {acc.active ? <Badge tone="accent">当前活跃</Badge> : null}
+                    {acc.active ? <Badge tone="accent">当前</Badge> : null}
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    {!acc.active ? (
-                      <Button variant="secondary" size="sm" onClick={() => onRequestSwitch(acc.id)}>
-                        切换
-                      </Button>
-                    ) : null}
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      disabled={acc.active || liveCount > 0}
-                      title={acc.active ? '不能移除当前活跃账号' : liveCount > 0 ? '该账号仍有运行中的云卡' : '移除账号'}
-                      onClick={() => setRemoveTarget(acc)}
-                    >
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {!acc.active ? <Button variant="secondary" size="sm" disabled={locked} onClick={() => onRequestSwitch(acc.id)}>切换</Button> : null}
+                    <Button variant="ghost" size="sm" disabled={locked || acc.active || liveCount > 0} onClick={() => setRemoveTarget(acc)} aria-label="移除账号">
                       <Trash2 className="w-3.5 h-3.5" />
                     </Button>
                   </div>
                 </CardHeader>
                 <CardContent className="grid grid-cols-3 gap-2 text-xs tabular-nums">
+                  <Metric small label="余额" value={typeof acc.balanceCu === 'number' ? `${acc.balanceCu.toFixed(1)} CU` : '—'} />
+                  <Metric small label="速率" value={`${typeof acc.burnRateCuPerHour === 'number' ? acc.burnRateCuPerHour.toFixed(2) : '0'}/h${typeof acc.etaHours === 'number' ? ` · ${acc.etaHours}h` : ''}`} />
                   <div>
-                    <div className="text-[10px]" style={{ color: 'var(--nova-text-muted)' }}>
-                      CU 余额
-                    </div>
-                    <div className="font-semibold mt-0.5">
-                      {typeof acc.balanceCu === 'number' ? `${acc.balanceCu.toFixed(1)} CU` : '—'}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[10px]" style={{ color: 'var(--nova-text-muted)' }}>
-                      速率 / ETA
-                    </div>
-                    <div className="font-semibold mt-0.5">
-                      {typeof acc.burnRateCuPerHour === 'number' ? `${acc.burnRateCuPerHour.toFixed(2)}/h` : '0/h'}
-                      {typeof acc.etaHours === 'number' ? ` · ${acc.etaHours}h` : ''}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[10px]" style={{ color: 'var(--nova-text-muted)' }}>
-                      状态
-                    </div>
-                    <div className="mt-0.5 flex items-center gap-1">
+                    <div className="text-[10px]" style={{ color: 'var(--nova-text-muted)' }}>状态</div>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1">
                       <Badge tone={liveCount > 0 ? 'accent' : 'neutral'}>{liveCount} 卡</Badge>
                       {acc.usageStale ? <Badge tone="warning">过期</Badge> : null}
+                      {cd ? <Badge tone="warning">{cd}</Badge> : null}
                     </div>
                   </div>
                 </CardContent>
@@ -338,92 +199,51 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
         </div>
       )}
 
-      {/* OAuth Add Account Modal */}
-      <Modal open={addModalOpen} title="登录 Google Colab 账号（OAuth）" onClose={cancelOAuth}>
+      <Modal open={addModalOpen} title="登录账号" onClose={() => void cancelOAuth()} closeDisabled={busy && activeOAuth?.phase === 'verifying'}>
         <div className="space-y-4">
           {activeOAuth?.phase === 'failed' ? (
-            <div className="space-y-3 py-2">
-              <div
-                style={{ background: 'rgba(255,59,48,0.09)', color: 'var(--nova-red)' }}
-                className="rounded-xl p-3 text-xs flex items-start gap-2"
-              >
-                <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
-                <div className="break-all">{activeOAuth.error || '生成 Google OAuth 授权链接失败，请检查代理或网络配置后重试。'}</div>
+            <div className="space-y-3">
+              <div style={{ background: 'rgba(255,59,48,0.09)', color: 'var(--nova-red)' }} className="rounded-xl p-3 text-xs flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" /><span className="break-all">{activeOAuth.error || '生成授权链接失败'}</span>
               </div>
               <div className="flex justify-end gap-2">
-                <Button variant="secondary" onClick={cancelOAuth}>
-                  关闭
-                </Button>
-                <Button variant="secondary" disabled={busy} onClick={() => void startOAuth(true)}>
-                  跳过旧凭据强制重试
-                </Button>
-                <Button variant="primary" disabled={busy} onClick={() => void startOAuth(false)}>
-                  重试生成授权链接
-                </Button>
+                <Button variant="secondary" onClick={() => void cancelOAuth()}>关闭</Button>
+                <Button variant="secondary" disabled={busy} onClick={() => void startOAuth(true)}>强制重试</Button>
+                <Button variant="primary" disabled={busy} onClick={() => void startOAuth(false)}>重试</Button>
               </div>
             </div>
           ) : !activeOAuth?.authUrl ? (
-            <div className="text-xs py-4 text-center" style={{ color: 'var(--nova-text-secondary)' }}>
-              正在生成 Google OAuth 授权链接...
-            </div>
+            <div className="text-xs py-4 text-center" style={{ color: 'var(--nova-text-secondary)' }}>正在生成授权链接...</div>
           ) : (
             <>
-              <p className="text-xs leading-relaxed" style={{ color: 'var(--nova-text-secondary)' }}>
-                1. 在浏览器打开下方 Google 授权页并登录目标账号；2. 复制页面返回的授权码粘贴至下方输入框提交。取消或失败将自动回滚原活跃账号。
-              </p>
+              <div className="flex items-center gap-2 text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
+                <span>打开授权页登录，粘贴授权码提交。</span>
+                <InfoTooltip content="取消或验证失败时将自动回滚原活跃账号凭证" />
+              </div>
               <div className="flex items-center gap-2">
-                <Button variant="primary" size="sm" onClick={() => host.openExternal(activeOAuth.authUrl!)}>
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  在浏览器打开授权页
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => {
-                    void navigator.clipboard?.writeText(activeOAuth.authUrl!);
-                    host.toast('info', '已复制授权链接');
-                  }}
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                  复制链接
-                </Button>
+                <Button variant="primary" size="sm" onClick={() => host.openExternal(activeOAuth.authUrl!)}><ExternalLink className="w-3.5 h-3.5" />打开授权页</Button>
+                <Button variant="secondary" size="sm" onClick={() => { void navigator.clipboard?.writeText(activeOAuth.authUrl!); host.toast('info', '已复制链接'); }}><Copy className="w-3.5 h-3.5" />复制链接</Button>
               </div>
               <div className="space-y-1.5">
-                <label className="text-xs font-medium">粘贴 Google 授权码</label>
-                <Input
-                  value={authCode}
-                  onChange={(e) => setAuthCode(e.target.value)}
-                  placeholder="4/0A..."
-                  className="font-mono"
-                />
+                <label className="text-xs font-medium">授权码</label>
+                <Input value={authCode} onChange={(e) => setAuthCode(e.target.value)} placeholder="4/0A..." className="font-mono" />
               </div>
-              <div className="flex justify-end gap-2 pt-1">
-                <Button variant="secondary" disabled={busy} onClick={cancelOAuth}>
-                  取消并回滚
-                </Button>
-                <Button variant="primary" disabled={busy || !authCode.trim()} onClick={submitOAuth}>
-                  {busy ? '验证中...' : '提交授权码'}
-                </Button>
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" disabled={busy} onClick={() => void cancelOAuth()}>取消</Button>
+                <Button variant="primary" disabled={busy || !authCode.trim()} onClick={() => void submitOAuth()}>{busy ? '验证中...' : '提交'}</Button>
               </div>
             </>
           )}
         </div>
       </Modal>
 
-      {/* Remove Account Confirm Modal */}
-      <Modal open={removeTarget !== null} title="确认移除 Google 账号？" onClose={() => setRemoveTarget(null)}>
+      <Modal open={removeTarget !== null} title="移除账号？" onClose={() => setRemoveTarget(null)} closeDisabled={busy}>
         {removeTarget ? (
           <div className="space-y-4">
-            <p className="text-xs leading-relaxed" style={{ color: 'var(--nova-text-secondary)' }}>
-              将从 Nova Studio 独立 Keyring 中移除 <strong>{removeTarget.email}</strong> 的登录凭证，后续需要时可重新 OAuth 登录。
-            </p>
+            <p className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>将移除 <strong>{removeTarget.email}</strong> 的本地凭证，可随时重新登录。</p>
             <div className="flex justify-end gap-2">
-              <Button variant="secondary" onClick={() => setRemoveTarget(null)}>
-                取消
-              </Button>
-              <Button variant="danger" disabled={busy} onClick={confirmRemove}>
-                确认移除
-              </Button>
+              <Button variant="secondary" disabled={busy} onClick={() => setRemoveTarget(null)}>取消</Button>
+              <Button variant="danger" disabled={busy} onClick={() => void postAction('/accounts/remove', { accountId: removeTarget.id }, '已移除账号', '移除失败', () => setRemoveTarget(null))}>{busy ? '移除中...' : '确认移除'}</Button>
             </div>
           </div>
         ) : null}
@@ -432,40 +252,34 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   );
 };
 
+const Metric: React.FC<{ label: string; value: string; small?: boolean }> = ({ label, value, small }) => (
+  <div className="min-w-0">
+    <div className={small ? 'text-[10px]' : 'text-[11px]'} style={{ color: 'var(--nova-text-muted)' }}>{label}</div>
+    <div className={small ? 'font-semibold mt-0.5 truncate' : 'text-xl font-semibold'}>{value}</div>
+  </div>
+);
+
 export const SwitchAccountModal: React.FC<{
-  impact: SwitchImpactView | null;
-  busy: boolean;
-  onClose: () => void;
-  onConfirm: () => void;
+  impact: SwitchImpactView | null; busy: boolean; onClose: () => void; onConfirm: () => void;
 }> = ({ impact, busy, onClose, onConfirm }) => (
-  <Modal open={impact !== null} title="确认切换 Google 账号？" onClose={onClose}>
+  <Modal open={impact !== null} title="切换账号？" onClose={onClose} closeDisabled={busy}>
     {impact ? (
       <div className="space-y-4">
-        <p className="text-xs leading-relaxed" style={{ color: 'var(--nova-text-secondary)' }}>
-          即将切换活跃账号至 <strong>{impact.targetAccount.email}</strong>：
-        </p>
+        <p className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>切换活跃账号至 <strong>{impact.targetAccount.email}</strong></p>
         {impact.closingTunnels.length > 0 ? (
-          <div style={{ background: 'rgba(255,149,0,0.09)', color: 'var(--nova-amber)' }} className="rounded-xl p-3 text-xs">
-            将自动关闭 {impact.closingTunnels.length} 条当前活跃的本地端口转发隧道。
-          </div>
+          <div style={{ background: 'rgba(255,149,0,0.09)', color: 'var(--nova-amber)' }} className="rounded-xl p-3 text-xs">将关闭 {impact.closingTunnels.length} 条活跃隧道</div>
         ) : null}
         {impact.runningOnOutgoing.length > 0 ? (
           <div style={{ background: 'var(--nova-surface)', border: '1px solid var(--nova-border)' }} className="rounded-xl p-3 text-xs space-y-1">
-            <div className="font-semibold">原账号仍有 {impact.runningOnOutgoing.length} 张云卡在后台继续计费：</div>
+            <div className="font-semibold">原账号仍有 {impact.runningOnOutgoing.length} 张云卡运行中：</div>
             {impact.runningOnOutgoing.map((s) => (
-              <div key={s.name} className="font-mono text-[11px]">
-                · {s.name}（{s.gpuName || s.hardware} · {s.watchdogArmed ? 'VM 看门狗已武装' : '无 VM 看门狗'}）
-              </div>
+              <div key={s.name} className="font-mono text-[11px]">· {s.name}（{s.gpuName || s.hardware} · {s.watchdogArmed ? '看门狗已启用' : '无看门狗'}）</div>
             ))}
           </div>
         ) : null}
         <div className="flex justify-end gap-2">
-          <Button variant="secondary" onClick={onClose}>
-            取消
-          </Button>
-          <Button variant="primary" disabled={busy} onClick={onConfirm}>
-            {busy ? '切换中...' : '确认切换账号'}
-          </Button>
+          <Button variant="secondary" disabled={busy} onClick={onClose}>取消</Button>
+          <Button variant="primary" disabled={busy} onClick={onConfirm}>{busy ? '切换中...' : '确认切换'}</Button>
         </div>
       </div>
     ) : null}

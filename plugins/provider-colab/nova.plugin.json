@@ -4,7 +4,7 @@
   "version": "2.0.0",
   "apiVersion": "1",
   "category": "compute-provider",
-  "description": "完全内置的多账号 OAuth 凭证库、并行 CU 监控、8 档显卡抢卡与显存猎卡、双层防烧卡守卫、OpenSSH 端口隧道与快捷云端终端",
+  "description": "无感算力池、自动代理桥接与防烧卡守卫",
   "author": "Nova Studio",
   "entry": {
     "server": "./dist/server.mjs",

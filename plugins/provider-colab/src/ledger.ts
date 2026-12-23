@@ -1,83 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { VALID_GPU_TIERS, type GpuTier } from '@nova/plugin-sdk';
+import type { GpuTier } from '@nova/plugin-sdk';
 import { atomicWriteJson } from './atomicFs.js';
+import { DEFAULT_COLAB_SETTINGS, parseColabDefaults, type ColabDefaults } from './ledgerDefaults.js';
+import {
+  clonePendingAllocationRecord,
+  findPendingAllocationInList,
+  isSamePendingAllocation,
+  matchesPendingAllocationQuery,
+  type PendingAllocationQuery,
+  type PendingAllocationRecord,
+} from './pendingAllocStore.js';
 
-export interface ColabDefaults {
-  maxRuntimeSec: number | null;
-  maxSpendCu: number | null;
-  minBalanceCu: number | null;
-  idleTimeoutSec: number | null;
-  maxConcurrentSessions: number;
-  maxAttempts: number;
-  retryDelaySec: number;
-  maxWaitSec: number;
-  onExhausted: 'stop_and_fail' | 'keep_last';
-  usagePollActiveSec: number;
-  usagePollIdleSec: number;
-  accelerator: GpuTier;
-  highMem: boolean;
-  minVramMib: number;
-  winddownGraceSec: number;
-}
-
-export const DEFAULT_COLAB_SETTINGS: ColabDefaults = {
-  maxRuntimeSec: 7200,
-  maxSpendCu: null,
-  minBalanceCu: null,
-  idleTimeoutSec: null,
-  maxConcurrentSessions: 2,
-  maxAttempts: 3,
-  retryDelaySec: 20,
-  maxWaitSec: 1800,
-  onExhausted: 'stop_and_fail',
-  usagePollActiveSec: 30,
-  usagePollIdleSec: 300,
-  accelerator: 'L4',
-  highMem: false,
-  minVramMib: 0,
-  winddownGraceSec: 300,
-};
-
-function clampInt(val: unknown, fallback: number, min: number, max: number): number {
-  const n = typeof val === 'number' ? Math.round(val) : fallback;
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(min, Math.min(max, n));
-}
-
-function clampNullableNum(val: unknown, fallback: number | null, min: number, max: number, integer = false): number | null {
-  if (val === null) return null;
-  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
-  const n = integer ? Math.round(val) : val;
-  return Math.max(min, Math.min(max, n));
-}
-
-export function parseColabDefaults(raw: unknown): ColabDefaults {
-  const obj = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {};
-  const accRaw = typeof obj.accelerator === 'string' ? obj.accelerator : DEFAULT_COLAB_SETTINGS.accelerator;
-  const accelerator = (VALID_GPU_TIERS as readonly string[]).includes(accRaw)
-    ? (accRaw as GpuTier)
-    : DEFAULT_COLAB_SETTINGS.accelerator;
-  const onExhausted = obj.onExhausted === 'keep_last' ? 'keep_last' : 'stop_and_fail';
-
-  return {
-    maxRuntimeSec: clampNullableNum(obj.maxRuntimeSec, DEFAULT_COLAB_SETTINGS.maxRuntimeSec, 300, 86_400, true),
-    maxSpendCu: clampNullableNum(obj.maxSpendCu, DEFAULT_COLAB_SETTINGS.maxSpendCu, 0.1, 10_000, false),
-    minBalanceCu: clampNullableNum(obj.minBalanceCu, DEFAULT_COLAB_SETTINGS.minBalanceCu, 0, 10_000, false),
-    idleTimeoutSec: clampNullableNum(obj.idleTimeoutSec, DEFAULT_COLAB_SETTINGS.idleTimeoutSec, 300, 43_200, true),
-    maxConcurrentSessions: clampInt(obj.maxConcurrentSessions, DEFAULT_COLAB_SETTINGS.maxConcurrentSessions, 1, 8),
-    maxAttempts: clampInt(obj.maxAttempts, DEFAULT_COLAB_SETTINGS.maxAttempts, 1, 20),
-    retryDelaySec: clampInt(obj.retryDelaySec, DEFAULT_COLAB_SETTINGS.retryDelaySec, 5, 300),
-    maxWaitSec: clampInt(obj.maxWaitSec, DEFAULT_COLAB_SETTINGS.maxWaitSec, 60, 7200),
-    onExhausted,
-    usagePollActiveSec: clampInt(obj.usagePollActiveSec, DEFAULT_COLAB_SETTINGS.usagePollActiveSec, 15, 300),
-    usagePollIdleSec: clampInt(obj.usagePollIdleSec, DEFAULT_COLAB_SETTINGS.usagePollIdleSec, 60, 1800),
-    accelerator,
-    highMem: typeof obj.highMem === 'boolean' ? obj.highMem : DEFAULT_COLAB_SETTINGS.highMem,
-    minVramMib: clampInt(obj.minVramMib, DEFAULT_COLAB_SETTINGS.minVramMib, 0, 200_000),
-    winddownGraceSec: clampInt(obj.winddownGraceSec, DEFAULT_COLAB_SETTINGS.winddownGraceSec, 30, 1800),
-  };
-}
+export { DEFAULT_COLAB_SETTINGS, parseColabDefaults, type ColabDefaults } from './ledgerDefaults.js';
+export type { PendingAllocationQuery, PendingAllocationReason, PendingAllocationRecord } from './pendingAllocStore.js';
 
 export interface SessionPolicy {
   maxRuntimeSec: number | null;
@@ -105,6 +41,9 @@ export interface ManagedSessionRecord {
   lastSpendTickMs: number;
   guardWarnings: string[];
   guardStopError?: string;
+  idempotencyKey?: string;
+  /** Only populated by minimal-mock fallback sentinels; never stored inside real ColabLedgerStore.managed. */
+  pendingAllocation?: PendingAllocationRecord;
 }
 
 export interface StoppedSessionRecord {
@@ -130,6 +69,7 @@ interface LedgerDiskShape {
   managed: ManagedSessionRecord[];
   recentlyEnded: StoppedSessionRecord[];
   measuredRates: MeasuredHardwareRate[];
+  pendingAllocations: PendingAllocationRecord[];
 }
 
 export function hardwareRateKey(hardware: string, highMem: boolean, vramMib?: number): string {
@@ -158,9 +98,8 @@ export class ColabLedgerStore {
   }
 
   private loadLedger(): LedgerDiskShape {
-    if (!fs.existsSync(this.ledgerFile)) {
-      return { version: 1, managed: [], recentlyEnded: [], measuredRates: [] };
-    }
+    const empty: LedgerDiskShape = { version: 1, managed: [], recentlyEnded: [], measuredRates: [], pendingAllocations: [] };
+    if (!fs.existsSync(this.ledgerFile)) return empty;
     try {
       const raw = JSON.parse(fs.readFileSync(this.ledgerFile, 'utf8')) as Partial<LedgerDiskShape>;
       return {
@@ -168,9 +107,10 @@ export class ColabLedgerStore {
         managed: Array.isArray(raw.managed) ? raw.managed : [],
         recentlyEnded: Array.isArray(raw.recentlyEnded) ? raw.recentlyEnded.slice(0, 30) : [],
         measuredRates: Array.isArray(raw.measuredRates) ? raw.measuredRates : [],
+        pendingAllocations: Array.isArray(raw.pendingAllocations) ? raw.pendingAllocations : [],
       };
     } catch {
-      return { version: 1, managed: [], recentlyEnded: [], measuredRates: [] };
+      return empty;
     }
   }
 
@@ -211,52 +151,51 @@ export class ColabLedgerStore {
 
   getManaged(nameOrEndpoint: string, accountId?: string): ManagedSessionRecord | null {
     const hit = this.data.managed.find(
-      (m) =>
-        (m.name === nameOrEndpoint || m.endpoint === nameOrEndpoint) &&
-        (!accountId || m.accountId === accountId),
+      (m) => (m.name === nameOrEndpoint || m.endpoint === nameOrEndpoint) && (!accountId || m.accountId === accountId),
     );
     return hit ? { ...hit, policy: { ...hit.policy }, guardWarnings: [...hit.guardWarnings] } : null;
   }
 
   upsertManaged(rec: ManagedSessionRecord): void {
-    const idx = this.data.managed.findIndex(
-      (m) => (m.endpoint && m.endpoint === rec.endpoint) || (m.name === rec.name && m.accountId === rec.accountId),
-    );
-    if (idx >= 0) this.data.managed[idx] = rec;
-    else this.data.managed.push(rec);
+    const byEp = rec.endpoint
+      ? this.data.managed.findIndex((m) => Boolean(m.endpoint) && m.endpoint === rec.endpoint && m.accountId === rec.accountId)
+      : -1;
+    if (byEp >= 0) {
+      this.data.managed[byEp] = rec;
+    } else {
+      const sameIdx = this.data.managed.findIndex((m) => m.name === rec.name && m.accountId === rec.accountId);
+      if (sameIdx >= 0) {
+        const existing = this.data.managed[sameIdx]!;
+        if (existing.endpoint && rec.endpoint && existing.endpoint !== rec.endpoint) {
+          throw new Error(`账号 ${rec.accountId} 已存在同名活跃会话 ${rec.name}（${existing.endpoint}），拒绝覆盖以免漏计费`);
+        }
+        this.data.managed[sameIdx] = rec;
+      } else {
+        this.data.managed.push(rec);
+      }
+    }
     this.saveLedger();
   }
 
-  patchManaged(
-    nameOrEndpoint: string,
-    patch: Partial<ManagedSessionRecord>,
-    accountId?: string,
-  ): ManagedSessionRecord | null {
+  patchManaged(nameOrEndpoint: string, patch: Partial<ManagedSessionRecord>, accountId?: string): ManagedSessionRecord | null {
     const idx = this.data.managed.findIndex(
-      (m) =>
-        (m.name === nameOrEndpoint || m.endpoint === nameOrEndpoint) &&
-        (!accountId || m.accountId === accountId),
+      (m) => (m.name === nameOrEndpoint || m.endpoint === nameOrEndpoint) && (!accountId || m.accountId === accountId),
     );
     if (idx < 0) return null;
+    const cur = this.data.managed[idx]!;
     const next: ManagedSessionRecord = {
-      ...this.data.managed[idx]!,
+      ...cur,
       ...patch,
-      policy: patch.policy ? { ...this.data.managed[idx]!.policy, ...patch.policy } : this.data.managed[idx]!.policy,
+      policy: patch.policy ? { ...cur.policy, ...patch.policy } : cur.policy,
     };
     this.data.managed[idx] = next;
     this.saveLedger();
     return { ...next };
   }
 
-  markEnded(
-    nameOrEndpoint: string,
-    reason: StoppedSessionRecord['reason'],
-    accountId?: string,
-  ): StoppedSessionRecord | null {
+  markEnded(nameOrEndpoint: string, reason: StoppedSessionRecord['reason'], accountId?: string): StoppedSessionRecord | null {
     const idx = this.data.managed.findIndex(
-      (m) =>
-        (m.name === nameOrEndpoint || m.endpoint === nameOrEndpoint) &&
-        (!accountId || m.accountId === accountId),
+      (m) => (m.name === nameOrEndpoint || m.endpoint === nameOrEndpoint) && (!accountId || m.accountId === accountId),
     );
     if (idx < 0) return null;
     const [removed] = this.data.managed.splice(idx, 1);
@@ -291,5 +230,50 @@ export class ColabLedgerStore {
     if (idx >= 0) this.data.measuredRates[idx] = entry;
     else this.data.measuredRates.push(entry);
     this.saveLedger();
+  }
+
+  listPendingAllocations(): PendingAllocationRecord[] {
+    return this.data.pendingAllocations.map(clonePendingAllocationRecord);
+  }
+
+  findPendingAllocation(query: PendingAllocationQuery): PendingAllocationRecord | null {
+    return findPendingAllocationInList(this.data.pendingAllocations, query);
+  }
+
+  upsertPendingAllocation(rec: PendingAllocationRecord): void {
+    const clean = clonePendingAllocationRecord(rec);
+    const matches = this.data.pendingAllocations.filter((p) => isSamePendingAllocation(p, clean));
+    if (matches.length > 0) {
+      const first = matches[0]!;
+      const mergedEp = clean.endpoint ?? matches.find((p) => p.endpoint)?.endpoint ?? null;
+      const merged: PendingAllocationRecord = {
+        ...clean,
+        id: first.id,
+        idempotencyKey: clean.idempotencyKey ?? matches.find((p) => p.idempotencyKey)?.idempotencyKey,
+        endpoint: mergedEp,
+        endpointStatus: mergedEp ? 'known' : 'unknown',
+        createdAtMs: Math.min(clean.createdAtMs, ...matches.map((p) => p.createdAtMs)),
+      };
+      let inserted = false;
+      this.data.pendingAllocations = this.data.pendingAllocations.flatMap((p) => {
+        if (!isSamePendingAllocation(p, clean)) return [p];
+        if (inserted) return [];
+        inserted = true;
+        return [merged];
+      });
+    } else {
+      this.data.pendingAllocations.push(clean);
+    }
+    this.saveLedger();
+  }
+
+  clearPendingAllocation(query: PendingAllocationQuery): boolean {
+    const before = this.data.pendingAllocations.length;
+    this.data.pendingAllocations = this.data.pendingAllocations.filter(
+      (p) => !matchesPendingAllocationQuery(p, query),
+    );
+    if (this.data.pendingAllocations.length === before) return false;
+    this.saveLedger();
+    return true;
   }
 }

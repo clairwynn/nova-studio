@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Plus, ExternalLink, Copy, X, AlertTriangle } from 'lucide-react';
 import type { ComputeSession, PluginClientHost, PortForwardInfo } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, Input, Modal, Select, StatusDot } from '@nova/ui';
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, InfoTooltip, Input, Modal, Select, StatusDot } from '@nova/ui';
 
 interface TunnelsTabProps {
   host: PluginClientHost;
@@ -39,26 +39,24 @@ export const TunnelsTab: React.FC<TunnelsTabProps> = ({
 
   return (
     <Card elevated>
-      <CardHeader>
-        <div>
-          <CardTitle>原生 OpenSSH 端口转发隧道（{forwards.length}）</CardTitle>
-          <p className="text-xs mt-0.5" style={{ color: 'var(--nova-text-secondary)' }}>
-            内置防误开卡 ProxyCommand 守卫 + FD-3 防孤儿 + 15s 健康检查与断线自动重连
-          </p>
+      <CardHeader className="flex-wrap">
+        <div className="flex items-center gap-2">
+          <CardTitle className="tabular-nums">端口隧道 {forwards.length}</CardTitle>
+          <InfoTooltip content="内置 ProxyCommand 防误开卡守卫、FD-3 防孤儿与 15s 健康检查自动重连" />
         </div>
         <Button variant="primary" size="sm" onClick={onOpenModal}>
           <Plus className="w-3.5 h-3.5" />
-          新建端口转发
+          新建转发
         </Button>
       </CardHeader>
       <CardContent className="p-0">
         {forwards.length === 0 ? (
           <EmptyState
-            title="暂无活跃端口转发"
-            description="点击「新建端口转发」将云端任意服务端口（禁止 8080）映射至本机 127.0.0.1。"
+            title="暂无活跃隧道"
+            description="将云端服务端口映射至本机 127.0.0.1"
             action={
               <Button variant="secondary" onClick={onOpenModal}>
-                新建端口转发
+                新建转发
               </Button>
             }
           />
@@ -204,12 +202,15 @@ export const NewForwardModal: React.FC<{
   };
 
   return (
-    <Modal open={open} title="新建 OpenSSH 端口转发" onClose={onClose}>
+    <Modal open={open} title="新建转发" onClose={onClose} closeDisabled={busy}>
       <div className="space-y-4">
         <div className="space-y-1.5">
-          <label className="text-xs font-medium">目标云端会话（仅当前活跃账号托管会话）</label>
+          <div className="flex items-center gap-1.5 text-xs font-medium">
+            <span>目标会话</span>
+            <InfoTooltip side="bottom" content="仅支持当前活跃账号下的托管云端会话" />
+          </div>
           <Select value={sessionName} onChange={(e) => setSessionName(e.target.value)}>
-            {eligibleSessions.length === 0 ? <option value="">当前活跃账号无可用托管会话</option> : null}
+            {eligibleSessions.length === 0 ? <option value="">无可用托管会话</option> : null}
             {eligibleSessions.map((s) => (
               <option key={s.name} value={s.name}>
                 {s.name} ({s.gpuName || s.hardware})
@@ -220,47 +221,53 @@ export const NewForwardModal: React.FC<{
 
         <div className="grid grid-cols-2 gap-3">
           <div className="space-y-1.5">
-            <label className="text-xs font-medium">云端服务端口（禁止 8080）</label>
+            <div className="flex items-center gap-1.5 text-xs font-medium">
+              <span>云端端口</span>
+              <InfoTooltip content="8080 为 Colab 内部保留端口，禁止转发" />
+            </div>
             <Input
               type="number"
               value={remotePort}
               onChange={(e) => setRemotePort(e.target.value)}
-              className="font-mono"
+              className="font-mono tabular-nums"
             />
           </div>
           <div className="space-y-1.5">
-            <label className="text-xs font-medium">本机监听端口</label>
+            <label className="text-xs font-medium">本机端口</label>
             <Input
               type="number"
               value={localPort}
               onChange={(e) => setLocalPort(e.target.value)}
-              className="font-mono"
+              className="font-mono tabular-nums"
             />
           </div>
         </div>
 
         {isReserved ? (
           <div style={{ background: 'rgba(255,59,48,0.09)', color: 'var(--nova-red)' }} className="rounded-xl p-2.5 text-xs flex items-center gap-2">
-            <AlertTriangle className="w-3.5 h-3.5" />
-            <span>云端端口 8080 为 Colab 内部保留端口，禁止转发。</span>
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            <span>端口 8080 为保留端口，禁止转发</span>
           </div>
         ) : null}
 
         <div className="space-y-1.5">
-          <label className="text-xs font-medium">HTTP 健康检查路径（选填，例如 /health 或 /system_stats）</label>
+          <div className="flex items-center gap-1.5 text-xs font-medium">
+            <span>健康检查路径</span>
+            <InfoTooltip content="选填，例如 /health 或 /system_stats" />
+          </div>
           <Input value={healthPath} onChange={(e) => setHealthPath(e.target.value)} placeholder="/health" className="font-mono" />
           {!healthValid ? (
             <div className="text-[11px]" style={{ color: 'var(--nova-red)' }}>
-              健康检查路径须以单个 / 开头且不能包含空白或非法字符
+              须以单个 / 开头且不含非法字符
             </div>
           ) : null}
         </div>
 
         <div className="flex justify-end gap-2 pt-1">
-          <Button variant="secondary" onClick={onClose}>
+          <Button variant="secondary" disabled={busy} onClick={onClose}>
             取消
           </Button>
-          <Button variant="primary" disabled={busy || !sessionName || !portsValid || !healthValid} onClick={handleSubmit}>
+          <Button variant="primary" disabled={busy || !sessionName || !portsValid || !healthValid} onClick={() => void handleSubmit()}>
             {busy ? '连接中...' : '建立转发'}
           </Button>
         </div>
