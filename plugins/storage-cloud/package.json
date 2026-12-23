@@ -1,0 +1,19 @@
+{
+  "name": "@nova/plugin-storage-cloud",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@nova/plugin-sdk": "workspace:*",
+    "@nova/ui": "workspace:*",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.2",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0"
+  }
+}

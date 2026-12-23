@@ -1,0 +1,63 @@
+{
+  "id": "nova.storage-cloud",
+  "name": "模型与云端存储",
+  "version": "2.0.0",
+  "apiVersion": "2",
+  "category": "storage",
+  "description": "多源云端模型并发直下与镜像加速：支持 HuggingFace / HF-Mirror、ModelScope、Civitai 与直链，支持断点续传、SHA-256 校验与密钥隔离",
+  "author": "Nova Studio",
+  "entry": {
+    "server": "./dist/server.mjs",
+    "client": "./dist/client.mjs"
+  },
+  "contributes": {
+    "group": "storage",
+    "navItems": [
+      {
+        "id": "storage-cloud",
+        "label": "模型与存储",
+        "description": "多源模型清单、镜像加速与云端直下",
+        "path": "/p/nova.storage-cloud",
+        "icon": "HardDrive",
+        "order": 25,
+        "section": "assets"
+      }
+    ],
+    "topbarWidget": false,
+    "settings": [
+      {
+        "key": "hfEndpoint",
+        "label": "HuggingFace 端点",
+        "description": "默认 https://huggingface.co，可选国内镜像 https://hf-mirror.com",
+        "type": "text",
+        "defaultValue": "https://huggingface.co",
+        "placeholder": "https://huggingface.co 或 https://hf-mirror.com"
+      },
+      {
+        "key": "civitaiToken",
+        "label": "Civitai API Token",
+        "description": "选填，仅以 0600 临时文件注入云端并在退出时销毁，绝不写入日志",
+        "type": "password",
+        "secret": true,
+        "placeholder": "选填"
+      },
+      {
+        "key": "modelscopeToken",
+        "label": "ModelScope Access Token",
+        "description": "选填，用于访问 ModelScope 受限模型仓库，仅以 0600 临时文件注入云端",
+        "type": "password",
+        "secret": true,
+        "placeholder": "选填"
+      },
+      {
+        "key": "downloadConcurrency",
+        "label": "云端下载并发连接数",
+        "description": "单个文件的并发分片连接数（范围 1–16，默认 8）",
+        "type": "number",
+        "defaultValue": 8,
+        "placeholder": "8"
+      }
+    ]
+  },
+  "permissions": ["network.remote", "fs.output"]
+}

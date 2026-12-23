@@ -13,6 +13,7 @@
 - **可替换、可独立更新的训练器三层架构**：编排层 ↔ `TrainingEngine` 插件 ↔ JSON 配方清单完全解耦。内置 **通用无头 LoRA 引擎**（Anima / MOSS-Image / FLUX 预设 + Git 版本锁/上游检查 + 外部 JSON 配方热导入）与 **万能自定义脚本引擎**（零代码接入任意新框架）。
 - **生产级云端可靠性**：Node 24 原生 `node:sqlite` 持久化运行态（客户端重启自动重附着云端 `train.pid` 与 15m 续期看门狗，支持单条事件成对采集并每轮单次批量提交 `lossHistory` 最近 200 点 / `samples` / `preflightOk` / `downloadProgress` 指标持久化，跨块日志支持增量 `"partial"` 标志、`262_144` 字符（留尾 `8_192`）有界缓冲、UTF-8 多字节与 UTF-16 代理对安全切分，在逻辑行完成或真实 EOF 解析并保持半行防空转/取消/停卡守卫）、12 MiB 分片传收 + SHA-256 校验、WSL 3 项原子热补丁、零丢数据自动停卡守卫、单一 SSE 事件总线（0 轮询风暴）。
 - **轻量 ComfyUI 云显卡隧道**：极速部署、端口转发打开外部浏览器或一键拉起本机 Comfy Desktop（绝不修改 `installations.json`）、同步工作流与按任务子目录防重名 LoRA。
+- **多源云端模型直下与镜像加速（Phase 11 · `nova.storage-cloud`）**：内置独立存储插件，支持 HuggingFace / HF-Mirror、ModelScope、Civitai 与通用直链源站校验、防 SSRF/命令注入、凭据隔离（`/tmp/.nova_dl_secrets_*` `0600` + `trap` 即毁 + 取消/抛错/拒启动全路径 `ignoreCancel: true` 清理与结果校验不谎报）、整批规范化目标冲突拦截与同源去重（TS 与 Python 双层兜底，同名不同来源/校验值与父子嵌套整批拒发保旧、同源同目标去重为单次下载）、探测/下载 URL 分离（整仓缺库 fail-closed 拒用元数据替代）、全路径独立拒空（拦截 `Content-Length: 0`、无长度 0 字节、单文件 0 字节、含任意 0B 权重/分片的模型仓及纯文档/配置仓）、`Content-Length` 截断拦截、文件/目录类型冲突严禁删旧覆写（单文件遇已有目录与整仓遇已有普通文件均清理临时文件、保留原对象并报错）、全批先暂存校验再统一发布与多任务备份回滚保旧（含单文件 SHA-256 本地缓存命中跳过重下并统计 `cacheHits`、`SIGTERM` 异常回滚保旧与零残留临时文件）、显式 `sessionId` 精确路由防回落、签名 302 重定向跨域剥离 `Authorization` 与签名参数脱敏、`__NOVA_DL__` 实时 SSE 进度与收藏模型库原子持久化；远端跨会话持久化缓存复用与多目标产物归档将在 Phase 12 启用。
 
 ---
 
@@ -55,6 +56,6 @@ pnpm verify
 
 - [`docs/roadmap/README.md`](./docs/roadmap/README.md) — **20 阶段远景开发路线图与全插件工程规格书（8 卷体系，覆盖 SDK v2、6 插件独立重构与集合化、2 新插件、双主线全链路闭环与 3.0 交付）**
 - [`ARCHITECTURE.md`](./ARCHITECTURE.md) — 系统微内核、Tauri 2 桌面壳、SQLite 6 表与 SSE 事件流架构详解
-- [`docs/PLUGIN_DEVELOPMENT.md`](./docs/PLUGIN_DEVELOPMENT.md) — 星枢 Nova Studio 2.0 权威插件开发规范、SDK v1/v2（Phase 01–02）契约、插件测试边界、集合分组与 `hiddenInSidebar`、配置原子迁移与同键密级单调/双重遮罩/CAS 并发保护、通用 5 步生命周期安全错误边界、代理展示脱敏与全协议线性诊断隔离、增量 `"partial"` 有界跨块日志与成对指标采集、能力发现与零/多插件降级指南
+- [`docs/PLUGIN_DEVELOPMENT.md`](./docs/PLUGIN_DEVELOPMENT.md) — 星枢 Nova Studio 2.0 权威插件开发规范、SDK v1/v2（Phase 01–02）契约、`nova.storage-cloud`（Phase 11）多源云端直下插件增量说明、插件测试边界、集合分组与 `hiddenInSidebar`、配置原子迁移与同键密级单调/双重遮罩/CAS 并发保护、通用 5 步生命周期安全错误边界、代理展示脱敏与全协议线性诊断隔离、增量 `"partial"` 有界跨块日志与成对指标采集、能力发现与零/多插件降级指南
 - [`AGENTS.md`](./AGENTS.md) — AI 编程助手协作红线与工程纪律
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md) — 团队协作、测试门禁与密钥零泄露规范
