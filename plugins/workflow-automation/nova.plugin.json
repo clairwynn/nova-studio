@@ -1,0 +1,83 @@
+{
+  "id": "nova.workflow-automation",
+  "name": "工作流自动化",
+  "version": "2.0.0",
+  "apiVersion": "2",
+  "category": "automation",
+  "description": "无人值守串行排队续训、多配方参数网格对比实验与安全通知引擎",
+  "author": "Nova Studio",
+  "entry": {
+    "server": "./dist/server.mjs",
+    "client": "./dist/client.mjs"
+  },
+  "contributes": {
+    "group": "automation",
+    "navItems": [
+      {
+        "id": "workflow-automation",
+        "label": "自动化",
+        "description": "串行排队续训、参数网格实验与完成通知",
+        "path": "/p/nova.workflow-automation",
+        "icon": "Zap",
+        "order": 35,
+        "section": "workspace"
+      }
+    ],
+    "topbarWidget": false,
+    "settings": [
+      {
+        "key": "webhookUrl",
+        "label": "Webhook 通知地址",
+        "description": "仅允许公网 https:// 地址，留空则仅发送桌面通知",
+        "type": "text",
+        "defaultValue": "",
+        "placeholder": "https://hooks.example.com/notify"
+      },
+      {
+        "key": "webhookSecret",
+        "label": "Webhook 签名密钥",
+        "description": "可选签名或校验密钥，加密存储且绝不写入日志或错误详情",
+        "type": "password",
+        "secret": true,
+        "defaultValue": "",
+        "placeholder": "留空则不附加签名"
+      },
+      {
+        "key": "webhookFormat",
+        "label": "Webhook 消息格式",
+        "description": "默认按目标地址自动识别飞书 / 钉钉 / Discord 或通用 JSON",
+        "type": "select",
+        "defaultValue": "auto",
+        "options": [
+          { "label": "自动识别", "value": "auto" },
+          { "label": "通用 JSON", "value": "generic" },
+          { "label": "飞书", "value": "feishu" },
+          { "label": "钉钉", "value": "dingtalk" },
+          { "label": "Discord", "value": "discord" }
+        ]
+      },
+      {
+        "key": "maxTotalCuBudget",
+        "label": "累计 CU 预算上限",
+        "description": "队列累计消耗达到该预算后自动暂停剩余任务，防止意外烧卡",
+        "type": "number",
+        "defaultValue": 50
+      },
+      {
+        "key": "minBalanceCu",
+        "label": "低余额切号阈值 (CU)",
+        "description": "活跃算力账号余额低于该值时尝试自动切换算力池可用账号",
+        "type": "number",
+        "defaultValue": 5
+      },
+      {
+        "key": "defaultAutoRelay",
+        "label": "默认开启掉卡自动接力续训",
+        "description": "仅在非人工中断且已有检查点时生效，单任务硬上限 3 次",
+        "type": "boolean",
+        "defaultValue": false
+      }
+    ]
+  },
+  "permissions": ["network.local", "network.remote"]
+}

@@ -178,14 +178,17 @@ describe('PluginManifestSchema v1/v2 compatibility & superRefine invariants', ()
     }
   });
 
-  it('parses all 6 existing official plugins/*/nova.plugin.json manifests with zero errors', () => {
+  it('parses all 7 official plugins/*/nova.plugin.json manifests with zero errors', () => {
     const dirs = fs.readdirSync(PLUGINS_ROOT, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort();
-    expect(dirs).toEqual(['dataset-studio', 'engine-custom-script', 'engine-headless-lora', 'provider-colab', 'trainer-studio', 'workload-comfyui']);
+    expect(dirs).toEqual(['dataset-studio', 'engine-custom-script', 'engine-headless-lora', 'provider-colab', 'trainer-studio', 'workflow-automation', 'workload-comfyui']);
     for (const dir of dirs) {
       const raw = JSON.parse(fs.readFileSync(path.join(PLUGINS_ROOT, dir, 'nova.plugin.json'), 'utf8')) as Record<string, unknown>;
       const parsed = PluginManifestSchema.parse(raw);
       expect(parsed.id).toBe(`nova.${dir}`);
-      expect(parsed.apiVersion).toBe('1');
+      expect(parsed.apiVersion).toBe(dir === 'workflow-automation' ? '2' : '1');
+      if (dir === 'workflow-automation') {
+        expect(parsed).toMatchObject({ category: 'automation', contributes: { group: 'automation' } });
+      }
       const { apiVersion: _omitted, ...withoutApiVersion } = raw;
       expect(PluginManifestSchema.parse(withoutApiVersion).apiVersion).toBe('1');
     }

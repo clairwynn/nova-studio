@@ -3,7 +3,7 @@ import type { DatasetProvider } from './dataset.js';
 import type { PluginCategory, PluginDescriptor, PluginGroup, PluginManifest, PluginNavItem } from './manifest.js';
 import type { CloudDownloadProgress, StorageCloudProvider } from './storage.js';
 import type { SampleImageEvent, TrainingEngine } from './training.js';
-import type { WorkflowAutomationPort } from './workflow.js';
+import type { TrainingWorkloadPort, WorkflowAutomationPort } from './workflow.js';
 
 export interface Disposable {
   dispose(): void | Promise<void>;
@@ -180,6 +180,10 @@ export interface CapabilityRegistry {
   registerWorkflowPort(port: WorkflowAutomationPort): Disposable;
   getWorkflowPort(id?: string): WorkflowAutomationPort | null;
   listWorkflowPorts(): WorkflowAutomationPort[];
+
+  registerTrainingWorkload?(port: TrainingWorkloadPort): Disposable;
+  getTrainingWorkload?(id?: string): TrainingWorkloadPort | null;
+  listTrainingWorkloads?(): TrainingWorkloadPort[];
 }
 
 export interface RunOrchestratorPort {

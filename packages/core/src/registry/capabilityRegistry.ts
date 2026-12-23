@@ -6,6 +6,7 @@ import type {
   PluginDiagnosticItem,
   StorageCloudProvider,
   TrainingEngine,
+  TrainingWorkloadPort,
   WorkflowAutomationPort,
 } from '@nova/plugin-sdk';
 
@@ -251,6 +252,7 @@ export class CoreCapabilityRegistry implements CapabilityRegistry {
   private readonly datasetProviders = new Map<string, DatasetProvider>();
   private readonly storageProviders = new Map<string, StorageCloudProvider>();
   private readonly workflowPorts = new Map<string, WorkflowAutomationPort>();
+  private readonly trainingWorkloads = new Map<string, TrainingWorkloadPort>();
   private readonly diagnostics = new Map<string, Set<DiagnosticCallback>>();
 
   private registerUnique<T extends { id: string }>(map: Map<string, T>, item: T, label: string): Disposable {
@@ -303,6 +305,12 @@ export class CoreCapabilityRegistry implements CapabilityRegistry {
   }
   getWorkflowPort(id?: string): WorkflowAutomationPort | null { return this.getOrFirst(this.workflowPorts, id); }
   listWorkflowPorts(): WorkflowAutomationPort[] { return Array.from(this.workflowPorts.values()); }
+
+  registerTrainingWorkload(port: TrainingWorkloadPort): Disposable {
+    return this.registerUnique(this.trainingWorkloads, port, '训练工作负载');
+  }
+  getTrainingWorkload(id?: string): TrainingWorkloadPort | null { return this.getOrFirst(this.trainingWorkloads, id); }
+  listTrainingWorkloads(): TrainingWorkloadPort[] { return Array.from(this.trainingWorkloads.values()); }
 
   registerDiagnostic(pluginId: string, fn: DiagnosticCallback): Disposable {
     let bucket = this.diagnostics.get(pluginId);

@@ -600,6 +600,10 @@ export class PluginManager {
         registerCapability('工作流端口', wp, (id) => this.registry.getWorkflowPort(id), () => this.registry.registerWorkflowPort(wp)),
       getWorkflowPort: (id) => this.registry.getWorkflowPort(id),
       listWorkflowPorts: () => this.registry.listWorkflowPorts(),
+      registerTrainingWorkload: (tw) =>
+        registerCapability('训练工作负载', tw, (id) => this.registry.getTrainingWorkload(id), () => this.registry.registerTrainingWorkload(tw)),
+      getTrainingWorkload: (id) => this.registry.getTrainingWorkload(id),
+      listTrainingWorkloads: () => this.registry.listTrainingWorkloads(),
     };
 
     const scopedRuns: PluginContext['runs'] = {

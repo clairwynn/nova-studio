@@ -5,14 +5,24 @@ import path from 'node:path';
 import {
   defineServerPlugin,
   TrainingRecipeSchema,
+  type ComputeProvider,
   type ComputeSession,
   type GpuTier,
   type PluginContext,
   type RemoteTrainContext,
+  type RunRecord,
+  type TrainingEngine,
   type TrainJobSpec,
 } from '@nova/plugin-sdk';
 import { monitorRemoteAndFinish, type ActiveRunControl } from './monitor.js';
-import { resolveSafeLocalOutputDir, sanitizeJobName, shouldAutoStopAfterFinish, shQuote } from './policy.js';
+import { resolveSafeLocalOutputDir, sanitizeJobName, shQuote } from './policy.js';
+import {
+  createG4GuardedProvider,
+  detectProtectedG4Hardware,
+  evaluateCatchSessionRelease,
+  formatG4ProtectionLog,
+  formatG4RetainedRunMessage,
+} from './sessionReleaseGuard.js';
 
 function assertPositiveFinite(name: string, val: unknown, fallback: number, min = 0, allowZero = false): number {
   if (val === undefined || val === null || val === '') return fallback;
@@ -24,13 +34,13 @@ function assertPositiveFinite(name: string, val: unknown, fallback: number, min 
 }
 
 interface StartTrainPayload {
-  jobName: string;
-  engineId: string;
-  recipeId: string;
-  datasetId: string;
+  jobName?: string;
+  engineId?: string;
+  recipeId?: string;
+  datasetId?: string;
   datasetProviderId?: string;
   providerId?: string;
-  hardware: GpuTier;
+  hardware?: GpuTier;
   minVramMib?: number;
   reuseSession?: string;
   autoRetry?: boolean;
@@ -38,6 +48,7 @@ interface StartTrainPayload {
   maxAttempts?: number;
   useDrive?: boolean;
   driveSubdir?: string;
+  autoStop?: boolean;
   autoStopOnFinish?: boolean;
   triggerWord?: string;
   steps?: number;
@@ -51,17 +62,52 @@ interface StartTrainPayload {
   cacheTextEmbeddings?: boolean;
   resumeCheckpointPath?: string;
   extraConfig?: Record<string, unknown>;
+  expectedAccountId?: string;
+  _idempotencyKey?: string;
+}
+
+type StartTrainInternalResult =
+  | { ok: true; status: number; run: RunRecord; deduplicated?: boolean }
+  | { ok: false; status: number; error: string };
+
+type CancelTrainInternalResult =
+  | { ok: true; status: number }
+  | { ok: false; status: number; error: string };
+
+function normalizeIdempotencyKey(raw?: unknown): string {
+  return typeof raw === 'string' ? raw.trim() : '';
 }
 
 export default defineServerPlugin({
   activate(ctx: PluginContext) {
     const controls = new Map<string, ActiveRunControl>();
+    const idempotencyRunIds = new Map<string, string>();
+    const inflightStarts = new Map<string, Promise<StartTrainInternalResult>>();
 
     const cleanupControl = (runId: string) => {
       const ctrl = controls.get(runId);
       if (ctrl?.extendTimer) clearInterval(ctrl.extendTimer);
       if (ctrl?.driveBackupTimer) clearInterval(ctrl.driveBackupTimer);
       controls.delete(runId);
+    };
+
+    const findRunByIdempotencyKey = (rawKey: string): RunRecord | null => {
+      const key = normalizeIdempotencyKey(rawKey);
+      if (!key) return null;
+      const cachedId = idempotencyRunIds.get(key);
+      if (cachedId) {
+        const cached = ctx.runs.getRun(cachedId);
+        if (cached && cached.config?._idempotencyKey === key) return cached;
+      }
+      if (typeof ctx.runs.listRuns === 'function') {
+        const list = ctx.runs.listRuns({ kind: 'train', pluginId: ctx.pluginId, limit: 200 });
+        const matched = list.find((r) => r.pluginId === ctx.pluginId && r.config?._idempotencyKey === key) ?? null;
+        if (matched) {
+          idempotencyRunIds.set(key, matched.id);
+          return matched;
+        }
+      }
+      return null;
     };
 
     ctx.subscriptions.push({
@@ -73,6 +119,8 @@ export default defineServerPlugin({
           ctrl.abort.abort();
         }
         controls.clear();
+        idempotencyRunIds.clear();
+        inflightStarts.clear();
       },
     });
 
@@ -81,6 +129,91 @@ export default defineServerPlugin({
       const dir = configured ? path.resolve(configured) : path.join(ctx.appDataRoot, 'output');
       fs.mkdirSync(dir, { recursive: true });
       return dir;
+    };
+
+    const runMonitoredTraining = async (opts: {
+      run: RunRecord;
+      ctrl: ActiveRunControl;
+      provider: ComputeProvider;
+      engine: TrainingEngine;
+      session: ComputeSession;
+      fallbackSession?: ComputeSession | null;
+      requestedHardware?: unknown;
+      remoteRunDir: string;
+      remoteOutputDir: string;
+      useDrive: boolean;
+      driveOutputDir?: string;
+      localOutputDir: string;
+    }): Promise<void> => {
+      const protectedG4Label = detectProtectedG4Hardware({
+        session: opts.session,
+        fallbackSession: opts.fallbackSession,
+        requestedHardware: opts.requestedHardware,
+      });
+      if (protectedG4Label && opts.ctrl.stopSessionRequested) {
+        opts.ctrl.stopSessionRequested = false;
+        ctx.runs.appendLog(
+          opts.run.id,
+          'warn',
+          formatG4ProtectionLog(opts.session.name, protectedG4Label, 'cancel'),
+        );
+      }
+      const guardedProvider = createG4GuardedProvider(
+        opts.provider,
+        {
+          session: opts.session,
+          fallbackSession: opts.fallbackSession,
+          requestedHardware: opts.requestedHardware,
+        },
+        (targetSession, label) => {
+          ctx.runs.appendLog(opts.run.id, 'warn', formatG4ProtectionLog(targetSession.name, label, 'finish'));
+        },
+      );
+      const runForMonitor = protectedG4Label ? { ...opts.run, autoStop: false } : opts.run;
+      await monitorRemoteAndFinish({
+        ctx,
+        run: runForMonitor,
+        ctrl: opts.ctrl,
+        provider: guardedProvider,
+        engine: opts.engine,
+        session: opts.session,
+        remoteRunDir: opts.remoteRunDir,
+        remoteOutputDir: opts.remoteOutputDir,
+        useDrive: opts.useDrive,
+        driveOutputDir: opts.driveOutputDir,
+        localOutputDir: opts.localOutputDir,
+      });
+      if (
+        protectedG4Label &&
+        !opts.ctrl.pluginDisposing &&
+        !opts.ctrl.cancelled &&
+        opts.run.autoStop &&
+        !opts.session.reused
+      ) {
+        const finished = ctx.runs.getRun(opts.run.id);
+        if (finished?.status === 'completed') {
+          const hasPersistedOutput = Boolean(finished.metrics.localOutputPath || finished.metrics.driveOutputPath);
+          if (!hasPersistedOutput) {
+            ctx.runs.appendLog(
+              opts.run.id,
+              'error',
+              `[!] 零丢数据守卫生效：双路回传均未获得有效文件，已强制保留云卡 ${opts.session.name}（产物位于 ${opts.remoteOutputDir}）`,
+            );
+          }
+          ctx.runs.appendLog(
+            opts.run.id,
+            'info',
+            formatG4ProtectionLog(opts.session.name, protectedG4Label, 'finish'),
+          );
+          const baseMsg = finished.metrics.message || '训练完成';
+          ctx.runs.updateRun(opts.run.id, {
+            metrics: {
+              message: formatG4RetainedRunMessage(baseMsg, opts.session.name),
+              autoStopped: false,
+            },
+          });
+        }
+      }
     };
 
     // Register automatic restart/reload reattach handler (ONLY for already-launched running tasks!)
@@ -97,6 +230,11 @@ export default defineServerPlugin({
       const ov = await provider.getOverview({ bypassCache: true });
       const live = ov.sessions.find((s) => s.name === run.session?.name);
       if (!live) throw new Error(`云端会话 ${run.session.name} 已不存在`);
+      const expectedAcc = normalizeIdempotencyKey(run.config?.expectedAccountId);
+      const liveAcc = normalizeIdempotencyKey(live.accountId);
+      if (expectedAcc && (!liveAcc || liveAcc !== expectedAcc)) {
+        throw new Error(`云端会话 ${live.name} 账号与核准账号（${expectedAcc}）不匹配或缺失，无法自动重附着`);
+      }
       if (live.accountId && ov.activeAccountId && live.accountId !== ov.activeAccountId) {
         throw new Error(`云端会话 ${live.name} 属于其他账号，当前活跃账号不匹配，无法自动重附着`);
       }
@@ -121,13 +259,14 @@ export default defineServerPlugin({
       ctx.runs.appendLog(run.id, 'info', `[+] 服务重启后已自动重附着云端会话 ${live.name}，继续监控与 15m 自动续期`);
       const safeName = sanitizeJobName(String(run.config.jobName || ''), run.id);
       const localOutputDir = resolveSafeLocalOutputDir(getLocalOutputRoot(), safeName);
-      void monitorRemoteAndFinish({
-        ctx,
+      void runMonitoredTraining({
         run,
         ctrl,
         provider,
         engine,
         session: { ...live, reused: Boolean(run.session?.reused) },
+        fallbackSession: run.session,
+        requestedHardware: run.config?.hardware,
         remoteRunDir: run.remoteRunDir,
         remoteOutputDir: `${run.remoteRunDir}/output`,
         useDrive: Boolean(run.config.useDrive && provider.mountStorage),
@@ -232,40 +371,63 @@ export default defineServerPlugin({
       },
     });
 
-    ctx.registerRoute({
-      method: 'POST',
-      path: '/start',
-      handler: async (req) => {
-        const body = (req.body ?? {}) as StartTrainPayload;
+    const startTrainingInternal = async (
+      rawBody: Record<string, unknown>,
+      opts?: { idempotencyKey?: string; expectedAccountId?: string },
+    ): Promise<StartTrainInternalResult> => {
+      const body = rawBody as StartTrainPayload;
+      const hasExplicitExpectedAccount =
+        (opts !== undefined && 'expectedAccountId' in opts && opts.expectedAccountId !== undefined) ||
+        (Object.prototype.hasOwnProperty.call(rawBody, 'expectedAccountId') && rawBody.expectedAccountId !== undefined);
+      const expectedAccountId = normalizeIdempotencyKey(
+        opts?.expectedAccountId !== undefined ? opts.expectedAccountId : body.expectedAccountId,
+      );
+      if (hasExplicitExpectedAccount && !expectedAccountId) {
+        return { ok: false, status: 400, error: '核准算力账号标识无效，拒绝启动训练' };
+      }
+      const idempotencyKey = normalizeIdempotencyKey(opts?.idempotencyKey ?? body._idempotencyKey);
+      if (idempotencyKey) {
+        const existing = findRunByIdempotencyKey(idempotencyKey);
+        if (existing) return { ok: true, status: 200, run: existing, deduplicated: true };
+        const pending = inflightStarts.get(idempotencyKey);
+        if (pending) {
+          const settled = await pending;
+          return settled.ok ? { ...settled, deduplicated: true } : settled;
+        }
+      }
+
+      const executeStart = async (): Promise<StartTrainInternalResult> => {
         const provider = ctx.registry.getComputeProvider(body.providerId);
         if (!provider) {
-          return { status: 400, body: { ok: false, error: '未启用任何算力插件，请先在插件中心启用云端算力插件' } };
+          return { ok: false, status: 400, error: '未启用任何算力插件，请先在插件中心启用云端算力插件' };
         }
         if (!provider.packAndUploadDir || !provider.downloadAndExtractDir) {
           return {
+            ok: false,
             status: 400,
-            body: {
-              ok: false,
-              error: `所选算力插件「${provider.displayName}」未实现目录分片上传/下载能力，暂不支持云端训练`,
-            },
+            error: `所选算力插件「${provider.displayName}」未实现目录分片上传/下载能力，暂不支持云端训练`,
           };
         }
-        const engine = ctx.registry.getTrainingEngine(body.engineId);
-        if (!engine) return { status: 400, body: { ok: false, error: `找不到训练器引擎：${body.engineId}` } };
+        const engineId = typeof body.engineId === 'string' ? body.engineId.trim() : '';
+        if (!engineId) return { ok: false, status: 400, error: '未选择有效训练器引擎，请先选择可用训练器引擎' };
+        const engine = ctx.registry.getTrainingEngine(engineId);
+        if (!engine) return { ok: false, status: 400, error: `找不到训练器引擎：${engineId}` };
+        const datasetId = typeof body.datasetId === 'string' ? body.datasetId.trim() : '';
+        if (!datasetId) return { ok: false, status: 400, error: '未选择有效数据集，请先选择可用数据集' };
         let dataset = null;
         if (body.datasetProviderId) {
           const dp = ctx.registry.getDatasetProvider(body.datasetProviderId);
-          dataset = dp ? await dp.getDataset(body.datasetId) : null;
+          dataset = dp ? await dp.getDataset(datasetId) : null;
         } else {
           for (const dp of ctx.registry.listDatasetProviders()) {
-            const found = await dp.getDataset(body.datasetId).catch(() => null);
+            const found = await dp.getDataset(datasetId).catch(() => null);
             if (found) {
               dataset = found;
               break;
             }
           }
         }
-        if (!dataset) return { status: 400, body: { ok: false, error: `找不到数据集：${body.datasetId}` } };
+        if (!dataset) return { ok: false, status: 400, error: `找不到可用数据集：${datasetId}` };
 
         const resumePath = typeof body.resumeCheckpointPath === 'string' ? body.resumeCheckpointPath.trim() : '';
         if (resumePath) {
@@ -276,7 +438,7 @@ export default defineServerPlugin({
             isFile = false;
           }
           if (!isFile) {
-            return { status: 400, body: { ok: false, error: `找不到有效的断点续训检查点文件：${resumePath}` } };
+            return { ok: false, status: 400, error: `找不到有效的断点续训检查点文件：${resumePath}` };
           }
         }
 
@@ -306,13 +468,13 @@ export default defineServerPlugin({
             maxAttempts: Math.round(assertPositiveFinite('maxAttempts', body.maxAttempts, 20, 0)),
           };
         } catch (err) {
-          return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+          return { ok: false, status: 400, error: err instanceof Error ? err.message : String(err) };
         }
 
         const runId = `train-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
         const grabLock = ctx.runs.acquireGlobalGrabLock(runId);
         if (!grabLock) {
-          return { status: 409, body: { ok: false, error: '当前已有另一项云卡抢占任务正在进行中，请稍候' } };
+          return { ok: false, status: 409, error: '当前已有另一项云卡抢占任务正在进行中，请稍候' };
         }
 
         let safeJobName: string;
@@ -336,6 +498,23 @@ export default defineServerPlugin({
           driveOutputDir = effectiveUseDrive ? `/content/drive/MyDrive/${driveSubdir}/output/${safeJobName}` : undefined;
           localOutputDir = resolveSafeLocalOutputDir(getLocalOutputRoot(), safeJobName);
 
+          const runConfig: Record<string, unknown> = {
+            ...body,
+            ...validatedNums,
+            useDrive: effectiveUseDrive,
+            jobName: safeJobName,
+            driveOutputDir,
+            ...(idempotencyKey ? { _idempotencyKey: idempotencyKey } : {}),
+            ...(expectedAccountId ? { expectedAccountId } : {}),
+          };
+
+          const autoStopEnabled =
+            typeof body.autoStopOnFinish === 'boolean'
+              ? body.autoStopOnFinish
+              : typeof body.autoStop === 'boolean'
+                ? body.autoStop
+                : true;
+
           run = ctx.runs.createRun({
             id: runId,
             pluginId: ctx.pluginId,
@@ -346,10 +525,11 @@ export default defineServerPlugin({
             engineId: engine.id,
             session: null,
             remoteRunDir,
-            config: { ...body, ...validatedNums, useDrive: effectiveUseDrive, jobName: safeJobName, driveOutputDir },
+            config: runConfig,
             metrics: { message: '正在抢占/连接云端 GPU...' },
-            autoStop: body.autoStopOnFinish !== false,
+            autoStop: autoStopEnabled,
           });
+          if (idempotencyKey) idempotencyRunIds.set(idempotencyKey, runId);
 
           ctrl = {
             runId,
@@ -360,11 +540,12 @@ export default defineServerPlugin({
           controls.set(runId, ctrl);
         } catch (err) {
           grabLock.dispose();
-          return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+          return { ok: false, status: 400, error: err instanceof Error ? err.message : String(err) };
         }
 
         void (async () => {
           let session: ComputeSession | null = null;
+          let foreignOrUnverifiedSession = false;
           let trainingLaunched = false;
           let secretsUploaded = false;
           try {
@@ -386,6 +567,17 @@ export default defineServerPlugin({
               ctrl.abort.signal,
             );
             grabLock.dispose();
+            if (expectedAccountId) {
+              const actualAccountId = normalizeIdempotencyKey(session.accountId);
+              if (!actualAccountId || actualAccountId !== expectedAccountId) {
+                foreignOrUnverifiedSession = true;
+                throw new Error(
+                  actualAccountId
+                    ? `分配会话账号（${actualAccountId}）与核准账号（${expectedAccountId}）不一致，已拒绝启动训练并保留该会话未释放`
+                    : `分配会话缺少有效账号标识（核准账号：${expectedAccountId}），已拒绝启动训练并保留该会话未释放`,
+                );
+              }
+            }
             ctx.runs.updateRun(runId, { session });
 
             // Step B: Optional Drive mount
@@ -448,7 +640,7 @@ export default defineServerPlugin({
               runId,
               jobName: safeJobName,
               engineId: engine.id,
-              recipeId: body.recipeId,
+              recipeId: typeof body.recipeId === 'string' ? body.recipeId : '',
               datasetId: dataset.id,
               datasetName: dataset.name,
               datasetLocalPath: dataset.localPath,
@@ -546,13 +738,13 @@ echo $! > ${shQuote(`${remoteRunDir}/train.pid`)}`,
             if (!launchRes.ok) throw new Error(launchRes.error || '启动远端训练进程失败');
             trainingLaunched = true;
 
-            await monitorRemoteAndFinish({
-              ctx,
+            await runMonitoredTraining({
               run: ctx.runs.getRun(runId)!,
               ctrl,
               provider,
               engine,
               session,
+              requestedHardware: body.hardware,
               remoteRunDir,
               remoteOutputDir,
               useDrive: effectiveUseDrive,
@@ -566,32 +758,53 @@ echo $! > ${shQuote(`${remoteRunDir}/train.pid`)}`,
             }
             const msg = err instanceof Error ? err.message : String(err);
             ctx.runs.appendLog(runId, 'error', `[!] 任务中止：${msg}`);
-            if (session && secretsUploaded && !trainingLaunched) {
+            if (session && !foreignOrUnverifiedSession && secretsUploaded && !trainingLaunched) {
               await provider
                 .exec(session, `rm -f ${shQuote(remoteSecretsPath)}`, { timeoutMs: 15_000, ignoreCancel: true })
                 .catch(() => {});
             }
-            const shouldReleaseOnFail = session
-              ? ctrl.cancelled
-                ? shouldAutoStopAfterFinish({
-                    autoStop: run.autoStop,
-                    reused: Boolean(session.reused),
-                    downloadedLocal: false,
-                    syncedDrive: false,
-                    cancelledByUser: true,
-                    stopSessionOnCancel: ctrl.stopSessionRequested,
-                  })
-                : Boolean(!session.reused && !trainingLaunched && run.autoStop)
-              : false;
-            if (session && shouldReleaseOnFail) {
+            const releaseDecision = evaluateCatchSessionRelease({
+              session,
+              requestedHardware: body.hardware,
+              foreignOrUnverifiedSession,
+              cancelledByUser: ctrl.cancelled,
+              stopSessionOnCancel: ctrl.stopSessionRequested,
+              autoStop: run.autoStop,
+              trainingLaunched,
+            });
+            let releasedOnFail = false;
+            if (session && releaseDecision.shouldRelease) {
               ctx.runs.appendLog(runId, 'warn', `[*] 正在回收云卡 ${session.name} 避免空转计费...`);
-              await provider.release(session).catch(() => {});
+              try {
+                await provider.release(session);
+                releasedOnFail = true;
+              } catch (releaseErr) {
+                ctx.runs.appendLog(
+                  runId,
+                  'warn',
+                  `[!] 任务失败后自动回收云卡 ${session.name} 失败，请前往云端算力页手动确认：${releaseErr instanceof Error ? releaseErr.message : String(releaseErr)}`,
+                );
+              }
+            } else if (session && releaseDecision.blockedByG4Guard && releaseDecision.protectedHardwareLabel) {
+              ctx.runs.appendLog(
+                runId,
+                'warn',
+                formatG4ProtectionLog(
+                  session.name,
+                  releaseDecision.protectedHardwareLabel,
+                  ctrl.cancelled ? 'cancel' : 'failure',
+                ),
+              );
             }
+            const finalMessage =
+              session && releaseDecision.blockedByG4Guard && releaseDecision.protectedHardwareLabel
+                ? formatG4RetainedRunMessage(msg, session.name)
+                : msg;
             ctx.runs.updateRun(runId, {
-              status: ctrl.cancelled ? 'stopped' : 'failed',
+              status: !foreignOrUnverifiedSession && ctrl.cancelled ? 'stopped' : 'failed',
               metrics: {
-                message: msg,
-                autoStopped: shouldReleaseOnFail,
+                message: finalMessage,
+                autoStopped: releasedOnFail,
                 authUrl: undefined,
                 authAccountEmail: undefined,
               },
@@ -602,7 +815,89 @@ echo $! > ${shQuote(`${remoteRunDir}/train.pid`)}`,
           }
         })();
 
-        return { body: { ok: true, run } };
+        return { ok: true, status: 200, run };
+      };
+
+      const startPromise = executeStart();
+      if (idempotencyKey) {
+        inflightStarts.set(idempotencyKey, startPromise);
+      }
+      try {
+        return await startPromise;
+      } finally {
+        if (idempotencyKey && inflightStarts.get(idempotencyKey) === startPromise) {
+          inflightStarts.delete(idempotencyKey);
+        }
+      }
+    };
+
+    const cancelTrainingInternal = async (
+      runId: string,
+      opts?: { stopSession?: boolean },
+    ): Promise<CancelTrainInternalResult> => {
+      if (!runId) return { ok: false, status: 400, error: '缺少 runId' };
+      const ctrl = controls.get(runId);
+      if (ctrl) {
+        ctrl.cancelled = true;
+        const currentRun = ctx.runs.getRun(runId);
+        const protectedG4Label = detectProtectedG4Hardware({
+          session: currentRun?.session,
+          requestedHardware: currentRun?.config?.hardware,
+        });
+        if (opts?.stopSession && protectedG4Label) {
+          ctx.runs.appendLog(
+            runId,
+            'warn',
+            formatG4ProtectionLog(currentRun?.session?.name || runId, protectedG4Label, 'cancel'),
+          );
+        } else {
+          ctrl.stopSessionRequested = ctrl.stopSessionRequested || Boolean(opts?.stopSession);
+        }
+        ctrl.abort.abort();
+        ctx.runs.updateRun(runId, {
+          status: 'cancelling',
+          metrics: { message: '正在安全中止训练...', authUrl: undefined, authAccountEmail: undefined },
+        });
+        return { ok: true, status: 200 };
+      }
+      return { ok: false, status: 404, error: '未找到活跃中的该训练任务' };
+    };
+
+    const workloadDisposable = ctx.registry.registerTrainingWorkload?.({
+      id: ctx.pluginId,
+      displayName: ctx.manifest?.name || '云端炼丹工坊',
+      startTraining: async (payload, opts) => {
+        const res = await startTrainingInternal(payload, opts);
+        if (!res.ok) return { accepted: false, status: res.status, error: res.error };
+        return {
+          accepted: true,
+          runId: res.run.id,
+          run: res.run,
+          deduplicated: res.deduplicated,
+          status: res.status,
+        };
+      },
+      cancelTraining: async (runId, opts) => {
+        const res = await cancelTrainingInternal(runId, opts);
+        return res.ok
+          ? { accepted: true, status: res.status }
+          : { accepted: false, status: res.status, error: res.error };
+      },
+      findRunByIdempotencyKey: (key) => findRunByIdempotencyKey(key),
+    });
+    if (workloadDisposable && !ctx.subscriptions.includes(workloadDisposable)) {
+      ctx.subscriptions.push(workloadDisposable);
+    }
+
+    ctx.registerRoute({
+      method: 'POST',
+      path: '/start',
+      handler: async (req) => {
+        const raw = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+        const res = await startTrainingInternal(raw);
+        return res.ok
+          ? { status: res.status, body: { ok: true, run: res.run } }
+          : { status: res.status, body: { ok: false, error: res.error } };
       },
     });
 
@@ -632,19 +927,10 @@ echo $! > ${shQuote(`${remoteRunDir}/train.pid`)}`,
       path: '/cancel',
       handler: async (req) => {
         const body = (req.body ?? {}) as { runId?: string; stopSession?: boolean };
-        if (!body.runId) return { status: 400, body: { ok: false, error: '缺少 runId' } };
-        const ctrl = controls.get(body.runId);
-        if (ctrl) {
-          ctrl.cancelled = true;
-          ctrl.stopSessionRequested = Boolean(body.stopSession);
-          ctrl.abort.abort();
-          ctx.runs.updateRun(body.runId, {
-            status: 'cancelling',
-            metrics: { message: '正在安全中止训练...', authUrl: undefined, authAccountEmail: undefined },
-          });
-          return { body: { ok: true } };
-        }
-        return { status: 404, body: { ok: false, error: '未找到活跃中的该训练任务' } };
+        const res = await cancelTrainingInternal(body.runId ?? '', { stopSession: body.stopSession });
+        return res.ok
+          ? { status: res.status, body: { ok: true } }
+          : { status: res.status, body: { ok: false, error: res.error } };
       },
     });
   },
