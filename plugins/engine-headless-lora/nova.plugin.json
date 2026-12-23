@@ -4,7 +4,7 @@
   "version": "2.0.0",
   "apiVersion": "1",
   "category": "training-engine",
-  "description": "云端按需拉取无头训练内核，内置 Anima / MOSS-Image / FLUX 配方，支持 Git Commit 版本锁定、一键检查上游更新与外部 JSON 配方热导入",
+  "description": "云端按需拉取无头训练内核，基于声明式 ModelProfile v2 内置 Anima / MOSS-Image / FLUX / SDXL / DiT 5 套参考画像，支持显存估算与冲突修复、Git 版本锁与失败回滚及外部 JSON 热导入",
   "author": "Nova Studio",
   "entry": {
     "server": "./dist/server.mjs"

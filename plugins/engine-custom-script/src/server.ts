@@ -5,23 +5,67 @@ import {
   TrainingRecipeSchema,
   type PluginContext,
   type RemoteFilePayload,
-  type RemoteTrainContext,
   type TrainingEngine,
   type TrainingRecipe,
   type TrainJobSpec,
   type TrainProgressEvent,
+  type TrainTelemetryEvent,
 } from '@nova/plugin-sdk';
+import {
+  buildCustomGracefulStopScript,
+  buildCustomInstallScript,
+  buildCustomSmokeTestScript,
+  buildRedactedEnvPreview,
+  buildStandardEnvVars,
+  renderCommandTemplate,
+  resolveGracefulStopFile,
+  resolveModelsDir,
+  resolveRemoteResumePath,
+  shQuote,
+  STANDARD_ENV_VAR_NAMES,
+  type EnvPreviewRequest,
+  type EnvPreviewResult,
+} from './envBuilder.js';
+import { assembleLaunchScript, buildOptionalTemplateEnvVars } from './launchWrapper.js';
+import {
+  compileSafeRegex,
+  isTelemetryPrefixedLine,
+  parseTelemetryLine,
+  parseWithCompiledRegex,
+  parseWithCustomRegex,
+  sanitizeForRemoteSpec,
+} from './protocol.js';
+import {
+  atomicWriteJson,
+  createTemplateStore,
+  TemplateStoreError,
+  type CustomScriptTemplate,
+} from './templates.js';
 
-export function shQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
+export {
+  buildCustomGracefulStopScript,
+  buildCustomInstallScript,
+  buildCustomSmokeTestScript,
+  buildRedactedEnvPreview,
+  buildStandardEnvVars,
+  parseWithCompiledRegex,
+  parseWithCustomRegex,
+  renderCommandTemplate,
+  resolveGracefulStopFile,
+  resolveModelsDir,
+  resolveRemoteResumePath,
+  shQuote,
+  STANDARD_ENV_VAR_NAMES,
+  type EnvPreviewRequest,
+  type EnvPreviewResult,
+};
 
 const DEFAULT_CUSTOM_RECIPE: TrainingRecipe = {
   id: 'custom-script-default',
   engineId: 'nova.engine-custom-script',
   name: '自定义脚本通用模板',
   modelArch: 'custom',
-  description: '零代码填写安装脚本与启动命令模板，自动接入抢卡、日志监控与零丢数据回收',
+  description: '零代码填写安装脚本与启动命令模板，自动接入标准 __NOVA_TELEMETRY__ 遥测、早停与零丢数据回收',
   recommendedGpu: 'L4',
   minVramGb: 16,
   estimatedSecPerStepL4: 4.0,
@@ -39,128 +83,49 @@ const DEFAULT_CUSTOM_RECIPE: TrainingRecipe = {
     cacheTextEmbeddings: false,
   },
   advancedFields: [
-    {
-      key: 'customInstallScript',
-      label: '本次任务覆盖安装脚本（选填）',
-      type: 'textarea',
-      placeholder: '留空使用引擎默认安装脚本（支持多行 Bash）',
-    },
+    { key: 'customInstallScript', label: '本次任务覆盖安装脚本（选填）', type: 'textarea', placeholder: '留空使用引擎默认安装脚本（支持多行 Bash）' },
     {
       key: 'customLaunchTemplate',
       label: '本次任务覆盖启动命令（选填）',
       type: 'textarea',
-      placeholder: '可用变量：{{DATASET_DIR}} {{OUTPUT_DIR}} {{STEPS}} {{LR}} {{RANK}} {{JOB_NAME}} {{TRIGGER}}',
+      placeholder: '可用变量：{{DATASET_DIR}} {{OUTPUT_DIR}} {{MODELS_DIR}} {{STEPS}} {{LR}} {{RANK}} {{JOB_NAME}} {{TRIGGER_WORD}}',
     },
   ],
-  warnings: ['请确保自定义脚本将权重输出写入 {{OUTPUT_DIR}}，以便结束时自动打包并分片回传本机。'],
+  warnings: ['请确保自定义脚本将权重输出写入 {{OUTPUT_DIR}}，并按需监听 $NOVA_GRACEFUL_STOP_FILE 实现优雅早停。'],
 };
-
-/**
- * Safely renders a shell command template:
- * - Numeric variables are interpolated as plain numbers.
- * - String variables are strictly POSIX single-quoted so spaces and metacharacters cannot split tokens or inject commands.
- */
-export function renderCommandTemplate(template: string, vars: Record<string, string | number>): string {
-  return template.replace(/\{\{([A-Z0-9_]+)\}\}/g, (_m, key: string) => {
-    if (!(key in vars)) return '';
-    const v = vars[key];
-    if (typeof v === 'number') {
-      return Number.isFinite(v) ? String(v) : '0';
-    }
-    return shQuote(String(v ?? ''));
-  });
-}
-
-function compileSafeRegex(pattern: string, flags?: string): RegExp | null {
-  if (!pattern || pattern.length > 256) return null;
-  try {
-    return new RegExp(pattern, flags);
-  } catch {
-    return null;
-  }
-}
-
-export function parseWithCompiledRegex(
-  line: string,
-  stepRe: RegExp | null,
-  lossRe: RegExp | null,
-): TrainProgressEvent | null {
-  const clipped = line.length > 512 ? line.slice(0, 512) : line;
-  let step: number | undefined;
-  let totalSteps: number | undefined;
-  let loss: number | undefined;
-  if (stepRe) {
-    const sm = clipped.match(stepRe);
-    if (sm && sm[1]) {
-      const s = Number(sm[1]);
-      if (Number.isFinite(s)) step = s;
-      if (sm[2]) {
-        const t = Number(sm[2]);
-        if (Number.isFinite(t)) totalSteps = t;
-      }
-    }
-  }
-  if (lossRe) {
-    const lm = clipped.match(lossRe);
-    if (lm && lm[1]) {
-      const l = Number(lm[1]);
-      if (Number.isFinite(l)) loss = l;
-    }
-  }
-  if (step === undefined && loss === undefined) return null;
-  return { step, totalSteps, loss };
-}
-
-export function parseWithCustomRegex(
-  line: string,
-  stepPattern: string,
-  lossPattern: string,
-): TrainProgressEvent | null {
-  return parseWithCompiledRegex(line, compileSafeRegex(stepPattern), compileSafeRegex(lossPattern, 'i'));
-}
-
-export function buildCustomInstallScript(defaultScript: string, spec?: TrainJobSpec): string {
-  const override =
-    typeof spec?.extraConfig?.customInstallScript === 'string' && spec.extraConfig.customInstallScript.trim()
-      ? spec.extraConfig.customInstallScript.trim()
-      : '';
-  const body = override || defaultScript || 'echo "ready"';
-  return `set -euo pipefail\n${body}`;
-}
 
 export default defineServerPlugin({
   activate(ctx: PluginContext) {
     const customRecipesFile = path.join(ctx.dataDir, 'recipes.json');
+    const templateStore = createTemplateStore(ctx.dataDir);
+    const hasStorageProvider = (): boolean =>
+      typeof ctx.registry.listStorageProviders === 'function' && ctx.registry.listStorageProviders().length > 0;
+
     const loadExtra = (): TrainingRecipe[] => {
       if (!fs.existsSync(customRecipesFile)) return [];
       try {
-        const raw = JSON.parse(fs.readFileSync(customRecipesFile, 'utf8')) as unknown[];
-        return raw
-          .map((x) => TrainingRecipeSchema.safeParse(x))
-          .filter((r) => r.success)
-          .map((r) => r.data);
+        const raw = JSON.parse(fs.readFileSync(customRecipesFile, 'utf8')) as unknown;
+        if (!Array.isArray(raw)) return [];
+        return raw.map((x) => TrainingRecipeSchema.safeParse(x)).filter((r) => r.success).map((r) => r.data);
       } catch {
         return [];
       }
     };
-    const saveExtra = (list: TrainingRecipe[]): void => {
-      const tmp = `${customRecipesFile}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(list, null, 2), 'utf8');
-      fs.renameSync(tmp, customRecipesFile);
+    const resolveTemplateForSpec = (spec?: TrainJobSpec): CustomScriptTemplate | null => {
+      const tid = typeof spec?.extraConfig?.templateId === 'string' ? spec.extraConfig.templateId.trim() : '';
+      return tid ? templateStore.get(tid) : null;
     };
 
-    let cachedStepRe = compileSafeRegex(ctx.settings.get<string>('stepRegex', '(\\d+)\\s*/\\s*(\\d+)'));
-    let cachedLossRe = compileSafeRegex(
-      ctx.settings.get<string>('lossRegex', 'loss[:=]\\s*([0-9]+(?:\\.[0-9]+)?)'),
-      'i',
-    );
+    const reloadRegexes = () => ({
+      stepRe: compileSafeRegex(ctx.settings.get<string>('stepRegex', '(\\d+)\\s*/\\s*(\\d+)')),
+      lossRe: compileSafeRegex(ctx.settings.get<string>('lossRegex', 'loss[:=]\\s*([0-9]+(?:\\.[0-9]+)?)'), 'i'),
+    });
+    let { stepRe: cachedStepRe, lossRe: cachedLossRe } = reloadRegexes();
     const subSettings = ctx.events.on('settings.changed', (ev) => {
       if (ev.scope === ctx.pluginId) {
-        cachedStepRe = compileSafeRegex(ctx.settings.get<string>('stepRegex', '(\\d+)\\s*/\\s*(\\d+)'));
-        cachedLossRe = compileSafeRegex(
-          ctx.settings.get<string>('lossRegex', 'loss[:=]\\s*([0-9]+(?:\\.[0-9]+)?)'),
-          'i',
-        );
+        const next = reloadRegexes();
+        cachedStepRe = next.stepRe;
+        cachedLossRe = next.lossRe;
       }
     });
     ctx.subscriptions.push(subSettings);
@@ -168,7 +133,7 @@ export default defineServerPlugin({
     const engine: TrainingEngine = {
       id: ctx.pluginId,
       displayName: '万能自定义脚本引擎（零代码扩展）',
-      description: '通过自定义安装脚本 + 启动命令模板 + 日志正则，零代码接入任意训练器',
+      description: '通过自定义安装脚本 + 启动命令模板 + __NOVA_TELEMETRY__ JSONL 遥测与安全正则，零代码接入任意训练器',
       getVersionInfo: async () => ({ pinnedRef: 'custom-script', mode: 'custom' }),
       listRecipes: async () => [DEFAULT_CUSTOM_RECIPE, ...loadExtra()],
       importRecipe: async (recipe) => {
@@ -178,95 +143,118 @@ export default defineServerPlugin({
         }
         const list = loadExtra().filter((r) => r.id !== parsed.id);
         list.push(parsed);
-        saveExtra(list);
+        atomicWriteJson(customRecipesFile, list);
         return parsed;
       },
       deleteRecipe: async (recipeId) => {
         const prev = loadExtra();
         const next = prev.filter((r) => r.id !== recipeId);
         if (next.length === prev.length) return false;
-        saveExtra(next);
+        atomicWriteJson(customRecipesFile, next);
         return true;
       },
-      buildInstallScript: (_runCtx, spec) => {
-        const defaultScript = ctx.settings.get<string>('installScript', 'echo "ready"');
-        return buildCustomInstallScript(defaultScript, spec);
-      },
+      buildInstallScript: (_runCtx, spec) =>
+        buildCustomInstallScript(ctx.settings.get<string>('installScript', 'echo "ready"'), spec, resolveTemplateForSpec(spec)),
       buildJobFiles: (spec, runCtx): RemoteFilePayload[] => {
         const { datasetLocalPath: _omitLocal, resumeCheckpointPath: _omitCkpt, ...remoteSafeSpec } = spec;
-        return [
-          {
-            remotePath: `${runCtx.remoteRunDir}/job_spec.json`,
-            content: JSON.stringify(remoteSafeSpec, null, 2),
-            mode: '0644',
-          },
-        ];
+        const sanitized = sanitizeForRemoteSpec(remoteSafeSpec);
+        return [{ remotePath: `${runCtx.remoteRunDir}/job_spec.json`, content: JSON.stringify(sanitized, null, 2), mode: '0644' }];
       },
       buildLaunchScript: (spec, runCtx) => {
+        const linked = resolveTemplateForSpec(spec);
         const tpl =
-          (typeof spec.extraConfig.customLaunchTemplate === 'string' && spec.extraConfig.customLaunchTemplate.trim()) ||
+          (typeof spec.extraConfig?.customLaunchTemplate === 'string' && spec.extraConfig.customLaunchTemplate.trim()) ||
+          linked?.launchCommand ||
           ctx.settings.get<string>('launchTemplate', 'echo "No launch template configured"');
+        const envVars = {
+          ...buildStandardEnvVars(spec, runCtx, { hasStorageProvider: hasStorageProvider() }),
+          ...buildOptionalTemplateEnvVars(spec),
+        };
         const cmd = renderCommandTemplate(tpl, {
+          RUN_ID: envVars.NOVA_RUN_ID ?? runCtx.runId,
           DATASET_DIR: runCtx.remoteDatasetDir,
           OUTPUT_DIR: runCtx.remoteOutputDir,
+          MODELS_DIR: envVars.NOVA_MODELS_DIR ?? '',
           RUN_DIR: runCtx.remoteRunDir,
           STEPS: spec.steps,
           LR: spec.learningRate,
           RANK: spec.loraRank,
           JOB_NAME: spec.jobName,
           TRIGGER: spec.triggerWord,
+          TRIGGER_WORD: spec.triggerWord,
           BATCH_SIZE: spec.batchSize,
           GRAD_ACCUM: spec.gradAccum,
           SAVE_EVERY: spec.saveEvery,
           RESOLUTION: spec.resolution,
+          RESUME_PATH: envVars.NOVA_RESUME_PATH ?? '',
+          GRACEFUL_STOP_FILE: envVars.NOVA_GRACEFUL_STOP_FILE ?? resolveGracefulStopFile(runCtx),
         });
-        const qSecrets = shQuote(runCtx.remoteSecretsPath);
-        const qOut = shQuote(runCtx.remoteOutputDir);
-        const qExit = shQuote(`${runCtx.remoteRunDir}/train.exit`);
-        return `#!/usr/bin/env bash
-set -euo pipefail
-rc_written=0
-cleanup() {
-  local st=$?
-  rm -f ${qSecrets}
-  if [ "$rc_written" -eq 0 ]; then
-    echo "$st" > ${qExit}
-  fi
-}
-trap cleanup EXIT
-export NOVA_DATASET_DIR=${shQuote(runCtx.remoteDatasetDir)}
-export NOVA_OUTPUT_DIR=${shQuote(runCtx.remoteOutputDir)}
-export NOVA_RUN_DIR=${shQuote(runCtx.remoteRunDir)}
-export NOVA_STEPS=${shQuote(String(spec.steps))}
-export NOVA_LR=${shQuote(String(spec.learningRate))}
-export NOVA_RANK=${shQuote(String(spec.loraRank))}
-export NOVA_JOB_NAME=${shQuote(spec.jobName)}
-export NOVA_TRIGGER=${shQuote(spec.triggerWord)}
-export NOVA_BATCH_SIZE=${shQuote(String(spec.batchSize))}
-export NOVA_GRAD_ACCUM=${shQuote(String(spec.gradAccum))}
-export NOVA_SAVE_EVERY=${shQuote(String(spec.saveEvery))}
-export NOVA_RESOLUTION=${shQuote(String(spec.resolution))}
-if [ -f ${qSecrets} ]; then
-  chmod 600 ${qSecrets}
-  set -a
-  source ${qSecrets}
-  set +a
-  rm -f ${qSecrets}
-fi
-mkdir -p ${qOut}
-set +e
-(
-  set -euo pipefail
-  ${cmd}
-)
-rc=$?
-echo "$rc" > ${qExit}
-rc_written=1
-exit $rc`;
+        return assembleLaunchScript({ runCtx, envVars, renderedCommand: cmd });
       },
-      parseLogLine: (line) => parseWithCompiledRegex(line, cachedStepRe, cachedLossRe),
+      buildSmokeTestScript: (spec, runCtx) =>
+        buildCustomSmokeTestScript(spec, runCtx, { hasStorageProvider: hasStorageProvider() }),
+      buildGracefulStopScript: (runCtx) => buildCustomGracefulStopScript(runCtx),
+      parseTelemetryLine: (line): TrainTelemetryEvent | null => {
+        const telemetry = parseTelemetryLine(line);
+        if (isTelemetryPrefixedLine(line)) return telemetry;
+        const regexMetric = parseWithCompiledRegex(line, cachedStepRe, cachedLossRe);
+        if (!telemetry && !regexMetric) return null;
+        return { ...(regexMetric ?? {}), ...(telemetry ?? {}) };
+      },
+      parseLogLine: (line): TrainProgressEvent | null => {
+        if (isTelemetryPrefixedLine(line)) {
+          const ev = parseTelemetryLine(line);
+          if (!ev) return null;
+          if (ev.step === undefined && ev.loss === undefined && ev.speedText === undefined) return null;
+          return { step: ev.step, totalSteps: ev.totalSteps, loss: ev.loss, speedText: ev.speedText };
+        }
+        return parseWithCompiledRegex(line, cachedStepRe, cachedLossRe);
+      },
     };
-
     ctx.registry.registerTrainingEngine(engine);
+
+    if (typeof ctx.registerRoute === 'function') {
+      ctx.registerRoute({ method: 'GET', path: '/templates', handler: () => ({ status: 200, body: { ok: true, templates: templateStore.list() } }) });
+      ctx.registerRoute({
+        method: 'POST',
+        path: '/templates',
+        handler: (req) => {
+          try {
+            return { status: 200, body: { ok: true, template: templateStore.save(req.body) } };
+          } catch (err) {
+            if (err instanceof TemplateStoreError) return { status: err.status, body: { ok: false, error: err.message } };
+            return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+          }
+        },
+      });
+      ctx.registerRoute({
+        method: 'DELETE',
+        path: '/templates/:id',
+        handler: (req) => {
+          const id = (req.params.id ?? '').trim();
+          if (!id) return { status: 400, body: { ok: false, error: '缺少模板 ID' } };
+          try {
+            const deleted = templateStore.remove(id);
+            if (!deleted) return { status: 404, body: { ok: false, error: '找不到指定的自定义模板' } };
+            return { status: 200, body: { ok: true, deleted: true, id } };
+          } catch (err) {
+            if (err instanceof TemplateStoreError) return { status: err.status, body: { ok: false, error: err.message } };
+            return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+          }
+        },
+      });
+      ctx.registerRoute({
+        method: 'POST',
+        path: '/env-preview',
+        handler: (req) => {
+          const payload = (req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as EnvPreviewRequest;
+          const hasCoreHfToken = Boolean(typeof ctx.settings.getCore === 'function' && ctx.settings.getCore<string>('hfToken', '').trim());
+          return {
+            status: 200,
+            body: { ok: true, ...buildRedactedEnvPreview(payload, { hasStorageProvider: hasStorageProvider(), hasCoreHfToken }) },
+          };
+        },
+      });
+    }
   },
 });

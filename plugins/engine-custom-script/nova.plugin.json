@@ -4,7 +4,7 @@
   "version": "2.0.0",
   "apiVersion": "1",
   "category": "training-engine",
-  "description": "零代码接入任意全新开源或自研训练器（如 musubi-tuner / kohya-ss / SimpleTuner / 自定义 PyTorch 脚本）",
+  "description": "零代码接入任意开源或自研训练器，支持 __NOVA_TELEMETRY__ 标准 JSONL 遥测、3 套内置模板、早停协议与安全正则",
   "author": "Nova Studio",
   "entry": {
     "server": "./dist/server.mjs"
@@ -24,7 +24,7 @@
       {
         "key": "launchTemplate",
         "label": "默认训练启动命令模板",
-        "description": "可用变量：{{DATASET_DIR}}、{{OUTPUT_DIR}}、{{STEPS}}、{{LR}}、{{RANK}}、{{JOB_NAME}}、{{TRIGGER}}",
+        "description": "可用变量：{{RUN_ID}}、{{DATASET_DIR}}、{{OUTPUT_DIR}}、{{MODELS_DIR}}、{{STEPS}}、{{LR}}、{{RANK}}、{{RESOLUTION}}、{{JOB_NAME}}、{{TRIGGER_WORD}}、{{TRIGGER}}、{{RESUME_PATH}}、{{GRACEFUL_STOP_FILE}}",
         "type": "textarea",
         "defaultValue": "python3 train.py --data {{DATASET_DIR}} --out {{OUTPUT_DIR}} --steps {{STEPS}} --lr {{LR}}"
       },

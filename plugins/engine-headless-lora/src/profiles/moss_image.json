@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 2,
+  "id": "moss_image",
+  "name": "MOSS-Image LoRA（L4 防 OOM 预设）",
+  "family": "moss_image",
+  "engineAdapter": "ai-toolkit-moss",
+  "tags": ["te-heavy", "dit", "l4-verified"],
+  "isBuiltin": true,
+  "assets": [
+    {
+      "role": "transformer",
+      "sourceType": "huggingface",
+      "repoOrUrl": "OpenMOSS-Team/MOSS-Image",
+      "revision": "main",
+      "targetSubdir": "",
+      "requiresAuth": false
+    }
+  ],
+  "vram": {
+    "baseModelGb": 22.0,
+    "quantizedModelGb": 14.0,
+    "teOffloadSavingGb": 5.5,
+    "perBatch1024Gb": 3.0,
+    "rank32OverheadGb": 0.8,
+    "minSupportedVramGb": 16,
+    "recommendedVramGb": 24
+  },
+  "capabilities": {
+    "supportsQuantize": true,
+    "quantizeModes": ["qfloat8", "fp8", "none"],
+    "supportsTeCache": true,
+    "supportsGradientCheckpointing": true,
+    "supportsMidSampling": true,
+    "supportsResume": true,
+    "supportedResolutions": [512, 768, 1024]
+  },
+  "defaults": {
+    "steps": 2000,
+    "learningRate": 0.0001,
+    "loraRank": 32,
+    "batchSize": 1,
+    "gradAccum": 2,
+    "resolution": 1024,
+    "saveEvery": 250,
+    "optimizer": "adamw8bit",
+    "scheduler": "constant",
+    "dtype": "bf16",
+    "quantizeMode": "qfloat8",
+    "cacheTextEmbeddings": true,
+    "disableSampling": true,
+    "sampleEvery": 500
+  },
+  "advancedFields": [
+    {
+      "key": "modelNameOrPath",
+      "label": "底模 Repo / 路径",
+      "type": "text",
+      "defaultValue": "OpenMOSS-Team/MOSS-Image"
+    },
+    {
+      "key": "optimizer",
+      "label": "优化器",
+      "type": "select",
+      "defaultValue": "adamw8bit",
+      "options": [
+        { "label": "AdamW8Bit", "value": "adamw8bit" }
+      ]
+    }
+  ],
+  "conflictRules": [
+    {
+      "id": "moss-te-cache-required",
+      "when": { "cacheTextEmbeddings": false, "maxVramGb": 24 },
+      "severity": "error",
+      "message": "MOSS-Image 在 24G 显卡须开启 TE 缓存防 OOM",
+      "autoFixPatch": { "cacheTextEmbeddings": true }
+    },
+    {
+      "id": "moss-no-quant-24g",
+      "when": { "quantizeMode": "none", "maxVramGb": 24 },
+      "severity": "error",
+      "message": "MOSS-Image 在 24G 显卡建议启用 qfloat8 量化",
+      "autoFixPatch": { "quantizeMode": "qfloat8" }
+    }
+  ],
+  "estimatedSecPerStepL4": 8.5,
+  "outputFormat": "safetensors"
+}

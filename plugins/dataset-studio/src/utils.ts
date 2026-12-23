@@ -1,207 +1,212 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  readSafeCaptionFile,
+  UNSAFE_SYMLINK_ERROR_CODE,
+  type CaptionStatus,
+  type SafeCaptionReadResult,
+} from './captionFs.js';
+import { IMAGE_EXTS, normalizePathForCmp, withTrailingSep } from './pathSafety.js';
 
-const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
-export const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif']);
+export {
+  decodeZipEntryName,
+  getImageMime,
+  IMAGE_EXTS,
+  isPathContainedOrEqualReal,
+  isPathContainedReal,
+  isSameOrNested,
+  pathExistsOrSymlink,
+  resolveSafeChildPath,
+  resolveSingleSegmentChild,
+  safeDeleteDatasetDir,
+  sanitizeDatasetName,
+  validateArchiveEntryPath,
+} from './pathSafety.js';
 
-export function getImageMime(ext: string): string {
-  switch (ext.toLowerCase()) {
-    case '.png':
-      return 'image/png';
-    case '.webp':
-      return 'image/webp';
-    case '.gif':
-      return 'image/gif';
-    case '.bmp':
-      return 'image/bmp';
-    default:
-      return 'image/jpeg';
-  }
+export {
+  assertSafeCaptionTarget,
+  CaptionReadError,
+  hashCaptionBytes,
+  hashCaptionContent,
+  INVALID_UTF8_ERROR_CODE,
+  readCaptionFileAtPath,
+  readSafeCaptionFile,
+  removeCaptionSafely,
+  UNSAFE_SYMLINK_ERROR_CODE,
+  UnsafeCaptionPathError,
+  writeCaptionAtomically,
+  type CaptionReadFailure,
+  type CaptionStatus,
+  type SafeCaptionReadErrorDetail,
+  type SafeCaptionReadResult,
+} from './captionFs.js';
+
+export const MAX_SCAN_DEPTH = 32;
+
+export interface WalkedImageFile {
+  filename: string;
+  fullPath: string;
+  dirPath: string;
+  ext: string;
+  size: number;
+  mtimeMs: number;
 }
 
-export function pathExistsOrSymlink(targetPath: string): boolean {
-  try {
-    fs.lstatSync(targetPath);
-    return true;
-  } catch {
-    return false;
-  }
+export interface WalkDatasetResult {
+  images: WalkedImageFile[];
+  totalFiles: number;
+  totalBytes: number;
+  truncatedByDepth: boolean;
+  maxDepthReached: number;
+  signature: string;
 }
 
-export function sanitizeDatasetName(raw: string): string {
-  const cleaned = raw
-    .trim()
-    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
-    .replace(/\.+$/g, '')
-    .replace(/\s+/g, '_')
-    .slice(0, 80);
-  if (!cleaned || cleaned === '.' || cleaned === '..' || WINDOWS_RESERVED.test(cleaned)) {
-    return '';
-  }
-  return cleaned;
+export interface CaptionInspection {
+  caption: string;
+  hasCaptionFile: boolean;
+  hasCaption: boolean;
+  captionStatus: CaptionStatus;
+  captionEditable: boolean;
+  captionError?: string;
+  captionErrorCode?: string;
 }
 
-export function resolveSafeChildPath(rootDir: string, name: string): string | null {
-  if (!name || name.includes('\0')) return null;
-  const root = path.resolve(rootDir);
-  const full = path.resolve(root, name);
-  const rootCmp = process.platform === 'win32' ? root.toLowerCase() : root;
-  const fullCmp = process.platform === 'win32' ? full.toLowerCase() : full;
-  if (!fullCmp.startsWith(rootCmp + path.sep)) return null;
-  return full;
+export interface ScannedDatasetItem extends CaptionInspection {
+  filename: string;
+  size: number;
 }
 
-export function resolveSingleSegmentChild(rootDir: string, name: string): string | null {
-  if (!name || name.includes('\0') || name.includes('/') || name.includes('\\')) return null;
-  if (name === '.' || name === '..') return null;
-  if (/[<>:"|?*\x00-\x1F]/.test(name)) return null;
-  const trimmed = name.replace(/[. ]+$/g, '');
-  if (!trimmed || WINDOWS_RESERVED.test(trimmed)) return null;
-  const root = path.resolve(rootDir);
-  const full = path.resolve(root, name);
-  const rootCmp = process.platform === 'win32' ? root.toLowerCase() : root;
-  const parentCmp = process.platform === 'win32' ? path.dirname(full).toLowerCase() : path.dirname(full);
-  if (parentCmp !== rootCmp) return null;
-  return full;
-}
-
-export function isPathContainedReal(rootDir: string, candidatePath: string): boolean {
-  try {
-    const realRoot = fs.realpathSync(rootDir);
-    const realCandidate = fs.realpathSync(candidatePath);
-    const rootCmp = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
-    const candCmp = process.platform === 'win32' ? realCandidate.toLowerCase() : realCandidate;
-    return candCmp.startsWith(rootCmp + path.sep);
-  } catch {
-    return false;
+export function inspectCaptionReadResult(cap: SafeCaptionReadResult): CaptionInspection {
+  if (cap.readError) {
+    return {
+      caption: '',
+      hasCaptionFile: Boolean(cap.fileExists),
+      hasCaption: false,
+      captionStatus: 'read_error',
+      captionEditable: false,
+      captionError: cap.readError.message,
+      captionErrorCode: cap.readError.code,
+    };
   }
-}
-
-export function isSameOrNested(a: string, b: string): boolean {
-  const ra = path.resolve(a).toLowerCase();
-  const rb = path.resolve(b).toLowerCase();
-  return ra === rb || ra.startsWith(rb + path.sep) || rb.startsWith(ra + path.sep);
-}
-
-export function validateArchiveEntryPath(destRoot: string, rawName: string): string | null {
-  if (!rawName || rawName.includes('\0')) {
-    throw new Error(`检测到非法空字节路径：${rawName}`);
+  if (cap.unsafeSymlink || !cap.capPath) {
+    return {
+      caption: '',
+      hasCaptionFile: false,
+      hasCaption: false,
+      captionStatus: 'read_error',
+      captionEditable: false,
+      captionError: '检测到符号链接或越界标注文件，已锁定只读以保护原件',
+      captionErrorCode: UNSAFE_SYMLINK_ERROR_CODE,
+    };
   }
-  const norm = rawName.replace(/\\/g, '/');
-  if (norm.startsWith('/') || /^[a-zA-Z]:/.test(norm)) {
-    throw new Error(`压缩包包含绝对路径，已拦截：${rawName}`);
+  if (!cap.exists) {
+    return {
+      caption: '',
+      hasCaptionFile: false,
+      hasCaption: false,
+      captionStatus: 'missing',
+      captionEditable: true,
+    };
   }
-  const parts: string[] = [];
-  for (const seg of norm.split('/')) {
-    if (!seg || seg === '.') continue;
-    if (seg === '..') {
-      throw new Error(`压缩包包含越权上级目录引用，已拦截：${rawName}`);
-    }
-    if (/[<>:"|?*\x00-\x1F]/.test(seg)) {
-      throw new Error(`压缩包包含 Windows 非法字符，已拦截：${rawName}`);
-    }
-    const trimmed = seg.replace(/[. ]+$/g, '');
-    if (!trimmed || WINDOWS_RESERVED.test(trimmed)) {
-      throw new Error(`压缩包包含 Windows 保留文件名，已拦截：${rawName}`);
-    }
-    parts.push(trimmed);
-  }
-  if (parts.length === 0) return null;
-  const full = path.resolve(destRoot, ...parts);
-  const rootCmp = path.resolve(destRoot).toLowerCase();
-  if (!full.toLowerCase().startsWith(rootCmp + path.sep)) {
-    throw new Error(`压缩包条目越出目标目录：${rawName}`);
-  }
-  return full;
-}
-
-export function decodeZipEntryName(rawBuf: Buffer, isUtf8Flag: boolean): string {
-  if (isUtf8Flag) return rawBuf.toString('utf8');
-  try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(rawBuf);
-  } catch {
-    try {
-      return new TextDecoder('gb18030').decode(rawBuf);
-    } catch {
-      return rawBuf.toString('latin1');
-    }
-  }
-}
-
-export function scanDatasetStats(dirPath: string): { fileCount: number; imageCount: number; totalBytes: number } {
-  let fileCount = 0;
-  let imageCount = 0;
-  let totalBytes = 0;
-  const walk = (cur: string, depth: number) => {
-    if (depth > 4) return;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(cur, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const ent of entries) {
-      if (ent.name.startsWith('.')) continue;
-      const full = path.join(cur, ent.name);
-      if (ent.isDirectory()) {
-        walk(full, depth + 1);
-      } else if (ent.isFile()) {
-        fileCount++;
-        const ext = path.extname(ent.name).toLowerCase();
-        if (IMAGE_EXTS.has(ext)) imageCount++;
-        try {
-          totalBytes += fs.statSync(full).size;
-        } catch {
-          // ignore
-        }
-      }
-    }
+  const hasCaption = cap.content.trim().length > 0;
+  return {
+    caption: cap.content,
+    hasCaptionFile: true,
+    hasCaption,
+    captionStatus: hasCaption ? 'ok' : 'empty',
+    captionEditable: true,
   };
-  walk(dirPath, 0);
-  return { fileCount, imageCount, totalBytes };
 }
 
-export function scanDatasetItems(dirPath: string): { filename: string; caption: string; size: number }[] {
-  const items: { filename: string; caption: string; size: number }[] = [];
+export function walkDatasetFiles(dirPath: string, maxDepth = MAX_SCAN_DEPTH): WalkDatasetResult {
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(dirPath);
+  } catch {
+    return { images: [], totalFiles: 0, totalBytes: 0, truncatedByDepth: false, maxDepthReached: 0, signature: '' };
+  }
+  const rootPrefix = withTrailingSep(normalizePathForCmp(realRoot));
+  const visitedDirs = new Set<string>([normalizePathForCmp(realRoot)]);
+  const images: WalkedImageFile[] = [];
+  const sigParts: string[] = [];
+  let totalFiles = 0;
+  let totalBytes = 0;
+  let truncatedByDepth = false;
+  let maxDepthReached = 0;
+
   const walk = (cur: string, relPrefix: string, depth: number) => {
-    if (depth > 4) return;
+    if (depth > maxDepthReached) maxDepthReached = depth;
+    let dirStat: fs.BigIntStats;
     let entries: fs.Dirent[];
     try {
+      dirStat = fs.statSync(cur, { bigint: true });
       entries = fs.readdirSync(cur, { withFileTypes: true });
     } catch {
       return;
     }
+    sigParts.push(`D:${relPrefix}:${dirStat.mtimeNs.toString()}`);
+    entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const ent of entries) {
-      if (ent.name.startsWith('.')) continue;
+      if (ent.name.startsWith('.') || ent.isSymbolicLink()) continue;
       const full = path.join(cur, ent.name);
       const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
       if (ent.isDirectory()) {
+        if (depth >= maxDepth) {
+          truncatedByDepth = true;
+          continue;
+        }
+        let realSub: string;
+        try {
+          realSub = fs.realpathSync(full);
+        } catch {
+          continue;
+        }
+        const subCmp = normalizePathForCmp(realSub);
+        if (!subCmp.startsWith(rootPrefix) || visitedDirs.has(subCmp)) continue;
+        visitedDirs.add(subCmp);
         walk(full, rel, depth + 1);
       } else if (ent.isFile()) {
-        const ext = path.extname(ent.name).toLowerCase();
-        if (!IMAGE_EXTS.has(ext)) continue;
-        const capFile = path.join(cur, `${path.basename(ent.name, ext)}.txt`);
-        const caption = fs.existsSync(capFile) ? fs.readFileSync(capFile, 'utf8') : '';
-        let size = 0;
+        let st: fs.BigIntStats;
         try {
-          size = fs.statSync(full).size;
+          st = fs.lstatSync(full, { bigint: true });
         } catch {
-          // ignore
+          continue;
         }
-        items.push({ filename: rel, caption, size });
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        const sizeNum = Number(st.size);
+        totalFiles++;
+        totalBytes += sizeNum;
+        const ext = path.extname(ent.name).toLowerCase();
+        if (IMAGE_EXTS.has(ext) || ext === '.txt') {
+          sigParts.push(`F:${rel}:${sizeNum}:${st.mtimeNs.toString()}:${st.ctimeNs.toString()}`);
+        }
+        if (IMAGE_EXTS.has(ext)) {
+          images.push({ filename: rel, fullPath: full, dirPath: cur, ext, size: sizeNum, mtimeMs: Number(st.mtimeMs) });
+        }
       }
     }
   };
+
   walk(dirPath, '', 0);
-  return items.sort((a, b) => a.filename.localeCompare(b.filename));
+  images.sort((a, b) => a.filename.localeCompare(b.filename));
+  const signature = crypto.createHash('sha256').update(sigParts.join('\n')).digest('hex');
+  return { images, totalFiles, totalBytes, truncatedByDepth, maxDepthReached, signature };
 }
 
-export function safeDeleteDatasetDir(targetPath: string): 'unlinked' | 'deleted' {
-  const lst = fs.lstatSync(targetPath);
-  if (lst.isSymbolicLink()) {
-    fs.unlinkSync(targetPath);
-    return 'unlinked';
-  }
-  fs.rmSync(targetPath, { recursive: true, force: true });
-  return 'deleted';
+export function scanDatasetStats(dirPath: string): { fileCount: number; imageCount: number; totalBytes: number } {
+  const walked = walkDatasetFiles(dirPath);
+  return { fileCount: walked.totalFiles, imageCount: walked.images.length, totalBytes: walked.totalBytes };
+}
+
+export function scanDatasetItems(dirPath: string): ScannedDatasetItem[] {
+  const walked = walkDatasetFiles(dirPath);
+  return walked.images.map((img) => {
+    const cap = inspectCaptionReadResult(readSafeCaptionFile(dirPath, img.fullPath));
+    return {
+      filename: img.filename,
+      size: img.size,
+      ...cap,
+    };
+  });
 }

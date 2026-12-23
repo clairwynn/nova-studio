@@ -7,34 +7,54 @@ export interface AutoStopDecisionInput {
   syncedDrive: boolean;
   cancelledByUser: boolean;
   stopSessionOnCancel: boolean;
+  hardware?: string;
+  gpuName?: string;
+}
+
+export interface PrelaunchReleaseDecisionInput {
+  autoStop: boolean;
+  reused: boolean;
+  trainingLaunched: boolean;
+  cancelledByUser: boolean;
+  stopSessionOnCancel: boolean;
+  hardware?: string;
+  gpuName?: string;
+}
+
+const PROTECTED_GPU_RE = /\bG4\b|RTX\s*PRO\s*6000/i;
+
+/** G4 / RTX PRO 6000 instances are strictly protected from automatic release or auto-stop. */
+export function isProtectedGpu(hardware?: string, gpuName?: string): boolean {
+  const hw = (hardware ?? '').trim();
+  const name = (gpuName ?? '').trim();
+  return hw.toUpperCase() === 'G4' || PROTECTED_GPU_RE.test(hw) || PROTECTED_GPU_RE.test(name);
 }
 
 /**
  * Zero-data-loss auto-stop guard:
- * - Never auto-stop a reused session unless explicitly requested on cancel.
- * - On normal finish, ONLY auto-stop if at least one persistence path (local download OR Drive sync) succeeded.
- * - On user cancel with stopSession=false, NEVER auto-stop the GPU.
+ * - Never auto-stop reused sessions or protected G4 instances on normal finish.
+ * - On normal finish, only auto-stop if local download OR Drive sync succeeded.
+ * - On user cancel with stopSession=false, never auto-stop the GPU.
  */
 export function shouldAutoStopAfterFinish(input: AutoStopDecisionInput): boolean {
-  if (input.cancelledByUser) {
-    return input.stopSessionOnCancel;
-  }
-  if (!input.autoStop || input.reused) return false;
+  if (input.cancelledByUser) return input.stopSessionOnCancel;
+  if (!input.autoStop || input.reused || isProtectedGpu(input.hardware, input.gpuName)) return false;
   return input.downloadedLocal || input.syncedDrive;
 }
 
-/**
- * Prevents empty 10KB PAX tar archives from bypassing the zero-data-loss guard.
- * Requires at least one real extracted file (`fileCount > 0`).
- */
+/** Never auto-release protected G4 or reused sessions on pre-launch failure. */
+export function shouldReleaseOnPrelaunchFailure(input: PrelaunchReleaseDecisionInput): boolean {
+  if (input.cancelledByUser) return input.stopSessionOnCancel;
+  if (isProtectedGpu(input.hardware, input.gpuName)) return false;
+  return Boolean(!input.reused && !input.trainingLaunched && input.autoStop);
+}
+
+/** Requires at least one extracted file (`fileCount > 0`) to count as valid download. */
 export function isDownloadNonEmpty(result: { downloadedBytes: number; fileCount: number }): boolean {
   return result.fileCount > 0 && result.downloadedBytes > 0;
 }
 
-/**
- * Strictly sanitizes a user-supplied jobName so it is safe for both local paths
- * and remote POSIX paths / shell arguments (no traversal, no quotes, no slashes).
- */
+/** Sanitizes user-supplied jobName for safe local and remote POSIX paths. */
 export function sanitizeJobName(raw: string | undefined, fallback: string): string {
   const cleaned = (raw ?? '')
     .trim()
@@ -46,9 +66,7 @@ export function sanitizeJobName(raw: string | undefined, fallback: string): stri
   return fallback.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64) || 'nova_run';
 }
 
-/**
- * Confines localOutputDir strictly inside outputRoot (blocks path traversal).
- */
+/** Confines localOutputDir strictly inside outputRoot (blocks path traversal). */
 export function resolveSafeLocalOutputDir(outputRoot: string, safeJobName: string): string {
   const root = path.resolve(outputRoot);
   const candidate = path.resolve(root, safeJobName);
@@ -63,27 +81,20 @@ export function shQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+const SPEED_MULTIPLIER: Readonly<Record<string, number>> = {
+  T4: 1.8, L4: 1.0, G4: 0.75, A100: 0.45, H100: 0.25, V5E1: 0.8, V6E1: 0.5, CPU: 8.0,
+};
+const CU_RATES: Readonly<Record<string, number>> = {
+  T4: 1.07, L4: 1.54, G4: 11.2, A100: 9.59, H100: 18.05, V5E1: 1.8, V6E1: 3.6, CPU: 0.0,
+};
+
 export function estimateTrainingCost(opts: {
   steps: number;
   secPerStepL4: number;
   hardware: string;
 }): { estimatedHours: number; estimatedCu: number; rateCuPerHour: number } {
-  const speedMultiplier: Record<string, number> = {
-    T4: 1.8,
-    L4: 1.0,
-    G4: 0.75,
-    A100: 0.45,
-    H100: 0.25,
-  };
-  const cuRates: Record<string, number> = {
-    T4: 1.07,
-    L4: 1.54,
-    G4: 11.2,
-    A100: 9.59,
-    H100: 18.05,
-  };
-  const mult = speedMultiplier[opts.hardware] ?? 1.0;
-  const rateCuPerHour = cuRates[opts.hardware] ?? 2.0;
+  const mult = SPEED_MULTIPLIER[opts.hardware] ?? 1.0;
+  const rateCuPerHour = CU_RATES[opts.hardware] ?? 2.0;
   const estimatedHours = Math.max(0.05, (opts.steps * opts.secPerStepL4 * mult) / 3600);
   const estimatedCu = Math.round(estimatedHours * rateCuPerHour * 10) / 10;
   return {

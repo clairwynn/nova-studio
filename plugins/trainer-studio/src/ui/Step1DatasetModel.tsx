@@ -1,0 +1,266 @@
+import React from 'react';
+import { AlertTriangle, ArrowRight, Check, Database, RefreshCw, Sparkles, Trash2, Upload } from 'lucide-react';
+import type { ModelProfile, TrainingRecipe } from '@nova/plugin-sdk';
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, Select } from '@nova/ui';
+import type {
+  CatalogResponse,
+  DatasetCatalogItem,
+  EngineCatalogItem,
+  UserTrainingPreset,
+  WizardFormState,
+} from './wizardTypes.js';
+
+export interface Step1DatasetModelProps {
+  catalog: CatalogResponse;
+  state: WizardFormState;
+  currentEngine: EngineCatalogItem | null;
+  updateMsg: string;
+  checkingUpdate: boolean;
+  deletingId: string | null;
+  onSelectDataset: (dataset: DatasetCatalogItem) => void;
+  onSelectEngine: (engineId: string) => void;
+  onSelectProfile: (profile: ModelProfile) => void;
+  onSelectRecipe: (recipe: TrainingRecipe) => void;
+  onSelectPreset: (preset: UserTrainingPreset) => void;
+  onOpenImportProfile: () => void;
+  onDeleteProfile: (profile: ModelProfile) => void;
+  onDeletePreset: (preset: UserTrainingPreset) => void;
+  onCheckUpdate: () => void;
+  onNavigate: (path: string) => void;
+  onNext: () => void;
+}
+
+const WARN_BOX = { background: 'rgba(255,149,0,0.09)', borderColor: 'rgba(255,149,0,0.28)', color: 'var(--nova-amber)' };
+const cardStyle = (selected: boolean) => ({
+  background: selected ? 'var(--nova-accent-soft)' : 'var(--nova-surface)',
+  borderColor: selected ? 'var(--nova-accent)' : 'var(--nova-border)',
+});
+
+export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
+  catalog, state, currentEngine, updateMsg, checkingUpdate, deletingId,
+  onSelectDataset, onSelectEngine, onSelectProfile, onSelectRecipe, onSelectPreset,
+  onOpenImportProfile, onDeleteProfile, onDeletePreset, onCheckUpdate, onNavigate, onNext,
+}) => {
+  const hasSelection = Boolean(state.datasetId && state.engineId && (state.profileId || state.recipeId));
+  const profiles = currentEngine?.profiles ?? [];
+  const recipes = currentEngine?.recipes ?? [];
+
+  return (
+    <div className="space-y-4 min-w-0">
+      <Card elevated className="min-w-0">
+        <CardHeader>
+          <div className="flex items-center gap-2 min-w-0">
+            <Database className="w-4 h-4 shrink-0" style={{ color: 'var(--nova-accent)' }} />
+            <CardTitle>数据集</CardTitle>
+            {catalog.datasets.length > 0 && <Badge tone="neutral" className="tabular-nums">{catalog.datasets.length} 个</Badge>}
+          </div>
+          {catalog.hasDatasetProvider && (
+            <Button variant="ghost" size="sm" onClick={() => onNavigate(catalog.datasetManagePath || '/plugins')}>管理数据集</Button>
+          )}
+        </CardHeader>
+        <CardContent>
+          {!catalog.hasDatasetProvider ? (
+            <div style={WARN_BOX} className="rounded-xl border px-3.5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>数据集插件未启用，请前往插件中心开启后再选择数据</span>
+              </div>
+              <Button variant="secondary" size="sm" onClick={() => onNavigate('/plugins')}>前往插件中心</Button>
+            </div>
+          ) : catalog.datasets.length === 0 ? (
+            <EmptyState
+              title="暂无数据集"
+              description="先导入图片目录或压缩包"
+              action={<Button variant="primary" size="sm" onClick={() => onNavigate(catalog.datasetManagePath || '/plugins')}>前往导入</Button>}
+            />
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 min-w-0">
+              {catalog.datasets.map((ds) => {
+                const selected = ds.id === state.datasetId;
+                const h = ds.health;
+                const issueCount = h ? h.corruptedCount + h.captionReadErrorCount : 0;
+                const imgCount = h ? h.totalImages : ds.fileCount;
+                return (
+                  <button
+                    key={ds.id}
+                    type="button"
+                    data-testid={`dataset-card-${ds.id}`}
+                    aria-pressed={selected}
+                    onClick={() => onSelectDataset(ds)}
+                    style={cardStyle(selected)}
+                    className="text-left rounded-xl border p-3.5 space-y-2 transition cursor-pointer min-w-0 outline-none focus:ring-2 focus:ring-[#007aff]/25"
+                  >
+                    <div className="flex items-center justify-between gap-2 min-w-0">
+                      <span className="text-[13px] font-semibold truncate">{ds.name}</span>
+                      {selected && <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--nova-accent)' }} />}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
+                      <Badge tone="neutral">{imgCount} 张</Badge>
+                      {h?.status === 'ready' && <Badge tone="success">健康</Badge>}
+                      {h?.status === 'empty' && <Badge tone="danger">空数据集</Badge>}
+                      {h && h.missingCaptionCount > 0 && <Badge tone="warning">缺标注 {h.missingCaptionCount}</Badge>}
+                      {issueCount > 0 && <Badge tone="danger">损坏/读错 {issueCount}</Badge>}
+                      {h && h.suggestedResolution > 0 && <Badge tone="neutral">建议 {h.suggestedResolution}</Badge>}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card elevated className="min-w-0">
+        <CardHeader className="flex-wrap">
+          <div className="flex items-center gap-2 min-w-0">
+            <Sparkles className="w-4 h-4 shrink-0" style={{ color: 'var(--nova-accent)' }} />
+            <CardTitle>引擎与模型</CardTitle>
+            {currentEngine && <Badge tone="neutral">{currentEngine.versionInfo.pinnedRef}</Badge>}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {currentEngine?.supportsUpdateCheck && (
+              <Button variant="ghost" size="sm" disabled={checkingUpdate} onClick={onCheckUpdate}>
+                <RefreshCw className="w-3.5 h-3.5" />
+                {checkingUpdate ? '检查中...' : '检查更新'}
+              </Button>
+            )}
+            <Button variant="secondary" size="sm" disabled={!currentEngine?.supportsProfileImport} onClick={onOpenImportProfile}>
+              <Upload className="w-3.5 h-3.5" />
+              导入画像
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {catalog.engines.length === 0 ? (
+            <div style={WARN_BOX} className="rounded-xl border px-3.5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>未启用训练引擎插件</span>
+              </div>
+              <Button variant="secondary" size="sm" onClick={() => onNavigate('/plugins')}>前往插件中心</Button>
+            </div>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center gap-3">
+                <label htmlFor="trainer-engine-select" className="text-xs font-medium shrink-0">训练引擎</label>
+                <div className="flex-1 min-w-[200px] max-w-md">
+                  <Select id="trainer-engine-select" value={state.engineId} onChange={(e) => onSelectEngine(e.target.value)}>
+                    {catalog.engines.map((eng) => <option key={eng.id} value={eng.id}>{eng.displayName}</option>)}
+                  </Select>
+                </div>
+              </div>
+              {updateMsg && <div className="text-xs px-3 py-2 rounded-xl" style={{ background: 'var(--nova-surface)' }}>{updateMsg}</div>}
+              {profiles.length > 0 ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 min-w-0">
+                  {profiles.map((prof) => {
+                    const selected = prof.id === state.profileId;
+                    const busyDel = deletingId === `profile:${prof.id}`;
+                    return (
+                      <div
+                        key={prof.id}
+                        data-testid={`profile-card-${prof.id}`}
+                        role="button"
+                        tabIndex={0}
+                        aria-pressed={selected}
+                        onClick={() => onSelectProfile(prof)}
+                        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelectProfile(prof); } }}
+                        style={cardStyle(selected)}
+                        className="rounded-xl border p-3.5 space-y-2 transition cursor-pointer min-w-0 outline-none focus:ring-2 focus:ring-[#007aff]/25"
+                      >
+                        <div className="flex items-start justify-between gap-2 min-w-0">
+                          <div className="min-w-0">
+                            <div className="text-[13px] font-semibold truncate">{prof.name}</div>
+                            <div className="text-[11px] mt-0.5 tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}>
+                              {prof.family} · 最低 {prof.vram.minSupportedVramGb} GB · 推荐 {prof.vram.recommendedVramGb} GB
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {!prof.isBuiltin && (
+                              <Button
+                                type="button" variant="ghost" size="sm" disabled={busyDel} aria-label={`删除画像 ${prof.name}`}
+                                onClick={(e) => { e.stopPropagation(); onDeleteProfile(prof); }}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </Button>
+                            )}
+                            {selected && <Check className="w-3.5 h-3.5" style={{ color: 'var(--nova-accent)' }} />}
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge tone={prof.isBuiltin ? 'neutral' : 'accent'}>{prof.isBuiltin ? '内置' : '自定义'}</Badge>
+                          {prof.capabilities.supportsQuantize && <Badge tone="neutral">支持量化</Badge>}
+                          {prof.tags.slice(0, 2).map((tag) => <Badge key={tag} tone="neutral">{tag}</Badge>)}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : recipes.length > 0 ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 min-w-0">
+                  {recipes.map((rec) => {
+                    const selected = rec.id === state.recipeId && !state.profileId;
+                    return (
+                      <button
+                        key={rec.id} type="button" aria-pressed={selected} onClick={() => onSelectRecipe(rec)}
+                        style={cardStyle(selected)} className="text-left rounded-xl border p-3.5 space-y-1.5 transition cursor-pointer min-w-0"
+                      >
+                        <div className="flex items-center justify-between gap-2 min-w-0">
+                          <span className="text-[13px] font-semibold truncate">{rec.name}</span>
+                          {selected && <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--nova-accent)' }} />}
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 tabular-nums">
+                          <Badge tone="neutral">{rec.modelArch}</Badge>
+                          <Badge tone="neutral">推荐 {rec.recommendedGpu}</Badge>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </>
+          )}
+
+          {catalog.presets.length > 0 && (
+            <div className="pt-3 space-y-2.5" style={{ borderTop: '1px solid var(--nova-border)' }}>
+              <div className="text-xs font-medium" style={{ color: 'var(--nova-text-secondary)' }}>我的预设</div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 min-w-0">
+                {catalog.presets.map((preset) => (
+                  <div
+                    key={preset.id} role="button" tabIndex={0} onClick={() => onSelectPreset(preset)}
+                    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelectPreset(preset); } }}
+                    style={{ background: 'var(--nova-surface)', borderColor: 'var(--nova-border)' }}
+                    className="rounded-xl border px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer hover:opacity-90 min-w-0"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold truncate">{preset.name}</div>
+                      <div className="text-[11px] truncate tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}>
+                        {preset.profileId}{preset.hardware ? ` · ${preset.hardware}` : ''}
+                      </div>
+                    </div>
+                    <Button
+                      type="button" variant="ghost" size="sm" disabled={deletingId === `preset:${preset.id}`}
+                      aria-label={`删除预设 ${preset.name}`}
+                      onClick={(e) => { e.stopPropagation(); onDeletePreset(preset); }}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      <div className="flex items-center justify-between gap-3">
+        <span className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
+          {!state.datasetId ? '请选择数据集' : !state.engineId ? '请启用训练引擎' : ''}
+        </span>
+        <Button variant="primary" disabled={!hasSelection} onClick={onNext}>
+          下一步
+          <ArrowRight className="w-3.5 h-3.5" />
+        </Button>
+      </div>
+    </div>
+  );
+};

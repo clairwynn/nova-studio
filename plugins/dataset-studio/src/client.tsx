@@ -1,47 +1,55 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FolderOpen, Upload, Trash2, Link2, Check, RefreshCw, Image as ImageIcon, ChevronLeft, ChevronRight } from 'lucide-react';
-import type { DatasetRecord, PluginClientHost } from '@nova/plugin-sdk';
-import {
-  Badge,
-  Button,
-  Card,
-  CardContent,
-  EmptyState,
-  Input,
-  InspectorDrawer,
-  Modal,
-  SegmentedControl,
-  Textarea,
-} from '@nova/ui';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Flame, FolderOpen, Layers, Link2, RefreshCw, Sparkles, Trash2 } from 'lucide-react';
+import type { PluginClientHost } from '@nova/plugin-sdk';
+import { Badge, Button, Card, CardContent, EmptyState } from '@nova/ui';
+import { CaptionBatchModal } from './CaptionBatchModal.js';
+import { DatasetGallery, type GalleryItem } from './DatasetGallery.js';
+import { DatasetHealthBar, type DatasetHealthReport } from './DatasetHealthBar.js';
+import { DatasetDeleteModal, DatasetImportModal, type DatasetWithImages } from './DatasetImportModal.js';
 
-type DatasetWithImages = DatasetRecord & { imageCount: number; broken?: boolean };
-
-const MAX_ARCHIVE_UPLOAD_BYTES = 512 * 1024 * 1024;
-
-interface GalleryItem {
-  filename: string;
-  caption: string;
-  size: number;
+interface PluginsPayload {
+  plugins?: { manifest?: { id?: string }; enabled?: boolean; status?: string }[];
+}
+interface DedupeGroup {
+  id: string;
+  kind: 'exact' | 'near';
+  reason: string;
+  files: string[];
+  wastedBytes: number;
+}
+interface DedupeResult {
+  ok: boolean;
+  groups?: DedupeGroup[];
+  duplicateGroups?: string[][];
+  reclaimableBytes?: number;
 }
 
-const PAGE_SIZE = 24;
+const TRAINER_PLUGIN_ID = 'nova.trainer-studio';
 
 const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pluginId }) => {
   const [datasets, setDatasets] = useState<DatasetWithImages[]>([]);
+  const [trainerAvailable, setTrainerAvailable] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
   const [items, setItems] = useState<GalleryItem[]>([]);
-  const [page, setPage] = useState(1);
-  const [editingItem, setEditingItem] = useState<GalleryItem | null>(null);
-  const [captionDraft, setCaptionDraft] = useState('');
+  const [health, setHealth] = useState<DatasetHealthReport | null>(null);
+  const [healthLoading, setHealthLoading] = useState(false);
+  const [dedupeResult, setDedupeResult] = useState<DedupeResult | null>(null);
+  const [batchOpen, setBatchOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
-  const [importTab, setImportTab] = useState('folder');
-  const [sourcePath, setSourcePath] = useState('');
-  const [datasetName, setDatasetName] = useState('');
-  const [folderMode, setFolderMode] = useState<'link' | 'copy'>('link');
   const [deletingTarget, setDeletingTarget] = useState<DatasetWithImages | null>(null);
   const [busy, setBusy] = useState(false);
-  const zipRef = useRef<HTMLInputElement>(null);
   const gallerySeqRef = useRef(0);
+
+  const checkTrainer = useCallback(async () => {
+    try {
+      const res = await host.fetchJson<PluginsPayload>('/api/core/plugins');
+      setTrainerAvailable(
+        (res.plugins ?? []).some((p) => p.manifest?.id === TRAINER_PLUGIN_ID && p.enabled && p.status === 'active'),
+      );
+    } catch {
+      setTrainerAvailable(false);
+    }
+  }, [host]);
 
   const loadList = useCallback(async () => {
     try {
@@ -52,88 +60,65 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     }
   }, [host, pluginId]);
 
-  const loadGallery = useCallback(
-    async (name: string) => {
-      const seq = ++gallerySeqRef.current;
-      setSelected(name);
-      setEditingItem(null);
-      setPage(1);
-      try {
-        const res = await host.fetchJson<{ items: GalleryItem[] }>(
-          `/api/plugins/${pluginId}/${encodeURIComponent(name)}/items`,
-        );
-        if (gallerySeqRef.current !== seq) return;
-        setItems(res.items);
-      } catch (err) {
-        if (gallerySeqRef.current !== seq) return;
-        setItems([]);
-        host.toast('error', '加载图片失败', err instanceof Error ? err.message : String(err));
-      }
-    },
-    [host, pluginId],
-  );
+  const loadDatasetDetail = useCallback(async (name: string) => {
+    const seq = ++gallerySeqRef.current;
+    setSelected(name);
+    setDedupeResult(null);
+    setHealthLoading(true);
+    try {
+      const [itemsRes, healthRes] = await Promise.all([
+        host.fetchJson<{ items: GalleryItem[] }>(`/api/plugins/${pluginId}/${encodeURIComponent(name)}/items`),
+        host.fetchJson<DatasetHealthReport>(`/api/plugins/${pluginId}/${encodeURIComponent(name)}/health`).catch(() => null),
+      ]);
+      if (gallerySeqRef.current !== seq) return;
+      setItems(itemsRes.items);
+      setHealth(healthRes);
+    } catch (err) {
+      if (gallerySeqRef.current !== seq) return;
+      setItems([]);
+      setHealth(null);
+      host.toast('error', '加载图片失败', err instanceof Error ? err.message : String(err));
+    } finally {
+      if (gallerySeqRef.current === seq) setHealthLoading(false);
+    }
+  }, [host, pluginId]);
 
   useEffect(() => {
     void loadList();
+    void checkTrainer();
     return host.subscribe((ev) => {
-      if (ev.type === 'dataset.changed' || (ev.type === 'settings.changed' && ev.scope === pluginId)) {
-        void loadList();
-      }
+      if (ev.type === 'dataset.changed' || (ev.type === 'settings.changed' && ev.scope === pluginId)) void loadList();
+      else if (ev.type === 'plugin.changed') void checkTrainer();
     });
-  }, [host, loadList, pluginId]);
-
-  const totalPages = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
-  const pagedItems = useMemo(() => {
-    const start = (page - 1) * PAGE_SIZE;
-    return items.slice(start, start + PAGE_SIZE);
-  }, [items, page]);
+  }, [host, loadList, checkTrainer, pluginId]);
 
   const imageUrl = (dsName: string, relFile: string) =>
     `${host.apiBase}/api/plugins/${pluginId}/${encodeURIComponent(dsName)}/image?file=${encodeURIComponent(relFile)}`;
 
-  const handleImportFolder = async () => {
-    setBusy(true);
+  const handleUseForTraining = async (ds: DatasetWithImages) => {
+    let targetPath = `/p/${TRAINER_PLUGIN_ID}?dataset=${encodeURIComponent(ds.id)}`;
     try {
-      const res = await host.fetchJson<{ name: string }>(`/api/plugins/${pluginId}/import-folder`, {
+      const res = await host.fetchJson<{ targetPath?: string }>(`/api/plugins/${pluginId}/${encodeURIComponent(ds.name)}/ready-for-train`, {
         method: 'POST',
-        body: JSON.stringify({ sourcePath, datasetName, mode: folderMode }),
+        body: '{}',
       });
-      host.toast('success', '数据集导入成功', `${res.name}（${folderMode === 'link' ? 'NTFS 零拷贝联接' : '完整复制'}）`);
-      setImportOpen(false);
-      setSourcePath('');
-      setDatasetName('');
-      await loadList();
-      await loadGallery(res.name);
-    } catch (err) {
-      host.toast('error', '导入文件夹失败', err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
+      if (res.targetPath) targetPath = res.targetPath;
+    } catch {
+      // Proceed with query navigation even if backend event endpoint fails.
     }
+    host.navigate(targetPath);
   };
 
-  const handleArchiveUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    if (file.size > MAX_ARCHIVE_UPLOAD_BYTES) {
-      host.toast('error', '压缩包超过 512 MB 上传限制', '大体积素材建议使用「本机文件夹 → 零拷贝联接」导入');
-      return;
-    }
+  const handleRunDedupe = async () => {
+    if (!selected || busy) return;
     setBusy(true);
     try {
-      const buf = await file.arrayBuffer();
-      const q = new URLSearchParams({ filename: file.name, datasetName: datasetName.trim() });
-      const res = await host.fetchJson<{ name: string; extractedFiles: number }>(
-        `/api/plugins/${pluginId}/import-zip?${q.toString()}`,
-        { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: buf },
-      );
-      host.toast('success', '压缩包安全解压完成', `${res.name} · 共 ${res.extractedFiles} 个文件`);
-      setImportOpen(false);
-      setDatasetName('');
-      await loadList();
-      await loadGallery(res.name);
+      const res = await host.fetchJson<DedupeResult>(`/api/plugins/${pluginId}/${encodeURIComponent(selected)}/dedupe`, { method: 'POST', body: '{}' });
+      setDedupeResult(res);
+      const count = res.groups?.length ?? res.duplicateGroups?.length ?? 0;
+      host.toast(count > 0 ? 'warning' : 'success', count > 0 ? `发现 ${count} 组重复图` : '未发现重复图片');
     } catch (err) {
-      host.toast('error', '压缩包导入失败', err instanceof Error ? err.message : String(err));
+      host.toast('error', '去重检测失败', err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -144,16 +129,14 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     const name = deletingTarget.name;
     setBusy(true);
     try {
-      const res = await host.fetchJson<{ action: string }>(
-        `/api/plugins/${pluginId}/${encodeURIComponent(name)}`,
-        { method: 'DELETE' },
-      );
-      host.toast('success', res.action === 'unlinked' ? '已解除目录联接（原文件夹未改动）' : '数据集已删除', name);
+      const res = await host.fetchJson<{ action: string }>(`/api/plugins/${pluginId}/${encodeURIComponent(name)}`, { method: 'DELETE' });
+      host.toast('success', res.action === 'unlinked' ? '已解除联接' : '已删除', name);
       if (selected === name) {
-        gallerySeqRef.current++;
+        gallerySeqRef.current += 1;
         setSelected(null);
-        setEditingItem(null);
         setItems([]);
+        setHealth(null);
+        setDedupeResult(null);
       }
       setDeletingTarget(null);
       await loadList();
@@ -164,327 +147,124 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     }
   };
 
-  const handleSaveCaption = async () => {
-    if (!selected || !editingItem) return;
+  const handleSaveCaption = async (filename: string, caption: string): Promise<boolean> => {
+    if (!selected) return false;
+    const current = items.find((it) => it.filename === filename);
+    if (current && (current.captionStatus === 'read_error' || current.captionEditable === false)) {
+      host.toast('error', '标注已锁定只读', current.captionError || '标注文件读取失败，已禁止保存以保护原件');
+      return false;
+    }
     setBusy(true);
     try {
-      await host.fetchJson(`/api/plugins/${pluginId}/${encodeURIComponent(selected)}/caption`, {
-        method: 'PUT',
-        body: JSON.stringify({ filename: editingItem.filename, caption: captionDraft }),
-      });
-      host.toast('success', '标注已保存', editingItem.filename);
-      setItems((prev) =>
-        prev.map((it) => (it.filename === editingItem.filename ? { ...it, caption: captionDraft } : it)),
-      );
-      setEditingItem(null);
+      await host.fetchJson(`/api/plugins/${pluginId}/${encodeURIComponent(selected)}/caption`, { method: 'PUT', body: JSON.stringify({ filename, caption }) });
+      host.toast('success', '标注已保存', filename);
+      await loadDatasetDetail(selected);
+      return true;
     } catch (err) {
       host.toast('error', '保存标注失败', err instanceof Error ? err.message : String(err));
+      await loadDatasetDetail(selected);
+      return false;
     } finally {
       setBusy(false);
     }
   };
 
+  const selectedDataset = datasets.find((d) => d.name === selected) ?? null;
+  const dedupeGroups = dedupeResult?.groups ?? [];
+  const legacyGroups = dedupeGroups.length > 0 ? [] : (dedupeResult?.duplicateGroups ?? []);
+
   return (
-    <div className="max-w-6xl mx-auto px-7 py-7 space-y-6">
-      <div className="flex items-end justify-between gap-4">
-        <div>
-          <h1 className="text-[22px] font-semibold tracking-tight">数据集工作台</h1>
-          <p className="text-[13px] mt-1" style={{ color: 'var(--nova-text-secondary)' }}>
-            支持本机文件夹零拷贝联接、多级子目录预览、.zip/.tar/.tar.gz 安全解压与图文标注编辑
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button variant="secondary" onClick={() => loadList()}>
-            <RefreshCw className="w-3.5 h-3.5" />
-            刷新
-          </Button>
-          <Button variant="primary" onClick={() => setImportOpen(true)}>
-            <FolderOpen className="w-3.5 h-3.5" />
-            导入数据集
-          </Button>
+    <div className="max-w-6xl mx-auto px-6 py-6 space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-[22px] font-semibold tracking-tight">数据集</h1>
+        <div className="flex items-center gap-2 shrink-0">
+          <Button variant="secondary" onClick={() => void loadList()}><RefreshCw className="w-3.5 h-3.5" />刷新</Button>
+          <Button variant="primary" onClick={() => setImportOpen(true)}><FolderOpen className="w-3.5 h-3.5" />导入数据集</Button>
         </div>
       </div>
 
       {datasets.length === 0 ? (
         <Card elevated>
-          <EmptyState
-            title="还没有任何数据集"
-            description="点击右上角「导入数据集」，可通过零拷贝目录联接瞬间接入本机素材目录，或上传 .zip / .tar.gz 压缩包。"
-            action={
-              <Button variant="primary" onClick={() => setImportOpen(true)}>
-                立即导入数据集
-              </Button>
-            }
-          />
+          <EmptyState title="暂无数据集" description="导入本地文件夹或压缩包" action={<Button variant="primary" onClick={() => setImportOpen(true)}>导入数据集</Button>} />
         </Card>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {datasets.map((ds) => {
-            const active = selected === ds.name;
-            return (
-              <Card
-                key={ds.name}
-                elevated
-                style={active ? { borderColor: 'var(--nova-accent)' } : undefined}
-                className="cursor-pointer"
-                onClick={() => loadGallery(ds.name)}
-              >
-                <CardContent className="space-y-2.5">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="text-[14px] font-semibold truncate">{ds.name}</div>
-                      <div className="text-xs mt-0.5 tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}>
-                        {ds.imageCount} 张图片 · {(ds.totalBytes / (1024 * 1024)).toFixed(1)} MB
-                      </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+          {datasets.map((ds) => (
+            <Card key={ds.name} elevated style={selected === ds.name ? { borderColor: 'var(--nova-accent)' } : undefined} className="cursor-pointer min-w-0" onClick={() => void loadDatasetDetail(ds.name)}>
+              <CardContent className="space-y-2.5 p-4">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[14px] font-semibold truncate">{ds.name}</div>
+                    <div className="text-xs mt-0.5 tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}>
+                      {ds.imageCount} 张 · {(ds.totalBytes / (1024 * 1024)).toFixed(1)} MB
                     </div>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      aria-label={`删除数据集 ${ds.name}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setDeletingTarget(ds);
-                      }}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </Button>
                   </div>
+                  <Button variant="ghost" size="sm" aria-label={`删除数据集 ${ds.name}`} onClick={(e) => { e.stopPropagation(); setDeletingTarget(ds); }}>
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </Button>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
                     <Badge tone={ds.importMode === 'junction' ? 'accent' : 'neutral'}>
-                      {ds.importMode === 'junction' ? (
-                        <>
-                          <Link2 className="w-3 h-3" />
-                          目录联接
-                        </>
-                      ) : (
-                        '本地目录'
-                      )}
+                      {ds.importMode === 'junction' ? <><Link2 className="w-3 h-3" />联接</> : '本地'}
                     </Badge>
                     <Badge tone="neutral">{ds.fileCount} 文件</Badge>
-                    {ds.broken ? <Badge tone="danger">链接失效</Badge> : null}
+                    {ds.broken ? <Badge tone="danger">失效</Badge> : null}
                   </div>
-                </CardContent>
-              </Card>
-            );
-          })}
+                  {trainerAvailable && !ds.broken ? (
+                    <Button variant="secondary" size="sm" onClick={(e) => { e.stopPropagation(); void handleUseForTraining(ds); }}>
+                      <Flame className="w-3.5 h-3.5" />用于炼丹
+                    </Button>
+                  ) : null}
+                </div>
+              </CardContent>
+            </Card>
+          ))}
         </div>
       )}
 
       {selected ? (
-        <div className="space-y-3">
+        <div className="space-y-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-[15px] font-semibold">
-              {selected} · 图库与标注（{items.length} 张）
-            </h2>
-            {totalPages > 1 ? (
-              <div className="flex items-center gap-2 text-xs tabular-nums">
-                <Button variant="secondary" size="sm" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>
-                  <ChevronLeft className="w-3.5 h-3.5" />
-                </Button>
-                <span>
-                  第 {page} / {totalPages} 页
-                </span>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={page >= totalPages}
-                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                >
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </Button>
-              </div>
-            ) : (
-              <span className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
-                点击任意图片打开右侧 Inspector 编辑标注
-              </span>
-            )}
-          </div>
-          {items.length === 0 ? (
-            <Card>
-              <EmptyState title="该目录暂无支持的图片" description="支持 PNG / JPG / WEBP / BMP / GIF 格式（含子目录）。" />
-            </Card>
-          ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
-              {pagedItems.map((it) => (
-                <button
-                  key={it.filename}
-                  type="button"
-                  disabled={busy}
-                  onClick={() => {
-                    if (busy) return;
-                    setEditingItem(it);
-                    setCaptionDraft(it.caption);
-                  }}
-                  style={{
-                    background: 'var(--nova-surface-elevated)',
-                    border: '1px solid var(--nova-border)',
-                  }}
-                  className="rounded-xl overflow-hidden text-left hover:border-[var(--nova-accent)] transition-colors cursor-pointer"
-                >
-                  <div className="aspect-square bg-black/5 overflow-hidden flex items-center justify-center">
-                    <img
-                      src={imageUrl(selected, it.filename)}
-                      alt={it.filename}
-                      loading="lazy"
-                      className="w-full h-full object-cover"
-                    />
-                  </div>
-                  <div className="p-2">
-                    <div className="text-[11px] font-medium truncate" title={it.filename}>
-                      {it.filename}
-                    </div>
-                    <div className="text-[10px] truncate mt-0.5" style={{ color: 'var(--nova-text-muted)' }}>
-                      {it.caption ? it.caption : '无标注'}
-                    </div>
-                  </div>
-                </button>
-              ))}
+            <h2 className="text-[15px] font-semibold truncate min-w-0">{selected}</h2>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <Button variant="secondary" size="sm" disabled={busy || !items.length} onClick={() => setBatchOpen(true)}><Sparkles className="w-3.5 h-3.5" />批量标注</Button>
+              <Button variant="secondary" size="sm" disabled={busy || !items.length} onClick={() => void handleRunDedupe()}><Layers className="w-3.5 h-3.5" />去重检测</Button>
+              {trainerAvailable && selectedDataset && !selectedDataset.broken ? (
+                <Button variant="primary" size="sm" onClick={() => void handleUseForTraining(selectedDataset)}><Flame className="w-3.5 h-3.5" />用于炼丹</Button>
+              ) : null}
             </div>
-          )}
+          </div>
+
+          <DatasetHealthBar health={health} loading={healthLoading} />
+
+          {dedupeGroups.length > 0 || legacyGroups.length > 0 ? (
+            <div style={{ background: 'rgba(255,149,0,0.09)', borderColor: 'rgba(255,149,0,0.28)' }} className="rounded-xl border px-3.5 py-2.5 text-xs space-y-1">
+              <div className="font-medium tabular-nums">
+                检测到 {dedupeGroups.length || legacyGroups.length} 组重复/近似图片
+                {dedupeResult?.reclaimableBytes ? `（可省 ${(dedupeResult.reclaimableBytes / 1024).toFixed(1)} KB）` : ''}
+              </div>
+              <div className="font-mono text-[11px] space-y-1 max-h-24 overflow-y-auto" style={{ color: 'var(--nova-text-secondary)' }}>
+                {dedupeGroups.map((g) => (
+                  <div key={g.id} className="flex flex-wrap items-center gap-1.5">
+                    <Badge tone={g.kind === 'exact' ? 'danger' : 'warning'}>{g.kind === 'exact' ? '精确' : '近似'}</Badge>
+                    <span>{g.files.join(' · ')}</span>
+                  </div>
+                ))}
+                {legacyGroups.map((g, idx) => <div key={idx}>{g.join(' · ')}</div>)}
+              </div>
+            </div>
+          ) : null}
+
+          <DatasetGallery selected={selected} items={items} health={health} busy={busy} imageUrl={imageUrl} onSaveCaption={handleSaveCaption} />
         </div>
       ) : null}
 
-      <Modal open={importOpen} title="导入数据集" onClose={() => setImportOpen(false)}>
-        <div className="space-y-4">
-          <SegmentedControl
-            value={importTab}
-            onChange={setImportTab}
-            options={[
-              { value: 'folder', label: '本机文件夹（推荐）' },
-              { value: 'zip', label: '上传压缩包 (.zip/.tar.gz)' },
-            ]}
-          />
-          <div className="space-y-1.5">
-            <label className="text-xs font-medium">数据集名称（留空自动取目录/压缩包名）</label>
-            <Input value={datasetName} onChange={(e) => setDatasetName(e.target.value)} placeholder="例如：anima_style_v1" />
-          </div>
-
-          {importTab === 'folder' ? (
-            <>
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium">本机素材文件夹</label>
-                <div className="flex gap-2">
-                  <Input
-                    value={sourcePath}
-                    onChange={(e) => setSourcePath(e.target.value)}
-                    placeholder="粘贴路径或点击右侧原生浏览"
-                    className="font-mono"
-                  />
-                  <Button
-                    variant="secondary"
-                    onClick={async () => {
-                      const picked = await host.pickDirectory('选择数据集素材文件夹');
-                      if (picked) setSourcePath(picked);
-                    }}
-                  >
-                    <FolderOpen className="w-3.5 h-3.5" />
-                    浏览
-                  </Button>
-                </div>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
-                  导入方式
-                </span>
-                <SegmentedControl
-                  value={folderMode}
-                  onChange={(v) => setFolderMode(v as 'link' | 'copy')}
-                  options={[
-                    { value: 'link', label: '零拷贝联接 (Junction)' },
-                    { value: 'copy', label: '完整复制' },
-                  ]}
-                />
-              </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <Button variant="secondary" onClick={() => setImportOpen(false)}>
-                  取消
-                </Button>
-                <Button variant="primary" disabled={busy || !sourcePath.trim()} onClick={handleImportFolder}>
-                  {busy ? '导入中...' : '确认导入'}
-                </Button>
-              </div>
-            </>
-          ) : (
-            <div className="space-y-3">
-              <input
-                ref={zipRef}
-                type="file"
-                accept=".zip,.tar,.tgz,.tar.gz"
-                className="hidden"
-                onChange={handleArchiveUpload}
-              />
-              <div
-                style={{ border: '1px dashed var(--nova-border-strong)', background: 'var(--nova-surface)' }}
-                className="rounded-xl p-6 text-center space-y-2"
-              >
-                <ImageIcon className="w-6 h-6 mx-auto opacity-50" />
-                <div className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
-                  支持 .zip / .tar / .tar.gz / .tgz，自动还原 GB18030 中文文件名并拦截路径穿越
-                </div>
-                <Button variant="primary" disabled={busy} onClick={() => zipRef.current?.click()}>
-                  <Upload className="w-3.5 h-3.5" />
-                  {busy ? '解压中...' : '选择压缩包文件'}
-                </Button>
-              </div>
-            </div>
-          )}
-        </div>
-      </Modal>
-
-      <Modal open={deletingTarget !== null} title="确认移除数据集？" onClose={() => setDeletingTarget(null)}>
-        {deletingTarget ? (
-          <div className="space-y-4">
-            <p className="text-xs leading-relaxed" style={{ color: 'var(--nova-text-secondary)' }}>
-              {deletingTarget.importMode === 'junction'
-                ? `「${deletingTarget.name}」为 NTFS 零拷贝目录联接：移除操作只会解除联接，绝不会删除或改动你的原始素材文件夹。`
-                : `「${deletingTarget.name}」为本地独立目录（${deletingTarget.fileCount} 个文件），删除后将从 Nova Studio 数据目录永久移除。`}
-            </p>
-            <div className="flex justify-end gap-2">
-              <Button variant="secondary" onClick={() => setDeletingTarget(null)}>
-                取消
-              </Button>
-              <Button variant="danger" disabled={busy} onClick={confirmDelete}>
-                {deletingTarget.importMode === 'junction' ? '解除联接' : '确认删除'}
-              </Button>
-            </div>
-          </div>
-        ) : null}
-      </Modal>
-
-      <InspectorDrawer
-        open={editingItem !== null}
-        title="标注检查器 (Inspector)"
-        subtitle={editingItem?.filename}
-        onClose={() => setEditingItem(null)}
-      >
-        {editingItem && selected ? (
-          <div className="space-y-4">
-            <img
-              src={imageUrl(selected, editingItem.filename)}
-              alt={editingItem.filename}
-              className="w-full rounded-xl object-contain max-h-60 bg-black/5"
-            />
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium">文本标注 (.txt)</label>
-              <Textarea
-                rows={7}
-                value={captionDraft}
-                onChange={(e) => setCaptionDraft(e.target.value)}
-                placeholder="输入该图片的训练描述词..."
-              />
-            </div>
-            <div className="flex justify-end gap-2">
-              <Button variant="secondary" onClick={() => setEditingItem(null)}>
-                取消
-              </Button>
-              <Button variant="primary" disabled={busy} onClick={handleSaveCaption}>
-                <Check className="w-3.5 h-3.5" />
-                保存标注
-              </Button>
-            </div>
-          </div>
-        ) : null}
-      </InspectorDrawer>
+      <DatasetImportModal open={importOpen} onClose={() => setImportOpen(false)} host={host} pluginId={pluginId} busy={busy} setBusy={setBusy} onImported={async (name) => { await loadList(); await loadDatasetDetail(name); }} />
+      <DatasetDeleteModal target={deletingTarget} busy={busy} onClose={() => setDeletingTarget(null)} onConfirm={confirmDelete} />
+      {selected ? (
+        <CaptionBatchModal open={batchOpen} onClose={() => setBatchOpen(false)} host={host} pluginId={pluginId} datasetName={selected} initialUndoAvailable={Boolean(health?.undoAvailable)} onApplied={() => loadDatasetDetail(selected)} />
+      ) : null}
     </div>
   );
 };

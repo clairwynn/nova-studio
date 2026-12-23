@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 2,
+  "id": "flux1_dev",
+  "name": "FLUX.1-dev LoRA（L4 24GB 预设）",
+  "family": "flux",
+  "engineAdapter": "ai-toolkit-flux",
+  "tags": ["flux", "gated", "dit"],
+  "isBuiltin": true,
+  "assets": [
+    {
+      "role": "transformer",
+      "sourceType": "huggingface",
+      "repoOrUrl": "black-forest-labs/FLUX.1-dev",
+      "revision": "main",
+      "targetSubdir": "",
+      "requiresAuth": true
+    }
+  ],
+  "vram": {
+    "baseModelGb": 24.0,
+    "quantizedModelGb": 12.0,
+    "teOffloadSavingGb": 3.0,
+    "perBatch1024Gb": 2.2,
+    "rank32OverheadGb": 0.6,
+    "minSupportedVramGb": 16,
+    "recommendedVramGb": 24
+  },
+  "capabilities": {
+    "supportsQuantize": true,
+    "quantizeModes": ["qfloat8", "fp8", "none"],
+    "supportsTeCache": true,
+    "supportsGradientCheckpointing": true,
+    "supportsMidSampling": true,
+    "supportsResume": true,
+    "supportedResolutions": [512, 768, 1024]
+  },
+  "defaults": {
+    "steps": 2000,
+    "learningRate": 0.0001,
+    "loraRank": 16,
+    "batchSize": 1,
+    "gradAccum": 1,
+    "resolution": 1024,
+    "saveEvery": 250,
+    "optimizer": "adamw8bit",
+    "scheduler": "constant",
+    "dtype": "bf16",
+    "quantizeMode": "qfloat8",
+    "cacheTextEmbeddings": false,
+    "disableSampling": true,
+    "sampleEvery": 500
+  },
+  "advancedFields": [
+    {
+      "key": "modelNameOrPath",
+      "label": "底模 Repo / 路径",
+      "type": "text",
+      "defaultValue": "black-forest-labs/FLUX.1-dev"
+    },
+    {
+      "key": "optimizer",
+      "label": "优化器",
+      "type": "select",
+      "defaultValue": "adamw8bit",
+      "options": [
+        { "label": "AdamW8Bit", "value": "adamw8bit" },
+        { "label": "Prodigy", "value": "prodigy" }
+      ]
+    }
+  ],
+  "conflictRules": [
+    {
+      "id": "flux-no-quant-24g",
+      "when": { "quantizeMode": "none", "maxVramGb": 24 },
+      "severity": "error",
+      "message": "FLUX.1-dev 在 24G 显卡须启用 qfloat8 量化",
+      "autoFixPatch": { "quantizeMode": "qfloat8" }
+    }
+  ],
+  "estimatedSecPerStepL4": 5.2,
+  "outputFormat": "safetensors"
+}

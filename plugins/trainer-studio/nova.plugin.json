@@ -4,7 +4,7 @@
   "version": "2.0.0",
   "apiVersion": "1",
   "category": "workload",
-  "description": "4 步极简云端 LoRA 炼丹向导：支持动态切换训练器引擎、热导入 JSON 配方、CU/显存预估、断点续训、重启自动重附着与零丢数据回收",
+  "description": "3 步极简云端 LoRA 炼丹向导：聚合多引擎 ModelProfile、实时显存预算与冲突拦截、合法自动修复、JSON/YAML 画像热导入、断点续训与零丢数据回收",
   "author": "Nova Studio",
   "entry": {
     "server": "./dist/server.mjs",
@@ -15,8 +15,8 @@
     "navItems": [
       {
         "id": "train",
-        "label": "云端炼丹",
-        "description": "可替换训练器引擎与极简 4 步云端训练",
+        "label": "炼丹",
+        "description": "极简 3 步云端 LoRA 训练向导",
         "path": "/p/nova.trainer-studio",
         "icon": "Flame",
         "order": 30,

@@ -1,0 +1,92 @@
+{
+  "schemaVersion": 2,
+  "id": "dit_generic",
+  "name": "通用 DiT LoRA 模板",
+  "family": "dit_generic",
+  "engineAdapter": "ai-toolkit-dit",
+  "tags": ["dit", "template", "extensible"],
+  "isBuiltin": true,
+  "assets": [
+    {
+      "role": "transformer",
+      "sourceType": "huggingface",
+      "repoOrUrl": "black-forest-labs/FLUX.1-schnell",
+      "revision": "main",
+      "targetSubdir": "",
+      "requiresAuth": false
+    }
+  ],
+  "vram": {
+    "baseModelGb": 15.0,
+    "quantizedModelGb": 9.0,
+    "teOffloadSavingGb": 2.5,
+    "perBatch1024Gb": 2.0,
+    "rank32OverheadGb": 0.5,
+    "minSupportedVramGb": 15,
+    "recommendedVramGb": 24
+  },
+  "capabilities": {
+    "supportsQuantize": true,
+    "quantizeModes": ["qfloat8", "fp8", "none"],
+    "supportsTeCache": true,
+    "supportsGradientCheckpointing": true,
+    "supportsMidSampling": true,
+    "supportsResume": true,
+    "supportedResolutions": [512, 768, 1024]
+  },
+  "defaults": {
+    "steps": 1000,
+    "learningRate": 0.00005,
+    "loraRank": 16,
+    "batchSize": 1,
+    "gradAccum": 4,
+    "resolution": 768,
+    "saveEvery": 200,
+    "optimizer": "adamw8bit",
+    "scheduler": "constant",
+    "dtype": "bf16",
+    "quantizeMode": "qfloat8",
+    "cacheTextEmbeddings": true,
+    "disableSampling": true,
+    "sampleEvery": 500
+  },
+  "advancedFields": [
+    {
+      "key": "modelNameOrPath",
+      "label": "底模 Repo / 路径",
+      "type": "text",
+      "defaultValue": "black-forest-labs/FLUX.1-schnell"
+    },
+    {
+      "key": "optimizer",
+      "label": "优化器",
+      "type": "select",
+      "defaultValue": "adamw8bit",
+      "options": [
+        { "label": "AdamW8Bit", "value": "adamw8bit" },
+        { "label": "Prodigy", "value": "prodigy" }
+      ]
+    },
+    {
+      "key": "quantizeMode",
+      "label": "主干量化",
+      "type": "select",
+      "defaultValue": "qfloat8",
+      "options": [
+        { "label": "qfloat8（推荐）", "value": "qfloat8" },
+        { "label": "fp8", "value": "fp8" }
+      ]
+    }
+  ],
+  "conflictRules": [
+    {
+      "id": "dit-no-quant-16g",
+      "when": { "quantizeMode": "none", "maxVramGb": 16 },
+      "severity": "error",
+      "message": "16G 显卡建议启用 qfloat8 量化以避免显存溢出",
+      "autoFixPatch": { "quantizeMode": "qfloat8" }
+    }
+  ],
+  "estimatedSecPerStepL4": 4.5,
+  "outputFormat": "safetensors"
+}

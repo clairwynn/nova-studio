@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 2,
+  "id": "sdxl_illustrious",
+  "name": "SDXL Illustrious LoRA（通用预设）",
+  "family": "sdxl",
+  "engineAdapter": "ai-toolkit-sdxl",
+  "tags": ["sdxl", "anime", "unet"],
+  "isBuiltin": true,
+  "assets": [
+    {
+      "role": "unet",
+      "sourceType": "huggingface",
+      "repoOrUrl": "OnomaAIResearch/Illustrious-xl-early-release-v0",
+      "revision": "main",
+      "targetSubdir": "",
+      "requiresAuth": false
+    }
+  ],
+  "vram": {
+    "baseModelGb": 9.0,
+    "quantizedModelGb": 6.5,
+    "teOffloadSavingGb": 1.0,
+    "perBatch1024Gb": 1.8,
+    "rank32OverheadGb": 0.4,
+    "minSupportedVramGb": 12,
+    "recommendedVramGb": 16
+  },
+  "capabilities": {
+    "supportsQuantize": false,
+    "quantizeModes": ["none"],
+    "supportsTeCache": false,
+    "supportsGradientCheckpointing": true,
+    "supportsMidSampling": true,
+    "supportsResume": true,
+    "supportedResolutions": [768, 1024]
+  },
+  "defaults": {
+    "steps": 1500,
+    "learningRate": 0.0001,
+    "loraRank": 32,
+    "batchSize": 1,
+    "gradAccum": 2,
+    "resolution": 1024,
+    "saveEvery": 250,
+    "optimizer": "adamw8bit",
+    "scheduler": "cosine",
+    "dtype": "fp16",
+    "quantizeMode": "none",
+    "cacheTextEmbeddings": false,
+    "disableSampling": true,
+    "sampleEvery": 500
+  },
+  "advancedFields": [
+    {
+      "key": "modelNameOrPath",
+      "label": "底模 Repo / 路径",
+      "type": "text",
+      "defaultValue": "OnomaAIResearch/Illustrious-xl-early-release-v0"
+    },
+    {
+      "key": "optimizer",
+      "label": "优化器",
+      "type": "select",
+      "defaultValue": "adamw8bit",
+      "options": [
+        { "label": "AdamW8Bit", "value": "adamw8bit" },
+        { "label": "Prodigy", "value": "prodigy" }
+      ]
+    }
+  ],
+  "conflictRules": [
+    {
+      "id": "sdxl-fp32-oom",
+      "when": { "dtype": "fp32", "maxVramGb": 16 },
+      "severity": "warning",
+      "message": "16G 以下显存使用 fp32 易溢出，建议改用 fp16",
+      "autoFixPatch": { "dtype": "fp16" }
+    }
+  ],
+  "estimatedSecPerStepL4": 2.8,
+  "outputFormat": "safetensors"
+}

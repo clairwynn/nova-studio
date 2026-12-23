@@ -1,0 +1,92 @@
+{
+  "schemaVersion": 2,
+  "id": "anima",
+  "name": "Anima LoRA（Colab L4 预设）",
+  "family": "anima",
+  "engineAdapter": "ai-toolkit-anima",
+  "tags": ["anime", "dit", "l4-verified"],
+  "isBuiltin": true,
+  "assets": [
+    {
+      "role": "transformer",
+      "sourceType": "huggingface",
+      "repoOrUrl": "circlestone-labs/Anima",
+      "revision": "main",
+      "targetSubdir": "",
+      "requiresAuth": false
+    }
+  ],
+  "vram": {
+    "baseModelGb": 18.0,
+    "quantizedModelGb": 10.5,
+    "teOffloadSavingGb": 2.0,
+    "perBatch1024Gb": 2.5,
+    "rank32OverheadGb": 0.6,
+    "minSupportedVramGb": 16,
+    "recommendedVramGb": 24
+  },
+  "capabilities": {
+    "supportsQuantize": true,
+    "quantizeModes": ["qfloat8", "fp8", "none"],
+    "supportsTeCache": true,
+    "supportsGradientCheckpointing": true,
+    "supportsMidSampling": true,
+    "supportsResume": true,
+    "supportedResolutions": [512, 768, 1024]
+  },
+  "defaults": {
+    "steps": 2000,
+    "learningRate": 0.0001,
+    "loraRank": 32,
+    "batchSize": 1,
+    "gradAccum": 4,
+    "resolution": 1024,
+    "saveEvery": 250,
+    "optimizer": "adamw8bit",
+    "scheduler": "constant",
+    "dtype": "bf16",
+    "quantizeMode": "qfloat8",
+    "cacheTextEmbeddings": false,
+    "disableSampling": true,
+    "sampleEvery": 500
+  },
+  "advancedFields": [
+    {
+      "key": "modelNameOrPath",
+      "label": "底模 Repo / 路径",
+      "type": "text",
+      "defaultValue": "circlestone-labs/Anima"
+    },
+    {
+      "key": "optimizer",
+      "label": "优化器",
+      "type": "select",
+      "defaultValue": "adamw8bit",
+      "options": [
+        { "label": "AdamW8Bit", "value": "adamw8bit" },
+        { "label": "Prodigy", "value": "prodigy" }
+      ]
+    },
+    {
+      "key": "quantizeMode",
+      "label": "主干量化",
+      "type": "select",
+      "defaultValue": "qfloat8",
+      "options": [
+        { "label": "qfloat8（推荐）", "value": "qfloat8" },
+        { "label": "fp8", "value": "fp8" }
+      ]
+    }
+  ],
+  "conflictRules": [
+    {
+      "id": "anima-no-quant-24g",
+      "when": { "quantizeMode": "none", "maxVramGb": 24 },
+      "severity": "error",
+      "message": "24G 显卡未开启量化易 OOM，建议启用 qfloat8",
+      "autoFixPatch": { "quantizeMode": "qfloat8" }
+    }
+  ],
+  "estimatedSecPerStepL4": 7.5,
+  "outputFormat": "safetensors"
+}
