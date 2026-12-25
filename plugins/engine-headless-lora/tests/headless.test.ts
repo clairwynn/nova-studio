@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,7 +18,17 @@ import {
   type TrainingEngine,
   type TrainJobSpec,
 } from '@nova/plugin-sdk';
-import { buildGracefulStopScriptText, buildLaunchScriptText } from '../src/scriptBuilder.js';
+import {
+  buildGracefulStopScriptText,
+  buildLaunchScriptText,
+  buildSmokeTestScriptText,
+  extractResumeStepHint,
+  HEADLESS_ENGINE_ID,
+  INTERNAL_SMOKE_PROBE_ID_KEY,
+  isMainSecretsPath,
+  resolveSmokeProbeId,
+  SMOKE_RESULT_PREFIX,
+} from '../src/scriptBuilder.js';
 import plugin, {
   applyAutoFixSafely,
   buildHeadlessYamlConfig,
@@ -690,11 +700,25 @@ describe('Telemetry parser, scripts & lastKnownGoodRef rollback', () => {
 
       const smoke = eng.buildSmokeTestScript!(makeSpec({ jobName: "job's test" }), BASE_RUN_CTX);
       expect(smoke).toContain('chmod 600');
-      expect(smoke).toContain('trap cleanup EXIT');
+      expect(smoke).toContain('trap cleanup EXIT INT TERM');
       expect(smoke).toContain('torch.cuda.is_available()');
-      expect(smoke).toContain("['steps'] = 2");
-      expect(smoke).toContain("['disable_sampling'] = True");
-      expect(smoke).toContain("['save_every'] = 2");
+      expect(smoke).not.toContain("['steps'] = 2");
+      expect(smoke).not.toContain("['save_every'] = 2");
+      expect(smoke).not.toContain('total_memory');
+      expect(smoke).toContain('"steps": 1');
+      expect(smoke).not.toContain('else expected_steps');
+      expect(smoke).toContain('_nova_install_smoke_hooks');
+      expect(smoke).toContain('test -s "$SMOKE_RESULT"');
+      expect(smoke).toContain('"disable_sampling": True');
+      expect(smoke).toContain('"save_every": 1000000');
+      expect(smoke).toContain('"max_step_saves_to_keep": 0');
+      expect(smoke).toContain('"save_final": False');
+      expect(smoke).toContain('"save_on_exit": False');
+      expect(smoke).toContain('__nova_smoke__');
+      expect(smoke).toContain('.nova_smoke_');
+      expect(smoke).toContain('torch.cuda.reset_peak_memory_stats(0)');
+      expect(smoke).toContain('"peakVramSource": "cuda_max_memory"');
+      expect(smoke).toContain(SMOKE_RESULT_PREFIX);
       expect(smoke).toContain('NOVA_SMOKE_TEST_OK');
       expect(smoke).toContain("'job'\\''s test'");
 
@@ -2144,4 +2168,1615 @@ describe('0030 P09 regression: resume checkpoint remote dir ownership isolation'
       h.cleanup();
     }
   });
+});
+
+interface SmokeCompletionPayload {
+  version: number;
+  kind: string;
+  status: string;
+  engine: string;
+  runId: string;
+  probeId: string;
+  cuda: boolean;
+  executedSteps: number;
+  startStep?: number;
+  endStep?: number;
+  totalSteps?: number;
+  forwardSteps?: number;
+  backwardSteps?: number;
+  optimizerSteps?: number;
+  stepEvidenceSource?: string;
+  peakVramGb?: number;
+  peakVramSource?: string;
+  stepDurationSec?: number;
+  isolatedOutputDir?: string;
+  savedCheckpoints?: number;
+  reason?: string;
+}
+
+interface FakeRunInspection {
+  argv: string[];
+  smokeMode: string;
+  smokeId: string;
+  hfToken: string;
+  resetPeakCalled: boolean;
+  actualForwardCalls: number;
+  actualBackwardCalls: number;
+  actualOptimizerUpdates: number;
+  actualExecutedSteps: number;
+  step2Attempted: boolean;
+  step2UpdateExecuted: boolean;
+  kernelLiveTargetSteps?: number;
+  kernelLiveSaveEvery?: number;
+  kernelFinalStepNum?: number;
+  config: {
+    config: {
+      name: string;
+      process: Array<{
+        training_folder: string;
+        auto_resume?: unknown;
+        resume_from_checkpoint?: unknown;
+        drive_output_dir?: unknown;
+        push_to_hub?: unknown;
+        train: Record<string, unknown>;
+        sample: Record<string, unknown>;
+        save: Record<string, unknown>;
+      }>;
+    };
+  };
+}
+
+describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume counting, fail-closed guards & cleanup trap', () => {
+  const GIB = 1024 ** 3;
+  const FORMAL_SENTINEL = 'FORMAL_CHECKPOINT_BYTES_V1';
+  const RESUME_SENTINEL = 'RESUME_INPUT_CHECKPOINT_BYTES_V1';
+  const DRIVE_SENTINEL = 'DRIVE_OUTPUT_BYTES_V1';
+  const MAIN_SECRETS_CONTENT = 'HF_TOKEN=hf_main_secret_must_survive\n';
+  const SMOKE_SECRETS_CONTENT = 'HF_TOKEN=hf_smoke_ephemeral_secret\n';
+
+  const toSlash = (p: string): string => p.replace(/\\/g, '/');
+
+  const resolveBashExe = (): string => {
+    if (process.platform === 'win32') {
+      for (const candidate of [
+        'C:\\Program Files\\Git\\bin\\bash.exe',
+        'C:\\Program Files\\Git\\usr\\bin\\bash.exe',
+      ]) {
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
+    return 'bash';
+  };
+
+  const safeRmSync = (targetPath: string) => {
+    try {
+      fs.rmSync(targetPath, { recursive: true, force: true, maxRetries: 12, retryDelay: 150 });
+    } catch {
+      // retry once more after brief sync pause handled by maxRetries above
+    }
+  };
+
+  let cachedPythonExe: string | null = null;
+  const resolvePythonExe = (): string => {
+    if (cachedPythonExe) return cachedPythonExe;
+    const candidates = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
+    for (const cand of candidates) {
+      const probe = spawnSync(cand, ['-S', '-c', 'import sys; print(sys.executable)'], {
+        encoding: 'utf8',
+        timeout: 20_000,
+      });
+      const resolved = (probe.stdout ?? '').trim().split(/\r?\n/)[0]?.trim() ?? '';
+      if (probe.status === 0 && resolved && fs.existsSync(resolved)) {
+        cachedPythonExe = resolved;
+        return resolved;
+      }
+    }
+    throw new Error('Unable to locate a working offline Python interpreter');
+  };
+
+  const runProcessAsync = (
+    command: string,
+    args: readonly string[],
+    options: { env?: NodeJS.ProcessEnv; cwd?: string; timeoutMs?: number } = {},
+  ): Promise<{ status: number | null; stdout: string; stderr: string }> =>
+    new Promise((resolve, reject) => {
+      const child = spawn(command, [...args], {
+        env: options.env,
+        cwd: options.cwd,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      const timeoutMs = options.timeoutMs ?? 120_000;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        child.kill('SIGKILL');
+        reject(new Error(`Process timed out after ${timeoutMs}ms: ${command}`));
+      }, timeoutMs);
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', (chunk: string) => {
+        stdout += chunk;
+      });
+      child.stderr.on('data', (chunk: string) => {
+        stderr += chunk;
+      });
+      child.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ status: code, stdout, stderr });
+      });
+    });
+
+  const extractPyBlocks = (script: string): [string, string] => {
+    const marker = "<<'PY'\n";
+    const blocks: string[] = [];
+    let cursor = 0;
+    while (blocks.length < 2) {
+      const start = script.indexOf(marker, cursor);
+      if (start < 0) throw new Error(`Smoke script missing python heredoc #${blocks.length + 1}`);
+      const bodyStart = start + marker.length;
+      const end = script.indexOf('\nPY', bodyStart);
+      if (end < 0) throw new Error(`Smoke script missing python heredoc terminator #${blocks.length + 1}`);
+      blocks.push(script.slice(bodyStart, end));
+      cursor = end + 3;
+    }
+    return [blocks[0]!, blocks[1]!];
+  };
+
+  const extractFirstPyBlock = (script: string): string => extractPyBlocks(script)[0];
+
+  const parseSmokeResultLines = (stdout: string): SmokeCompletionPayload[] => {
+    const out: SmokeCompletionPayload[] = [];
+    for (const rawLine of stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line.startsWith(`${SMOKE_RESULT_PREFIX} `)) continue;
+      out.push(JSON.parse(line.slice(SMOKE_RESULT_PREFIX.length + 1)) as SmokeCompletionPayload);
+    }
+    return out;
+  };
+
+  const createSmokeSandbox = (
+    tmpRoot: string,
+    subName: string,
+    spec: TrainJobSpec,
+    opts: { useMainSecretsPath?: boolean } = {},
+  ) => {
+    const base = path.join(tmpRoot, subName);
+    const runDir = path.join(base, 'run');
+    const datasetDir = path.join(runDir, 'dataset');
+    const formalOutputDir = path.join(runDir, 'output');
+    const resumeDir = path.join(runDir, 'resume');
+    const driveOutputDir = path.join(base, 'drive_output');
+    const kernelDir = path.join(base, 'kernel');
+    const jobsProcessDir = path.join(kernelDir, 'jobs', 'process');
+    const venvBinDir = path.join(kernelDir, '.venv', 'bin');
+    const fakeSiteTorch = path.join(base, 'fake_site_torch');
+    const fakeSiteNoTorch = path.join(base, 'fake_site_no_torch');
+    const fakeSiteMinimalTorch = path.join(base, 'fake_site_minimal_torch');
+
+    for (const dir of [
+      runDir,
+      datasetDir,
+      formalOutputDir,
+      resumeDir,
+      driveOutputDir,
+      jobsProcessDir,
+      venvBinDir,
+      fakeSiteTorch,
+      fakeSiteNoTorch,
+      fakeSiteMinimalTorch,
+    ]) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+
+    const formalSentinelPath = path.join(formalOutputDir, 'formal_model.safetensors');
+    const resumeSentinelPath = path.join(resumeDir, 'char_step_0500.safetensors');
+    const driveSentinelPath = path.join(driveOutputDir, 'drive_model.safetensors');
+    const mainSecretsPath = path.join(runDir, 'secrets.env');
+    const smokeSecretsPath = path.join(runDir, 'smoke_secrets.env');
+
+    fs.writeFileSync(formalSentinelPath, FORMAL_SENTINEL, 'utf8');
+    fs.writeFileSync(resumeSentinelPath, RESUME_SENTINEL, 'utf8');
+    fs.writeFileSync(driveSentinelPath, DRIVE_SENTINEL, 'utf8');
+    fs.writeFileSync(mainSecretsPath, MAIN_SECRETS_CONTENT, 'utf8');
+    fs.writeFileSync(smokeSecretsPath, SMOKE_SECRETS_CONTENT, 'utf8');
+
+    const runCtx: RemoteTrainContext = {
+      runId: spec.runId,
+      remoteRunDir: toSlash(runDir),
+      remoteDatasetDir: toSlash(datasetDir),
+      remoteOutputDir: toSlash(formalOutputDir),
+      remoteSecretsPath: toSlash(opts.useMainSecretsPath ? mainSecretsPath : smokeSecretsPath),
+      driveOutputDir: toSlash(driveOutputDir),
+    };
+
+    const anima = BUILTIN_PROFILES.find((p) => p.id === 'anima')!;
+    const compiled = compileProfileConfig(anima, spec, runCtx);
+    const parsedDoc = YAML.parse(compiled.yaml) as {
+      config: Record<string, unknown> & { process: Array<Record<string, unknown>> };
+    };
+    parsedDoc.config.drive_output_dir = toSlash(driveOutputDir);
+    parsedDoc.config.push_to_hub = true;
+    parsedDoc.config.auto_resume = true;
+    parsedDoc.config.resume_from_checkpoint = toSlash(resumeSentinelPath);
+    const proc0 = parsedDoc.config.process[0]!;
+    proc0.auto_resume = true;
+    proc0.resume_from_checkpoint = toSlash(resumeSentinelPath);
+    proc0.drive_output_dir = toSlash(driveOutputDir);
+    proc0.sync_to_drive = true;
+    proc0.output_dir = toSlash(formalOutputDir);
+    const train0 = (proc0.train ?? {}) as Record<string, unknown>;
+    train0.auto_resume = true;
+    train0.resume_from_checkpoint = toSlash(resumeSentinelPath);
+    train0.drive_output_dir = toSlash(driveOutputDir);
+    proc0.train = train0;
+    proc0.sample = {
+      sample_every: 50,
+      sample_at_first: true,
+      prompts: ['sks_char portrait'],
+    };
+    proc0.save = {
+      save_every: 100,
+      max_step_saves_to_keep: 4,
+      save_final: true,
+      save_on_exit: true,
+      drive_folder: toSlash(driveOutputDir),
+    };
+
+    const jobConfigPath = path.join(runDir, 'job_config.yaml');
+    fs.writeFileSync(jobConfigPath, JSON.stringify(parsedDoc, null, 2), 'utf8');
+
+    const fakeYamlPy = [
+      'import json',
+      'def safe_load(stream):',
+      '    return json.load(stream) if hasattr(stream, "read") else json.loads(stream)',
+      'def safe_dump(data, stream=None, **kwargs):',
+      '    text = json.dumps(data, ensure_ascii=False, indent=2)',
+      '    if stream is not None:',
+      '        stream.write(text)',
+      '        return None',
+      '    return text',
+    ].join('\n');
+    for (const siteDir of [fakeSiteTorch, fakeSiteNoTorch, fakeSiteMinimalTorch]) {
+      fs.writeFileSync(path.join(siteDir, 'yaml.py'), fakeYamlPy, 'utf8');
+    }
+
+    const cudaSnippet = [
+      'import os, types',
+      'class OutOfMemoryError(RuntimeError):',
+      '    pass',
+      'class _DeviceProps:',
+      '    def __init__(self, name, total_memory):',
+      '        self.name = name',
+      '        self.total_memory = total_memory',
+      'class _Cuda:',
+      '    OutOfMemoryError = OutOfMemoryError',
+      '    def __init__(self):',
+      '        self._reset_called = False',
+      '        init_peak = int(os.environ.get("FAKE_INITIAL_PEAK_BYTES", "0"))',
+      '        self._max_alloc = init_peak',
+      '        self._max_reserved = init_peak',
+      '    def is_available(self):',
+      '        return os.environ.get("FAKE_CUDA_AVAILABLE", "1") == "1"',
+      '    def get_device_properties(self, idx=0):',
+      '        total = int(os.environ.get("FAKE_TOTAL_MEM_BYTES", str(24 * (1024 ** 3))))',
+      '        return _DeviceProps("NVIDIA L4 (offline double)", total)',
+      '    def reset_peak_memory_stats(self, idx=0):',
+      '        self._reset_called = True',
+      '        self._max_alloc = 0',
+      '        self._max_reserved = 0',
+      '    def _record_step_memory(self, alloc_bytes, reserved_bytes):',
+      '        if alloc_bytes > self._max_alloc: self._max_alloc = alloc_bytes',
+      '        if reserved_bytes > self._max_reserved: self._max_reserved = reserved_bytes',
+      '    def max_memory_allocated(self, idx=0):',
+      '        return self._max_alloc',
+      '    def max_memory_reserved(self, idx=0):',
+      '        return self._max_reserved',
+      '    def synchronize(self):',
+      '        return None',
+      'cuda = _Cuda()',
+    ];
+
+    fs.writeFileSync(path.join(fakeSiteMinimalTorch, 'torch.py'), cudaSnippet.join('\n'), 'utf8');
+
+    const fakeTorchPy = [
+      ...cudaSnippet,
+      '_nova_test_counters = {"forward": 0, "backward": 0, "optimizer": 0}',
+      '_grad_enabled = [True]',
+      '_fwd_hooks = []',
+      '_opt_pre_hooks = []',
+      '_opt_post_hooks = []',
+      'class _HookHandle:',
+      '    def __init__(self, bucket, fn):',
+      '        self._bucket = bucket',
+      '        self._fn = fn',
+      '    def remove(self):',
+      '        if self._fn in self._bucket:',
+      '            self._bucket.remove(self._fn)',
+      'def is_grad_enabled():',
+      '    return _grad_enabled[0]',
+      'class no_grad:',
+      '    def __enter__(self):',
+      '        self._prev = _grad_enabled[0]',
+      '        _grad_enabled[0] = False',
+      '        return self',
+      '    def __exit__(self, exc_type, exc, tb):',
+      '        _grad_enabled[0] = self._prev',
+      '        return False',
+      'def _autograd_backward(tensors, *args, **kwargs):',
+      '    _nova_test_counters["backward"] += 1',
+      '    return None',
+      'autograd = types.SimpleNamespace(backward=_autograd_backward)',
+      'class Tensor:',
+      '    def __init__(self, value=1.0, requires_grad=True):',
+      '        self.value = value',
+      '        self.requires_grad = requires_grad',
+      '    def backward(self, *args, **kwargs):',
+      '        return autograd.backward(self, *args, **kwargs)',
+      'class Module:',
+      '    def forward(self, *args, **kwargs):',
+      '        raise NotImplementedError("Module.forward must be overridden")',
+      '    def __call__(self, *args, **kwargs):',
+      '        _nova_test_counters["forward"] += 1',
+      '        out = self.forward(*args, **kwargs)',
+      '        for hook in list(_fwd_hooks):',
+      '            hook(self, args, out)',
+      '        return out',
+      'class Optimizer:',
+      '    def __init__(self, params=None):',
+      '        self.params = list(params or [])',
+      '        self.update_count = 0',
+      '    def step(self, closure=None):',
+      '        for hook in list(_opt_pre_hooks):',
+      '            hook(self, (), {})',
+      '        self.update_count += 1',
+      '        _nova_test_counters["optimizer"] += 1',
+      '        for hook in list(_opt_post_hooks):',
+      '            hook(self, (), {})',
+      '        return None',
+      'class AdamW(Optimizer):',
+      '    def step(self, closure=None):',
+      '        return super().step(closure)',
+      'class CustomNoSuperOptimizer(Optimizer):',
+      '    def step(self, closure=None):',
+      '        for hook in list(_opt_pre_hooks):',
+      '            hook(self, (), {})',
+      '        self.update_count += 1',
+      '        _nova_test_counters["optimizer"] += 1',
+      '        for hook in list(_opt_post_hooks):',
+      '            hook(self, (), {})',
+      '        return None',
+      'def _reg_fwd(fn):',
+      '    _fwd_hooks.append(fn)',
+      '    return _HookHandle(_fwd_hooks, fn)',
+      'def _reg_pre(fn):',
+      '    _opt_pre_hooks.append(fn)',
+      '    return _HookHandle(_opt_pre_hooks, fn)',
+      'def _reg_post(fn):',
+      '    _opt_post_hooks.append(fn)',
+      '    return _HookHandle(_opt_post_hooks, fn)',
+      '_use_global_hooks = os.environ.get("FAKE_TORCH_HOOK_MODE", "global") != "fallback"',
+      'nn = types.SimpleNamespace(',
+      '    Module=Module,',
+      '    modules=types.SimpleNamespace(module=types.SimpleNamespace(register_module_forward_hook=_reg_fwd) if _use_global_hooks else types.SimpleNamespace()),',
+      ')',
+      'optim = types.SimpleNamespace(',
+      '    Optimizer=Optimizer,',
+      '    AdamW=AdamW,',
+      '    CustomNoSuperOptimizer=CustomNoSuperOptimizer,',
+      '    optimizer=types.SimpleNamespace(register_optimizer_step_pre_hook=_reg_pre, register_optimizer_step_post_hook=_reg_post) if _use_global_hooks else types.SimpleNamespace(),',
+      ')',
+    ].join('\n');
+    fs.writeFileSync(path.join(fakeSiteTorch, 'torch.py'), fakeTorchPy, 'utf8');
+
+    fs.writeFileSync(path.join(kernelDir, 'jobs', '__init__.py'), '', 'utf8');
+    fs.writeFileSync(path.join(jobsProcessDir, '__init__.py'), '', 'utf8');
+    const fakeBaseSdTrainProcessPy = [
+      'import os, time, torch',
+      'from types import SimpleNamespace',
+      'class _KernelTinyModel(torch.nn.Module):',
+      '    def forward(self, x):',
+      '        return torch.Tensor(value=getattr(x, "value", 1.0) * 0.5, requires_grad=True)',
+      'class BaseSDTrainProcess:',
+      '    def __init__(self, process_id, job, config):',
+      '        self.process_id = process_id',
+      '        self.job = job',
+      '        self.config = config',
+      '        self.step_num = 0',
+      '        self.train_config = SimpleNamespace(**dict(config.get("train", {})))',
+      '        self.save_config = SimpleNamespace(**dict(config.get("save", {})))',
+      '        self.sample_config = SimpleNamespace(**dict(config.get("sample", {})))',
+      '        self.executed_steps = 0',
+      '        self.step2_attempted = False',
+      '        self.step2_update_executed = False',
+      '        self.model = _KernelTinyModel()',
+      '        self.optimizer = torch.optim.AdamW([])',
+      '    def load_model(self):',
+      '        self.step_num = int(os.environ.get("FAKE_KERNEL_STEP_NUM", "0"))',
+      '    def hook_train_loop(self, grad_accum=1):',
+      '        for _ in range(grad_accum):',
+      '            loss = self.model(torch.Tensor(1.0))',
+      '            loss.backward()',
+      '        self.optimizer.step()',
+      '        alloc = int(os.environ.get("FAKE_ALLOC_BYTES", str(int(11.5 * (1024 ** 3)))))',
+      '        resv = int(os.environ.get("FAKE_RESERVED_BYTES", str(int(13.25 * (1024 ** 3)))))',
+      '        torch.cuda._record_step_memory(alloc, resv)',
+      '        self.step_num += 1',
+      '        self.executed_steps += 1',
+      '    def run(self):',
+      '        self.load_model()',
+      '        grad_accum = int(os.environ.get("FAKE_GRAD_ACCUM", "1"))',
+      '        force_extra = os.environ.get("FAKE_KERNEL_FORCE_EXTRA", "0") == "1"',
+      '        time.sleep(0.002)',
+      '        while self.step_num < int(self.train_config.steps):',
+      '            self.hook_train_loop(grad_accum=grad_accum)',
+      '        if force_extra:',
+      '            self.step2_attempted = True',
+      '            self.hook_train_loop(grad_accum=1)',
+      '            self.step2_update_executed = True',
+    ].join('\n');
+    fs.writeFileSync(
+      path.join(jobsProcessDir, 'base_sd_train_process.py'),
+      fakeBaseSdTrainProcessPy,
+      'utf8',
+    );
+
+    const fakeRunPy = [
+      'import copy, json, os, sys, time, torch, yaml',
+      'executed_marker = os.environ.get("FAKE_RUN_EXECUTED_FILE", "")',
+      'if executed_marker:',
+      '    with open(executed_marker, "w", encoding="utf-8") as mf:',
+      '        mf.write("executed\\n")',
+      'cfg_path = sys.argv[1]',
+      'with open(cfg_path, "r", encoding="utf-8") as f:',
+      '    doc = yaml.safe_load(f)',
+      'inspect_path = os.environ.get("FAKE_INSPECT_FILE", "")',
+      'mode = os.environ.get("FAKE_RUN_MODE", "ok")',
+      'grad_accum = int(os.environ.get("FAKE_GRAD_ACCUM", "1"))',
+      'use_custom_opt = os.environ.get("FAKE_USE_CUSTOM_OPT", "0") == "1"',
+      'state = {',
+      '    "argv": sys.argv[:],',
+      '    "smokeMode": os.environ.get("NOVA_SMOKE_MODE", ""),',
+      '    "smokeId": os.environ.get("NOVA_SMOKE_ID", ""),',
+      '    "hfToken": os.environ.get("HF_TOKEN", ""),',
+      '    "resetPeakCalled": bool(getattr(torch.cuda, "_reset_called", False)),',
+      '    "actualForwardCalls": 0,',
+      '    "actualBackwardCalls": 0,',
+      '    "actualOptimizerUpdates": 0,',
+      '    "actualExecutedSteps": 0,',
+      '    "step2Attempted": False,',
+      '    "step2UpdateExecuted": False,',
+      '    "config": copy.deepcopy(doc),',
+      '}',
+      'def _record_vram(alloc_override=None, resv_override=None):',
+      '    alloc = alloc_override if alloc_override is not None else int(os.environ.get("FAKE_ALLOC_BYTES", str(int(11.5 * (1024 ** 3)))))',
+      '    resv = resv_override if resv_override is not None else int(os.environ.get("FAKE_RESERVED_BYTES", str(int(13.25 * (1024 ** 3)))))',
+      '    torch.cuda._record_step_memory(alloc, resv)',
+      'class _TinyTrainModel(torch.nn.Module):',
+      '    def forward(self, x):',
+      '        return torch.Tensor(value=getattr(x, "value", 1.0) * 0.5, requires_grad=True)',
+      'def _make_opt():',
+      '    return torch.optim.CustomNoSuperOptimizer([]) if use_custom_opt else torch.optim.AdamW([])',
+      'def _run_one_real_step(model, opt, accum=1, record_vram=True):',
+      '    for _ in range(accum):',
+      '        loss = model(torch.Tensor(1.0))',
+      '        loss.backward()',
+      '    opt.step()',
+      '    if record_vram:',
+      '        _record_vram()',
+      '    state["actualExecutedSteps"] += 1',
+      'try:',
+      '    if mode == "sleep_cancel":',
+      '        ready_file = os.environ.get("FAKE_READY_FILE", "")',
+      '        if ready_file:',
+      '            with open(ready_file, "w", encoding="utf-8") as f: f.write("ready\\n")',
+      '        for _ in range(400):',
+      '            time.sleep(0.05)',
+      '    elif mode == "oom":',
+      '        raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 GiB")',
+      '    elif mode == "pass":',
+      '        pass',
+      '    elif mode == "system_exit_0":',
+      '        raise SystemExit(0)',
+      '    elif mode == "alloc_only":',
+      '        time.sleep(0.002)',
+      '        _record_vram(1 * (1024 ** 3), 1 * (1024 ** 3))',
+      '    elif mode == "no_grad_cache":',
+      '        time.sleep(0.002)',
+      '        model = _TinyTrainModel()',
+      '        with torch.no_grad():',
+      '            model(torch.Tensor(1.0))',
+      '        _record_vram()',
+      '    elif mode == "fwd_only":',
+      '        time.sleep(0.002)',
+      '        model = _TinyTrainModel()',
+      '        model(torch.Tensor(1.0))',
+      '        _record_vram()',
+      '    elif mode == "fwd_bwd_only":',
+      '        time.sleep(0.002)',
+      '        model = _TinyTrainModel()',
+      '        loss = model(torch.Tensor(1.0))',
+      '        loss.backward()',
+      '        _record_vram()',
+      '    elif mode == "bare_opt":',
+      '        time.sleep(0.002)',
+      '        opt = _make_opt()',
+      '        opt.step()',
+      '        _record_vram()',
+      '    elif mode == "forged_var":',
+      '        time.sleep(0.002)',
+      '        _record_vram()',
+      '        __nova_smoke_executed_steps__ = 1',
+      '    elif mode == "explicit_zero":',
+      '        time.sleep(0.002)',
+      '        _record_vram()',
+      '        __nova_smoke_executed_steps__ = 0',
+      '    elif mode == "explicit_zero_conflict":',
+      '        time.sleep(0.002)',
+      '        _run_one_real_step(_TinyTrainModel(), _make_opt(), accum=1, record_vram=True)',
+      '        __nova_smoke_executed_steps__ = 0',
+      '    elif mode == "conflict_var_two":',
+      '        time.sleep(0.002)',
+      '        _run_one_real_step(_TinyTrainModel(), _make_opt(), accum=1, record_vram=True)',
+      '        __nova_smoke_executed_steps__ = 2',
+      '    elif mode == "two_steps":',
+      '        time.sleep(0.002)',
+      '        model, opt = _TinyTrainModel(), _make_opt()',
+      '        _run_one_real_step(model, opt, accum=1, record_vram=True)',
+      '        state["step2Attempted"] = True',
+      '        loss2 = model(torch.Tensor(2.0))',
+      '        loss2.backward()',
+      '        opt.step()',
+      '        state["step2UpdateExecuted"] = True',
+      '        state["actualExecutedSteps"] += 1',
+      '    elif mode == "two_opt_steps":',
+      '        time.sleep(0.002)',
+      '        model, opt = _TinyTrainModel(), _make_opt()',
+      '        _run_one_real_step(model, opt, accum=1, record_vram=True)',
+      '        state["step2Attempted"] = True',
+      '        opt.step()',
+      '        state["step2UpdateExecuted"] = True',
+      '        state["actualExecutedSteps"] += 1',
+      '    elif mode == "zero_peak":',
+      '        time.sleep(0.002)',
+      '        _run_one_real_step(_TinyTrainModel(), _make_opt(), accum=1, record_vram=False)',
+      '    elif mode == "leak_ckpt":',
+      '        time.sleep(0.002)',
+      '        _run_one_real_step(_TinyTrainModel(), _make_opt(), accum=1, record_vram=True)',
+      '        out_dir = doc["config"]["process"][0]["training_folder"]',
+      '        os.makedirs(out_dir, exist_ok=True)',
+      '        with open(os.path.join(out_dir, "leaked_step_1.safetensors"), "wb") as lf: lf.write(b"BAD")',
+      '    elif mode == "kernel_resume":',
+      '        from jobs.process.base_sd_train_process import BaseSDTrainProcess',
+      '        proc = BaseSDTrainProcess(0, None, doc["config"]["process"][0])',
+      '        try:',
+      '            proc.run()',
+      '        finally:',
+      '            state["kernelLiveTargetSteps"] = int(proc.train_config.steps)',
+      '            state["kernelLiveSaveEvery"] = int(proc.save_config.save_every)',
+      '            state["kernelFinalStepNum"] = int(proc.step_num)',
+      '            state["actualExecutedSteps"] = int(proc.executed_steps)',
+      '            state["step2Attempted"] = bool(proc.step2_attempted)',
+      '            state["step2UpdateExecuted"] = bool(proc.step2_update_executed)',
+      '    else:',
+      '        time.sleep(0.002)',
+      '        planned = int(doc["config"]["process"][0]["train"]["steps"])',
+      '        model, opt = _TinyTrainModel(), _make_opt()',
+      '        for _ in range(planned):',
+      '            _run_one_real_step(model, opt, accum=grad_accum, record_vram=True)',
+      'finally:',
+      '    counters = getattr(torch, "_nova_test_counters", {})',
+      '    state["actualForwardCalls"] = int(counters.get("forward", 0))',
+      '    state["actualBackwardCalls"] = int(counters.get("backward", 0))',
+      '    state["actualOptimizerUpdates"] = int(counters.get("optimizer", 0))',
+      '    if inspect_path:',
+      '        with open(inspect_path, "w", encoding="utf-8") as inf:',
+      '            json.dump(state, inf, ensure_ascii=False)',
+    ].join('\n');
+    fs.writeFileSync(path.join(kernelDir, 'run.py'), fakeRunPy, 'utf8');
+
+    const pyExePosix = toSlash(resolvePythonExe());
+    const pyShimPath = path.join(venvBinDir, 'python');
+    const escapedPy = pyExePosix.replace(/'/g, "'\\''");
+    fs.writeFileSync(pyShimPath, `#!/usr/bin/env bash\nexec '${escapedPy}' -S "$@"\n`, { encoding: 'utf8', mode: 0o755 });
+
+    const inspectPath = path.join(base, 'inspect.json');
+    const readyPath = path.join(base, 'ready.flag');
+    const runExecutedPath = path.join(base, 'run_executed.flag');
+    const scriptPath = path.join(base, 'smoke.sh');
+
+    const assertPreserved = (expectSmokeSecretsDeleted: boolean) => {
+      expect(fs.readFileSync(formalSentinelPath, 'utf8')).toBe(FORMAL_SENTINEL);
+      expect(fs.readdirSync(formalOutputDir)).toEqual(['formal_model.safetensors']);
+      expect(fs.readFileSync(resumeSentinelPath, 'utf8')).toBe(RESUME_SENTINEL);
+      expect(fs.readdirSync(resumeDir)).toEqual(['char_step_0500.safetensors']);
+      expect(fs.readFileSync(driveSentinelPath, 'utf8')).toBe(DRIVE_SENTINEL);
+      expect(fs.readdirSync(driveOutputDir)).toEqual(['drive_model.safetensors']);
+      expect(fs.existsSync(mainSecretsPath)).toBe(true);
+      expect(fs.readFileSync(mainSecretsPath, 'utf8')).toBe(MAIN_SECRETS_CONTENT);
+      const leftoverSmokeDirs = fs.readdirSync(runDir).filter((n) => n.startsWith('.nova_smoke_'));
+      expect(leftoverSmokeDirs).toEqual([]);
+      if (expectSmokeSecretsDeleted) {
+        expect(fs.existsSync(smokeSecretsPath)).toBe(false);
+      }
+    };
+
+    return {
+      base,
+      runDir,
+      jobConfigPath,
+      formalOutputDir,
+      driveOutputDir,
+      kernelDir,
+      pyShimPath,
+      fakeSiteTorch,
+      fakeSiteNoTorch,
+      fakeSiteMinimalTorch,
+      inspectPath,
+      readyPath,
+      runExecutedPath,
+      scriptPath,
+      runCtx,
+      assertPreserved,
+    };
+  };
+
+  /** Runs verbatim Block 1 + Block 2 extracted from buildSmokeTestScriptText via offline python -S (zero bash startup overhead). */
+  const runGeneratedPyBlocks = async (
+    script: string,
+    sb: ReturnType<typeof createSmokeSandbox>,
+    spec: TrainJobSpec,
+    probeId: string,
+    extraEnv: Record<string, string>,
+  ) => {
+    const pyExe = resolvePythonExe();
+    const [block1, block2] = extractPyBlocks(script);
+    const smokeDir = path.join(sb.runDir, `.nova_smoke_${probeId}`);
+    const smokeOut = path.join(smokeDir, 'output');
+    const smokeCfg = path.join(smokeDir, 'smoke_config.yaml');
+    const smokeResult = path.join(smokeDir, 'smoke_result.json');
+    fs.mkdirSync(smokeOut, { recursive: true });
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PYTHONUTF8: '1',
+      PYTHONIOENCODING: 'utf-8',
+      NOVA_RUN_ID: spec.runId,
+      NOVA_SMOKE_ID: probeId,
+      NOVA_ENGINE_ID: HEADLESS_ENGINE_ID,
+      NOVA_SMOKE_MODE: '1',
+      NOVA_CFG: toSlash(sb.jobConfigPath),
+      NOVA_JOB: spec.jobName,
+      NOVA_FORMAL_OUT: sb.runCtx.remoteOutputDir,
+      NOVA_DRIVE_OUT: sb.runCtx.driveOutputDir ?? '',
+      NOVA_SMOKE_OUT: toSlash(smokeOut),
+      NOVA_SMOKE_CFG: toSlash(smokeCfg),
+      NOVA_SMOKE_RESULT: toSlash(smokeResult),
+      PYTHONPATH: sb.fakeSiteTorch,
+      FAKE_INSPECT_FILE: toSlash(sb.inspectPath),
+      FAKE_CUDA_AVAILABLE: '1',
+      FAKE_TOTAL_MEM_BYTES: String(24 * GIB),
+      FAKE_INITIAL_PEAK_BYTES: String(19 * GIB),
+      FAKE_ALLOC_BYTES: String(Math.round(14.0 * GIB)),
+      FAKE_RESERVED_BYTES: String(Math.round(15.5 * GIB)),
+      ...extraEnv,
+    };
+    try {
+      const r1 = await runProcessAsync(pyExe, ['-S', '-c', block1], { env, cwd: sb.kernelDir, timeoutMs: 45_000 });
+      if (r1.status !== 0) return r1;
+      return await runProcessAsync(pyExe, ['-S', '-c', block2], { env, cwd: sb.kernelDir, timeoutMs: 45_000 });
+    } finally {
+      safeRmSync(smokeDir);
+    }
+  };
+
+  it('parses resume step hints, sanitizes probe IDs, guards main secrets.env, and exposes supportsOneStepSmoke capability', () => {
+    expect(extractResumeStepHint(makeSpec({ resumeCheckpointPath: undefined }))).toBe(0);
+    expect(extractResumeStepHint(makeSpec({ resumeCheckpointPath: '   ' }))).toBe(0);
+    expect(extractResumeStepHint(makeSpec({ resumeCheckpointPath: '/content/weights/char_step_0500.safetensors' }))).toBe(500);
+    expect(extractResumeStepHint(makeSpec({ resumeCheckpointPath: 'C:\\weights\\lora_steps-001200.safetensors' }))).toBe(1200);
+    expect(extractResumeStepHint(makeSpec({ resumeCheckpointPath: '/content/runs/r1/step_00250/model.safetensors' }))).toBe(250);
+    expect(extractResumeStepHint(makeSpec({ resumeCheckpointPath: '/content/weights/char_000750.safetensors' }))).toBe(750);
+    expect(extractResumeStepHint(makeSpec({ resumeCheckpointPath: '/content/weights/char_rank32.safetensors' }))).toBe(0);
+    expect(
+      extractResumeStepHint(
+        makeSpec({ resumeCheckpointPath: '/content/weights/plain_lora.safetensors', extraConfig: { resumeStep: 320 } }),
+      ),
+    ).toBe(320);
+
+    expect(
+      resolveSmokeProbeId(makeSpec({ extraConfig: { [INTERNAL_SMOKE_PROBE_ID_KEY]: 'smoke-valid-9a8b' } }), BASE_RUN_CTX),
+    ).toBe('smoke-valid-9a8b');
+    for (const unsafeProbe of ['../escape', 'smoke;id', 'a/b', 'has space', '']) {
+      const sanitized = resolveSmokeProbeId(
+        makeSpec({ extraConfig: { [INTERNAL_SMOKE_PROBE_ID_KEY]: unsafeProbe } }),
+        BASE_RUN_CTX,
+      );
+      expect(sanitized).toMatch(/^smoke-[A-Za-z0-9_-]+-[0-9a-f]{8}$/);
+      expect(sanitized).not.toContain('..');
+      expect(sanitized).not.toContain('/');
+      expect(sanitized).not.toContain(';');
+    }
+
+    expect(isMainSecretsPath('/content/runs/r1/secrets.env', '/content/runs/r1')).toBe(true);
+    expect(isMainSecretsPath('/content/runs/r1/smoke_secrets.env', '/content/runs/r1')).toBe(false);
+
+    const h = createFakeContext();
+    try {
+      plugin.activate(h.ctx);
+      const eng = h.getEngine() as TrainingEngine & {
+        supportsOneStepSmoke?: boolean;
+        smokeCapability?: string;
+        supportsOneStepSmokeForSpec?: () => boolean;
+      };
+      expect(eng.supportsOneStepSmoke).toBe(true);
+      expect(eng.smokeCapability).toBe('one_step_train');
+      expect(eng.supportsOneStepSmokeForSpec?.()).toBe(true);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("rewrites smoke_config.yaml cleanly via standalone first <<'PY' block with constant steps=1 and save_every=1000000 regardless of resumeCheckpointPath", async () => {
+    const pyExe = resolvePythonExe();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
+    try {
+      const runStandalonePy = async (script: string, cfgIn: Record<string, unknown>, jobName: string) => {
+        const cfgFile = path.join(tmpRoot, `in-${jobName}.json`);
+        const smokeFile = path.join(tmpRoot, `out-${jobName}.json`);
+        fs.writeFileSync(cfgFile, JSON.stringify(cfgIn), 'utf8');
+        const header = [
+          'import sys, types, json',
+          'N = types.SimpleNamespace',
+          'sys.modules["torch"] = N(cuda=N(is_available=lambda: True, get_device_properties=lambda i: N(name="L4")))',
+          'sys.modules["yaml"] = N(safe_load=json.load, safe_dump=lambda d, f, **kw: json.dump(d, f))',
+        ].join('\n');
+        const pyRes = await runProcessAsync(pyExe, ['-I', '-S', '-c', `${header}\n${extractFirstPyBlock(script)}`], {
+          timeoutMs: 45_000,
+          env: {
+            SystemRoot: process.env.SystemRoot ?? '',
+            PATH: process.env.PATH ?? '',
+            PYTHONUTF8: '1',
+            NOVA_CFG: cfgFile,
+            NOVA_SMOKE_CFG: smokeFile,
+            NOVA_JOB: jobName,
+          },
+        });
+        expect(pyRes.status, pyRes.stderr).toBe(0);
+        return JSON.parse(fs.readFileSync(smokeFile, 'utf8')) as {
+          config: Record<string, unknown> & {
+            name: string;
+            process: Array<
+              Record<string, unknown> & {
+                training_folder: string;
+                auto_resume?: unknown;
+                resume_from_checkpoint?: unknown;
+                train: Record<string, unknown>;
+                sample: Record<string, unknown>;
+                save: Record<string, unknown>;
+              }
+            >;
+          };
+        };
+      };
+
+      const baseCfg = {
+        config: {
+          name: 'formal_job',
+          drive_output_dir: '/content/drive/MyDrive/Nova/formal_job',
+          push_to_hub: true,
+          auto_resume: true,
+          resume_from_checkpoint: '/content/runs/r1/output/formal_job/step_0500.safetensors',
+          process: [
+            {
+              training_folder: BASE_RUN_CTX.remoteOutputDir,
+              auto_resume: true,
+              resume_from_checkpoint: '/content/runs/r1/output/formal_job/step_0500.safetensors',
+              drive_output_dir: '/content/drive/MyDrive/Nova/formal_job',
+              sync_to_drive: true,
+              train: { steps: 1000, disable_sampling: false, auto_resume: true, resume_from_checkpoint: '/old' },
+              sample: { sample_every: 50, sample_at_first: true, prompts: ['sks portrait'] },
+              save: { save_every: 100, max_step_saves_to_keep: 4, save_final: true, save_on_exit: true },
+            },
+          ],
+        },
+      };
+
+      const matrix: ReadonlyArray<{
+        jobName: string;
+        probeId: string;
+        resumeCheckpointPath?: string;
+      }> = [
+        { jobName: 'formal_job', probeId: 'smoke-py-noresume' },
+        { jobName: 'formal_job_r8', probeId: 'smoke-py-r8', resumeCheckpointPath: '/content/weights/char_step_0008.safetensors' },
+        { jobName: 'formal_job_r500', probeId: 'smoke-py-r500', resumeCheckpointPath: '/content/weights/char_step_0500.safetensors' },
+        { jobName: 'formal_job_r50k', probeId: 'smoke-py-r50k', resumeCheckpointPath: '/content/weights/char_step_50000.safetensors' },
+        { jobName: 'formal_job_v2', probeId: 'smoke-py-v2', resumeCheckpointPath: '/content/weights/final_v2.safetensors' },
+        { jobName: 'formal_job_fake99k', probeId: 'smoke-py-fake99k', resumeCheckpointPath: '/content/weights/fake_step_99999.safetensors' },
+      ];
+
+      for (const tc of matrix) {
+        const script = buildSmokeTestScriptText(
+          makeSpec({
+            jobName: tc.jobName,
+            resumeCheckpointPath: tc.resumeCheckpointPath,
+            extraConfig: { [INTERNAL_SMOKE_PROBE_ID_KEY]: tc.probeId },
+          }),
+          BASE_RUN_CTX,
+        );
+        const doc = await runStandalonePy(script, structuredClone(baseCfg), tc.jobName);
+        const proc = doc.config.process[0]!;
+        expect(doc.config.name, tc.jobName).toBe(`__nova_smoke__${tc.jobName}__${tc.probeId}`);
+        expect(doc.config.name, tc.jobName).not.toBe(tc.jobName);
+        expect(doc.config.drive_output_dir, tc.jobName).toBeUndefined();
+        expect(doc.config.push_to_hub, tc.jobName).toBeUndefined();
+        expect(proc.training_folder, tc.jobName).toBe(`/content/runs/r1/.nova_smoke_${tc.probeId}/output`);
+        expect(proc.training_folder, tc.jobName).not.toBe(BASE_RUN_CTX.remoteOutputDir);
+        expect(proc.training_folder.startsWith(BASE_RUN_CTX.remoteOutputDir), tc.jobName).toBe(false);
+        expect(proc.auto_resume, tc.jobName).toBe(false);
+        expect(proc.resume_from_checkpoint, tc.jobName).toBeNull();
+        expect(proc.drive_output_dir, tc.jobName).toBeUndefined();
+        expect(proc.sync_to_drive, tc.jobName).toBeUndefined();
+        expect(proc.train.steps, tc.jobName).toBe(1);
+        expect(proc.train.disable_sampling, tc.jobName).toBe(true);
+        expect(proc.train.auto_resume, tc.jobName).toBe(false);
+        expect(proc.train.resume_from_checkpoint, tc.jobName).toBeNull();
+        expect(proc.sample.sample_every, tc.jobName).toBe(999999999);
+        expect(proc.sample.prompts, tc.jobName).toEqual([]);
+        expect(proc.sample.sample_at_first, tc.jobName).toBeUndefined();
+        expect(proc.save.save_every, tc.jobName).toBe(1_000_000);
+        expect(proc.save.max_step_saves_to_keep, tc.jobName).toBe(0);
+        expect(proc.save.save_final, tc.jobName).toBe(false);
+        expect(proc.save.save_on_exit, tc.jobName).toBe(false);
+      }
+    } finally {
+      safeRmSync(tmpRoot);
+    }
+  }, 60_000);
+
+  it('executes real 1-step PyTorch training (full bash 0->1, grad_accum=4 single update, and fallback optimizer hooks) without fake variables or pre-written JSON', async () => {
+    const bashExe = resolveBashExe();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
+    try {
+      const cases: ReadonlyArray<{
+        label: string;
+        probeId: string;
+        gradAccum: number;
+        hookMode: 'global' | 'fallback';
+        useCustomOpt: boolean;
+        allocGb: number;
+        reservedGb: number;
+        viaBash: boolean;
+      }> = [
+        { label: 'real-1step-0to1', probeId: 'smoke-e2e-01', gradAccum: 1, hookMode: 'global', useCustomOpt: false, allocGb: 11.5, reservedGb: 13.25, viaBash: true },
+        { label: 'real-1step-grad-accum-4', probeId: 'smoke-e2e-ga4', gradAccum: 4, hookMode: 'global', useCustomOpt: false, allocGb: 12.25, reservedGb: 14.5, viaBash: true },
+        { label: 'real-1step-fallback-custom-opt', probeId: 'smoke-e2e-fb', gradAccum: 1, hookMode: 'fallback', useCustomOpt: true, allocGb: 10.5, reservedGb: 12.0, viaBash: false },
+      ];
+
+      for (const tc of cases) {
+        const spec = makeSpec({
+          runId: `run-${tc.label}`,
+          jobName: 'formal_job',
+          gradAccum: tc.gradAccum,
+          extraConfig: { [INTERNAL_SMOKE_PROBE_ID_KEY]: tc.probeId },
+        });
+        const sb = createSmokeSandbox(tmpRoot, tc.label, spec);
+        const script = buildSmokeTestScriptText(spec, sb.runCtx);
+        fs.writeFileSync(sb.scriptPath, script, 'utf8');
+
+        const extraEnv: Record<string, string> = {
+          FAKE_ALLOC_BYTES: String(Math.round(tc.allocGb * GIB)),
+          FAKE_RESERVED_BYTES: String(Math.round(tc.reservedGb * GIB)),
+          FAKE_GRAD_ACCUM: String(tc.gradAccum),
+          FAKE_TORCH_HOOK_MODE: tc.hookMode,
+          FAKE_USE_CUSTOM_OPT: tc.useCustomOpt ? '1' : '0',
+          FAKE_RUN_MODE: 'ok',
+        };
+
+        const res = tc.viaBash
+          ? await runProcessAsync(bashExe, [toSlash(sb.scriptPath)], {
+              timeoutMs: 120_000,
+              env: {
+                ...process.env,
+                PYTHONUTF8: '1',
+                PYTHONIOENCODING: 'utf-8',
+                NOVA_KERNEL_DIR: toSlash(sb.kernelDir),
+                NOVA_PYTHON_BIN: toSlash(sb.pyShimPath),
+                PYTHONPATH: sb.fakeSiteTorch,
+                FAKE_INSPECT_FILE: toSlash(sb.inspectPath),
+                FAKE_CUDA_AVAILABLE: '1',
+                FAKE_TOTAL_MEM_BYTES: String(24 * GIB),
+                FAKE_INITIAL_PEAK_BYTES: String(20 * GIB),
+                ...extraEnv,
+              },
+            })
+          : await runGeneratedPyBlocks(script, sb, spec, tc.probeId, extraEnv);
+
+        expect(res.status, `${tc.label}: stdout=${res.stdout}\nstderr=${res.stderr}`).toBe(0);
+        if (tc.viaBash) {
+          expect(res.stdout, tc.label).toContain('[+] NOVA_SMOKE_TEST_OK');
+        }
+        expect(res.stdout, tc.label).not.toContain('\uFFFD');
+
+        const records = parseSmokeResultLines(res.stdout);
+        expect(records, tc.label).toHaveLength(1);
+        const rec = records[0]!;
+        expect(rec, tc.label).toMatchObject({
+          version: 1,
+          kind: 'one_step_train',
+          status: 'ok',
+          engine: HEADLESS_ENGINE_ID,
+          runId: `run-${tc.label}`,
+          probeId: tc.probeId,
+          cuda: true,
+          executedSteps: 1,
+          startStep: 0,
+          endStep: 1,
+          totalSteps: 1,
+          forwardSteps: tc.gradAccum,
+          backwardSteps: tc.gradAccum,
+          optimizerSteps: 1,
+          stepEvidenceSource: 'pytorch_hooks',
+          peakVramSource: 'cuda_max_memory',
+          savedCheckpoints: 0,
+        });
+        expect(rec.peakVramGb, tc.label).toBeCloseTo(tc.reservedGb, 2);
+        expect(rec.peakVramGb, tc.label).not.toBe(24);
+        expect(typeof rec.stepDurationSec, tc.label).toBe('number');
+        expect(rec.stepDurationSec!, tc.label).toBeGreaterThan(0);
+        expect(rec.isolatedOutputDir, tc.label).toBe(`${toSlash(sb.runDir)}/.nova_smoke_${tc.probeId}/output`);
+        expect(rec.isolatedOutputDir?.startsWith(sb.runCtx.remoteOutputDir), tc.label).toBe(false);
+        expect(rec.isolatedOutputDir?.startsWith(sb.runCtx.driveOutputDir!), tc.label).toBe(false);
+
+        const inspected = JSON.parse(fs.readFileSync(sb.inspectPath, 'utf8')) as FakeRunInspection;
+        expect(inspected.resetPeakCalled, tc.label).toBe(true);
+        expect(inspected.smokeMode, tc.label).toBe('1');
+        expect(inspected.smokeId, tc.label).toBe(tc.probeId);
+        if (tc.viaBash) {
+          expect(inspected.hfToken, tc.label).toBe('hf_smoke_ephemeral_secret');
+        }
+        expect(inspected.actualForwardCalls, tc.label).toBe(tc.gradAccum);
+        expect(inspected.actualBackwardCalls, tc.label).toBe(tc.gradAccum);
+        expect(inspected.actualOptimizerUpdates, tc.label).toBe(1);
+        expect(inspected.actualExecutedSteps, tc.label).toBe(1);
+        const proc0 = inspected.config.config.process[0]!;
+        expect(proc0.train.steps, tc.label).toBe(1);
+        expect(proc0.save.save_every, tc.label).toBe(1_000_000);
+        expect(proc0.train.disable_sampling, tc.label).toBe(true);
+        expect(proc0.train.auto_resume, tc.label).toBe(false);
+        expect(proc0.train.resume_from_checkpoint, tc.label).toBeNull();
+
+        sb.assertPreserved(tc.viaBash);
+      }
+    } finally {
+      safeRmSync(tmpRoot);
+    }
+  }, 180_000);
+
+  it('rejects all fake-step and incomplete-training patterns with non-zero exit and zero NOVA_SMOKE_TEST_OK', async () => {
+    const bashExe = resolveBashExe();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
+    try {
+      const cases: ReadonlyArray<{
+        label: string;
+        runMode: string;
+        expectedExit: number;
+        expectedForward: number;
+        expectedBackward: number;
+        expectedOptimizer: number;
+        expectedExecutedSteps: number;
+        viaBash?: boolean;
+      }> = [
+        { label: 'noop-pass', runMode: 'pass', expectedExit: 2, expectedForward: 0, expectedBackward: 0, expectedOptimizer: 0, expectedExecutedSteps: 0, viaBash: true },
+        { label: 'early-system-exit-0', runMode: 'system_exit_0', expectedExit: 2, expectedForward: 0, expectedBackward: 0, expectedOptimizer: 0, expectedExecutedSteps: 0 },
+        { label: 'alloc-only-1gib', runMode: 'alloc_only', expectedExit: 2, expectedForward: 0, expectedBackward: 0, expectedOptimizer: 0, expectedExecutedSteps: 0 },
+        { label: 'no-grad-cache-only', runMode: 'no_grad_cache', expectedExit: 2, expectedForward: 0, expectedBackward: 0, expectedOptimizer: 0, expectedExecutedSteps: 0 },
+        { label: 'forward-only', runMode: 'fwd_only', expectedExit: 2, expectedForward: 1, expectedBackward: 0, expectedOptimizer: 0, expectedExecutedSteps: 0 },
+        { label: 'fwd-bwd-no-opt', runMode: 'fwd_bwd_only', expectedExit: 2, expectedForward: 1, expectedBackward: 1, expectedOptimizer: 0, expectedExecutedSteps: 0 },
+        { label: 'bare-opt-no-fwd-bwd', runMode: 'bare_opt', expectedExit: 2, expectedForward: 0, expectedBackward: 0, expectedOptimizer: 1, expectedExecutedSteps: 0 },
+        { label: 'forged-var-1-no-train', runMode: 'forged_var', expectedExit: 2, expectedForward: 0, expectedBackward: 0, expectedOptimizer: 0, expectedExecutedSteps: 0, viaBash: true },
+        { label: 'explicit-zero-no-train', runMode: 'explicit_zero', expectedExit: 2, expectedForward: 0, expectedBackward: 0, expectedOptimizer: 0, expectedExecutedSteps: 0 },
+        { label: 'explicit-zero-conflict', runMode: 'explicit_zero_conflict', expectedExit: 2, expectedForward: 1, expectedBackward: 1, expectedOptimizer: 1, expectedExecutedSteps: 0 },
+        { label: 'conflict-var-2', runMode: 'conflict_var_two', expectedExit: 4, expectedForward: 1, expectedBackward: 1, expectedOptimizer: 1, expectedExecutedSteps: 2 },
+      ];
+
+      for (const tc of cases) {
+        const probeId = `smoke-${tc.label}`;
+        const spec = makeSpec({
+          runId: `run-${tc.label}`,
+          jobName: 'formal_job',
+          extraConfig: { [INTERNAL_SMOKE_PROBE_ID_KEY]: probeId },
+        });
+        const sb = createSmokeSandbox(tmpRoot, tc.label, spec);
+        const script = buildSmokeTestScriptText(spec, sb.runCtx);
+        fs.writeFileSync(sb.scriptPath, script, 'utf8');
+
+        const res = tc.viaBash
+          ? await runProcessAsync(bashExe, [toSlash(sb.scriptPath)], {
+              timeoutMs: 120_000,
+              env: {
+                ...process.env,
+                PYTHONUTF8: '1',
+                PYTHONIOENCODING: 'utf-8',
+                NOVA_KERNEL_DIR: toSlash(sb.kernelDir),
+                NOVA_PYTHON_BIN: toSlash(sb.pyShimPath),
+                PYTHONPATH: sb.fakeSiteTorch,
+                FAKE_INSPECT_FILE: toSlash(sb.inspectPath),
+                FAKE_CUDA_AVAILABLE: '1',
+                FAKE_TOTAL_MEM_BYTES: String(24 * GIB),
+                FAKE_ALLOC_BYTES: String(Math.round(10 * GIB)),
+                FAKE_RESERVED_BYTES: String(Math.round(12 * GIB)),
+                FAKE_RUN_MODE: tc.runMode,
+              },
+            })
+          : await runGeneratedPyBlocks(script, sb, spec, probeId, {
+              FAKE_ALLOC_BYTES: String(Math.round(10 * GIB)),
+              FAKE_RESERVED_BYTES: String(Math.round(12 * GIB)),
+              FAKE_RUN_MODE: tc.runMode,
+            });
+
+        expect(res.status, `${tc.label}: stdout=${res.stdout}\nstderr=${res.stderr}`).toBe(tc.expectedExit);
+        expect(res.stdout, tc.label).not.toContain('NOVA_SMOKE_TEST_OK');
+
+        const records = parseSmokeResultLines(res.stdout);
+        expect(records, tc.label).toHaveLength(1);
+        expect(records[0], tc.label).toMatchObject({
+          version: 1,
+          kind: 'one_step_train',
+          status: 'error',
+          engine: HEADLESS_ENGINE_ID,
+          cuda: true,
+          executedSteps: tc.expectedExecutedSteps,
+          forwardSteps: tc.expectedForward,
+          backwardSteps: tc.expectedBackward,
+          optimizerSteps: tc.expectedOptimizer,
+        });
+        expect(typeof records[0]!.reason, tc.label).toBe('string');
+        expect(records[0]!.reason!.length, tc.label).toBeGreaterThan(0);
+
+        if (tc.runMode === 'no_grad_cache') {
+          const inspected = JSON.parse(fs.readFileSync(sb.inspectPath, 'utf8')) as FakeRunInspection;
+          expect(inspected.actualForwardCalls).toBe(1);
+          expect(inspected.actualBackwardCalls).toBe(0);
+          expect(inspected.actualOptimizerUpdates).toBe(0);
+        }
+
+        sb.assertPreserved(Boolean(tc.viaBash));
+      }
+    } finally {
+      safeRmSync(tmpRoot);
+    }
+  }, 180_000);
+
+  it('blocks attempted 2nd training step before execution (exit 4) with zero 2nd parameter update across PyTorch & BaseSDTrainProcess', async () => {
+    const bashExe = resolveBashExe();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
+    try {
+      const cases: ReadonlyArray<{
+        label: string;
+        runMode: string;
+        viaBash?: boolean;
+        extraEnv?: Record<string, string>;
+      }> = [
+        { label: 'two-steps-bwd-block', runMode: 'two_steps', viaBash: true },
+        { label: 'two-steps-opt-block', runMode: 'two_opt_steps' },
+        {
+          label: 'two-steps-kernel-block',
+          runMode: 'kernel_resume',
+          extraEnv: { FAKE_KERNEL_STEP_NUM: '8', FAKE_KERNEL_FORCE_EXTRA: '1' },
+        },
+      ];
+
+      for (const tc of cases) {
+        const probeId = `smoke-${tc.label}`;
+        const spec = makeSpec({
+          runId: `run-${tc.label}`,
+          jobName: 'formal_job',
+          resumeCheckpointPath: tc.runMode === 'kernel_resume' ? '/content/weights/char_step_0008.safetensors' : undefined,
+          extraConfig: { [INTERNAL_SMOKE_PROBE_ID_KEY]: probeId },
+        });
+        const sb = createSmokeSandbox(tmpRoot, tc.label, spec);
+        const script = buildSmokeTestScriptText(spec, sb.runCtx);
+        fs.writeFileSync(sb.scriptPath, script, 'utf8');
+
+        const res = tc.viaBash
+          ? await runProcessAsync(bashExe, [toSlash(sb.scriptPath)], {
+              timeoutMs: 120_000,
+              env: {
+                ...process.env,
+                PYTHONUTF8: '1',
+                PYTHONIOENCODING: 'utf-8',
+                NOVA_KERNEL_DIR: toSlash(sb.kernelDir),
+                NOVA_PYTHON_BIN: toSlash(sb.pyShimPath),
+                PYTHONPATH: sb.fakeSiteTorch,
+                FAKE_INSPECT_FILE: toSlash(sb.inspectPath),
+                FAKE_CUDA_AVAILABLE: '1',
+                FAKE_TOTAL_MEM_BYTES: String(24 * GIB),
+                FAKE_ALLOC_BYTES: String(Math.round(11 * GIB)),
+                FAKE_RESERVED_BYTES: String(Math.round(13 * GIB)),
+                FAKE_RUN_MODE: tc.runMode,
+                ...(tc.extraEnv ?? {}),
+              },
+            })
+          : await runGeneratedPyBlocks(script, sb, spec, probeId, {
+              FAKE_ALLOC_BYTES: String(Math.round(11 * GIB)),
+              FAKE_RESERVED_BYTES: String(Math.round(13 * GIB)),
+              FAKE_RUN_MODE: tc.runMode,
+              ...(tc.extraEnv ?? {}),
+            });
+
+        expect(res.status, `${tc.label}: stdout=${res.stdout}\nstderr=${res.stderr}`).toBe(4);
+        expect(res.stdout, tc.label).not.toContain('NOVA_SMOKE_TEST_OK');
+
+        const records = parseSmokeResultLines(res.stdout);
+        expect(records, tc.label).toHaveLength(1);
+        expect(records[0], tc.label).toMatchObject({
+          version: 1,
+          kind: 'one_step_train',
+          status: 'error',
+          engine: HEADLESS_ENGINE_ID,
+          cuda: true,
+          optimizerSteps: 1,
+        });
+        expect(records[0]!.executedSteps, tc.label).toBeGreaterThanOrEqual(2);
+
+        const inspected = JSON.parse(fs.readFileSync(sb.inspectPath, 'utf8')) as FakeRunInspection;
+        expect(inspected.step2Attempted, tc.label).toBe(true);
+        expect(inspected.step2UpdateExecuted, tc.label).toBe(false);
+        expect(inspected.actualOptimizerUpdates, tc.label).toBe(1);
+        expect(inspected.actualExecutedSteps, tc.label).toBe(1);
+        if (tc.runMode === 'kernel_resume') {
+          expect(inspected.kernelFinalStepNum, tc.label).toBe(9);
+        }
+
+        sb.assertPreserved(Boolean(tc.viaBash));
+      }
+    } finally {
+      safeRmSync(tmpRoot);
+    }
+  }, 180_000);
+
+  it('verifies 4 resume step-counting groups (start 0, start 8, large 50000, unreliable filenames) from-zero vs kernel-confirmed and protects main secrets.env', async () => {
+    const bashExe = resolveBashExe();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
+    try {
+      const cases: ReadonlyArray<{
+        label: string;
+        resumeCheckpointPath?: string;
+        runMode: 'ok' | 'kernel_resume';
+        kernelStepNum?: number;
+        useMainSecretsPath?: boolean;
+        viaBash?: boolean;
+        expectedStartStep: number;
+        expectedEndStep: number;
+        expectedEvidenceSource: string;
+      }> = [
+        // Group 1: Start 0 (no resume)
+        {
+          label: 'resume-g1-start0-plain',
+          runMode: 'ok',
+          expectedStartStep: 0,
+          expectedEndStep: 1,
+          expectedEvidenceSource: 'pytorch_hooks',
+        },
+        {
+          label: 'resume-g1-start0-kernel',
+          runMode: 'kernel_resume',
+          kernelStepNum: 0,
+          expectedStartStep: 0,
+          expectedEndStep: 1,
+          expectedEvidenceSource: 'ai_toolkit_and_pytorch_hooks',
+        },
+        // Group 2: Start 8 (from-zero runs 1 step not 9 vs kernel-confirmed 8->9 in full bash with main secrets.env protection)
+        {
+          label: 'resume-g2-start8-fromzero',
+          resumeCheckpointPath: '/content/weights/char_step_0008.safetensors',
+          runMode: 'ok',
+          expectedStartStep: 0,
+          expectedEndStep: 1,
+          expectedEvidenceSource: 'pytorch_hooks',
+        },
+        {
+          label: 'resume-g2-start8-kernel',
+          resumeCheckpointPath: '/content/weights/char_step_0008.safetensors',
+          runMode: 'kernel_resume',
+          kernelStepNum: 8,
+          useMainSecretsPath: true,
+          viaBash: true,
+          expectedStartStep: 8,
+          expectedEndStep: 9,
+          expectedEvidenceSource: 'ai_toolkit_and_pytorch_hooks',
+        },
+        // Group 3: Large step 50000 (from-zero runs 1 step not 50001 vs kernel-confirmed 50000->50001)
+        {
+          label: 'resume-g3-50000-fromzero',
+          resumeCheckpointPath: '/content/weights/char_step_50000.safetensors',
+          runMode: 'ok',
+          expectedStartStep: 0,
+          expectedEndStep: 1,
+          expectedEvidenceSource: 'pytorch_hooks',
+        },
+        {
+          label: 'resume-g3-50000-kernel',
+          resumeCheckpointPath: '/content/weights/char_step_50000.safetensors',
+          runMode: 'kernel_resume',
+          kernelStepNum: 50000,
+          expectedStartStep: 50000,
+          expectedEndStep: 50001,
+          expectedEvidenceSource: 'ai_toolkit_and_pytorch_hooks',
+        },
+        // Group 4: Unreliable filenames (final_v2 & fake_step_99999 from-zero runs 1 step vs kernel real state 12->13)
+        {
+          label: 'resume-g4-finalv2-fromzero',
+          resumeCheckpointPath: '/content/weights/final_v2.safetensors',
+          runMode: 'ok',
+          expectedStartStep: 0,
+          expectedEndStep: 1,
+          expectedEvidenceSource: 'pytorch_hooks',
+        },
+        {
+          label: 'resume-g4-fake99999-fromzero',
+          resumeCheckpointPath: '/content/weights/fake_step_99999.safetensors',
+          runMode: 'ok',
+          expectedStartStep: 0,
+          expectedEndStep: 1,
+          expectedEvidenceSource: 'pytorch_hooks',
+        },
+        {
+          label: 'resume-g4-fake99999-kernel12',
+          resumeCheckpointPath: '/content/weights/fake_step_99999.safetensors',
+          runMode: 'kernel_resume',
+          kernelStepNum: 12,
+          expectedStartStep: 12,
+          expectedEndStep: 13,
+          expectedEvidenceSource: 'ai_toolkit_and_pytorch_hooks',
+        },
+      ];
+
+      for (const tc of cases) {
+        const probeId = `smoke-${tc.label}`;
+        const spec = makeSpec({
+          runId: `run-${tc.label}`,
+          jobName: 'formal_job',
+          resumeCheckpointPath: tc.resumeCheckpointPath,
+          extraConfig: { [INTERNAL_SMOKE_PROBE_ID_KEY]: probeId },
+        });
+        const sb = createSmokeSandbox(tmpRoot, tc.label, spec, { useMainSecretsPath: tc.useMainSecretsPath });
+        const script = buildSmokeTestScriptText(spec, sb.runCtx);
+        fs.writeFileSync(sb.scriptPath, script, 'utf8');
+
+        const res = tc.viaBash
+          ? await runProcessAsync(bashExe, [toSlash(sb.scriptPath)], {
+              timeoutMs: 120_000,
+              env: {
+                ...process.env,
+                PYTHONUTF8: '1',
+                PYTHONIOENCODING: 'utf-8',
+                NOVA_KERNEL_DIR: toSlash(sb.kernelDir),
+                NOVA_PYTHON_BIN: toSlash(sb.pyShimPath),
+                PYTHONPATH: sb.fakeSiteTorch,
+                FAKE_INSPECT_FILE: toSlash(sb.inspectPath),
+                FAKE_CUDA_AVAILABLE: '1',
+                FAKE_TOTAL_MEM_BYTES: String(24 * GIB),
+                FAKE_INITIAL_PEAK_BYTES: String(19 * GIB),
+                FAKE_ALLOC_BYTES: String(Math.round(14.0 * GIB)),
+                FAKE_RESERVED_BYTES: String(Math.round(15.5 * GIB)),
+                FAKE_RUN_MODE: tc.runMode,
+                ...(tc.kernelStepNum !== undefined ? { FAKE_KERNEL_STEP_NUM: String(tc.kernelStepNum) } : {}),
+              },
+            })
+          : await runGeneratedPyBlocks(script, sb, spec, probeId, {
+              FAKE_RUN_MODE: tc.runMode,
+              ...(tc.kernelStepNum !== undefined ? { FAKE_KERNEL_STEP_NUM: String(tc.kernelStepNum) } : {}),
+            });
+
+        expect(res.status, `${tc.label}: stdout=${res.stdout}\nstderr=${res.stderr}`).toBe(0);
+        if (tc.viaBash) {
+          expect(res.stdout, tc.label).toContain('[+] NOVA_SMOKE_TEST_OK');
+        }
+
+        const records = parseSmokeResultLines(res.stdout);
+        expect(records, tc.label).toHaveLength(1);
+        expect(records[0], tc.label).toMatchObject({
+          version: 1,
+          kind: 'one_step_train',
+          status: 'ok',
+          engine: HEADLESS_ENGINE_ID,
+          runId: `run-${tc.label}`,
+          probeId,
+          cuda: true,
+          executedSteps: 1,
+          startStep: tc.expectedStartStep,
+          endStep: tc.expectedEndStep,
+          totalSteps: tc.expectedEndStep,
+          forwardSteps: 1,
+          backwardSteps: 1,
+          optimizerSteps: 1,
+          stepEvidenceSource: tc.expectedEvidenceSource,
+          peakVramSource: 'cuda_max_memory',
+          savedCheckpoints: 0,
+        });
+        expect(records[0]!.peakVramGb, tc.label).toBeCloseTo(15.5, 2);
+
+        const inspected = JSON.parse(fs.readFileSync(sb.inspectPath, 'utf8')) as FakeRunInspection;
+        // smoke_config.yaml must ALWAYS be steps=1 & save_every=1_000_000 before run.py starts
+        expect(inspected.config.config.process[0]!.train.steps, tc.label).toBe(1);
+        expect(inspected.config.config.process[0]!.save.save_every, tc.label).toBe(1_000_000);
+        // Real executed step count is strictly 1 across every single group
+        expect(inspected.actualExecutedSteps, tc.label).toBe(1);
+        expect(inspected.actualForwardCalls, tc.label).toBe(1);
+        expect(inspected.actualBackwardCalls, tc.label).toBe(1);
+        expect(inspected.actualOptimizerUpdates, tc.label).toBe(1);
+        if (tc.runMode === 'kernel_resume') {
+          expect(inspected.kernelLiveTargetSteps, tc.label).toBe(tc.expectedEndStep);
+          expect(inspected.kernelLiveSaveEvery, tc.label).toBe(tc.expectedEndStep + 999_999);
+          expect(inspected.kernelFinalStepNum, tc.label).toBe(tc.expectedEndStep);
+        }
+        if (tc.useMainSecretsPath) {
+          expect(inspected.hfToken, tc.label).toBe('hf_main_secret_must_survive');
+        }
+
+        sb.assertPreserved(Boolean(tc.viaBash) && !tc.useMainSecretsPath);
+      }
+    } finally {
+      safeRmSync(tmpRoot);
+    }
+  }, 180_000);
+
+  it('returns kind="unsupported", status="unsupported" (exit 3) without running run.py when PyTorch hook APIs are missing', async () => {
+    const bashExe = resolveBashExe();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
+    try {
+      const spec = makeSpec({
+        runId: 'run-unsupported-hooks',
+        jobName: 'formal_job',
+        extraConfig: { [INTERNAL_SMOKE_PROBE_ID_KEY]: 'smoke-unsupported-01' },
+      });
+      const sb = createSmokeSandbox(tmpRoot, 'e2e-unsupported', spec);
+      fs.writeFileSync(sb.scriptPath, buildSmokeTestScriptText(spec, sb.runCtx), 'utf8');
+
+      const res = await runProcessAsync(bashExe, [toSlash(sb.scriptPath)], {
+        timeoutMs: 120_000,
+        env: {
+          ...process.env,
+          PYTHONUTF8: '1',
+          PYTHONIOENCODING: 'utf-8',
+          NOVA_KERNEL_DIR: toSlash(sb.kernelDir),
+          NOVA_PYTHON_BIN: toSlash(sb.pyShimPath),
+          PYTHONPATH: sb.fakeSiteMinimalTorch,
+          FAKE_INSPECT_FILE: toSlash(sb.inspectPath),
+          FAKE_RUN_EXECUTED_FILE: toSlash(sb.runExecutedPath),
+          FAKE_CUDA_AVAILABLE: '1',
+          FAKE_TOTAL_MEM_BYTES: String(24 * GIB),
+          FAKE_RUN_MODE: 'ok',
+        },
+      });
+
+      expect(res.status, `stdout=${res.stdout}\nstderr=${res.stderr}`).toBe(3);
+      expect(res.stdout).not.toContain('NOVA_SMOKE_TEST_OK');
+      expect(fs.existsSync(sb.runExecutedPath)).toBe(false);
+      expect(fs.existsSync(sb.inspectPath)).toBe(false);
+
+      const records = parseSmokeResultLines(res.stdout);
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({
+        version: 1,
+        kind: 'unsupported',
+        status: 'unsupported',
+        engine: HEADLESS_ENGINE_ID,
+        runId: 'run-unsupported-hooks',
+        probeId: 'smoke-unsupported-01',
+        cuda: true,
+        executedSteps: 0,
+      });
+      expect(typeof records[0]!.reason).toBe('string');
+      expect(records[0]!.reason!.length).toBeGreaterThan(0);
+
+      sb.assertPreserved(true);
+    } finally {
+      safeRmSync(tmpRoot);
+    }
+  }, 150_000);
+
+  const runFailureBatch = async (
+    cases: ReadonlyArray<{
+      label: string;
+      useTorchSite: boolean;
+      cudaAvailable: string;
+      runMode: string;
+      expectedOutput: RegExp;
+    }>,
+  ) => {
+    const bashExe = resolveBashExe();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
+    try {
+      for (const tc of cases) {
+        const spec = makeSpec({
+          runId: `run-${tc.label}`,
+          jobName: 'formal_job',
+          extraConfig: { [INTERNAL_SMOKE_PROBE_ID_KEY]: `smoke-${tc.label}` },
+        });
+        const sb = createSmokeSandbox(tmpRoot, tc.label, spec);
+        fs.writeFileSync(sb.scriptPath, buildSmokeTestScriptText(spec, sb.runCtx), 'utf8');
+
+        const res = await runProcessAsync(bashExe, [toSlash(sb.scriptPath)], {
+          timeoutMs: 120_000,
+          env: {
+            ...process.env,
+            PYTHONUTF8: '1',
+            PYTHONIOENCODING: 'utf-8',
+            NOVA_KERNEL_DIR: toSlash(sb.kernelDir),
+            NOVA_PYTHON_BIN: toSlash(sb.pyShimPath),
+            PYTHONPATH: tc.useTorchSite ? sb.fakeSiteTorch : sb.fakeSiteNoTorch,
+            FAKE_INSPECT_FILE: toSlash(sb.inspectPath),
+            FAKE_CUDA_AVAILABLE: tc.cudaAvailable,
+            FAKE_TOTAL_MEM_BYTES: String(24 * GIB),
+            FAKE_ALLOC_BYTES: String(Math.round(10 * GIB)),
+            FAKE_RESERVED_BYTES: String(Math.round(12 * GIB)),
+            FAKE_RUN_MODE: tc.runMode,
+          },
+        });
+
+        const combined = `${res.stdout}\n${res.stderr}`;
+        expect(res.status, `${tc.label}: ${combined}`).not.toBe(0);
+        expect(combined, tc.label).toMatch(tc.expectedOutput);
+        expect(res.stdout, tc.label).not.toContain('NOVA_SMOKE_TEST_OK');
+        expect(parseSmokeResultLines(res.stdout).some((r) => r.status === 'ok'), tc.label).toBe(false);
+        sb.assertPreserved(true);
+      }
+    } finally {
+      safeRmSync(tmpRoot);
+    }
+  };
+
+  it('exits non-zero without fake success and preserves formal assets on CUDA unavailable, missing torch, and CUDA OOM', async () => {
+    await runFailureBatch([
+      {
+        label: 'cuda-unavailable',
+        useTorchSite: true,
+        cudaAvailable: '0',
+        runMode: 'ok',
+        expectedOutput: /CUDA GPU unavailable/i,
+      },
+      {
+        label: 'missing-torch',
+        useTorchSite: false,
+        cudaAvailable: '1',
+        runMode: 'ok',
+        expectedOutput: /ModuleNotFoundError.*torch/i,
+      },
+      {
+        label: 'cuda-oom',
+        useTorchSite: true,
+        cudaAvailable: '1',
+        runMode: 'oom',
+        expectedOutput: /OutOfMemoryError|CUDA out of memory/i,
+      },
+    ]);
+  }, 180_000);
+
+  it('exits non-zero without fake success and preserves formal assets on zero peak VRAM and leaked checkpoint', async () => {
+    await runFailureBatch([
+      {
+        label: 'zero-peak-vram',
+        useTorchSite: true,
+        cudaAvailable: '1',
+        runMode: 'zero_peak',
+        expectedOutput: /"status":"error"/i,
+      },
+      {
+        label: 'leaked-checkpoint',
+        useTorchSite: true,
+        cudaAvailable: '1',
+        runMode: 'leak_ckpt',
+        expectedOutput: /"savedCheckpoints":1/i,
+      },
+    ]);
+  }, 180_000);
+
+  it('cleans up smoke dir and preserves formal assets on SIGTERM cancellation and blocks shell/path injection', async () => {
+    const bashExe = resolveBashExe();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
+    try {
+      // 1. Real POSIX SIGTERM cancellation inside Git Bash triggers trap cleanup
+      {
+        const spec = makeSpec({
+          runId: 'run-smoke-cancel',
+          jobName: 'formal_job',
+          extraConfig: { [INTERNAL_SMOKE_PROBE_ID_KEY]: 'smoke-cancel-01' },
+        });
+        const sb = createSmokeSandbox(tmpRoot, 'e2e-cancel', spec);
+        fs.writeFileSync(sb.scriptPath, buildSmokeTestScriptText(spec, sb.runCtx), 'utf8');
+
+        const outLog = path.join(sb.base, 'cancel.out');
+        const driver = [
+          `bash "${toSlash(sb.scriptPath)}" > "${toSlash(outLog)}" 2>&1 &`,
+          'SPID=$!',
+          `for _ in $(seq 1 300); do [ -f "${toSlash(sb.readyPath)}" ] && break; sleep 0.05; done`,
+          `test -f "${toSlash(sb.readyPath)}"`,
+          'kill -TERM "$SPID"',
+          'wait "$SPID"',
+          'RC=$?',
+          'exit "$RC"',
+        ].join('\n');
+
+        const res = await runProcessAsync(bashExe, ['-c', driver], {
+          timeoutMs: 120_000,
+          env: {
+            ...process.env,
+            PYTHONUTF8: '1',
+            PYTHONIOENCODING: 'utf-8',
+            NOVA_KERNEL_DIR: toSlash(sb.kernelDir),
+            NOVA_PYTHON_BIN: toSlash(sb.pyShimPath),
+            PYTHONPATH: sb.fakeSiteTorch,
+            FAKE_INSPECT_FILE: toSlash(sb.inspectPath),
+            FAKE_READY_FILE: toSlash(sb.readyPath),
+            FAKE_CUDA_AVAILABLE: '1',
+            FAKE_RUN_MODE: 'sleep_cancel',
+          },
+        });
+
+        const capturedOut = fs.existsSync(outLog) ? fs.readFileSync(outLog, 'utf8') : '';
+        expect(res.status, `cancel stderr=${res.stderr}\nout=${capturedOut}`).not.toBe(0);
+        expect(capturedOut).not.toContain('NOVA_SMOKE_TEST_OK');
+        expect(parseSmokeResultLines(capturedOut).some((r) => r.status === 'ok')).toBe(false);
+        sb.assertPreserved(true);
+      }
+
+      // 2. Shell & path-traversal injection in jobName and __novaSmokeProbeId cannot execute commands or escape runDir
+      {
+        const pwnJob = path.join(tmpRoot, 'pwn_job');
+        const pwnProbe = path.join(tmpRoot, 'pwn_probe');
+        const spec = makeSpec({
+          runId: 'run-smoke-inject',
+          jobName: `job's $(touch "${toSlash(pwnJob)}"); echo pwn`,
+          extraConfig: {
+            [INTERNAL_SMOKE_PROBE_ID_KEY]: `../../escape; touch "${toSlash(pwnProbe)}"`,
+          },
+        });
+        const sb = createSmokeSandbox(tmpRoot, 'e2e-inject', spec);
+        fs.writeFileSync(sb.scriptPath, buildSmokeTestScriptText(spec, sb.runCtx), 'utf8');
+
+        const res = await runProcessAsync(bashExe, [toSlash(sb.scriptPath)], {
+          timeoutMs: 120_000,
+          env: {
+            ...process.env,
+            PYTHONUTF8: '1',
+            PYTHONIOENCODING: 'utf-8',
+            NOVA_KERNEL_DIR: toSlash(sb.kernelDir),
+            NOVA_PYTHON_BIN: toSlash(sb.pyShimPath),
+            PYTHONPATH: sb.fakeSiteTorch,
+            FAKE_INSPECT_FILE: toSlash(sb.inspectPath),
+            FAKE_CUDA_AVAILABLE: '1',
+            FAKE_TOTAL_MEM_BYTES: String(24 * GIB),
+            FAKE_ALLOC_BYTES: String(Math.round(9.0 * GIB)),
+            FAKE_RESERVED_BYTES: String(Math.round(10.5 * GIB)),
+            FAKE_RUN_MODE: 'ok',
+          },
+        });
+
+        expect(res.status, `stdout=${res.stdout}\nstderr=${res.stderr}`).toBe(0);
+        expect(fs.existsSync(pwnJob)).toBe(false);
+        expect(fs.existsSync(pwnProbe)).toBe(false);
+        const records = parseSmokeResultLines(res.stdout);
+        expect(records).toHaveLength(1);
+        expect(records[0]!.probeId).toMatch(/^smoke-run-smoke-inject-[0-9a-f]{8}$/);
+        expect(records[0]!.isolatedOutputDir).toContain(`${toSlash(sb.runDir)}/.nova_smoke_smoke-run-smoke-inject-`);
+        expect(records[0]!.isolatedOutputDir).not.toContain('..');
+        sb.assertPreserved(true);
+      }
+    } finally {
+      safeRmSync(tmpRoot);
+    }
+  }, 180_000);
 });

@@ -49,6 +49,7 @@ const stubServer = (category: PluginManifest['category']): string => {
   if (category === 'compute-provider') return "export default { activate(ctx) { ctx.registry.registerComputeProvider({ id: ctx.pluginId, displayName: ctx.manifest.name, getOverview: async () => ({ providerId: ctx.pluginId, connected: false, canMutate: false, accounts: [], sessions: [], forwards: [] }), acquire: async () => { throw new Error('unused'); }, release: async () => {}, extend: async () => ({ ok: true }), exec: async () => ({ ok: true, exitCode: 0, stdout: '', stderr: '' }), uploadFile: async () => {}, downloadFile: async () => {}, openPortForward: async () => { throw new Error('unused'); }, closePortForward: async () => {} }); } };\n";
   if (category === 'dataset') return "export default { activate(ctx) { ctx.registry.registerDatasetProvider({ id: ctx.pluginId, listDatasets: async () => [], getDataset: async () => null }); } };\n";
   if (category === 'training-engine') return "export default { activate(ctx) { ctx.registry.registerTrainingEngine({ id: ctx.pluginId, displayName: ctx.manifest.name, description: ctx.manifest.description, getVersionInfo: async () => ({ pinnedRef: 'stub', mode: 'pinned' }), listRecipes: async () => [], importRecipe: async (r) => r, buildInstallScript: () => '', buildJobFiles: () => [], buildLaunchScript: () => '', parseLogLine: () => null }); } };\n";
+  if (category === 'storage') return "export default { activate(ctx) { ctx.registry.registerStorageProvider({ id: ctx.pluginId, displayName: ctx.manifest.name, ensureAssetsOnSession: async () => ({ ok: true, resolvedPaths: {}, cacheHits: 0, downloadedBytes: 0, elapsedMs: 0 }), listCachedModels: async () => [], evictCacheEntry: async () => false, archiveArtifacts: async () => ({ ok: false, destinations: [], error: 'Phase 12' }), checkSourceAccess: async () => ({ ok: true, detail: 'ok' }) }); } };\n";
   return 'export default { activate() {} };\n';
 };
 
@@ -115,11 +116,12 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
     }
   });
 
-  it('loads the 6 official plugins with accurate group separation, navigation, and capabilities', async () => {
+  it('loads the 7 official plugins with accurate group separation, navigation, and capabilities', async () => {
     const entries = readBuiltinManifests();
     const manifests = entries.map((e) => e.manifest);
-    expect(manifests).toHaveLength(6);
-    expect(manifests.every((m) => m.apiVersion === '1')).toBe(true);
+    expect(manifests).toHaveLength(7);
+    expect(manifests.filter((m) => m.id !== 'nova.storage-cloud').every((m) => m.apiVersion === '1')).toBe(true);
+    expect(manifests.find((m) => m.id === 'nova.storage-cloud')?.apiVersion).toBe('2');
     const stageRoot = mkTmp('nova-p02-official-');
     const builtinPluginsDir = path.join(stageRoot, 'plugins');
     for (const e of entries) writePluginDir(builtinPluginsDir, e.manifest, stubServer(e.manifest.category), e.raw);
@@ -140,6 +142,7 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
       }
       const workloads = manifests.filter((m) => m.category === 'workload').map((m) => m.id);
       expect(workloads).toHaveLength(2);
+      expect(body.groups.find((g) => g.id === 'storage')!.pluginIds).toEqual(['nova.storage-cloud']);
       expect(body.groups.find((g) => g.id === 'training')!.pluginIds.filter((id) => workloads.includes(id))).toHaveLength(1);
       expect(body.groups.find((g) => g.id === 'comfyui')!.pluginIds.filter((id) => workloads.includes(id))).toHaveLength(1);
       const expectedNavKeys = manifests
@@ -151,7 +154,9 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
       const capRes = await ctx.app.inject({ method: 'GET', url: '/api/core/capabilities', headers: HOST });
       expect(capRes.statusCode).toBe(200);
       expect(capRes.json()).toMatchObject({
-        hasDatasetProvider: true, hasStorageProvider: false, hasWorkflowPort: false, storageProviders: [], workflowPorts: [],
+        hasDatasetProvider: true, hasStorageProvider: true, hasWorkflowPort: false,
+        storageProviders: [{ id: 'nova.storage-cloud', displayName: '模型与云端存储' }],
+        workflowPorts: [],
       });
       const caps = capRes.json() as {
         computeProviders: { id: string }[];
@@ -273,7 +278,8 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
 
   it('keeps zero hardcoded official plugin IDs across web, server, and pluginGrouping (HOST_PLUGIN_ID_HARDCODES=0)', () => {
     const officialIds = readBuiltinManifests().map((e) => e.manifest.id);
-    expect(officialIds).toHaveLength(6);
+    expect(officialIds).toHaveLength(7);
+    expect(officialIds).toContain('nova.storage-cloud');
     const files = [
       ...walkSourceFiles(path.join(REPO_ROOT, 'apps', 'web', 'src')),
       ...walkSourceFiles(path.join(REPO_ROOT, 'apps', 'server', 'src')),

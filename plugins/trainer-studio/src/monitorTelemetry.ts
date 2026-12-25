@@ -1,14 +1,24 @@
 import {
   MAX_LOSS_HISTORY_POINTS,
+  type CloudDownloadProgress,
   type LossHistoryPoint,
   type RunEventRecord,
   type RunRecord,
   type TrainingEngine,
   type TrainTelemetryEvent,
 } from '@nova/plugin-sdk';
+import type {
+  AssetPrepSummary,
+  DownloadBannerState,
+  PreflightActionHint,
+  SmokeTestResult,
+  TrainerPreflightReport,
+} from './preflightTypes.js';
 
 export const MAX_PENDING_LINE_CHARS = 262_144;
 export const PENDING_TAIL_KEEP_CHARS = 8_192;
+
+export type RunDownloadSummary = DownloadBannerState | AssetPrepSummary;
 
 export type TrainerRunMetrics = RunRecord['metrics'] & {
   lr?: number;
@@ -16,6 +26,11 @@ export type TrainerRunMetrics = RunRecord['metrics'] & {
   gpuVramGb?: number;
   latestCheckpoint?: string;
   oomDetected?: boolean;
+  preflightReport?: TrainerPreflightReport | null;
+  downloadProgress?: CloudDownloadProgress | null;
+  downloadSummary?: RunDownloadSummary | null;
+  smokeSummary?: SmokeTestResult | null;
+  preflightAction?: PreflightActionHint | null;
 };
 
 export interface DiscoveredCheckpoint { step: number; remotePath: string; }

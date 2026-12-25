@@ -106,21 +106,23 @@ describe('P02 plugin grouping, legacy compatibility, visibility & determinism', 
     ]);
   });
 
-  it('verifies all 6 real built-in plugin manifests preserve apiVersion "1" and canonical groups', () => {
+  it('verifies all 7 real built-in plugin manifests preserve apiVersion and canonical groups', () => {
     const pluginsDir = fileURLToPath(new URL('../../../plugins', import.meta.url));
     const descriptors = fs.readdirSync(pluginsDir, { withFileTypes: true })
       .filter((d) => d.isDirectory() && fs.existsSync(path.join(pluginsDir, d.name, 'nova.plugin.json')))
       .map((d) => mkDesc(JSON.parse(fs.readFileSync(path.join(pluginsDir, d.name, 'nova.plugin.json'), 'utf8')) as PluginManifestInput, 'active', 'builtin'));
-    expect(descriptors).toHaveLength(6);
-    for (const desc of descriptors) expect(desc.manifest.apiVersion).toBe('1');
+    expect(descriptors).toHaveLength(7);
+    for (const desc of descriptors) {
+      expect(desc.manifest.apiVersion).toBe(desc.manifest.id === 'nova.storage-cloud' ? '2' : '1');
+    }
     expect(Object.fromEntries(descriptors.map((d) => [d.manifest.id, resolvePluginGroup(d.manifest)]))).toEqual({
-      'nova.provider-colab': 'compute', 'nova.dataset-studio': 'training', 'nova.trainer-studio': 'training',
+      'nova.provider-colab': 'compute', 'nova.storage-cloud': 'storage', 'nova.dataset-studio': 'training', 'nova.trainer-studio': 'training',
       'nova.engine-headless-lora': 'training', 'nova.engine-custom-script': 'training', 'nova.workload-comfyui': 'comfyui',
     });
     expect(PLUGIN_GROUP_DEFINITIONS.map((d) => d.id)).toEqual(['compute', 'storage', 'training', 'comfyui', 'automation', 'system']);
     const groups = buildPluginGroupsView(descriptors);
     expect(grp(groups, 'compute').pluginIds).toEqual(['nova.provider-colab']);
-    expect(grp(groups, 'storage').totalCount).toBe(0);
+    expect(grp(groups, 'storage').pluginIds).toEqual(['nova.storage-cloud']);
     expect(grp(groups, 'training').pluginIds).toEqual([
       'nova.dataset-studio', 'nova.engine-custom-script', 'nova.engine-headless-lora', 'nova.trainer-studio',
     ]);
@@ -130,6 +132,7 @@ describe('P02 plugin grouping, legacy compatibility, visibility & determinism', 
     expect(buildSidebarNavigation(descriptors).map((n) => ({ pluginId: n.pluginId, group: n.group, order: n.order }))).toEqual([
       { pluginId: 'nova.provider-colab', group: 'compute', order: 10 },
       { pluginId: 'nova.dataset-studio', group: 'training', order: 20 },
+      { pluginId: 'nova.storage-cloud', group: 'storage', order: 25 },
       { pluginId: 'nova.trainer-studio', group: 'training', order: 30 },
       { pluginId: 'nova.workload-comfyui', group: 'comfyui', order: 40 },
     ]);

@@ -1,19 +1,10 @@
 import YAML from 'yaml';
 import type {
-  ModelAssetSource,
-  ModelProfile,
-  RemoteTrainContext,
-  TrainingRecipe,
-  TrainJobSpec,
+  ModelAssetSource, ModelProfile, RemoteTrainContext, TrainingRecipe, TrainJobSpec,
 } from '@nova/plugin-sdk';
 import {
-  parseOptionalDtype,
-  parseOptionalSafeString,
-  parseOptionalSampleEvery,
-  parseOptionalSeed,
-  parseSamplePrompts,
-  resolveLegacyGradientCheckpointing,
-  resolveLegacyQuantizeTe,
+  parseOptionalDtype, parseOptionalSafeString, parseOptionalSampleEvery, parseOptionalSeed,
+  parseSamplePrompts, resolveLegacyGradientCheckpointing, resolveLegacyQuantizeTe,
   resolveProfileCapabilities,
 } from './configValidation.js';
 import { resolveLegacyRecipeQuantize, resolveProfileQuantize } from './quantizeConfig.js';
@@ -31,8 +22,8 @@ export interface CompiledJobConfig {
 }
 
 interface TrainerYamlParams {
-  spec: TrainJobSpec; ctx: RemoteTrainContext; modelPath: string; arch: string;
-  engineAdapter?: string; outputFormat?: string; dtype: string; optimizer: string;
+  spec: TrainJobSpec; ctx: RemoteTrainContext; modelPath: string; primaryResolvedRole?: string;
+  arch: string; engineAdapter?: string; outputFormat?: string; dtype: string; optimizer: string;
   scheduler?: string; noiseScheduler: string; seed?: number; quantize: boolean; qtype: string;
   quantizeTe: boolean; gradientCheckpointing: boolean; disableSampling: boolean;
   cacheTextEmbeddings: boolean; sampleEvery: number; samplePrompts: string[];
@@ -53,19 +44,25 @@ function sanitizeRemoteAssetPath(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed || UNSAFE_PATH_CHAR_RE.test(trimmed)) return null;
-  if (!trimmed.startsWith('/') || trimmed.includes('\\') || /^[A-Za-z]:/.test(trimmed)) return null;
-  if (trimmed.split('/').includes('..')) return null;
-  return trimmed;
+  if (!trimmed.startsWith('/') || trimmed.includes('\\') || trimmed.includes('..')) return null;
+  const normalized = trimmed.replace(/\/+$/, '');
+  if (!normalized || normalized.split('/').includes('.')) return null;
+  return normalized;
+}
+
+function copySanitizedResolved(target: Record<string, string>, source: Record<string, unknown>): void {
+  for (const key of Object.keys(source)) {
+    const role = key.trim();
+    if (!role || FORBIDDEN_KEYS.has(role) || UNSAFE_PATH_CHAR_RE.test(role)) continue;
+    const clean = sanitizeRemoteAssetPath(source[key]);
+    if (clean) target[role] = clean;
+  }
 }
 
 export function extractResolvedAssetPaths(extraConfig?: Record<string, unknown>): Record<string, string> {
   const out: Record<string, string> = {};
   if (!extraConfig || !isPlainRecord(extraConfig.resolvedAssetPaths)) return out;
-  for (const key of Object.keys(extraConfig.resolvedAssetPaths)) {
-    if (FORBIDDEN_KEYS.has(key)) continue;
-    const clean = sanitizeRemoteAssetPath(extraConfig.resolvedAssetPaths[key]);
-    if (clean) out[key] = clean;
-  }
+  copySanitizedResolved(out, extraConfig.resolvedAssetPaths);
   return out;
 }
 
@@ -74,13 +71,7 @@ function mergeResolvedPaths(
   explicit?: Record<string, string>,
 ): Record<string, string> {
   const merged = extractResolvedAssetPaths(extraConfig);
-  if (explicit && isPlainRecord(explicit)) {
-    for (const key of Object.keys(explicit)) {
-      if (FORBIDDEN_KEYS.has(key)) continue;
-      const clean = sanitizeRemoteAssetPath(explicit[key]);
-      if (clean) merged[key] = clean;
-    }
-  }
+  if (explicit && isPlainRecord(explicit)) copySanitizedResolved(merged, explicit);
   return merged;
 }
 
@@ -92,15 +83,18 @@ function pickPrimaryAsset(profile: ModelProfile): ModelAssetSource | undefined {
   return profile.assets[0];
 }
 
-function pickPrimaryResolvedPath(resolved: Record<string, string>, preferredRole?: string): string | undefined {
-  if (preferredRole && resolved[preferredRole]) return resolved[preferredRole];
+function pickPrimaryResolvedEntry(
+  resolved: Record<string, string>,
+  preferredRole?: string,
+): { role: string; path: string } | undefined {
+  if (preferredRole && resolved[preferredRole]) return { role: preferredRole, path: resolved[preferredRole] };
   for (const role of PRIMARY_ROLES) {
-    if (resolved[role]) return resolved[role];
+    if (resolved[role]) return { role, path: resolved[role] };
   }
   return undefined;
 }
 
-function buildTrainerYamlDoc(p: TrainerYamlParams): string {
+function buildModelSection(p: TrainerYamlParams): Record<string, unknown> {
   const modelSection: Record<string, unknown> = {
     name_or_path: p.modelPath,
     arch: p.arch,
@@ -112,7 +106,25 @@ function buildTrainerYamlDoc(p: TrainerYamlParams): string {
   if (p.resolved.vae) modelSection.vae_path = p.resolved.vae;
   if (p.resolved.text_encoder) modelSection.text_encoder_path = p.resolved.text_encoder;
   if (p.resolved.text_encoder_2) modelSection.text_encoder_2_path = p.resolved.text_encoder_2;
+  for (const role of PRIMARY_ROLES) {
+    if (role !== p.primaryResolvedRole && p.resolved[role]) {
+      modelSection[`${role}_path`] = p.resolved[role];
+    }
+  }
+  const auxiliaryPaths: string[] = [];
+  if (p.resolved.auxiliary && p.primaryResolvedRole !== 'auxiliary') {
+    auxiliaryPaths.push(p.resolved.auxiliary);
+  }
+  for (const [role, resolvedPath] of Object.entries(p.resolved)) {
+    if (role.startsWith('auxiliary_') && role !== p.primaryResolvedRole) {
+      auxiliaryPaths.push(resolvedPath);
+    }
+  }
+  if (auxiliaryPaths.length > 0) modelSection.auxiliary_paths = auxiliaryPaths;
+  return modelSection;
+}
 
+function buildTrainerYamlDoc(p: TrainerYamlParams): string {
   const doc = {
     job: 'extension',
     config: {
@@ -130,14 +142,12 @@ function buildTrainerYamlDoc(p: TrainerYamlParams): string {
             max_step_saves_to_keep: 4,
             ...(p.outputFormat ? { output_format: p.outputFormat } : {}),
           },
-          datasets: [
-            {
-              folder_path: p.ctx.remoteDatasetDir,
-              caption_ext: 'txt',
-              resolution: [p.spec.resolution],
-              cache_latents_to_disk: true,
-            },
-          ],
+          datasets: [{
+            folder_path: p.ctx.remoteDatasetDir,
+            caption_ext: 'txt',
+            resolution: [p.spec.resolution],
+            cache_latents_to_disk: true,
+          }],
           train: {
             batch_size: p.spec.batchSize,
             steps: p.spec.steps,
@@ -154,7 +164,7 @@ function buildTrainerYamlDoc(p: TrainerYamlParams): string {
             disable_sampling: p.disableSampling,
             cache_text_embeddings: p.cacheTextEmbeddings,
           },
-          model: modelSection,
+          model: buildModelSection(p),
           sample: {
             sample_every: p.disableSampling ? 999999 : p.sampleEvery,
             width: p.spec.resolution,
@@ -179,33 +189,25 @@ export function compileProfileConfig(
   const label = `模型画像「${profile.name}」`;
   const resolved = mergeResolvedPaths(extra, resolvedAssetPaths);
   const primaryAsset = pickPrimaryAsset(profile);
-  const preDownloadedPrimary = pickPrimaryResolvedPath(resolved, primaryAsset?.role);
+  const prePrimary = pickPrimaryResolvedEntry(resolved, primaryAsset?.role);
 
   const hasExplicitModelProp = Object.prototype.hasOwnProperty.call(extra, 'modelNameOrPath');
-  if (
-    hasExplicitModelProp &&
-    extra.modelNameOrPath !== undefined &&
-    extra.modelNameOrPath !== null &&
-    typeof extra.modelNameOrPath !== 'string'
-  ) {
+  if (hasExplicitModelProp && extra.modelNameOrPath !== undefined && extra.modelNameOrPath !== null && typeof extra.modelNameOrPath !== 'string') {
     throw new Error(`${label}的底模路径 modelNameOrPath 必须为字符串`);
   }
-  const explicitModelRaw =
-    hasExplicitModelProp && typeof extra.modelNameOrPath === 'string'
-      ? extra.modelNameOrPath.trim()
-      : undefined;
-  if (!preDownloadedPrimary && hasExplicitModelProp && explicitModelRaw === '') {
+  const explicitModelRaw = hasExplicitModelProp && typeof extra.modelNameOrPath === 'string' ? extra.modelNameOrPath.trim() : undefined;
+  if (!prePrimary && hasExplicitModelProp && explicitModelRaw === '') {
     throw new Error(`${label}缺少底模名称或路径（modelNameOrPath）`);
   }
 
   const fallbackRepo = sanitizeAssetPath(primaryAsset?.repoOrUrl) ?? '';
-  const modelPath = preDownloadedPrimary ?? (explicitModelRaw || fallbackRepo);
+  const modelPath = prePrimary?.path ?? (explicitModelRaw || fallbackRepo);
   if (!modelPath || UNSAFE_PATH_CHAR_RE.test(modelPath)) {
     throw new Error(`${label}缺少有效的底模名称或路径（modelNameOrPath）`);
   }
 
   const finalResolvedAssets: Record<string, string> = {};
-  let usedPreDownloadedAssets = Boolean(preDownloadedPrimary);
+  let usedPreDownloadedAssets = Boolean(prePrimary);
   for (const asset of profile.assets) {
     const pre = resolved[asset.role];
     finalResolvedAssets[asset.role] = pre ?? (asset === primaryAsset ? modelPath : asset.repoOrUrl);
@@ -224,8 +226,8 @@ export function compileProfileConfig(
   const defaultNoise = profile.family === 'sdxl' ? 'ddpm' : 'flowmatch';
 
   const yaml = buildTrainerYamlDoc({
-    spec, ctx, modelPath, arch: profile.family, engineAdapter: profile.engineAdapter,
-    outputFormat: profile.outputFormat,
+    spec, ctx, modelPath, primaryResolvedRole: prePrimary?.role, arch: profile.family,
+    engineAdapter: profile.engineAdapter, outputFormat: profile.outputFormat,
     dtype: parseOptionalDtype(extra.dtype, profile.defaults.dtype, label),
     optimizer: parseOptionalSafeString(extra.optimizer, profile.defaults.optimizer, 'optimizer', label) ?? profile.defaults.optimizer,
     scheduler: parseOptionalSafeString(extra.scheduler, profile.defaults.scheduler, 'scheduler', label),
@@ -252,15 +254,11 @@ export function buildHeadlessYamlConfig(
   const merged: Record<string, unknown> = { ...recipe.defaultConfig, ...spec.extraConfig };
   const label = `配方「${recipe.name}」`;
   const resolved = mergeResolvedPaths(spec.extraConfig, resolvedAssetPaths);
-  const preDownloadedPrimary = pickPrimaryResolvedPath(resolved);
-  if (
-    merged.modelNameOrPath !== undefined &&
-    merged.modelNameOrPath !== null &&
-    typeof merged.modelNameOrPath !== 'string'
-  ) {
+  const prePrimary = pickPrimaryResolvedEntry(resolved);
+  if (merged.modelNameOrPath !== undefined && merged.modelNameOrPath !== null && typeof merged.modelNameOrPath !== 'string') {
     throw new Error(`${label}的底模路径 modelNameOrPath 必须为字符串`);
   }
-  const modelPath = preDownloadedPrimary ?? String(merged.modelNameOrPath ?? '').trim();
+  const modelPath = prePrimary?.path ?? String(merged.modelNameOrPath ?? '').trim();
   if (!modelPath || UNSAFE_PATH_CHAR_RE.test(modelPath)) {
     throw new Error(`${label}缺少底模名称或路径（modelNameOrPath）`);
   }
@@ -272,7 +270,7 @@ export function buildHeadlessYamlConfig(
   const defaultNoise = recipe.modelArch === 'sdxl' ? 'ddpm' : 'flowmatch';
 
   return buildTrainerYamlDoc({
-    spec, ctx, modelPath, arch: recipe.modelArch,
+    spec, ctx, modelPath, primaryResolvedRole: prePrimary?.role, arch: recipe.modelArch,
     dtype: parseOptionalDtype(merged.dtype, 'bf16', label),
     optimizer: parseOptionalSafeString(merged.optimizer, 'adamw8bit', 'optimizer', label) ?? 'adamw8bit',
     scheduler: parseOptionalSafeString(merged.scheduler, undefined, 'scheduler', label),

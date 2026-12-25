@@ -42,8 +42,15 @@ import pluginDefault, {
   buildCustomSmokeTestScript,
   buildRedactedEnvPreview,
   buildStandardEnvVars,
+  CUSTOM_SMOKE_ENGINE_ID,
+  CUSTOM_SMOKE_RESULT_PREFIX,
+  CUSTOM_SMOKE_UNSUPPORTED_REASON,
+  extractCustomResumeStepHint,
+  INTERNAL_SMOKE_PROBE_ID_KEY,
   parseWithCustomRegex,
   renderCommandTemplate,
+  resolveCustomSmokeCapability,
+  resolveCustomSmokeProbeId,
   resolveGracefulStopFile,
   resolveModelsDir,
   shQuote,
@@ -734,18 +741,56 @@ describe('P07 12 standard env vars, shQuote injection safety & v2 lifecycle scri
     h.dispose();
   });
 
-  it('builds safe buildSmokeTestScript and buildGracefulStopScript with quoted paths', () => {
+  it('builds safe buildSmokeTestScript and buildGracefulStopScript with quoted paths', async () => {
     const h = createHarness(createTempDir('v2-scripts'));
     const engine = h.getEngine();
     const spec = makeSpec({ jobName: "smoke'$(id)" });
     const runCtx = makeRunCtx({ remoteRunDir: "/content/runs/r '1" });
 
+    // Default / undeclared custom script emits structured unsupported protocol with safe shell quoting
     const smoke = engine.buildSmokeTestScript?.(spec, runCtx) ?? '';
     expect(smoke).toBe(buildCustomSmokeTestScript(spec, runCtx, { hasStorageProvider: false }));
     expect(smoke).toContain('set -euo pipefail');
     expect(smoke).toContain(`export NOVA_JOB_NAME=${shQuote(spec.jobName)}`);
-    expect(smoke).toContain('__NOVA_TELEMETRY__');
-    expect(smoke).toContain('torch.cuda.is_available()');
+    expect(smoke).toContain(`export NOVA_RUN_DIR=${shQuote(runCtx.remoteRunDir)}`);
+    expect(smoke).toContain(CUSTOM_SMOKE_RESULT_PREFIX);
+    expect(smoke).toContain('"kind": "unsupported"');
+    expect(smoke).toContain('sys.exit(3)');
+    expect(smoke).not.toMatch(/except[\s\S]*?:\s*pass/);
+    expect(smoke).not.toContain('"step": 0');
+
+    // Controlled 1-step template also safely quotes adversarial paths and isolates smoke output
+    const createRes = await h.callRoute('POST', '/templates', {
+      body: {
+        id: 'quoted-controlled-smoke',
+        name: 'Quoted Controlled Smoke',
+        framework: 'pytorch',
+        installScript: 'echo ready',
+        launchCommand: 'python3 train.py --out {{OUTPUT_DIR}}',
+        supportsOneStepSmoke: true,
+        smokeCommand: 'python3 smoke.py --job {{JOB_NAME}} --out {{OUTPUT_DIR}}',
+      },
+    });
+    expect(createRes.status).toBe(200);
+    const controlledSpec = makeSpec({
+      jobName: "smoke'$(id)",
+      extraConfig: { templateId: 'quoted-controlled-smoke', [INTERNAL_SMOKE_PROBE_ID_KEY]: 'smoke-quote-01' },
+    });
+    const controlledSmoke = engine.buildSmokeTestScript?.(controlledSpec, runCtx) ?? '';
+    expect(controlledSmoke).toContain('set -euo pipefail');
+    expect(controlledSmoke).toContain('trap cleanup EXIT INT TERM');
+    expect(controlledSmoke).toContain(`export NOVA_JOB_NAME=${shQuote(spec.jobName)}`);
+    expect(controlledSmoke).toContain(`export NOVA_RUN_DIR=${shQuote(runCtx.remoteRunDir)}`);
+    expect(controlledSmoke).toContain(`export NOVA_SMOKE_MODE='1'`);
+    expect(controlledSmoke).toContain(`export NOVA_DISABLE_SAMPLING='1'`);
+    expect(controlledSmoke).toContain(`export NOVA_SAVE_EVERY='999999'`);
+    expect(controlledSmoke).toContain('.nova_smoke_smoke-quote-01');
+    expect(controlledSmoke).not.toContain('export NOVA_GRACEFUL_STOP_FILE=');
+    expect(controlledSmoke).toContain('unset NOVA_GRACEFUL_STOP_FILE');
+    expect(controlledSmoke).toContain('torch.cuda.is_available()');
+    expect(controlledSmoke).toContain(CUSTOM_SMOKE_RESULT_PREFIX);
+    expect(controlledSmoke).toContain(`--job ${shQuote(spec.jobName)}`);
+    expect(controlledSmoke).not.toMatch(/except[\s\S]*?:\s*pass/);
 
     const stop = engine.buildGracefulStopScript?.(runCtx) ?? '';
     expect(stop).toBe(buildCustomGracefulStopScript(runCtx));
@@ -1849,4 +1894,994 @@ describe('0030 P09 regression: custom-script resume input isolation outside remo
       h.dispose();
     }
   });
+});
+
+describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git Bash verification', () => {
+  type TorchShimMode = 'no-torch' | 'cuda-false' | 'cuda-ok';
+
+  function parseSmokeResultLines(stdout: string): Record<string, unknown>[] {
+    const records: Record<string, unknown>[] = [];
+    for (const rawLine of stdout.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed.startsWith(CUSTOM_SMOKE_RESULT_PREFIX)) continue;
+      const jsonPart = trimmed.slice(CUSTOM_SMOKE_RESULT_PREFIX.length).trim();
+      const parsed: unknown = JSON.parse(jsonPart);
+      expect(parsed && typeof parsed === 'object' && !Array.isArray(parsed)).toBe(true);
+      records.push(parsed as Record<string, unknown>);
+    }
+    return records;
+  }
+
+  function extractPythonHeredocs(script: string): string[] {
+    const blocks: string[] = [];
+    const re = /<<'PY'\r?\n([\s\S]*?)\r?\nPY(?=\r?\n|$)/g;
+    let match = re.exec(script);
+    while (match !== null) {
+      blocks.push(match[1]!);
+      match = re.exec(script);
+    }
+    return blocks;
+  }
+
+  function createIsolatedSmokeRuntime(label: string) {
+    const root = createTempDir(`0033-smoke-${label}`);
+    const runDir = path.join(root, 'run');
+    const datasetDir = path.join(root, 'dataset');
+    const outputDir = path.join(root, 'output');
+    const resumeDir = path.join(runDir, 'resume');
+    const driveDir = path.join(root, 'drive');
+    const stubDir = path.join(root, 'stubs');
+    const binNoTorch = path.join(root, 'bin-no-torch');
+    const binCudaFalse = path.join(root, 'bin-cuda-false');
+    const binCudaOk = path.join(root, 'bin-cuda-ok');
+    const pyStubCudaFalse = path.join(root, 'py-cuda-false');
+    const pyStubCudaOk = path.join(root, 'py-cuda-ok');
+
+    for (const dir of [
+      runDir,
+      datasetDir,
+      outputDir,
+      resumeDir,
+      driveDir,
+      stubDir,
+      binNoTorch,
+      binCudaFalse,
+      binCudaOk,
+      pyStubCudaFalse,
+      pyStubCudaOk,
+    ]) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+
+    const formalCkpt = path.join(outputDir, 'formal_existing_step_200.safetensors');
+    const resumeFile = path.join(resumeDir, 'step_0300.safetensors');
+    const mainSecrets = path.join(runDir, 'secrets.env');
+    const smokeSecrets = path.join(runDir, 'smoke_secrets.env');
+    const driveCkpt = path.join(driveDir, 'drive_existing.safetensors');
+    fs.writeFileSync(formalCkpt, 'FORMAL_CHECKPOINT_DO_NOT_TOUCH', 'utf8');
+    fs.writeFileSync(resumeFile, 'RESUME_INPUT_DO_NOT_TOUCH', 'utf8');
+    fs.writeFileSync(mainSecrets, 'HF_TOKEN=hf_MAIN_SECRET_KEEP\n', 'utf8');
+    fs.writeFileSync(smokeSecrets, 'HF_TOKEN=hf_SMOKE_TEMP_SECRET\n', 'utf8');
+    fs.writeFileSync(driveCkpt, 'DRIVE_DO_NOT_TOUCH', 'utf8');
+
+    fs.writeFileSync(
+      path.join(pyStubCudaFalse, 'torch.py'),
+      [
+        'class _Cuda:',
+        '    @staticmethod',
+        '    def is_available():',
+        '        return False',
+        '    @staticmethod',
+        '    def reset_peak_memory_stats(_device=0):',
+        '        pass',
+        '    @staticmethod',
+        '    def max_memory_allocated(_device=0):',
+        '        return 0',
+        '    @staticmethod',
+        '    def max_memory_reserved(_device=0):',
+        '        return 0',
+        'cuda = _Cuda()',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    fs.writeFileSync(
+      path.join(pyStubCudaOk, 'torch.py'),
+      [
+        'import types',
+        'class _Cuda:',
+        '    _alloc = int(6.5 * (1024 ** 3))',
+        '    _reserved = int(7.25 * (1024 ** 3))',
+        '    @classmethod',
+        '    def is_available(cls):',
+        '        return True',
+        '    @classmethod',
+        '    def reset_peak_memory_stats(cls, _device=0):',
+        '        pass',
+        '    @classmethod',
+        '    def max_memory_allocated(cls, _device=0):',
+        '        return cls._alloc',
+        '    @classmethod',
+        '    def max_memory_reserved(cls, _device=0):',
+        '        return cls._reserved',
+        '    @classmethod',
+        '    def get_device_properties(cls, _device=0):',
+        '        return types.SimpleNamespace(name="Fake-L4-Stub", total_memory=24 * (1024 ** 3))',
+        'cuda = _Cuda()',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const writeShim = (dir: string, flags: string): string => {
+      const shimPath = path.join(dir, 'python3');
+      fs.writeFileSync(
+        shimPath,
+        `#!/usr/bin/env bash\nexec ${shQuote(toSlashPath(REAL_PYTHON))} ${flags} "$@"\n`,
+        { encoding: 'utf8', mode: 0o755 },
+      );
+      return shimPath;
+    };
+
+    const shims: Record<TorchShimMode, { binDir: string; shimPath: string; pyPath?: string }> = {
+      'no-torch': { binDir: binNoTorch, shimPath: writeShim(binNoTorch, '-I -S') },
+      'cuda-false': { binDir: binCudaFalse, shimPath: writeShim(binCudaFalse, '-S'), pyPath: pyStubCudaFalse },
+      'cuda-ok': { binDir: binCudaOk, shimPath: writeShim(binCudaOk, '-S'), pyPath: pyStubCudaOk },
+    };
+
+    const makeCtx = (overrides: Partial<RemoteTrainContext> = {}): RemoteTrainContext =>
+      makeRunCtx({
+        runId: `run-0033-${label}`,
+        remoteRunDir: toSlashPath(runDir),
+        remoteDatasetDir: toSlashPath(datasetDir),
+        remoteOutputDir: toSlashPath(outputDir),
+        remoteSecretsPath: toSlashPath(mainSecrets),
+        driveOutputDir: toSlashPath(driveDir),
+        ...overrides,
+      });
+
+    const runSmokeBash = async (
+      scriptContent: string,
+      mode: TorchShimMode,
+      extraEnv: Record<string, string> = {},
+    ): Promise<{
+      status: number | null;
+      stdout: string;
+      stderr: string;
+      records: Record<string, unknown>[];
+    }> => {
+      const target = shims[mode];
+      const scriptPath = path.join(root, `smoke-${mode}-${Date.now()}-${Math.random().toString(16).slice(2)}.sh`);
+      fs.writeFileSync(scriptPath, scriptContent, 'utf8');
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        PATH: `${target.binDir}${path.delimiter}${process.env.PATH ?? ''}`,
+        NOVA_PYTHON_BIN: toSlashPath(target.shimPath),
+        PYTHONNOUSERSITE: '1',
+        PYTHONUTF8: '1',
+        ...extraEnv,
+      };
+      if (target.pyPath) {
+        env.PYTHONPATH = toSlashPath(target.pyPath);
+      } else {
+        delete env.PYTHONPATH;
+      }
+      return new Promise((resolve, reject) => {
+        const child = spawn(BASH_EXE, [toSlashPath(scriptPath)], {
+          env,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        let timedOut = false;
+        const timer = setTimeout(() => {
+          timedOut = true;
+          child.kill('SIGKILL');
+        }, 60_000);
+        child.stdout.on('data', (chunk: Buffer | string) => {
+          stdout += String(chunk);
+        });
+        child.stderr.on('data', (chunk: Buffer | string) => {
+          stderr += String(chunk);
+        });
+        child.once('error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        child.once('close', (code) => {
+          clearTimeout(timer);
+          resolve({
+            status: timedOut ? null : code,
+            stdout,
+            stderr,
+            records: parseSmokeResultLines(stdout),
+          });
+        });
+      });
+    };
+
+    const assertFormalPreserved = (tag: string) => {
+      expect(fs.readdirSync(outputDir), `${tag}: formal output files unchanged`).toEqual([
+        'formal_existing_step_200.safetensors',
+      ]);
+      expect(fs.readFileSync(formalCkpt, 'utf8'), `${tag}: formal checkpoint intact`).toBe(
+        'FORMAL_CHECKPOINT_DO_NOT_TOUCH',
+      );
+      expect(fs.readFileSync(resumeFile, 'utf8'), `${tag}: resume checkpoint intact`).toBe(
+        'RESUME_INPUT_DO_NOT_TOUCH',
+      );
+      expect(fs.readFileSync(mainSecrets, 'utf8'), `${tag}: primary secrets.env intact`).toBe(
+        'HF_TOKEN=hf_MAIN_SECRET_KEEP\n',
+      );
+      expect(fs.readFileSync(driveCkpt, 'utf8'), `${tag}: drive output intact`).toBe(
+        'DRIVE_DO_NOT_TOUCH',
+      );
+      const leftoverSmokeDirs = fs
+        .readdirSync(runDir)
+        .filter((name) => name.startsWith('.nova_smoke_'));
+      expect(leftoverSmokeDirs, `${tag}: smoke temp dir cleaned up`).toEqual([]);
+    };
+
+    return {
+      root,
+      runDir,
+      datasetDir,
+      outputDir,
+      resumeDir,
+      driveDir,
+      stubDir,
+      formalCkpt,
+      resumeFile,
+      mainSecrets,
+      smokeSecrets,
+      driveCkpt,
+      makeCtx,
+      runSmokeBash,
+      assertFormalPreserved,
+    };
+  }
+
+  it('distinguishes controlled 1-step templates from default/builtin/override scripts and enforces zero error-swallowing', async () => {
+    const h = createHarness(createTempDir('0033-capability'));
+    try {
+      const engine = h.getEngine() as TrainingEngine & {
+        supportsOneStepSmoke?: boolean;
+        smokeCapability?: string;
+        smokeUnsupportedReason?: string;
+        supportsOneStepSmokeForSpec?: (spec?: TrainJobSpec) => boolean;
+      };
+      expect(engine.supportsOneStepSmoke).toBe(false);
+      expect(engine.smokeCapability).toBe('unsupported');
+      expect(engine.smokeUnsupportedReason).toBe(CUSTOM_SMOKE_UNSUPPORTED_REASON);
+
+      const recipes = await engine.listRecipes();
+      expect(recipes[0]?.defaultConfig.supportsOneStepSmoke).toBe(false);
+      expect(recipes[0]?.warnings.join('\n')).toContain('1 步冒烟');
+
+      // Builtin templates explicitly do not claim controlled 1-step smoke
+      for (const tpl of BUILTIN_SCRIPT_TEMPLATES) {
+        expect(tpl.supportsOneStepSmoke, tpl.id).toBe(false);
+        const cap = resolveCustomSmokeCapability(makeSpec({ extraConfig: { templateId: tpl.id } }), tpl);
+        expect(cap.supportsOneStepSmoke, tpl.id).toBe(false);
+        expect(cap.capability, tpl.id).toBe('unsupported');
+      }
+
+      // Default undeclared spec is unsupported
+      expect(resolveCustomSmokeCapability(makeSpec()).supportsOneStepSmoke).toBe(false);
+      expect(resolveCustomSmokeCapability(makeSpec()).code).toBe('UNDECLARED_TEMPLATE');
+      expect(engine.supportsOneStepSmokeForSpec?.(makeSpec())).toBe(false);
+
+      // Validation rejects supportsOneStepSmoke: true without smokeCommand, simulation + smoke, or NUL bytes
+      expect(
+        validateCustomTemplate({
+          id: 'bad-no-smoke-cmd',
+          name: 'Missing Smoke Cmd',
+          framework: 'pytorch',
+          installScript: 'echo ok',
+          launchCommand: 'echo train',
+          supportsOneStepSmoke: true,
+        }).ok,
+      ).toBe(false);
+      expect(
+        validateCustomTemplate({
+          id: 'bad-sim-smoke',
+          name: 'Sim Smoke',
+          framework: 'python',
+          isSimulation: true,
+          installScript: 'echo ok',
+          launchCommand: 'echo sim',
+          supportsOneStepSmoke: true,
+          smokeCommand: 'echo smoke',
+        }).ok,
+      ).toBe(false);
+      expect(
+        validateCustomTemplate({
+          id: 'bad-nul-smoke',
+          name: 'Nul Smoke',
+          framework: 'pytorch',
+          installScript: 'echo ok',
+          launchCommand: 'echo train',
+          supportsOneStepSmoke: true,
+          smokeCommand: 'echo bad\0cmd',
+        }).ok,
+      ).toBe(false);
+
+      const missingCmdRes = await h.callRoute('POST', '/templates', {
+        body: {
+          id: 'route-bad-smoke',
+          name: 'Missing Smoke Cmd',
+          framework: 'pytorch',
+          installScript: 'echo ok',
+          launchCommand: 'echo train',
+          supportsOneStepSmoke: true,
+        },
+      });
+      expect(missingCmdRes.status).toBe(400);
+
+      // Valid uncontrolled custom template defaults supportsOneStepSmoke to false
+      const plainRes = await h.callRoute('POST', '/templates', {
+        body: {
+          id: 'plain-custom-tpl',
+          name: 'Plain Custom',
+          framework: 'pytorch',
+          installScript: 'echo ok',
+          launchCommand: 'python3 train.py',
+        },
+      });
+      expect(plainRes.status).toBe(200);
+      expect((plainRes.body as { template: { supportsOneStepSmoke?: boolean } }).template.supportsOneStepSmoke).toBe(false);
+      expect(engine.supportsOneStepSmokeForSpec?.(makeSpec({ extraConfig: { templateId: 'plain-custom-tpl' } }))).toBe(false);
+
+      // Valid controlled template supports 1-step smoke ONLY when not overridden by arbitrary customLaunchTemplate
+      const ctrlRes = await h.callRoute('POST', '/templates', {
+        body: {
+          id: 'ctrl-1step-tpl',
+          name: 'Controlled 1-Step Template',
+          framework: 'pytorch',
+          installScript: 'echo ok',
+          launchCommand: 'python3 train.py --steps {{STEPS}}',
+          supportsOneStepSmoke: true,
+          smokeCommand: 'python3 smoke_1step.py --out {{OUTPUT_DIR}}',
+        },
+      });
+      expect(ctrlRes.status).toBe(200);
+      const ctrlSpec = makeSpec({ extraConfig: { templateId: 'ctrl-1step-tpl' } });
+      expect(engine.supportsOneStepSmokeForSpec?.(ctrlSpec)).toBe(true);
+
+      const overrideSpec = makeSpec({
+        extraConfig: { templateId: 'ctrl-1step-tpl', customLaunchTemplate: 'echo arbitrary-script' },
+      });
+      expect(engine.supportsOneStepSmokeForSpec?.(overrideSpec)).toBe(false);
+      const overrideCap = resolveCustomSmokeCapability(overrideSpec, {
+        id: 'ctrl-1step-tpl',
+        supportsOneStepSmoke: true,
+        smokeCommand: 'python3 smoke_1step.py',
+      });
+      expect(overrideCap.supportsOneStepSmoke).toBe(false);
+      expect(overrideCap.code).toBe('CUSTOM_LAUNCH_OVERRIDE');
+
+      // Resume step hint & probeId helpers
+      expect(extractCustomResumeStepHint(makeSpec({ resumeCheckpointPath: undefined }))).toBe(0);
+      expect(extractCustomResumeStepHint(makeSpec({ resumeCheckpointPath: '/content/resume/step_0300.safetensors' }))).toBe(300);
+      expect(extractCustomResumeStepHint(makeSpec({ extraConfig: { resumeStep: 500 } }))).toBe(500);
+      expect(
+        resolveCustomSmokeProbeId(
+          makeSpec({ extraConfig: { [INTERNAL_SMOKE_PROBE_ID_KEY]: 'smoke-valid-01' } }),
+          makeRunCtx(),
+        ),
+      ).toBe('smoke-valid-01');
+      expect(
+        resolveCustomSmokeProbeId(
+          makeSpec({ extraConfig: { [INTERNAL_SMOKE_PROBE_ID_KEY]: '../escape' } }),
+          makeRunCtx(),
+        ),
+      ).toMatch(/^smoke-/);
+
+      // Static red-line guard: zero except..pass swallowing and zero total_memory masquerade
+      for (const fileName of ['customSmokeBuilder.ts', 'envBuilder.ts']) {
+        const src = fs.readFileSync(path.join(PLUGIN_SRC_DIR, fileName), 'utf8');
+        expect(src, `${fileName} must not swallow exceptions via except..pass`).not.toMatch(/except[^\n]*:\s*(?:\r?\n\s*)?pass\b/);
+        expect(src, `${fileName} must not reference total_memory`).not.toContain('total_memory');
+      }
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('emits kind=unsupported (exit 3) in isolated python -I -S & Git Bash without executing default or arbitrary customLaunchTemplate', async () => {
+    const rt = createIsolatedSmokeRuntime('unsupported');
+    const h = createHarness(rt.root);
+    try {
+      const engine = h.getEngine();
+      const ctrlRes = await h.callRoute('POST', '/templates', {
+        body: {
+          id: 'ctrl-override-target',
+          name: 'Controlled Target',
+          framework: 'pytorch',
+          installScript: 'echo ok',
+          launchCommand: 'echo full-train',
+          supportsOneStepSmoke: true,
+          smokeCommand: 'echo controlled-smoke',
+        },
+      });
+      expect(ctrlRes.status).toBe(200);
+
+      const userMarker = path.join(rt.root, 'ARBITRARY_USER_CMD_RAN.txt');
+      const injectionMarker = path.join(rt.root, 'SHELL_INJECTION_RAN.txt');
+      const arbitraryCmd = `echo PWNED > ${shQuote(toSlashPath(userMarker))} && exit 0`;
+
+      const cases: readonly { label: string; spec: TrainJobSpec }[] = [
+        {
+          label: 'default-template',
+          spec: makeSpec({
+            runId: 'run-0033-unsupported',
+            extraConfig: { [INTERNAL_SMOKE_PROBE_ID_KEY]: 'smoke-unsup-default' },
+          }),
+        },
+        {
+          label: 'builtin-diffusers',
+          spec: makeSpec({
+            runId: 'run-0033-unsupported',
+            extraConfig: { templateId: 'diffusers-lora-standard', [INTERNAL_SMOKE_PROBE_ID_KEY]: 'smoke-unsup-diff' },
+          }),
+        },
+        {
+          label: 'arbitrary-customLaunchTemplate',
+          spec: makeSpec({
+            runId: 'run-0033-unsupported',
+            jobName: `evil'$(touch ${toSlashPath(injectionMarker)})`,
+            extraConfig: {
+              customLaunchTemplate: arbitraryCmd,
+              [INTERNAL_SMOKE_PROBE_ID_KEY]: 'smoke-unsup-arbitrary',
+            },
+          }),
+        },
+        {
+          label: 'controlled-overridden-by-customLaunchTemplate',
+          spec: makeSpec({
+            runId: 'run-0033-unsupported',
+            extraConfig: {
+              templateId: 'ctrl-override-target',
+              customLaunchTemplate: arbitraryCmd,
+              [INTERNAL_SMOKE_PROBE_ID_KEY]: 'smoke-unsup-override',
+            },
+          }),
+        },
+      ];
+
+      for (const c of cases) {
+        const ctx = rt.makeCtx({ runId: c.spec.runId });
+        const script = engine.buildSmokeTestScript?.(c.spec, ctx) ?? '';
+        const expectedProbeId = String(c.spec.extraConfig[INTERNAL_SMOKE_PROBE_ID_KEY]);
+
+        // 1. Direct isolated python -I -S execution of embedded Python block (review-0032/smoke-check.cjs vector)
+        const pyBlocks = extractPythonHeredocs(script);
+        expect(pyBlocks.length, `${c.label}: has python block`).toBe(1);
+        const pyRes = spawnSync(REAL_PYTHON, ['-I', '-S', '-c', pyBlocks[0]!], {
+          encoding: 'utf8',
+          env: {
+            SystemRoot: process.env.SystemRoot ?? '',
+            PATH: process.env.PATH ?? '',
+            PYTHONUTF8: '1',
+            NOVA_RUN_ID: c.spec.runId,
+            NOVA_SMOKE_ID: expectedProbeId,
+          },
+          timeout: 10_000,
+        });
+        expect(pyRes.status, `${c.label}: python -I -S exit code`).toBe(3);
+        expect(pyRes.stdout ?? '', `${c.label}: python -I -S emits pure ASCII JSON without mojibake`).not.toContain('\uFFFD');
+        const pyRecords = parseSmokeResultLines(pyRes.stdout ?? '');
+        expect(pyRecords, `${c.label}: python -I -S emits 1 record`).toHaveLength(1);
+        expect(pyRecords[0]).toMatchObject({
+          version: 1,
+          kind: 'unsupported',
+          status: 'unsupported',
+          engine: CUSTOM_SMOKE_ENGINE_ID,
+          runId: c.spec.runId,
+          probeId: expectedProbeId,
+          cuda: false,
+          executedSteps: 0,
+        });
+        expect(String(pyRecords[0]?.reason ?? '')).not.toContain('\uFFFD');
+
+        // 2. Full real Git Bash execution with isolated python -I -S shim
+        const bashRes = await rt.runSmokeBash(script, 'no-torch');
+        expect(bashRes.status, `${c.label}: bash exit non-zero (3), stderr=${bashRes.stderr}`).toBe(3);
+        expect(bashRes.stdout, `${c.label}: must not print NOVA_SMOKE_TEST_OK`).not.toContain('NOVA_SMOKE_TEST_OK');
+        expect(bashRes.stdout, `${c.label}: must not emit fake step 0 telemetry`).not.toContain('__NOVA_TELEMETRY__');
+        expect(bashRes.records, `${c.label}: bash emits 1 record`).toHaveLength(1);
+        expect(bashRes.records[0]).toMatchObject({
+          version: 1,
+          kind: 'unsupported',
+          status: 'unsupported',
+          engine: CUSTOM_SMOKE_ENGINE_ID,
+          runId: c.spec.runId,
+          probeId: expectedProbeId,
+          cuda: false,
+          executedSteps: 0,
+        });
+        expect(String(bashRes.records[0]?.reason ?? '').trim().length).toBeGreaterThan(0);
+      }
+
+      expect(fs.existsSync(userMarker), 'arbitrary customLaunchTemplate must never execute during smoke').toBe(false);
+      expect(fs.existsSync(injectionMarker), 'shell injection payload must never execute').toBe(false);
+      rt.assertFormalPreserved('unsupported');
+    } finally {
+      h.dispose();
+    }
+  }, 90_000);
+
+  it('fails non-zero in isolated python -I -S & Git Bash when torch is missing or CUDA is unavailable without running smokeCommand', async () => {
+    const rt = createIsolatedSmokeRuntime('env-fail');
+    const h = createHarness(rt.root);
+    try {
+      const engine = h.getEngine();
+      const smokeRanMarker = path.join(rt.root, 'SMOKE_CMD_SHOULD_NOT_RUN.txt');
+      const createRes = await h.callRoute('POST', '/templates', {
+        body: {
+          id: 'ctrl-env-check-tpl',
+          name: 'Controlled Env Check',
+          framework: 'pytorch',
+          installScript: 'echo ok',
+          launchCommand: 'echo full-train',
+          supportsOneStepSmoke: true,
+          smokeCommand: `echo RAN > ${shQuote(toSlashPath(smokeRanMarker))}`,
+        },
+      });
+      expect(createRes.status).toBe(200);
+
+      const spec = makeSpec({
+        runId: 'run-0033-env-fail',
+        extraConfig: {
+          templateId: 'ctrl-env-check-tpl',
+          [INTERNAL_SMOKE_PROBE_ID_KEY]: 'smoke-env-fail-01',
+        },
+      });
+      const ctx = rt.makeCtx({ runId: spec.runId });
+      const script = engine.buildSmokeTestScript?.(spec, ctx) ?? '';
+
+      // 1. Direct isolated python -I -S on first python block: missing torch -> exit 2, ModuleNotFoundError
+      const pyBlocks = extractPythonHeredocs(script);
+      expect(pyBlocks.length).toBeGreaterThanOrEqual(2);
+      const directPy = spawnSync(REAL_PYTHON, ['-I', '-S', '-c', pyBlocks[0]!], {
+        encoding: 'utf8',
+        env: {
+          SystemRoot: process.env.SystemRoot ?? '',
+          PATH: process.env.PATH ?? '',
+          PYTHONUTF8: '1',
+          NOVA_RUN_ID: spec.runId,
+          NOVA_SMOKE_ID: 'smoke-env-fail-01',
+        },
+        timeout: 10_000,
+      });
+      expect(directPy.status).toBe(2);
+      expect(directPy.stderr).toContain("ModuleNotFoundError: No module named 'torch'");
+      expect(directPy.stdout ?? '').not.toContain('\uFFFD');
+      const directRecords = parseSmokeResultLines(directPy.stdout ?? '');
+      expect(directRecords).toHaveLength(1);
+      expect(directRecords[0]).toMatchObject({
+        version: 1,
+        kind: 'env_check',
+        status: 'error',
+        engine: CUSTOM_SMOKE_ENGINE_ID,
+        runId: spec.runId,
+        probeId: 'smoke-env-fail-01',
+        cuda: false,
+        executedSteps: 0,
+        missingModule: 'torch',
+      });
+      expect(String(directRecords[0]?.reason ?? '')).not.toContain('\uFFFD');
+
+      // 2. Full Git Bash with isolated python -I -S (no torch): non-zero exit 2, smokeCommand never runs
+      const noTorchRes = await rt.runSmokeBash(script, 'no-torch');
+      expect(noTorchRes.status).toBe(2);
+      expect(noTorchRes.stderr).toContain("ModuleNotFoundError: No module named 'torch'");
+      expect(noTorchRes.stdout).not.toContain('NOVA_SMOKE_TEST_OK');
+      expect(noTorchRes.records).toHaveLength(1);
+      expect(noTorchRes.records[0]).toMatchObject({
+        version: 1,
+        kind: 'env_check',
+        status: 'error',
+        cuda: false,
+        executedSteps: 0,
+        missingModule: 'torch',
+      });
+      expect(fs.existsSync(smokeRanMarker)).toBe(false);
+      rt.assertFormalPreserved('no-torch');
+
+      // 3. Full Git Bash with isolated stub torch where cuda.is_available() === False: non-zero exit 2, smokeCommand never runs
+      const cudaFalseRes = await rt.runSmokeBash(script, 'cuda-false');
+      expect(cudaFalseRes.status).toBe(2);
+      expect(cudaFalseRes.stdout).not.toContain('NOVA_SMOKE_TEST_OK');
+      expect(cudaFalseRes.records).toHaveLength(1);
+      expect(cudaFalseRes.records[0]).toMatchObject({
+        version: 1,
+        kind: 'env_check',
+        status: 'error',
+        engine: CUSTOM_SMOKE_ENGINE_ID,
+        runId: spec.runId,
+        probeId: 'smoke-env-fail-01',
+        cuda: false,
+        executedSteps: 0,
+      });
+      expect(fs.existsSync(smokeRanMarker)).toBe(false);
+      rt.assertFormalPreserved('cuda-false');
+    } finally {
+      h.dispose();
+    }
+  }, 90_000);
+
+  it('rejects 0-step, total_memory spoof, checkpoint writes, and failing controlled smokeCommand with non-zero exit', async () => {
+    const rt = createIsolatedSmokeRuntime('neg-guard');
+    const h = createHarness(rt.root);
+    try {
+      const engine = h.getEngine();
+      const stubPath = path.join(rt.stubDir, 'neg_smoke_stub.py');
+      fs.writeFileSync(
+        stubPath,
+        [
+          'import json, os, pathlib, sys',
+          'mode = os.environ["NEG_MODE"]',
+          'rid = os.environ["NOVA_RUN_ID"]',
+          'pid = os.environ["NOVA_SMOKE_ID"]',
+          'out_dir = pathlib.Path(os.environ["NOVA_OUTPUT_DIR"])',
+          'if mode == "zero-step-silent":',
+          '    print("__NOVA_TELEMETRY__ " + json.dumps({"step": 0, "totalSteps": 1}), flush=True)',
+          '    sys.exit(0)',
+          'if mode == "zero-step-record":',
+          '    rec = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "nova.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 0, "peakVramGb": 6.5, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0.4, "savedCheckpoints": 0}',
+          '    print("__NOVA_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
+          '    sys.exit(0)',
+          'if mode == "total-memory-spoof":',
+          '    rec = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "nova.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 1, "peakVramGb": 24.0, "peakVramSource": "total_memory", "stepDurationSec": 0.4, "savedCheckpoints": 0}',
+          '    print("__NOVA_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
+          '    sys.exit(0)',
+          'if mode == "ckpt-leaked":',
+          '    (out_dir / "leaked_smoke.safetensors").write_bytes(b"LEAKED_SMOKE_WEIGHTS")',
+          '    rec = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "nova.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 1, "peakVramGb": 6.5, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0.4, "savedCheckpoints": 0}',
+          '    print("__NOVA_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
+          '    sys.exit(0)',
+          'if mode == "cmd-oom":',
+          '    sys.stderr.write("RuntimeError: CUDA out of memory. Tried to allocate 2.00 GiB\\n")',
+          '    sys.exit(17)',
+          'if mode == "isolated-dir-overlap":',
+          '    rec = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "nova.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 1, "peakVramGb": 6.5, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0.4, "isolatedOutputDir": os.environ["FORMAL_OUT_DIR"], "savedCheckpoints": 0}',
+          '    print("__NOVA_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
+          '    sys.exit(0)',
+          'if mode == "zero-step-duration":',
+          '    rec = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "nova.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 1, "peakVramGb": 6.5, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0, "savedCheckpoints": 0}',
+          '    print("__NOVA_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
+          '    sys.exit(0)',
+          'if mode == "contradictory-records":',
+          '    r1 = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "nova.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 1, "peakVramGb": 4.0, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0.3, "savedCheckpoints": 0}',
+          '    r2 = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "nova.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 5, "peakVramGb": 22.0, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0.3, "savedCheckpoints": 0}',
+          '    print("__NOVA_SMOKE_RESULT__ " + json.dumps(r1), flush=True)',
+          '    print("__NOVA_SMOKE_RESULT__ " + json.dumps(r2), flush=True)',
+          '    sys.exit(0)',
+          'if mode == "bad-saved-ckpts":',
+          '    rec = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "nova.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 1, "peakVramGb": 6.5, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0.4, "savedCheckpoints": "1"}',
+          '    print("__NOVA_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
+          '    sys.exit(0)',
+          'sys.exit(99)',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const createRes = await h.callRoute('POST', '/templates', {
+        body: {
+          id: 'ctrl-neg-guard-tpl',
+          name: 'Controlled Negative Guard',
+          framework: 'pytorch',
+          installScript: 'echo ok',
+          launchCommand: 'echo full-train',
+          supportsOneStepSmoke: true,
+          smokeCommand: `"$PYTHON_BIN" ${shQuote(toSlashPath(stubPath))}`,
+        },
+      });
+      expect(createRes.status).toBe(200);
+
+      for (const mode of [
+        'zero-step-silent',
+        'zero-step-record',
+        'total-memory-spoof',
+        'ckpt-leaked',
+        'cmd-oom',
+        'isolated-dir-overlap',
+        'zero-step-duration',
+        'contradictory-records',
+        'bad-saved-ckpts',
+      ] as const) {
+        const probeId = `smoke-neg-${mode}`;
+        const spec = makeSpec({
+          runId: 'run-0033-neg-guard',
+          extraConfig: { templateId: 'ctrl-neg-guard-tpl', [INTERNAL_SMOKE_PROBE_ID_KEY]: probeId },
+        });
+        const ctx = rt.makeCtx({ runId: spec.runId });
+        const script = engine.buildSmokeTestScript?.(spec, ctx) ?? '';
+        const res = await rt.runSmokeBash(script, 'cuda-ok', {
+          NEG_MODE: mode,
+          FORMAL_OUT_DIR: ctx.remoteOutputDir,
+        });
+        expect(res.status, `${mode}: must exit non-zero`).not.toBe(0);
+        if (mode === 'cmd-oom') expect(res.status).toBe(17);
+        expect(res.stdout, `${mode}: must not print NOVA_SMOKE_TEST_OK`).not.toContain('NOVA_SMOKE_TEST_OK');
+        expect(res.records, `${mode}: emits structured error record`).toHaveLength(1);
+        expect(res.records[0]?.status, `${mode}: status must not be ok`).toBe('error');
+        expect(res.records[0]?.executedSteps, `${mode}: executedSteps must be 0`).toBe(0);
+        if (mode === 'ckpt-leaked') {
+          expect(Number(res.records[0]?.savedCheckpoints ?? 0)).toBeGreaterThanOrEqual(1);
+        }
+        rt.assertFormalPreserved(mode);
+      }
+    } finally {
+      h.dispose();
+    }
+  }, 120_000);
+
+  it('executes controlled 1-step smoke template in isolated temp dir, emits valid __NOVA_SMOKE_RESULT__, handles resume steps & preserves formal artifacts', async () => {
+    const rt = createIsolatedSmokeRuntime('positive');
+    const h = createHarness(rt.root);
+    try {
+      const engine = h.getEngine();
+      const smokeStubPath = path.join(rt.stubDir, 'positive_1step_smoke.py');
+      fs.writeFileSync(
+        smokeStubPath,
+        [
+          'import json, os, pathlib, sys, time',
+          'import torch',
+          'assert torch.cuda.is_available(), "CUDA must be available"',
+          'torch.cuda.reset_peak_memory_stats(0)',
+          't0 = time.monotonic()',
+          'time.sleep(0.02)',
+          'rstep = int(os.environ.get("NOVA_SMOKE_RESUME_STEP", "0"))',
+          'target_steps = int(os.environ.get("NOVA_STEPS", "1"))',
+          'assert target_steps == rstep + 1, f"expected steps={rstep + 1}, got {target_steps}"',
+          'peak_bytes = max(torch.cuda.max_memory_allocated(0), torch.cuda.max_memory_reserved(0))',
+          'peak_gb = round(peak_bytes / (1024 ** 3), 3)',
+          'elapsed = round(max(0.001, time.monotonic() - t0), 4)',
+          'capture_path = os.environ.get("SMOKE_CAPTURE_JSON", "")',
+          'if capture_path:',
+          '    pathlib.Path(capture_path).write_text(json.dumps({',
+          '        "argv": sys.argv[1:],',
+          '        "env": {k: v for k, v in os.environ.items() if k.startswith("NOVA_")},',
+          '        "outDirExists": pathlib.Path(os.environ["NOVA_OUTPUT_DIR"]).is_dir(),',
+          '    }, indent=2), encoding="utf-8")',
+          'rec = {',
+          '    "version": 1,',
+          '    "kind": "one_step_train",',
+          '    "status": "ok",',
+          '    "engine": "nova.engine-custom-script",',
+          '    "runId": os.environ["NOVA_RUN_ID"],',
+          '    "probeId": os.environ["NOVA_SMOKE_ID"],',
+          '    "cuda": True,',
+          '    "executedSteps": 1,',
+          '    "startStep": rstep,',
+          '    "endStep": target_steps,',
+          '    "peakVramGb": peak_gb,',
+          '    "peakVramSource": "cuda_max_memory",',
+          '    "stepDurationSec": elapsed,',
+          '    "savedCheckpoints": 0,',
+          '}',
+          'print("__NOVA_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const createRes = await h.callRoute('POST', '/templates', {
+        body: {
+          id: 'ctrl-positive-1step',
+          name: 'Controlled Positive 1-Step',
+          framework: 'pytorch',
+          installScript: 'echo ok',
+          launchCommand: 'echo FULL_TRAIN_NOT_SMOKE',
+          supportsOneStepSmoke: true,
+          smokeCommand: `"$PYTHON_BIN" ${shQuote(toSlashPath(smokeStubPath))} --out {{OUTPUT_DIR}} --steps {{STEPS}} --resume-step {{RESUME_STEP}}`,
+        },
+      });
+      expect(createRes.status).toBe(200);
+
+      // Case 1: Fresh run (no resume) with primary secrets.env preserved
+      const freshCapture = path.join(rt.root, 'fresh-capture.json');
+      const freshSpec = makeSpec({
+        runId: 'run-0033-positive',
+        steps: 1000,
+        saveEvery: 250,
+        resumeCheckpointPath: undefined,
+        extraConfig: {
+          templateId: 'ctrl-positive-1step',
+          [INTERNAL_SMOKE_PROBE_ID_KEY]: 'smoke-pos-fresh-01',
+        },
+      });
+      const freshCtx = rt.makeCtx({ runId: freshSpec.runId, remoteSecretsPath: toSlashPath(rt.mainSecrets) });
+      const freshScript = engine.buildSmokeTestScript?.(freshSpec, freshCtx) ?? '';
+      const freshRes = await rt.runSmokeBash(freshScript, 'cuda-ok', {
+        SMOKE_CAPTURE_JSON: toSlashPath(freshCapture),
+        NOVA_GRACEFUL_STOP_FILE: '/inherited/parent/stop_file',
+      });
+      expect(freshRes.status, freshRes.stderr).toBe(0);
+      expect(freshRes.stdout).toContain('[+] NOVA_SMOKE_TEST_OK');
+      expect(freshRes.records).toHaveLength(1);
+      const freshRec = freshRes.records[0]!;
+      expect(freshRec).toMatchObject({
+        version: 1,
+        kind: 'one_step_train',
+        status: 'ok',
+        engine: CUSTOM_SMOKE_ENGINE_ID,
+        runId: freshSpec.runId,
+        probeId: 'smoke-pos-fresh-01',
+        cuda: true,
+        executedSteps: 1,
+        startStep: 0,
+        endStep: 1,
+        peakVramGb: 7.25,
+        peakVramSource: 'cuda_max_memory',
+        savedCheckpoints: 0,
+      });
+      expect(Number(freshRec.stepDurationSec)).toBeGreaterThan(0);
+      expect(String(freshRec.isolatedOutputDir)).toContain('.nova_smoke_smoke-pos-fresh-01/output');
+      expect(String(freshRec.isolatedOutputDir)).not.toBe(freshCtx.remoteOutputDir);
+      expect(String(freshRec.isolatedOutputDir).startsWith(`${freshCtx.remoteOutputDir}/`)).toBe(false);
+
+      const capturedFresh = JSON.parse(fs.readFileSync(freshCapture, 'utf8')) as {
+        env: Record<string, string>;
+        outDirExists: boolean;
+      };
+      expect(capturedFresh.outDirExists).toBe(true);
+      expect(capturedFresh.env.NOVA_SMOKE_MODE).toBe('1');
+      expect(capturedFresh.env.NOVA_SMOKE_ID).toBe('smoke-pos-fresh-01');
+      expect(capturedFresh.env.NOVA_STEPS).toBe('1');
+      expect(capturedFresh.env.NOVA_SAVE_EVERY).toBe('999999');
+      expect(capturedFresh.env.NOVA_DISABLE_SAMPLING).toBe('1');
+      expect(capturedFresh.env.NOVA_OUTPUT_DIR).toContain('.nova_smoke_smoke-pos-fresh-01/output');
+      expect(capturedFresh.env.NOVA_GRACEFUL_STOP_FILE).toBeUndefined();
+      rt.assertFormalPreserved('positive-fresh');
+
+      // Case 2: Resume run (step_0300 -> target steps=301) with separate smoke_secrets.env cleaned up while primary secrets.env preserved
+      const resumeCapture = path.join(rt.root, 'resume-capture.json');
+      const resumeSpec = makeSpec({
+        runId: 'run-0033-positive',
+        steps: 1000,
+        resumeCheckpointPath: toSlashPath(rt.resumeFile),
+        extraConfig: {
+          templateId: 'ctrl-positive-1step',
+          [INTERNAL_SMOKE_PROBE_ID_KEY]: 'smoke-pos-resume-02',
+        },
+      });
+      const resumeCtx = rt.makeCtx({ runId: resumeSpec.runId, remoteSecretsPath: toSlashPath(rt.smokeSecrets) });
+      const resumeScript = engine.buildSmokeTestScript?.(resumeSpec, resumeCtx) ?? '';
+      const resumeRes = await rt.runSmokeBash(resumeScript, 'cuda-ok', {
+        SMOKE_CAPTURE_JSON: toSlashPath(resumeCapture),
+      });
+      expect(resumeRes.status, resumeRes.stderr).toBe(0);
+      expect(resumeRes.stdout).toContain('[+] NOVA_SMOKE_TEST_OK');
+      expect(resumeRes.records).toHaveLength(1);
+      expect(resumeRes.records[0]).toMatchObject({
+        version: 1,
+        kind: 'one_step_train',
+        status: 'ok',
+        runId: resumeSpec.runId,
+        probeId: 'smoke-pos-resume-02',
+        cuda: true,
+        executedSteps: 1,
+        startStep: 300,
+        endStep: 301,
+        peakVramGb: 7.25,
+        peakVramSource: 'cuda_max_memory',
+        savedCheckpoints: 0,
+      });
+      const capturedResume = JSON.parse(fs.readFileSync(resumeCapture, 'utf8')) as {
+        env: Record<string, string>;
+      };
+      expect(capturedResume.env.NOVA_STEPS).toBe('301');
+      expect(capturedResume.env.NOVA_SMOKE_RESUME_STEP).toBe('300');
+      expect(fs.existsSync(rt.smokeSecrets), 'separate smoke_secrets.env cleaned up').toBe(false);
+      rt.assertFormalPreserved('positive-resume');
+    } finally {
+      h.dispose();
+    }
+  }, 90_000);
+
+  it('keeps buildLaunchScript original training path completely intact for arbitrary customLaunchTemplate and controlled-smoke templates', async () => {
+    const rt = createOfflineRuntime('0033-launch-intact');
+    const h = createHarness(rt.root);
+    try {
+      const engine = h.getEngine();
+      const smokeMarker = path.join(rt.root, 'SMOKE_CMD_MUST_NOT_RUN_ON_LAUNCH.txt');
+      const launchCapture = path.join(rt.root, 'launch-capture.json');
+      const trainStub = path.join(rt.stubDir, 'launch_intact_stub.py');
+      fs.writeFileSync(
+        trainStub,
+        [
+          'import json, os, pathlib, sys',
+          'out = pathlib.Path(os.environ["NOVA_OUTPUT_DIR"])',
+          'out.mkdir(parents=True, exist_ok=True)',
+          'ckpt = out / f"{os.environ[\'NOVA_JOB_NAME\']}_final.safetensors"',
+          'ckpt.write_bytes(b"FORMAL_LAUNCH_WEIGHTS_0033")',
+          'capture = os.environ.get("LAUNCH_CAPTURE_JSON", "")',
+          'if capture:',
+          '    pathlib.Path(capture).write_text(json.dumps({',
+          '        "argv": sys.argv[1:],',
+          '        "env": {k: v for k, v in os.environ.items() if k.startswith("NOVA_")},',
+          '    }, indent=2), encoding="utf-8")',
+          'print("__NOVA_TELEMETRY__ " + json.dumps({"step": int(os.environ["NOVA_STEPS"]), "totalSteps": int(os.environ["NOVA_STEPS"]), "loss": 0.05, "checkpointPath": str(ckpt).replace("\\\\", "/")}), flush=True)',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      // 1. Arbitrary customLaunchTemplate (which returns unsupported on smoke) runs original launch path losslessly
+      const arbSpec = makeSpec({
+        runId: rt.runCtx.runId,
+        jobName: 'arbitrary-launch-job',
+        steps: 500,
+        saveEvery: 125,
+        extraConfig: {
+          customLaunchTemplate: `python3 ${shQuote(toSlashPath(trainStub))} --steps {{STEPS}} --out {{OUTPUT_DIR}}`,
+        },
+      });
+      const arbLaunch = engine.buildLaunchScript(arbSpec, rt.runCtx);
+      expect(arbLaunch).not.toContain('NOVA_SMOKE_MODE');
+      expect(arbLaunch).not.toContain('.nova_smoke_');
+      const arbRes = rt.runLaunchScript(arbLaunch, { LAUNCH_CAPTURE_JSON: toSlashPath(launchCapture) });
+      expect(arbRes.status, arbRes.stderr).toBe(0);
+      expect(arbRes.exitFile).toBe('0');
+      const arbCaptured = JSON.parse(fs.readFileSync(launchCapture, 'utf8')) as {
+        env: Record<string, string>;
+        argv: string[];
+      };
+      expect(arbCaptured.env.NOVA_OUTPUT_DIR).toBe(rt.runCtx.remoteOutputDir);
+      expect(arbCaptured.env.NOVA_STEPS).toBe('500');
+      expect(arbCaptured.env.NOVA_SAVE_EVERY).toBe('125');
+      expect(arbCaptured.env.NOVA_SMOKE_MODE).toBeUndefined();
+      expect(arbCaptured.env.NOVA_GRACEFUL_STOP_FILE).toBe(resolveGracefulStopFile(rt.runCtx));
+      expect(fs.readFileSync(path.join(rt.outputDir, 'arbitrary-launch-job_final.safetensors'), 'utf8')).toBe(
+        'FORMAL_LAUNCH_WEIGHTS_0033',
+      );
+      const arbEvents = rt.parseTelemetryEvents(arbRes.stdout);
+      expect(arbEvents.some((ev) => ev.step === 500 && Boolean(ev.checkpointPath))).toBe(true);
+
+      // 2. Controlled-smoke template executes launchCommand (NOT smokeCommand) on buildLaunchScript
+      const createRes = await h.callRoute('POST', '/templates', {
+        body: {
+          id: 'ctrl-launch-intact-tpl',
+          name: 'Controlled Launch Intact',
+          framework: 'pytorch',
+          installScript: 'echo ok',
+          launchCommand: `python3 ${shQuote(toSlashPath(trainStub))} --mode full --steps {{STEPS}}`,
+          supportsOneStepSmoke: true,
+          smokeCommand: `echo WRONG_SMOKE_RAN > ${shQuote(toSlashPath(smokeMarker))}`,
+        },
+      });
+      expect(createRes.status).toBe(200);
+
+      const ctrlLaunchCapture = path.join(rt.root, 'ctrl-launch-capture.json');
+      const ctrlSpec = makeSpec({
+        runId: rt.runCtx.runId,
+        jobName: 'ctrl-full-job',
+        steps: 800,
+        saveEvery: 200,
+        extraConfig: { templateId: 'ctrl-launch-intact-tpl' },
+      });
+      const ctrlLaunch = engine.buildLaunchScript(ctrlSpec, rt.runCtx);
+      const ctrlRes = rt.runLaunchScript(ctrlLaunch, { LAUNCH_CAPTURE_JSON: toSlashPath(ctrlLaunchCapture) });
+      expect(ctrlRes.status, ctrlRes.stderr).toBe(0);
+      expect(fs.existsSync(smokeMarker), 'smokeCommand must not run during buildLaunchScript').toBe(false);
+      const ctrlCaptured = JSON.parse(fs.readFileSync(ctrlLaunchCapture, 'utf8')) as {
+        env: Record<string, string>;
+        argv: string[];
+      };
+      expect(ctrlCaptured.argv).toEqual(['--mode', 'full', '--steps', '800']);
+      expect(ctrlCaptured.env.NOVA_OUTPUT_DIR).toBe(rt.runCtx.remoteOutputDir);
+      expect(ctrlCaptured.env.NOVA_STEPS).toBe('800');
+      expect(ctrlCaptured.env.NOVA_SMOKE_MODE).toBeUndefined();
+      expect(fs.readFileSync(path.join(rt.outputDir, 'ctrl-full-job_final.safetensors'), 'utf8')).toBe(
+        'FORMAL_LAUNCH_WEIGHTS_0033',
+      );
+    } finally {
+      h.dispose();
+    }
+  }, 60_000);
 });

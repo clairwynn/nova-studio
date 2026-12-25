@@ -16,6 +16,7 @@ import {
   parseModelProfileInput,
   type UserPresetStore,
 } from './profileImport.js';
+import { listSmokeSeenProfileIds, resolveEngineSmokeSupport } from './preflight.js';
 import {
   EstimateRequestSchema,
   evaluateTrainingEstimate,
@@ -25,15 +26,22 @@ import {
 
 export { readDatasetHealth, resolveEngineProfile, type DatasetHealthSummary } from './datasetHealth.js';
 
+type CatalogProfileWithSmoke = ModelProfile & {
+  supportsOneStepSmoke: boolean;
+  smokeUnsupportedReason?: string;
+};
+
 interface EngineCatalogEntry {
   id: string;
   displayName: string;
   description: string;
   versionInfo: Awaited<ReturnType<TrainingEngine['getVersionInfo']>>;
-  profiles: ModelProfile[];
+  profiles: CatalogProfileWithSmoke[];
   recipes: TrainingRecipe[];
   supportsProfileImport: boolean;
   supportsUpdateCheck: boolean;
+  supportsOneStepSmoke: boolean;
+  smokeUnsupportedReason?: string;
 }
 
 export function registerCatalogRoutes(ctx: PluginContext, presetStore: UserPresetStore): void {
@@ -49,7 +57,20 @@ export function registerCatalogRoutes(ctx: PluginContext, presetStore: UserPrese
             e.listRecipes(),
             e.listModelProfiles ? e.listModelProfiles().catch(() => []) : Promise.resolve([]),
           ]);
-          const profiles = rawProfiles.length > 0 ? rawProfiles : recipes.map((r) => recipeToSyntheticProfile(r));
+          const baseProfiles = rawProfiles.length > 0 ? rawProfiles : recipes.map((r) => recipeToSyntheticProfile(r));
+          const profiles: CatalogProfileWithSmoke[] = baseProfiles.map((p) => {
+            const cap = resolveEngineSmokeSupport(e, { profile: p, recipeId: p.id });
+            return {
+              ...p,
+              supportsOneStepSmoke: cap.supportsOneStepSmoke,
+              ...(cap.reason ? { smokeUnsupportedReason: cap.reason } : {}),
+            };
+          });
+          const engCap = profiles.length > 0
+            ? (profiles.some((p) => p.supportsOneStepSmoke)
+              ? { supportsOneStepSmoke: true }
+              : { supportsOneStepSmoke: false, reason: profiles[0]?.smokeUnsupportedReason })
+            : resolveEngineSmokeSupport(e);
           return {
             id: e.id,
             displayName: e.displayName,
@@ -59,6 +80,8 @@ export function registerCatalogRoutes(ctx: PluginContext, presetStore: UserPrese
             recipes,
             supportsProfileImport: typeof e.importModelProfile === 'function',
             supportsUpdateCheck: typeof e.checkUpstreamUpdate === 'function',
+            supportsOneStepSmoke: engCap.supportsOneStepSmoke,
+            ...(engCap.reason ? { smokeUnsupportedReason: engCap.reason } : {}),
           };
         }),
       );
@@ -98,6 +121,7 @@ export function registerCatalogRoutes(ctx: PluginContext, presetStore: UserPrese
           datasets,
           providers,
           presets: presetStore.list(),
+          smokeSeenProfileIds: listSmokeSeenProfileIds(ctx.dataDir),
           hasDatasetProvider: dsProviders.length > 0,
           hasStorageCloud: ctx.registry.listStorageProviders().length > 0,
           hasWorkflowAutomation: ctx.registry.listWorkflowPorts().length > 0,

@@ -1,7 +1,7 @@
 import React, { useCallback, useMemo, useState } from 'react';
-import { Activity, ArrowLeft, Clock } from 'lucide-react';
+import { Activity, ArrowLeft, Clock, Cpu, Database, Key, Puzzle, RotateCcw, XCircle, Zap } from 'lucide-react';
 import type { PluginClientHost } from '@nova/plugin-sdk';
-import { Badge, Button, StepWizard, type StepWizardItem } from '@nova/ui';
+import { Badge, Button, Modal, StepWizard, type StepWizardItem } from '@nova/ui';
 import { AdvancedParamsDrawer } from './ui/AdvancedParamsDrawer.js';
 import { FocusMonitor } from './ui/FocusMonitor.js';
 import type { ApplyRunConfigOptions } from './ui/monitorTypes.js';
@@ -12,6 +12,18 @@ import { Step2ParamsPanel } from './ui/Step2ParamsPanel.js';
 import { Step3ComputeLaunch } from './ui/Step3ComputeLaunch.js';
 import { useTrainerMonitor } from './ui/useTrainerMonitor.js';
 import { useTrainerWizard } from './ui/useTrainerWizard.js';
+import { resolvePreflightBlockingSummary, type PreflightActionHint } from './ui/wizardTypes.js';
+
+const PREFLIGHT_ERR_BOX = { background: 'rgba(255,59,48,0.08)', borderColor: 'rgba(255,59,48,0.28)' };
+
+function ModalActionIcon({ kind }: { kind: PreflightActionHint['kind'] }) {
+  if (kind === 'open_settings_hf' || kind === 'open_settings_civitai') return <Key className="w-3.5 h-3.5" />;
+  if (kind === 'open_dataset') return <Database className="w-3.5 h-3.5" />;
+  if (kind === 'apply_autofix') return <Zap className="w-3.5 h-3.5" />;
+  if (kind === 'switch_gpu') return <Cpu className="w-3.5 h-3.5" />;
+  if (kind === 'disable_smoke') return <RotateCcw className="w-3.5 h-3.5" />;
+  return <Puzzle className="w-3.5 h-3.5" />;
+}
 
 const Page: React.FC<{ host: PluginClientHost; pluginId: string; subPath?: string }> = ({ host, pluginId, subPath }) => {
   const [viewMode, setViewMode] = useState<'wizard' | 'run'>('wizard');
@@ -48,12 +60,54 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string; subPath?: strin
     void m.loadHistory(false);
   }, [m, w]);
 
+  const handlePreflightAction = useCallback((action: PreflightActionHint) => {
+    w.setPreflightModalOpen(false);
+    if (action.kind === 'open_settings_hf' || action.kind === 'open_settings_civitai') {
+      host.navigate(action.route || '/settings');
+      return;
+    }
+    if (action.kind === 'open_dataset') {
+      host.navigate(action.route || w.catalog.datasetManagePath || '/p/nova.dataset-studio');
+      return;
+    }
+    if (action.kind === 'open_plugins') {
+      host.navigate(action.route || '/plugins');
+      return;
+    }
+    if (action.kind === 'disable_smoke') {
+      w.updateField('enableSmokeTest', false, true);
+      w.clearPreflight();
+      setViewMode('wizard');
+      setActiveStep(2);
+      host.toast('info', '已关闭 1 步冒烟探测，可立即重试启动');
+      return;
+    }
+    if (action.kind === 'apply_autofix') {
+      const patch = action.autoFixPatch ?? w.preflightReport?.autoFixPatch;
+      if (patch && Object.keys(patch).length > 0) w.onApplyAutoFix(patch);
+      else w.clearPreflight();
+      setViewMode('wizard');
+      setActiveStep(2);
+      return;
+    }
+    if (action.kind === 'switch_gpu') {
+      if (action.autoFixPatch && Object.keys(action.autoFixPatch).length > 0) w.onApplyAutoFix(action.autoFixPatch);
+      else w.clearPreflight();
+      setViewMode('wizard');
+      setActiveStep(2);
+      if (typeof document !== 'undefined') {
+        queueMicrotask(() => { document.getElementById('compute-hardware')?.focus(); });
+      }
+    }
+  }, [host, w]);
+
   const handleCopyPath = useCallback((text: string) => {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(text).then(() => host.toast('success', '已复制路径', text)).catch(() => {});
     }
   }, [host]);
 
+  const blockingSummary = useMemo(() => resolvePreflightBlockingSummary(w.preflightReport), [w.preflightReport]);
   const hasErrors = Boolean(w.estimate?.conflicts.some((c) => c.severity === 'error'));
   const hasWarnings = Boolean(w.estimate?.conflicts.some((c) => c.severity === 'warning'));
   const canProceedStep1 = Boolean(w.form.datasetId && w.form.engineId && (w.form.profileId || w.form.recipeId));
@@ -93,7 +147,10 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string; subPath?: strin
           {m.selectedRun && (
             <Button
               type="button" variant="secondary" size="sm" data-testid="btn-toggle-view"
-              onClick={() => setViewMode((v) => (v === 'run' ? 'wizard' : 'run'))}
+              onClick={() => {
+                if (viewMode === 'run') { setViewMode('wizard'); void w.refreshCatalog(); }
+                else setViewMode('run');
+              }}
             >
               {viewMode === 'run' ? <><ArrowLeft className="w-3.5 h-3.5" />新建配置</> : <><Activity className="w-3.5 h-3.5" />查看监控</>}
             </Button>
@@ -104,6 +161,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string; subPath?: strin
       {isMonitorView && m.selectedRun ? (
         <FocusMonitor
           host={host} run={m.selectedRun} logs={m.logs} samples={m.samples}
+          liveDownloadProgress={m.liveDownloadProgress}
           latestCheckpoint={m.latestCheckpoint} deliveredLoraFiles={m.deliveredLoraFiles}
           canSampleNow={m.canSampleNow} sampleDisabledReason={m.sampleDisabledReason}
           canGracefulStop={m.canGracefulStop} gracefulStopDisabledReason={m.gracefulStopDisabledReason}
@@ -115,6 +173,8 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string; subPath?: strin
           onConfirmDrive={() => void m.onConfirmDrive()}
           onReproduceRun={() => void m.onReproduceRun()}
           onResumeRun={() => void m.onResumeRun()}
+          onApplyPreflightFix={handlePreflightAction}
+          onNavigate={host.navigate}
         />
       ) : (
         <>
@@ -140,8 +200,11 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string; subPath?: strin
           {activeStep === 2 && (
             <Step3ComputeLaunch
               catalog={w.catalog} state={w.form} currentProvider={w.currentProvider} estimate={w.estimate}
-              estimating={w.estimating} starting={w.starting} isRunning={m.hasAnyActiveRun} onUpdateField={w.updateField}
-              onApplyAutoFix={w.onApplyAutoFix} onPrev={() => setActiveStep(1)} onStart={() => void handleStart()}
+              estimating={w.estimating} preflightReport={w.preflightReport} preflighting={w.preflighting}
+              starting={w.starting} isRunning={m.hasAnyActiveRun} onUpdateField={w.updateField}
+              onApplyAutoFix={w.onApplyAutoFix} onRunPreflight={() => void w.onRunPreflight()}
+              onExecutePreflightAction={handlePreflightAction} onPrev={() => setActiveStep(1)}
+              onStart={() => void handleStart()}
               onWorkflowAction={(mode) => {
                 host.toast('info', mode === 'queue' ? '前往自动化队列' : '前往批量对比实验');
                 host.navigate('/p/nova.workflow-automation');
@@ -151,6 +214,37 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string; subPath?: strin
           )}
         </>
       )}
+
+      <Modal
+        open={w.preflightModalOpen && Boolean(blockingSummary)}
+        title="启动前预检未通过"
+        onClose={() => w.setPreflightModalOpen(false)}
+        onConfirm={blockingSummary?.action ? () => handlePreflightAction(blockingSummary.action!) : undefined}
+      >
+        {blockingSummary && (
+          <div className="space-y-4 text-xs min-w-0" data-testid="preflight-error-modal">
+            <div style={PREFLIGHT_ERR_BOX} className="rounded-xl border px-3.5 py-3 flex items-start gap-2.5 min-w-0">
+              <XCircle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--nova-red)' }} />
+              <div className="font-medium break-words min-w-0 flex-1" style={{ color: 'var(--nova-red)' }} data-testid="preflight-error-reason">
+                {blockingSummary.reason}
+              </div>
+            </div>
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button type="button" variant="secondary" onClick={() => w.setPreflightModalOpen(false)}>关闭</Button>
+              {blockingSummary.action && (
+                <Button
+                  type="button" variant="primary"
+                  data-testid="btn-preflight-modal-fix" data-action-kind={blockingSummary.action.kind}
+                  onClick={() => handlePreflightAction(blockingSummary.action!)}
+                >
+                  <ModalActionIcon kind={blockingSummary.action.kind} />
+                  {blockingSummary.action.label}
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+      </Modal>
 
       <RunHistoryDrawer
         open={historyOpen} onClose={() => setHistoryOpen(false)} items={m.history}

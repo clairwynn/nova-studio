@@ -225,6 +225,73 @@ interface MockComputeHarness {
   setBehavior: (patch: Partial<MockComputeBehavior>) => void;
 }
 
+function extractShellAssignment(script: string, varName: string): string {
+  const re = new RegExp(`(?:^|[\\s;])(?:export\\s+)?${varName}=(?:'([^']*)'|"([^"]*)"|([^\\s'";]+))`);
+  const match = script.match(re);
+  return (match?.[1] ?? match?.[2] ?? match?.[3] ?? '').trim();
+}
+
+function isMockControlledSmokeScript(script: string): boolean {
+  if (
+    script.includes("NOVA_SMOKE_CAPABILITY='unsupported'") ||
+    (script.includes('"status": "unsupported"') && !script.includes('NOVA_SMOKE_TEST_OK'))
+  ) {
+    return false;
+  }
+  return (
+    script.includes('__NOVA_SMOKE_RESULT__') &&
+    script.includes('NOVA_SMOKE_ID=') &&
+    (script.includes('NOVA_SMOKE_MODE=1') || script.includes("NOVA_SMOKE_MODE='1'"))
+  );
+}
+
+function buildMockSmokeOkStdout(script: string): string {
+  const probeId =
+    extractShellAssignment(script, 'NOVA_SMOKE_ID') ||
+    script.match(/\.nova_smoke_([A-Za-z0-9._-]+)/)?.[1] ||
+    'smoke-mock-probe';
+  const runId =
+    extractShellAssignment(script, 'NOVA_RUN_ID') ||
+    script.match(/\/content\/runs\/([A-Za-z0-9._-]+)\//)?.[1] ||
+    'mock-run';
+  const engine =
+    extractShellAssignment(script, 'NOVA_ENGINE_ID') ||
+    (script.includes('nova.engine-custom-script') ? 'nova.engine-custom-script' : 'nova.engine-headless-lora');
+  const rawStep = extractShellAssignment(script, 'NOVA_SMOKE_RESUME_STEP');
+  const startStep = rawStep && /^\d+$/.test(rawStep) ? Number.parseInt(rawStep, 10) : 0;
+  const smokeDir = extractShellAssignment(script, 'SMOKE_DIR') || extractShellAssignment(script, 'NOVA_SMOKE_DIR');
+  const isolatedOutputDir = smokeDir
+    ? `${smokeDir.replace(/\/+$/, '')}/output`
+    : `/content/runs/${runId}/.nova_smoke_${probeId}/output`;
+  const record = {
+    version: 1,
+    kind: 'one_step_train',
+    status: 'ok',
+    engine,
+    runId,
+    probeId,
+    cuda: true,
+    executedSteps: 1,
+    startStep,
+    endStep: startStep + 1,
+    ...(engine === 'nova.engine-headless-lora'
+      ? {
+          totalSteps: startStep + 1,
+          forwardSteps: 1,
+          backwardSteps: 1,
+          optimizerSteps: 1,
+          stepEvidenceSource: 'pytorch_hooks' as const,
+        }
+      : {}),
+    peakVramGb: 12.4,
+    peakVramSource: 'cuda_max_memory',
+    stepDurationSec: 0.5,
+    isolatedOutputDir,
+    savedCheckpoints: 0,
+  };
+  return `[smoke] mock 1-step ok\n__NOVA_SMOKE_RESULT__ ${JSON.stringify(record)}\n[+] NOVA_SMOKE_TEST_OK\n`;
+}
+
 function createMockComputeProvider(initial: MockComputeBehavior = {}): MockComputeHarness {
   let behavior: MockComputeBehavior = {
     supportsDirTransfer: true,
@@ -287,6 +354,9 @@ function createMockComputeProvider(initial: MockComputeBehavior = {}): MockCompu
       if (behavior.onExec) {
         const custom = await behavior.onExec(session, script, opts);
         if (custom) return custom;
+      }
+      if (isMockControlledSmokeScript(script)) {
+        return { ok: true, exitCode: 0, stdout: buildMockSmokeOkStdout(script), stderr: '' };
       }
       if (script.includes('kill -TERM')) {
         return { ok: true, exitCode: 0, stdout: '', stderr: '' };
@@ -1695,9 +1765,11 @@ describe('P08 real multi-plugin integration: quantization, low-VRAM hard error &
       }),
       recipe,
       ['jobName', 'triggerWord'],
+      { supportsOneStepSmoke: customEngine.supportsOneStepSmoke ?? false },
     );
     const customState = {
       ...baseCustom,
+      enableSmokeTest: false,
       steps: 600,
       loraRank: 16,
       learningRate: 0.0002,
@@ -2949,6 +3021,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
       }),
       customRecipe,
       ['jobName', 'triggerWord'],
+      { supportsOneStepSmoke: customEngine.supportsOneStepSmoke ?? false },
     );
     const startCustom = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
       body: buildStartTrainRequest(customState),
@@ -3139,6 +3212,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
           }),
           customRecipe,
           ['jobName'],
+          { supportsOneStepSmoke: customEngine.supportsOneStepSmoke ?? false },
         ),
       ),
     });
@@ -3557,6 +3631,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
           hardware: 'L4',
           quantizeMode: 'none',
           resolution: 512,
+          enableSmokeTest: false,
         }),
       ),
     });
@@ -4917,6 +4992,7 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
               hardware: 'L4',
               quantizeMode: 'none',
               autoStopOnFinish: true,
+              enableSmokeTest: false,
             }),
           );
       const res = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', { body: payload });

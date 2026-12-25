@@ -77,6 +77,7 @@ export interface StartTrainPayload {
   autoStopOnFinish?: boolean;
   useCloudCache?: boolean;
   preferMirror?: boolean;
+  enableSmokeTest?: boolean;
   triggerWord?: string;
   steps?: number;
   learningRate?: number;
@@ -201,6 +202,9 @@ export const StartTrainPayloadSchema = {
     const seed = parsedSeed.status === 'valid' ? parsedSeed.value : undefined;
     const topErr = validateStartTopLevelFields(input);
     if (topErr) return { success: false, error: topErr };
+    if (input.enableSmokeTest !== undefined && typeof input.enableSmokeTest !== 'boolean') {
+      return { success: false, error: '参数 enableSmokeTest 必须为布尔值' };
+    }
     const dtype = typeof input.dtype === 'string' && input.dtype.trim() ? input.dtype.trim() : undefined;
     const str = (k: string): string | undefined => (typeof input[k] === 'string' ? (input[k] as string) : undefined);
     const bool = (k: string): boolean | undefined => (typeof input[k] === 'boolean' ? (input[k] as boolean) : undefined);
@@ -217,7 +221,7 @@ export const StartTrainPayloadSchema = {
         autoRetry: bool('autoRetry'), retryIntervalSec: retryIntervalSec !== undefined ? Math.round(retryIntervalSec as number) : undefined,
         maxAttempts: maxAttempts !== undefined ? Math.round(maxAttempts as number) : undefined,
         useDrive: bool('useDrive'), driveSubdir: str('driveSubdir'), autoStopOnFinish: bool('autoStopOnFinish'),
-        useCloudCache: bool('useCloudCache'), preferMirror: bool('preferMirror'), triggerWord: str('triggerWord'),
+        useCloudCache: bool('useCloudCache'), preferMirror: bool('preferMirror'), enableSmokeTest: bool('enableSmokeTest'), triggerWord: str('triggerWord'),
         steps: steps as number | undefined, learningRate: learningRate as number | undefined,
         loraRank: loraRank as number | undefined, resolution: resolution as number | undefined,
         batchSize: batchSize as number | undefined, gradAccum: gradAccum as number | undefined,

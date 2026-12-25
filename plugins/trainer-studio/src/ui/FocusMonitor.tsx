@@ -3,26 +3,28 @@ import {
   Activity, AlertTriangle, Check, CheckCircle2, ChevronDown, ChevronRight, Copy,
   ExternalLink, FolderOpen, Pause, Play, RotateCcw, Shield, Sparkles, Square, Terminal, XCircle,
 } from 'lucide-react';
-import type { PluginClientHost, RunEventRecord, RunRecord } from '@nova/plugin-sdk';
+import type { CloudDownloadProgress, PluginClientHost, RunEventRecord, RunRecord } from '@nova/plugin-sdk';
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, MetricSparkline, Modal, ProgressBar, StatusDot, TerminalLog } from '@nova/ui';
+import type { PreflightActionHint } from '../preflightTypes.js';
 import {
-  formatLossMetric, formatSpeedMetric, formatStepMetric, formatVramMetric,
+  formatDownloadBannerFromMetrics, formatLossMetric, formatSpeedMetric, formatStepMetric, formatVramMetric,
   getRunMetrics, getRunStatusLabel, getRunStatusTone, isActiveTrainStatus,
   isProtectedRunSession, resolvePipelineStages, resolveRunGpuVramGb, toSparklinePoints,
   type SamplePreviewItem,
 } from './monitorTypes.js';
+import { hasPreflightOrSmokeFailure, PreflightDownloadBanner } from './PreflightDownloadBanner.js';
 import { SampleGallery } from './SampleGallery.js';
 
 export interface FocusMonitorProps {
   host: PluginClientHost; run: RunRecord; logs: RunEventRecord[]; samples: readonly SamplePreviewItem[];
-  latestCheckpoint?: string | null; deliveredLoraFiles?: readonly string[];
-  canSampleNow: boolean; sampleDisabledReason?: string;
-  canGracefulStop: boolean; gracefulStopDisabledReason?: string;
+  latestCheckpoint?: string | null; deliveredLoraFiles?: readonly string[]; liveDownloadProgress?: CloudDownloadProgress | null;
+  canSampleNow: boolean; sampleDisabledReason?: string; canGracefulStop: boolean; gracefulStopDisabledReason?: string;
   canResume: boolean; resumeDisabledReason?: string;
   sampling: boolean; gracefulStopping: boolean; cancelling: boolean; confirmingDrive: boolean; resuming: boolean;
   onSampleNow: (prompt?: string) => void; onGracefulStop: () => Promise<boolean>;
   onCancel: (stopSession: boolean) => Promise<boolean>; onConfirmDrive: () => void;
   onReproduceRun: () => void; onResumeRun: () => void;
+  onApplyPreflightFix?: (action: PreflightActionHint) => void; onNavigate?: (path: string) => void;
 }
 
 const AMBER_BTN = { background: 'rgba(255,149,0,0.14)', color: 'var(--nova-amber)', borderColor: 'rgba(255,149,0,0.34)' };
@@ -32,23 +34,31 @@ const FAIL_BOX = { background: 'rgba(255,59,48,0.08)', borderColor: 'rgba(255,59
 const CAPSULE = { background: 'var(--nova-surface-elevated)', borderColor: 'var(--nova-border)' };
 
 export const FocusMonitor: React.FC<FocusMonitorProps> = ({
-  host, run, logs, samples, latestCheckpoint, deliveredLoraFiles,
+  host, run, logs, samples, latestCheckpoint, deliveredLoraFiles, liveDownloadProgress,
   canSampleNow, sampleDisabledReason, canGracefulStop, gracefulStopDisabledReason,
   canResume, resumeDisabledReason, sampling, gracefulStopping, cancelling, confirmingDrive, resuming,
   onSampleNow, onGracefulStop, onCancel, onConfirmDrive, onReproduceRun, onResumeRun,
+  onApplyPreflightFix, onNavigate,
 }) => {
   const [logExpanded, setLogExpanded] = useState(false), [logModalOpen, setLogModalOpen] = useState(false);
   const [gracefulModalOpen, setGracefulModalOpen] = useState(false), [forceStopModalOpen, setForceStopModalOpen] = useState(false);
   const metrics = getRunMetrics(run), isRunning = isActiveTrainStatus(run.status);
   const showAuthBanner = run.status === 'awaiting_auth' && Boolean(metrics.authUrl);
-  const stages = useMemo(() => resolvePipelineStages(run), [run]);
+  const stages = useMemo(() => {
+    const base = resolvePipelineStages(run);
+    if (run.status !== 'failed' || !run.session || !metrics.smokeSummary || metrics.smokeSummary.ok) return base;
+    if (base[3]?.state === 'error' || base[4]?.state === 'error' || base[5]?.state === 'error') return base;
+    return base.map((s, i) => ({ ...s, state: i < 3 ? 'completed' : i === 3 ? 'error' : 'pending' }));
+  }, [metrics.smokeSummary, run]);
   const protection = useMemo(() => isProtectedRunSession(run), [run]);
   const sparkPoints = useMemo(() => toSparklinePoints(metrics.lossHistory), [metrics.lossHistory]);
+  const downloadBanner = useMemo(() => formatDownloadBannerFromMetrics(run, liveDownloadProgress), [run, liveDownloadProgress]);
+  const preflightFailed = hasPreflightOrSmokeFailure(run);
+  const oomActive = Boolean(metrics.oomDetected || (metrics.smokeSummary && !metrics.smokeSummary.ok && metrics.smokeSummary.oomDetected));
+  const dupDownloadMsg = run.status !== 'failed' && Boolean(downloadBanner && downloadBanner.stage !== 'idle' && downloadBanner.stage !== 'skipped' && metrics.message?.trim() === downloadBanner.summaryText.trim());
   const stepText = formatStepMetric(metrics.step, metrics.totalSteps), lossText = formatLossMetric(metrics.loss);
-  const speed = formatSpeedMetric(metrics.speedText, metrics.step, metrics.totalSteps);
-  const vramText = formatVramMetric(metrics.vramUsedGb, resolveRunGpuVramGb(run));
-  const busyStop = cancelling || run.status === 'cancelling';
-  const busyGraceful = gracefulStopping || Boolean(metrics.gracefulStopRequested) || run.status === 'finishing';
+  const speed = formatSpeedMetric(metrics.speedText, metrics.step, metrics.totalSteps), vramText = formatVramMetric(metrics.vramUsedGb, resolveRunGpuVramGb(run));
+  const busyStop = cancelling || run.status === 'cancelling', busyGraceful = gracefulStopping || Boolean(metrics.gracefulStopRequested) || run.status === 'finishing';
   const dotTone = run.status === 'completed' ? 'active' : run.status === 'failed' ? 'error' : isRunning ? 'warning' : 'idle';
   const hasLocal = Boolean(metrics.localOutputPath), hasDrive = Boolean(metrics.driveOutputPath);
   const driveWarnOnlyLocal = hasLocal && !hasDrive && (Boolean(run.config?.useDrive) || /Drive.*(?:失败|刷新|未成功|异常)/i.test(metrics.message ?? ''));
@@ -122,7 +132,9 @@ export const FocusMonitor: React.FC<FocusMonitorProps> = ({
             </ol>
           </div>
 
-          {metrics.message && (run.status === 'failed' ? (
+          <PreflightDownloadBanner host={host} run={run} liveDownloadProgress={liveDownloadProgress} bannerState={downloadBanner} onApplyPreflightFix={onApplyPreflightFix} onNavigate={onNavigate} onFallbackWizard={onReproduceRun} />
+
+          {!preflightFailed && !dupDownloadMsg && metrics.message && (run.status === 'failed' ? (
             <div style={FAIL_BOX} className="rounded-xl border px-3.5 py-2.5 flex items-start gap-2 text-xs min-w-0" data-testid="run-failure-banner">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--nova-red)' }} />
               <div className="space-y-1 min-w-0 flex-1">
@@ -170,7 +182,7 @@ export const FocusMonitor: React.FC<FocusMonitorProps> = ({
           <div className="text-[11px] truncate tabular-nums" style={{ color: 'var(--nova-text-muted)' }}>{speed.etaText || '等待速率采样'}</div>
         </div>
         <div style={CAPSULE} className="rounded-2xl border p-4 space-y-1.5 min-w-0">
-          <div className="flex items-center justify-between gap-1"><span className="text-xs font-medium" style={{ color: 'var(--nova-text-secondary)' }}>显存</span>{metrics.oomDetected && <Badge tone="danger">OOM</Badge>}</div>
+          <div className="flex items-center justify-between gap-1"><span className="text-xs font-medium" style={{ color: 'var(--nova-text-secondary)' }}>显存</span>{oomActive && <Badge tone="danger">OOM</Badge>}</div>
           <div className="text-xl font-semibold tracking-tight tabular-nums truncate" data-testid="metric-vram">{vramText}</div>
           <div className="text-[11px] truncate tabular-nums" style={{ color: 'var(--nova-text-muted)' }}>{String(run.session?.hardware ?? run.config?.hardware ?? 'GPU')}</div>
         </div>
@@ -243,7 +255,6 @@ export const FocusMonitor: React.FC<FocusMonitorProps> = ({
       <Modal open={logModalOpen} title={`终端日志 · ${run.title}`} maxWidthClass="max-w-5xl" onClose={() => setLogModalOpen(false)}>
         <TerminalLog lines={logs} maxHeightClass="max-h-[70vh]" />
       </Modal>
-
       <Modal open={gracefulModalOpen} title="确认优雅早停" closeDisabled={gracefulStopping} onClose={() => setGracefulModalOpen(false)} onConfirm={confirmGraceful} confirmDisabled={gracefulStopping}>
         <div className="space-y-4 text-xs" data-testid="modal-graceful-stop">
           <div className="flex items-start gap-2.5">
