@@ -1,0 +1,242 @@
+import crypto from 'node:crypto';
+import type { PluginContext, RunRecord } from '@nova/plugin-sdk';
+import { z } from 'zod';
+import {
+  GridParamsSchema,
+  MAX_AUTO_RELAYS,
+  QueueItemStatusSchema,
+  type EnqueueJobInput,
+  type PersistedWorkflowState,
+  type TrainingReadinessResult,
+  type WorkflowDatasetOption,
+  type WorkflowQueueItem,
+} from './types.js';
+
+const QueueMetricsSchema = z.object({
+  finalLoss: z.number().nullable().optional(),
+  finalStep: z.number().nullable().optional(),
+  totalSteps: z.number().nullable().optional(),
+  durationSec: z.number().nullable().optional(),
+  samplePreviewUrl: z.string().nullable().optional(),
+  spentCu: z.number().nonnegative().optional(),
+  localOutputPath: z.string().nullable().optional(),
+  driveOutputPath: z.string().nullable().optional(),
+});
+
+export const WorkflowQueueItemSchema = z.object({
+  id: z.string().min(1),
+  kind: z.enum(['train_single', 'train_resume', 'train_grid_sweep']),
+  title: z.string().min(1),
+  status: QueueItemStatusSchema,
+  payload: z.record(z.unknown()),
+  batchId: z.string().nullable(),
+  priority: z.number().int(),
+  scheduleAt: z.number().int().positive().nullable(),
+  autoRelayOnDisconnect: z.boolean(),
+  autoSwitchAccountOnLowCu: z.boolean(),
+  notifyOnFinish: z.boolean(),
+  relayCount: z.number().int().min(0),
+  maxAutoRelays: z.number().int().min(0).max(MAX_AUTO_RELAYS),
+  latestCheckpointPath: z.string().nullable(),
+  activeRunId: z.string().nullable(),
+  activeDispatchKey: z.string().nullable().default(null),
+  pendingDispatchKey: z.string().nullable().default(null),
+  runHistoryIds: z.array(z.string()),
+  handledTerminalRunIds: z.array(z.string()),
+  settledRunIds: z.array(z.string()).default([]),
+  cancelRequested: z.boolean().default(false),
+  userCancelled: z.boolean(),
+  lastError: z.string().nullable(),
+  blockedReason: z.string().nullable(),
+  estimatedCu: z.number().nonnegative(),
+  spentCu: z.number().nonnegative(),
+  gridParams: GridParamsSchema.nullable(),
+  metrics: QueueMetricsSchema,
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  startedAt: z.number().nullable(),
+  finishedAt: z.number().nullable(),
+});
+
+const GridBatchSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  createdAt: z.number(),
+  itemIds: z.array(z.string()),
+  totalCombinations: z.number().int().positive(),
+  maxTotalCuBudget: z.number().positive().nullable(),
+  estimatedTotalCu: z.number().nonnegative(),
+});
+
+const CircuitBreakerSchema = z.object({
+  tripped: z.boolean(),
+  reason: z.string().nullable(),
+  trippedAt: z.number().nullable(),
+  recentFailures: z.array(
+    z.object({ reason: z.string(), normalizedReason: z.string(), at: z.number(), queueId: z.string() }),
+  ),
+});
+
+export const PersistedStateSchema = z.object({
+  version: z.literal(1),
+  paused: z.boolean(),
+  pauseReason: z.string().nullable(),
+  totalSpentCu: z.number().nonnegative(),
+  circuitBreaker: CircuitBreakerSchema,
+  items: z.array(WorkflowQueueItemSchema),
+  batches: z.array(GridBatchSchema),
+  updatedAt: z.number(),
+});
+
+export function createInitialState(now: number): PersistedWorkflowState {
+  return {
+    version: 1,
+    paused: false,
+    pauseReason: null,
+    totalSpentCu: 0,
+    circuitBreaker: { tripped: false, reason: null, trippedAt: null, recentFailures: [] },
+    items: [],
+    batches: [],
+    updatedAt: now,
+  };
+}
+
+export function normalizeFailureReason(reason: string): string {
+  return reason.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function makeQueueId(now: number): string {
+  return `wf-${now.toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+}
+
+export function buildQueueItem(
+  input: EnqueueJobInput,
+  opts: { paused: boolean; defaultAutoRelay: boolean; now: number },
+): WorkflowQueueItem {
+  const scheduleAt = input.scheduleAt ?? null;
+  const status = opts.paused ? 'paused' : scheduleAt !== null && scheduleAt > opts.now ? 'waiting_schedule' : 'queued';
+  const initialCkpt =
+    typeof input.payload.resumeCheckpointPath === 'string' && input.payload.resumeCheckpointPath.trim()
+      ? input.payload.resumeCheckpointPath.trim()
+      : null;
+  return {
+    id: makeQueueId(opts.now),
+    kind: input.kind,
+    title: input.title,
+    status,
+    payload: { ...input.payload },
+    batchId: input.batchId ?? null,
+    priority: 0,
+    scheduleAt,
+    autoRelayOnDisconnect: input.autoRelayOnDisconnect ?? opts.defaultAutoRelay,
+    autoSwitchAccountOnLowCu: input.autoSwitchAccountOnLowCu ?? false,
+    notifyOnFinish: input.notifyOnFinish ?? true,
+    relayCount: 0,
+    maxAutoRelays: MAX_AUTO_RELAYS,
+    latestCheckpointPath: initialCkpt,
+    activeRunId: null,
+    activeDispatchKey: null,
+    pendingDispatchKey: null,
+    runHistoryIds: [],
+    handledTerminalRunIds: [],
+    settledRunIds: [],
+    cancelRequested: false,
+    userCancelled: false,
+    lastError: null,
+    blockedReason: null,
+    estimatedCu: input.estimatedCu ?? 0,
+    spentCu: 0,
+    gridParams: input.gridParams ? { ...input.gridParams } : null,
+    metrics: {},
+    createdAt: opts.now,
+    updatedAt: opts.now,
+    startedAt: null,
+    finishedAt: null,
+  };
+}
+
+export function resolveRunSpentCu(run: RunRecord, item: WorkflowQueueItem): number {
+  const sessionSpend = run.session?.estimatedSpendCu;
+  if (typeof sessionSpend === 'number' && Number.isFinite(sessionSpend) && sessionSpend > 0) return sessionSpend;
+  const metricSpend = (run.metrics as Record<string, unknown>).spentCu;
+  if (typeof metricSpend === 'number' && Number.isFinite(metricSpend) && metricSpend > 0) return metricSpend;
+  if (typeof sessionSpend === 'number' && Number.isFinite(sessionSpend) && sessionSpend === 0) return 0;
+  if (typeof metricSpend === 'number' && Number.isFinite(metricSpend) && metricSpend === 0) return 0;
+  if (run.status === 'completed' && Number.isFinite(item.estimatedCu) && item.estimatedCu > 0) return item.estimatedCu;
+  return 0;
+}
+
+export function extractFinalLoss(run: RunRecord, prev?: number | null): number | null {
+  if (typeof run.metrics.loss === 'number' && Number.isFinite(run.metrics.loss)) return run.metrics.loss;
+  const history = run.metrics.lossHistory;
+  if (Array.isArray(history) && history.length > 0) {
+    const last = history[history.length - 1];
+    if (last && typeof last.loss === 'number' && Number.isFinite(last.loss)) return last.loss;
+  }
+  return prev ?? null;
+}
+
+export function extractSamplePreview(run: RunRecord, prev?: string | null): string | null {
+  const samples = run.metrics.samples;
+  if (Array.isArray(samples) && samples.length > 0) {
+    const last = samples[samples.length - 1];
+    if (last) return last.localPreviewPath || last.remotePath || prev || null;
+  }
+  return prev ?? null;
+}
+
+export function extractCheckpointFromRun(run: RunRecord): string | null {
+  const rec = run.metrics as Record<string, unknown>;
+  for (const key of ['latestCheckpointPath', 'checkpointPath'] as const) {
+    const val = rec[key];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  return null;
+}
+
+export async function listAvailableDatasets(ctx: PluginContext): Promise<{
+  datasets: WorkflowDatasetOption[];
+  providerCount: number;
+  datasetManagePath: string | null;
+}> {
+  const providers = ctx.registry.listDatasetProviders();
+  const settled = await Promise.allSettled(
+    providers.map(async (dp) => {
+      const list = await dp.listDatasets();
+      return list
+        .filter((d) => typeof d.id === 'string' && d.id.trim().length > 0)
+        .map((d): WorkflowDatasetOption => ({
+          id: d.id, name: d.name, fileCount: d.fileCount, totalBytes: d.totalBytes, providerId: dp.id,
+        }));
+    }),
+  );
+  const datasets = settled
+    .filter((r): r is PromiseFulfilledResult<WorkflowDatasetOption[]> => r.status === 'fulfilled')
+    .flatMap((r) => r.value);
+  return { datasets, providerCount: providers.length, datasetManagePath: providers[0] ? `/p/${providers[0].id}` : null };
+}
+
+export async function validateDatasetAvailability(
+  ctx: PluginContext,
+  payload: Record<string, unknown>,
+): Promise<TrainingReadinessResult> {
+  const datasetId = typeof payload.datasetId === 'string' ? payload.datasetId.trim() : '';
+  if (!datasetId) return { available: false, reason: '未选择有效数据集，请先选择可用数据集' };
+  const reqProviderId =
+    typeof payload.datasetProviderId === 'string' && payload.datasetProviderId.trim()
+      ? payload.datasetProviderId.trim()
+      : undefined;
+  if (reqProviderId) {
+    const dp = ctx.registry.getDatasetProvider(reqProviderId);
+    if (!dp) return { available: false, reason: `未找到指定的数据集提供器：${reqProviderId}` };
+    const found = await dp.getDataset(datasetId).catch(() => null);
+    return found ? { available: true } : { available: false, reason: `所选数据集不可用或不存在：${datasetId}` };
+  }
+  const providers = ctx.registry.listDatasetProviders();
+  if (providers.length === 0) return { available: false, reason: '未启用数据集插件或暂无可用数据集，禁止发车' };
+  for (const dp of providers) {
+    const found = await dp.getDataset(datasetId).catch(() => null);
+    if (found) return { available: true };
+  }
+  return { available: false, reason: `所选数据集不可用或不存在：${datasetId}` };
+}

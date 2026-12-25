@@ -16,9 +16,29 @@ import {
 import { readDatasetHealth, resolveEngineProfile } from './datasetHealth.js';
 import { monitorRemoteAndFinish, type ActiveRunControl } from './monitor.js';
 import { isProtectedGpu, sanitizeJobName, shQuote } from './policy.js';
+import {
+  createG4GuardedProvider,
+  detectProtectedG4Hardware,
+  formatG4ProtectionLog,
+} from './sessionReleaseGuard.js';
 import { validateStartExtraConfig } from './fieldGuards.js';
 import { buildIsolatedOutputSegment, executeTrainPipeline, resolveIsolatedLocalOutputDir, resolveReattachLocalOutputDir } from './trainLaunch.js';
-import { evaluateTrainingEstimate, resolveGpuVramGb, StartTrainPayloadSchema, type StartTrainPayload } from './validator.js';
+import { evaluateTrainingEstimate, resolveGpuVramGb, StartTrainPayloadSchema, type EstimateResult, type StartTrainPayload } from './validator.js';
+
+const normalizeTrimmed = (raw?: unknown): string => (typeof raw === 'string' ? raw.trim() : '');
+
+export type StartTrainInternalResult =
+  | { ok: true; status: number; run: RunRecord; estimate?: EstimateResult; deduplicated?: boolean }
+  | { ok: false; status: number; error: string; conflicts?: EstimateResult['conflicts']; estimate?: EstimateResult };
+
+export interface TrainStartController {
+  startTraining: (
+    rawBody: Record<string, unknown>,
+    opts?: { idempotencyKey?: string; expectedAccountId?: string },
+  ) => Promise<StartTrainInternalResult>;
+  findRunByIdempotencyKey: (rawKey: string) => RunRecord | null;
+  clearCaches: () => void;
+}
 
 const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -111,6 +131,11 @@ export function createReattachHandler(
     const ov = await provider.getOverview({ bypassCache: true });
     const live = ov.sessions.find((s) => s.name === run.session?.name);
     if (!live) throw new Error(`云端会话 ${run.session.name} 已不存在`);
+    const expectedAcc = normalizeTrimmed(run.config?.expectedAccountId);
+    const liveAcc = normalizeTrimmed(live.accountId);
+    if (expectedAcc && (!liveAcc || liveAcc !== expectedAcc)) {
+      throw new Error(`云端会话 ${live.name} 账号（${liveAcc || '未知'}）与核准账号（${expectedAcc}）不一致，无法自动重附着`);
+    }
     if (live.accountId && ov.activeAccountId && live.accountId !== ov.activeAccountId) {
       throw new Error(`云端会话 ${live.name} 属于其他账号，当前活跃账号不匹配，无法自动重附着`);
     }
@@ -143,9 +168,24 @@ export function createReattachHandler(
     };
     controls.set(run.id, ctrl);
     ctx.runs.appendLog(run.id, 'info', `[+] 服务重启后已自动重附着云端会话 ${live.name}，继续监控与 15m 自动续期`);
-    const protectedRun: RunRecord = isProtectedGpu(live.hardware, live.gpuName) ? { ...run, autoStop: false } : run;
+    const protectedLabel = detectProtectedG4Hardware({
+      session: live,
+      fallbackSession: run.session,
+      requestedHardware: run.config?.hardware,
+    });
+    const isG4 = Boolean(protectedLabel) || isProtectedGpu(live.hardware, live.gpuName);
+    const guardedProvider = protectedLabel
+      ? createG4GuardedProvider(
+          provider,
+          { session: live, fallbackSession: run.session, requestedHardware: run.config?.hardware },
+          (target, label) => {
+            ctx.runs.appendLog(run.id, 'warn', formatG4ProtectionLog(target.name, label, 'finish'));
+          },
+        )
+      : provider;
+    const protectedRun: RunRecord = isG4 ? { ...run, autoStop: false } : run;
     void monitorRemoteAndFinish({
-      ctx, run: protectedRun, ctrl, provider, engine, session,
+      ctx, run: protectedRun, ctrl, provider: guardedProvider, engine, session,
       remoteRunDir: run.remoteRunDir, remoteOutputDir,
       useDrive: Boolean(run.config.useDrive && provider.mountStorage),
       driveOutputDir, localOutputDir, requireVerifiedRecovery: true,
@@ -161,40 +201,83 @@ export function createReattachHandler(
   };
 }
 
-export function registerTrainRoutes(
+export function createTrainStartController(
   ctx: PluginContext,
   controls: Map<string, ActiveRunControl>,
   cleanupControl: (runId: string) => void,
   getLocalOutputRoot: () => string,
-): void {
-  ctx.registerRoute({
-    method: 'POST',
-    path: '/start',
-    handler: async (req) => {
-      const parsed = StartTrainPayloadSchema.safeParse(req.body);
-      if (!parsed.success) return { status: 400, body: { ok: false, error: parsed.error } };
+): TrainStartController {
+  const idempotencyRunIds = new Map<string, string>();
+  const inflightStarts = new Map<string, Promise<StartTrainInternalResult>>();
+
+  const findRunByIdempotencyKey = (rawKey: string): RunRecord | null => {
+    const key = normalizeTrimmed(rawKey);
+    if (!key) return null;
+    const cachedId = idempotencyRunIds.get(key);
+    if (cachedId) {
+      const cached = ctx.runs.getRun(cachedId);
+      if (cached && cached.config?._idempotencyKey === key) return cached;
+    }
+    if (typeof ctx.runs.listRuns === 'function') {
+      const list = ctx.runs.listRuns({ kind: 'train', pluginId: ctx.pluginId, limit: 200 });
+      const matched = list.find((r) => r.pluginId === ctx.pluginId && r.config?._idempotencyKey === key) ?? null;
+      if (matched) {
+        idempotencyRunIds.set(key, matched.id);
+        return matched;
+      }
+    }
+    return null;
+  };
+
+  const startTraining = async (
+    rawBody: Record<string, unknown>,
+    opts?: { idempotencyKey?: string; expectedAccountId?: string },
+  ): Promise<StartTrainInternalResult> => {
+    const hasExplicitExpectedAccount =
+      (opts !== undefined && 'expectedAccountId' in opts && opts.expectedAccountId !== undefined) ||
+      (Object.prototype.hasOwnProperty.call(rawBody, 'expectedAccountId') && rawBody.expectedAccountId !== undefined);
+    const expectedAccountId = normalizeTrimmed(
+      opts?.expectedAccountId !== undefined ? opts.expectedAccountId : rawBody.expectedAccountId,
+    );
+    if (hasExplicitExpectedAccount && !expectedAccountId) {
+      return { ok: false, status: 400, error: '核准算力账号标识无效，拒绝启动训练' };
+    }
+    const idempotencyKey = normalizeTrimmed(opts?.idempotencyKey ?? rawBody._idempotencyKey);
+    if (idempotencyKey) {
+      const existing = findRunByIdempotencyKey(idempotencyKey);
+      if (existing) return { ok: true, status: 200, run: existing, deduplicated: true };
+      const pending = inflightStarts.get(idempotencyKey);
+      if (pending) {
+        const res = await pending;
+        return res.ok ? { ...res, deduplicated: true } : res;
+      }
+    }
+
+    const executeStart = async (): Promise<StartTrainInternalResult> => {
+      const parsed = StartTrainPayloadSchema.safeParse(rawBody);
+      if (!parsed.success) return { ok: false, status: 400, error: parsed.error };
       const body = parsed.data;
       const extraErr = validateStartExtraConfig(body);
-      if (extraErr) return { status: 400, body: { ok: false, error: extraErr } };
+      if (extraErr) return { ok: false, status: 400, error: extraErr };
 
       const provider = ctx.registry.getComputeProvider(body.providerId);
-      if (!provider) return { status: 400, body: { ok: false, error: '未启用任何算力插件，请先在插件中心启用云端算力插件' } };
+      if (!provider) return { ok: false, status: 400, error: '未启用任何算力插件，请先在插件中心启用云端算力插件' };
       if (!provider.packAndUploadDir || !provider.downloadAndExtractDir) {
-        return { status: 400, body: { ok: false, error: `算力插件「${provider.displayName}」未实现目录分片上传/下载能力，暂不支持云端训练` } };
+        return { ok: false, status: 400, error: `算力插件「${provider.displayName}」未实现目录分片上传/下载能力，暂不支持云端训练` };
       }
 
       const engine = ctx.registry.getTrainingEngine(body.engineId);
-      if (!engine) return { status: 400, body: { ok: false, error: `找不到或未启用训练器引擎：${body.engineId}` } };
+      if (!engine) return { ok: false, status: 400, error: `找不到或未启用训练器引擎：${body.engineId}` };
 
       const profileResolved = await resolveEngineProfile(engine, body.profileId);
-      if (!profileResolved) return { status: 400, body: { ok: false, error: `找不到训练模型画像或配方：${body.profileId}` } };
+      if (!profileResolved) return { ok: false, status: 400, error: `找不到训练模型画像或配方：${body.profileId}` };
 
       const dsResolved = await resolveDataset(ctx, body.datasetId, body.datasetProviderId);
-      if (!dsResolved) return { status: 400, body: { ok: false, error: `找不到数据集：${body.datasetId}` } };
+      if (!dsResolved) return { ok: false, status: 400, error: `找不到数据集：${body.datasetId}` };
       const { dataset, provider: dsProvider } = dsResolved;
       const dsHealth = await readDatasetHealth(dsProvider, dataset.id);
       if (dataset.fileCount <= 0 || (dsHealth && dsHealth.totalImages <= 0)) {
-        return { status: 400, body: { ok: false, error: `数据集「${dataset.name}」为空，没有可用于训练的图片` } };
+        return { ok: false, status: 400, error: `数据集「${dataset.name}」为空，没有可用于训练的图片` };
       }
 
       let effectiveHardware: GpuTier = body.hardware;
@@ -225,7 +308,7 @@ export function registerTrainRoutes(
       });
       const blockingError = estimate.conflicts.find((c) => c.severity === 'error');
       if (blockingError) {
-        return { status: 400, body: { ok: false, error: blockingError.message, conflicts: estimate.conflicts, estimate } };
+        return { ok: false, status: 400, error: blockingError.message, conflicts: estimate.conflicts, estimate };
       }
 
       const rc = estimate.resolvedConfig;
@@ -233,18 +316,24 @@ export function registerTrainRoutes(
       let resumeFingerprint: WeightFingerprint | undefined;
       if (resumePath) {
         const resumeCheck = validateResumeCheckpointFile(resumePath);
-        if (!resumeCheck.ok) return { status: 400, body: { ok: false, error: resumeCheck.error } };
+        if (!resumeCheck.ok) return { ok: false, status: 400, error: resumeCheck.error };
         resumeFingerprint = resumeCheck.fingerprint;
       }
 
       const runId = `train-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
       const grabLock = ctx.runs.acquireGlobalGrabLock(runId);
-      if (!grabLock) return { status: 409, body: { ok: false, error: '当前已有另一项云卡抢占任务正在进行中，请稍候' } };
+      if (!grabLock) return { ok: false, status: 409, error: '当前已有另一项云卡抢占任务正在进行中，请稍候' };
 
       const effectiveBody = effectiveHardware === body.hardware ? body : { ...body, hardware: effectiveHardware };
       const extraConfig = buildEngineExtraConfig(rc, effectiveBody);
       const protectedG4 = isProtectedGpu(effectiveHardware, reusedGpuName);
-      const effectiveAutoStop = protectedG4 || Boolean(body.reuseSession) ? false : body.autoStopOnFinish !== false;
+      const autoStopPref =
+        typeof body.autoStopOnFinish === 'boolean'
+          ? body.autoStopOnFinish
+          : typeof body.autoStop === 'boolean'
+            ? body.autoStop
+            : true;
+      const effectiveAutoStop = protectedG4 || Boolean(body.reuseSession) ? false : autoStopPref;
       const effectiveUseDrive = Boolean(body.useDrive && provider.mountStorage);
       const safeJobName = sanitizeJobName(body.jobName, `${dataset.name}_lora`);
       const remoteRunDir = `/content/runs/${runId}`;
@@ -265,11 +354,14 @@ export function registerTrainRoutes(
           config: {
             ...effectiveBody, ...rc, extraConfig, useDrive: effectiveUseDrive, jobName: safeJobName,
             localOutputDir, driveOutputDir, autoStopOnFinish: effectiveAutoStop,
+            ...(idempotencyKey ? { _idempotencyKey: idempotencyKey } : {}),
+            ...(expectedAccountId ? { expectedAccountId } : {}),
             ...(resumeFingerprint ? { [INTERNAL_RESUME_FINGERPRINT_KEY]: resumeFingerprint } : {}),
           },
           metrics: { message: '正在抢占/连接云端 GPU...' },
           autoStop: effectiveAutoStop,
         });
+        if (idempotencyKey) idempotencyRunIds.set(idempotencyKey, runId);
         ctrl = {
           runId, abort: new AbortController(), cancelled: false, stopSessionRequested: false,
           provider, engine, remoteRunDir, remoteDatasetDir, remoteOutputDir, remoteSecretsPath,
@@ -279,17 +371,70 @@ export function registerTrainRoutes(
         controls.set(runId, ctrl);
       } catch (err) {
         grabLock.dispose();
-        return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+        return { ok: false, status: 400, error: err instanceof Error ? err.message : String(err) };
       }
 
       void executeTrainPipeline({
         ctx, run, ctrl, grabLock, cleanupControl, provider, engine, profileId: profileResolved.profile.id,
         dataset, body: effectiveBody, resolvedConfig: rc, extraConfig, safeJobName, remoteRunDir, remoteDatasetDir,
         remoteOutputDir, remoteSecretsPath, effectiveUseDrive, driveSubdir, driveOutputDir,
-        localOutputDir, resumePath, protectedG4,
+        localOutputDir, resumePath, protectedG4, expectedAccountId: expectedAccountId || undefined,
       });
 
-      return { body: { ok: true, run, estimate } };
+      return { ok: true, status: 200, run, estimate };
+    };
+
+    if (!idempotencyKey) return executeStart();
+    const promise = executeStart();
+    inflightStarts.set(idempotencyKey, promise);
+    try {
+      return await promise;
+    } finally {
+      inflightStarts.delete(idempotencyKey);
+    }
+  };
+
+  return {
+    startTraining,
+    findRunByIdempotencyKey,
+    clearCaches: () => {
+      idempotencyRunIds.clear();
+      inflightStarts.clear();
+    },
+  };
+}
+
+export function registerTrainRoutes(
+  ctx: PluginContext,
+  controls: Map<string, ActiveRunControl>,
+  cleanupControl: (runId: string) => void,
+  getLocalOutputRoot: () => string,
+  controller?: TrainStartController,
+): TrainStartController {
+  const ctrl = controller ?? createTrainStartController(ctx, controls, cleanupControl, getLocalOutputRoot);
+  ctx.registerRoute({
+    method: 'POST',
+    path: '/start',
+    handler: async (req) => {
+      const raw = req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {};
+      const res = await ctrl.startTraining(raw);
+      if (!res.ok) {
+        return {
+          status: res.status,
+          body: {
+            ok: false, error: res.error,
+            ...(res.conflicts ? { conflicts: res.conflicts } : {}),
+            ...(res.estimate ? { estimate: res.estimate } : {}),
+          },
+        };
+      }
+      return {
+        status: res.status,
+        body: { ok: true, run: res.run, ...(res.estimate ? { estimate: res.estimate } : {}) },
+      };
     },
   });
+  return ctrl;
 }

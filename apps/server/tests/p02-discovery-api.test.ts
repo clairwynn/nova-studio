@@ -50,6 +50,7 @@ const stubServer = (category: PluginManifest['category']): string => {
   if (category === 'dataset') return "export default { activate(ctx) { ctx.registry.registerDatasetProvider({ id: ctx.pluginId, listDatasets: async () => [], getDataset: async () => null }); } };\n";
   if (category === 'training-engine') return "export default { activate(ctx) { ctx.registry.registerTrainingEngine({ id: ctx.pluginId, displayName: ctx.manifest.name, description: ctx.manifest.description, getVersionInfo: async () => ({ pinnedRef: 'stub', mode: 'pinned' }), listRecipes: async () => [], importRecipe: async (r) => r, buildInstallScript: () => '', buildJobFiles: () => [], buildLaunchScript: () => '', parseLogLine: () => null }); } };\n";
   if (category === 'storage') return "export default { activate(ctx) { ctx.registry.registerStorageProvider({ id: ctx.pluginId, displayName: ctx.manifest.name, ensureAssetsOnSession: async () => ({ ok: true, resolvedPaths: {}, cacheHits: 0, downloadedBytes: 0, elapsedMs: 0 }), listCachedModels: async () => [], evictCacheEntry: async () => false, archiveArtifacts: async () => ({ ok: false, destinations: [], error: 'Phase 12' }), checkSourceAccess: async () => ({ ok: true, detail: 'ok' }) }); } };\n";
+  if (category === 'automation') return "export default { activate(ctx) { ctx.registry.registerWorkflowPort({ id: ctx.pluginId, enqueue: async () => ({ queueId: 'stub' }), listQueue: async () => [] }); } };\n";
   return 'export default { activate() {} };\n';
 };
 
@@ -116,12 +117,21 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
     }
   });
 
-  it('loads the 7 official plugins with accurate group separation, navigation, and capabilities', async () => {
+  it('loads all 8 official plugins with accurate group separation, navigation, and capabilities', async () => {
     const entries = readBuiltinManifests();
     const manifests = entries.map((e) => e.manifest);
-    expect(manifests).toHaveLength(7);
-    expect(manifests.filter((m) => m.id !== 'nova.storage-cloud').every((m) => m.apiVersion === '1')).toBe(true);
-    expect(manifests.find((m) => m.id === 'nova.storage-cloud')?.apiVersion).toBe('2');
+    expect(manifests).toHaveLength(8);
+    expect(manifests.filter((m) => m.id !== 'nova.storage-cloud' && m.id !== 'nova.workflow-automation').every((m) => m.apiVersion === '1')).toBe(true);
+    expect(manifests.find((m) => m.id === 'nova.storage-cloud')).toMatchObject({
+      apiVersion: '2',
+      category: 'storage',
+      contributes: expect.objectContaining({ group: 'storage' }),
+    });
+    expect(manifests.find((m) => m.id === 'nova.workflow-automation')).toMatchObject({
+      apiVersion: '2',
+      category: 'automation',
+      contributes: expect.objectContaining({ group: 'automation' }),
+    });
     const stageRoot = mkTmp('nova-p02-official-');
     const builtinPluginsDir = path.join(stageRoot, 'plugins');
     for (const e of entries) writePluginDir(builtinPluginsDir, e.manifest, stubServer(e.manifest.category), e.raw);
@@ -154,9 +164,9 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
       const capRes = await ctx.app.inject({ method: 'GET', url: '/api/core/capabilities', headers: HOST });
       expect(capRes.statusCode).toBe(200);
       expect(capRes.json()).toMatchObject({
-        hasDatasetProvider: true, hasStorageProvider: true, hasWorkflowPort: false,
+        hasDatasetProvider: true, hasStorageProvider: true, hasWorkflowPort: true,
         storageProviders: [{ id: 'nova.storage-cloud', displayName: '模型与云端存储' }],
-        workflowPorts: [],
+        workflowPorts: [{ id: 'nova.workflow-automation' }],
       });
       const caps = capRes.json() as {
         computeProviders: { id: string }[];
@@ -278,8 +288,9 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
 
   it('keeps zero hardcoded official plugin IDs across web, server, and pluginGrouping (HOST_PLUGIN_ID_HARDCODES=0)', () => {
     const officialIds = readBuiltinManifests().map((e) => e.manifest.id);
-    expect(officialIds).toHaveLength(7);
+    expect(officialIds).toHaveLength(8);
     expect(officialIds).toContain('nova.storage-cloud');
+    expect(officialIds).toContain('nova.workflow-automation');
     const files = [
       ...walkSourceFiles(path.join(REPO_ROOT, 'apps', 'web', 'src')),
       ...walkSourceFiles(path.join(REPO_ROOT, 'apps', 'server', 'src')),

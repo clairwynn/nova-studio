@@ -69,7 +69,67 @@ async function execWithHardTimeout<T>(work: Promise<T>, timeoutMs: number): Prom
   finally { if (timer !== undefined) clearTimeout(timer); }
 }
 
-export function registerInterventionRoutes(ctx: PluginContext, controls: Map<string, ActiveRunControl>): void {
+export type CancelTrainInternalResult =
+  | {
+      ok: true; status: 200; runId: string;
+      stopSessionRequested: boolean; sessionProtected: boolean;
+      protectedReason?: 'protected_gpu' | 'reused_session';
+    }
+  | { ok: false; status: number; error: string };
+
+export function createCancelTrainingInternal(
+  ctx: PluginContext,
+  controls: Map<string, ActiveRunControl>,
+): (rawRunId: string, opts?: { stopSession?: boolean }) => CancelTrainInternalResult {
+  return (rawRunId, opts) => {
+    const runId = rawRunId.trim();
+    if (!runId) return { ok: false, status: 400, error: '缺少 runId' };
+    const ctrl = controls.get(runId);
+    const run = ctx.runs.getRun(runId);
+    if (!ctrl) return { ok: false, status: 404, error: '未找到活跃中的该训练任务' };
+    if (ctrl.gracefulStopInFlight) return { ok: false, status: 409, error: '正在执行优雅早停指令，请稍候完成后再操作' };
+    if (ctrl.cancelled || run?.status === 'cancelling') return { ok: false, status: 409, error: '任务已在强制中止中，请勿重复操作' };
+    if (run && isTerminalStatus(run.status)) return { ok: false, status: 409, error: '任务已结束，无需中止' };
+
+    const requestedStop = Boolean(opts?.stopSession);
+    const sess = ctrl.session ?? run?.session ?? null;
+    const hw = sess?.hardware ?? (typeof run?.config?.hardware === 'string' ? run.config.hardware : undefined);
+    const protectedGpu = isProtectedGpu(hw, sess?.gpuName);
+    const reusedSession = Boolean(sess?.reused || (typeof run?.config?.reuseSession === 'string' && run.config.reuseSession.trim()));
+    const releaseBlocked = requestedStop && (protectedGpu || reusedSession);
+    const effectiveStopSession = requestedStop && !releaseBlocked;
+
+    ctrl.cancelled = true;
+    ctrl.stopSessionRequested = effectiveStopSession;
+    ctrl.abort.abort();
+    if (releaseBlocked) {
+      ctx.runs.appendLog(runId, 'warn', protectedGpu
+        ? '[!] G4 / RTX PRO 6000 实例受保护禁止自动释放，已仅中止训练进程并保留云卡'
+        : '[!] 复用云卡会话默认受保护不自动释放，已仅中止训练进程并保留云卡');
+    }
+    ctx.runs.updateRun(runId, {
+      status: 'cancelling',
+      metrics: {
+        message: releaseBlocked
+          ? (protectedGpu ? '正在安全中止训练（G4 受保护，保留云卡）...' : '正在安全中止训练（复用会话，保留云卡）...')
+          : (effectiveStopSession ? '正在安全中止训练并释放云卡...' : '正在安全中止训练...'),
+        authUrl: undefined, authAccountEmail: undefined,
+      },
+    });
+    return {
+      ok: true, status: 200, runId,
+      stopSessionRequested: effectiveStopSession, sessionProtected: releaseBlocked,
+      ...(releaseBlocked ? { protectedReason: protectedGpu ? 'protected_gpu' : 'reused_session' } : {}),
+    };
+  };
+}
+
+export function registerInterventionRoutes(
+  ctx: PluginContext,
+  controls: Map<string, ActiveRunControl>,
+  cancelInternal?: (rawRunId: string, opts?: { stopSession?: boolean }) => CancelTrainInternalResult,
+): void {
+  const cancelFn = cancelInternal ?? createCancelTrainingInternal(ctx, controls);
   ctx.registerRoute({
     method: 'POST',
     path: '/runs/:id/graceful-stop',
@@ -240,43 +300,12 @@ export function registerInterventionRoutes(ctx: PluginContext, controls: Map<str
   const handleCancel = (req: PluginHttpRequest): PluginHttpResponse => {
     const body = isPlainRecord(req.body) ? req.body : {};
     const runId = (req.params.id ?? (typeof body.runId === 'string' ? body.runId : '')).trim();
-    if (!runId) return fail(400, '缺少 runId');
-    const ctrl = controls.get(runId);
-    const run = ctx.runs.getRun(runId);
-    if (!ctrl) return fail(404, '未找到活跃中的该训练任务');
-    if (ctrl.gracefulStopInFlight) return fail(409, '正在执行优雅早停指令，请稍候完成后再操作');
-    if (ctrl.cancelled || run?.status === 'cancelling') return fail(409, '任务已在强制中止中，请勿重复操作');
-    if (run && isTerminalStatus(run.status)) return fail(409, '任务已结束，无需中止');
-
-    const requestedStop = Boolean(body.stopSession);
-    const sess = ctrl.session ?? run?.session ?? null;
-    const hw = sess?.hardware ?? (typeof run?.config?.hardware === 'string' ? run.config.hardware : undefined);
-    const protectedGpu = isProtectedGpu(hw, sess?.gpuName);
-    const reusedSession = Boolean(sess?.reused || (typeof run?.config?.reuseSession === 'string' && run.config.reuseSession.trim()));
-    const releaseBlocked = requestedStop && (protectedGpu || reusedSession);
-    const effectiveStopSession = requestedStop && !releaseBlocked;
-
-    ctrl.cancelled = true;
-    ctrl.stopSessionRequested = effectiveStopSession;
-    ctrl.abort.abort();
-    if (releaseBlocked) {
-      ctx.runs.appendLog(runId, 'warn', protectedGpu
-        ? '[!] G4 / RTX PRO 6000 实例受保护禁止自动释放，已仅中止训练进程并保留云卡'
-        : '[!] 复用云卡会话默认受保护不自动释放，已仅中止训练进程并保留云卡');
-    }
-    ctx.runs.updateRun(runId, {
-      status: 'cancelling',
-      metrics: {
-        message: releaseBlocked
-          ? (protectedGpu ? '正在安全中止训练（G4 受保护，保留云卡）...' : '正在安全中止训练（复用会话，保留云卡）...')
-          : (effectiveStopSession ? '正在安全中止训练并释放云卡...' : '正在安全中止训练...'),
-        authUrl: undefined, authAccountEmail: undefined,
-      },
-    });
+    const res = cancelFn(runId, { stopSession: Boolean(body.stopSession) });
+    if (!res.ok) return fail(res.status, res.error);
     return {
       body: {
-        ok: true, runId, stopSessionRequested: effectiveStopSession, sessionProtected: releaseBlocked,
-        ...(releaseBlocked ? { protectedReason: protectedGpu ? 'protected_gpu' : 'reused_session' } : {}),
+        ok: true, runId: res.runId, stopSessionRequested: res.stopSessionRequested, sessionProtected: res.sessionProtected,
+        ...(res.protectedReason ? { protectedReason: res.protectedReason } : {}),
       },
     };
   };

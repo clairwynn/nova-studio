@@ -106,18 +106,21 @@ describe('P02 plugin grouping, legacy compatibility, visibility & determinism', 
     ]);
   });
 
-  it('verifies all 7 real built-in plugin manifests preserve apiVersion and canonical groups', () => {
+  it('verifies all 8 real built-in plugin manifests preserve apiVersion compatibility and canonical groups', () => {
     const pluginsDir = fileURLToPath(new URL('../../../plugins', import.meta.url));
     const descriptors = fs.readdirSync(pluginsDir, { withFileTypes: true })
       .filter((d) => d.isDirectory() && fs.existsSync(path.join(pluginsDir, d.name, 'nova.plugin.json')))
       .map((d) => mkDesc(JSON.parse(fs.readFileSync(path.join(pluginsDir, d.name, 'nova.plugin.json'), 'utf8')) as PluginManifestInput, 'active', 'builtin'));
-    expect(descriptors).toHaveLength(7);
+    expect(descriptors).toHaveLength(8);
     for (const desc of descriptors) {
-      expect(desc.manifest.apiVersion).toBe(desc.manifest.id === 'nova.storage-cloud' ? '2' : '1');
+      expect(desc.manifest.apiVersion).toBe(
+        desc.manifest.id === 'nova.storage-cloud' || desc.manifest.id === 'nova.workflow-automation' ? '2' : '1',
+      );
     }
     expect(Object.fromEntries(descriptors.map((d) => [d.manifest.id, resolvePluginGroup(d.manifest)]))).toEqual({
       'nova.provider-colab': 'compute', 'nova.storage-cloud': 'storage', 'nova.dataset-studio': 'training', 'nova.trainer-studio': 'training',
       'nova.engine-headless-lora': 'training', 'nova.engine-custom-script': 'training', 'nova.workload-comfyui': 'comfyui',
+      'nova.workflow-automation': 'automation',
     });
     expect(PLUGIN_GROUP_DEFINITIONS.map((d) => d.id)).toEqual(['compute', 'storage', 'training', 'comfyui', 'automation', 'system']);
     const groups = buildPluginGroupsView(descriptors);
@@ -127,13 +130,14 @@ describe('P02 plugin grouping, legacy compatibility, visibility & determinism', 
       'nova.dataset-studio', 'nova.engine-custom-script', 'nova.engine-headless-lora', 'nova.trainer-studio',
     ]);
     expect(grp(groups, 'comfyui').pluginIds).toEqual(['nova.workload-comfyui']);
-    expect(grp(groups, 'automation').totalCount).toBe(0);
+    expect(grp(groups, 'automation').pluginIds).toEqual(['nova.workflow-automation']);
     expect(grp(groups, 'system').totalCount).toBe(0);
     expect(buildSidebarNavigation(descriptors).map((n) => ({ pluginId: n.pluginId, group: n.group, order: n.order }))).toEqual([
       { pluginId: 'nova.provider-colab', group: 'compute', order: 10 },
       { pluginId: 'nova.dataset-studio', group: 'training', order: 20 },
       { pluginId: 'nova.storage-cloud', group: 'storage', order: 25 },
       { pluginId: 'nova.trainer-studio', group: 'training', order: 30 },
+      { pluginId: 'nova.workflow-automation', group: 'automation', order: 35 },
       { pluginId: 'nova.workload-comfyui', group: 'comfyui', order: 40 },
     ]);
   });

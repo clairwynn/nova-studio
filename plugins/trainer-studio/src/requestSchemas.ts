@@ -74,9 +74,12 @@ export interface StartTrainPayload {
   maxAttempts?: number;
   useDrive?: boolean;
   driveSubdir?: string;
+  autoStop?: boolean;
   autoStopOnFinish?: boolean;
   useCloudCache?: boolean;
   preferMirror?: boolean;
+  expectedAccountId?: string;
+  _idempotencyKey?: string;
   triggerWord?: string;
   steps?: number;
   learningRate?: number;
@@ -216,8 +219,11 @@ export const StartTrainPayloadSchema = {
         reuseSession: str('reuseSession')?.trim() || undefined,
         autoRetry: bool('autoRetry'), retryIntervalSec: retryIntervalSec !== undefined ? Math.round(retryIntervalSec as number) : undefined,
         maxAttempts: maxAttempts !== undefined ? Math.round(maxAttempts as number) : undefined,
-        useDrive: bool('useDrive'), driveSubdir: str('driveSubdir'), autoStopOnFinish: bool('autoStopOnFinish'),
-        useCloudCache: bool('useCloudCache'), preferMirror: bool('preferMirror'), triggerWord: str('triggerWord'),
+        useDrive: bool('useDrive'), driveSubdir: str('driveSubdir'),
+        autoStop: bool('autoStop'), autoStopOnFinish: bool('autoStopOnFinish'),
+        useCloudCache: bool('useCloudCache'), preferMirror: bool('preferMirror'),
+        expectedAccountId: str('expectedAccountId'), _idempotencyKey: str('_idempotencyKey'),
+        triggerWord: str('triggerWord'),
         steps: steps as number | undefined, learningRate: learningRate as number | undefined,
         loraRank: loraRank as number | undefined, resolution: resolution as number | undefined,
         batchSize: batchSize as number | undefined, gradAccum: gradAccum as number | undefined,

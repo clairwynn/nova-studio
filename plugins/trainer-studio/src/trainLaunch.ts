@@ -22,7 +22,14 @@ import {
   type WeightFingerprint,
 } from './artifactPolicy.js';
 import { monitorRemoteAndFinish, type ActiveRunControl, type TrainerRunMetrics } from './monitor.js';
-import { isProtectedGpu, resolveSafeLocalOutputDir, shouldReleaseOnPrelaunchFailure, shQuote } from './policy.js';
+import { isProtectedGpu, resolveSafeLocalOutputDir, shQuote } from './policy.js';
+import {
+  createG4GuardedProvider,
+  detectProtectedG4Hardware,
+  evaluateCatchSessionRelease,
+  formatG4ProtectionLog,
+  formatG4RetainedRunMessage,
+} from './sessionReleaseGuard.js';
 import { resolveGpuVramGb, type StartTrainPayload } from './validator.js';
 
 export interface TrainPipelineArgs {
@@ -34,6 +41,7 @@ export interface TrainPipelineArgs {
   remoteOutputDir: string; remoteSecretsPath: string;
   effectiveUseDrive: boolean; driveSubdir: string; driveOutputDir?: string;
   localOutputDir: string; resumePath: string; protectedG4: boolean;
+  expectedAccountId?: string;
 }
 
 const normCase = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
@@ -125,12 +133,13 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
     ctx, run, ctrl, grabLock, cleanupControl, provider, engine, profileId, dataset,
     body, resolvedConfig: rc, extraConfig, safeJobName, remoteRunDir, remoteDatasetDir,
     remoteOutputDir, remoteSecretsPath, effectiveUseDrive, driveSubdir, driveOutputDir,
-    localOutputDir, resumePath, protectedG4,
+    localOutputDir, resumePath, protectedG4, expectedAccountId,
   } = args;
   const runId = run.id;
   let session: ComputeSession | null = null;
   let trainingLaunched = false;
   let secretsUploaded = false;
+  let foreignOrUnverifiedSession = false;
 
   Object.assign(ctrl, {
     provider, engine, profileId, remoteRunDir, remoteDatasetDir,
@@ -152,6 +161,12 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
     );
     grabLock.dispose();
     ctrl.session = session;
+    const expectedAcc = typeof expectedAccountId === 'string' ? expectedAccountId.trim() : '';
+    const liveAcc = typeof session.accountId === 'string' ? session.accountId.trim() : '';
+    if (expectedAcc && (!liveAcc || liveAcc !== expectedAcc)) {
+      foreignOrUnverifiedSession = true;
+      throw new Error(`分配会话账号（${liveAcc || '未知'}）与核准账号（${expectedAcc}）不一致，已拒绝启动并保留原会话`);
+    }
     const sessionGpuVramGb = resolveSessionVramGb(session, body);
     const acquireMetrics: TrainerRunMetrics = { preflightOk: true, ...(sessionGpuVramGb > 0 ? { gpuVramGb: sessionGpuVramGb } : {}) };
     ctx.runs.updateRun(runId, { session, metrics: acquireMetrics });
@@ -256,30 +271,49 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
     trainingLaunched = true;
 
     const latestRun = ctx.runs.getRun(runId) ?? run;
-    const isG4Session = protectedG4 || isProtectedGpu(session.hardware, session.gpuName);
+    const protectedLabel = detectProtectedG4Hardware({ session, requestedHardware: body.hardware });
+    const isG4Session = protectedG4 || Boolean(protectedLabel) || isProtectedGpu(session.hardware, session.gpuName);
+    if (protectedLabel && ctrl.stopSessionRequested) {
+      ctrl.stopSessionRequested = false;
+      ctx.runs.appendLog(runId, 'warn', formatG4ProtectionLog(session.name, protectedLabel, 'cancel'));
+    }
+    const guardedProvider = protectedLabel
+      ? createG4GuardedProvider(provider, { session, requestedHardware: body.hardware }, (target, label) => {
+          ctx.runs.appendLog(runId, 'warn', formatG4ProtectionLog(target.name, label, 'finish'));
+        })
+      : provider;
     const monitorRun: RunRecord = isG4Session ? { ...latestRun, autoStop: false } : latestRun;
     await monitorRemoteAndFinish({
-      ctx, run: monitorRun, ctrl, provider, engine, session, remoteRunDir, remoteOutputDir,
+      ctx, run: monitorRun, ctrl, provider: guardedProvider, engine, session, remoteRunDir, remoteOutputDir,
       useDrive: effectiveUseDrive, driveOutputDir, localOutputDir, requireVerifiedRecovery: true,
     });
   } catch (err) {
     grabLock.dispose();
     if (ctrl.pluginDisposing || ctrl.gracefulStopFailed) return;
-    const msg = err instanceof Error ? err.message : String(err);
-    ctx.runs.appendLog(runId, 'error', `[!] 任务中止：${msg}`);
-    if (session && secretsUploaded && !trainingLaunched) {
+    const baseMsg = err instanceof Error ? err.message : String(err);
+    ctx.runs.appendLog(runId, 'error', `[!] 任务中止：${baseMsg}`);
+    if (session && secretsUploaded && !trainingLaunched && !foreignOrUnverifiedSession) {
       await provider.exec(session, `rm -f ${shQuote(remoteSecretsPath)}`, { timeoutMs: 15_000, ignoreCancel: true }).catch(() => {});
     }
-    const isG4Fail = protectedG4 || isProtectedGpu(session?.hardware, session?.gpuName);
-    const shouldReleaseOnFail = session && !(isG4Fail || Boolean(session?.reused))
-      ? shouldReleaseOnPrelaunchFailure({
-          autoStop: run.autoStop, reused: Boolean(session.reused), trainingLaunched,
-          cancelledByUser: ctrl.cancelled, stopSessionOnCancel: ctrl.stopSessionRequested,
-          hardware: isG4Fail ? 'G4' : (session.hardware ?? body.hardware), gpuName: session.gpuName,
-        })
-      : false;
+    const releaseDecision = evaluateCatchSessionRelease({
+      session,
+      requestedHardware: body.hardware,
+      foreignOrUnverifiedSession,
+      cancelledByUser: ctrl.cancelled,
+      stopSessionOnCancel: ctrl.stopSessionRequested,
+      autoStop: run.autoStop,
+      trainingLaunched,
+    });
     let releasedOk = false;
-    if (session && shouldReleaseOnFail) {
+    let finalMsg = baseMsg;
+    if (session && releaseDecision.blockedByG4Guard && releaseDecision.protectedHardwareLabel) {
+      ctx.runs.appendLog(
+        runId,
+        'warn',
+        formatG4ProtectionLog(session.name, releaseDecision.protectedHardwareLabel, ctrl.cancelled ? 'cancel' : 'failure'),
+      );
+      finalMsg = formatG4RetainedRunMessage(baseMsg, session.name);
+    } else if (session && releaseDecision.shouldRelease) {
       ctx.runs.appendLog(runId, 'warn', `[*] 正在回收云卡 ${session.name} 避免空转计费...`);
       try { await provider.release(session); releasedOk = true; }
       catch (relErr) {
@@ -288,7 +322,7 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
     }
     ctx.runs.updateRun(runId, {
       status: ctrl.cancelled ? 'stopped' : 'failed',
-      metrics: { message: msg, autoStopped: releasedOk, authUrl: undefined, authAccountEmail: undefined },
+      metrics: { message: finalMsg, autoStopped: releasedOk, authUrl: undefined, authAccountEmail: undefined },
     });
   } finally {
     grabLock.dispose();

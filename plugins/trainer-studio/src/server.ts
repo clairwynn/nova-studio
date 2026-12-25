@@ -5,9 +5,9 @@ import { registerCatalogRoutes } from './catalogRoutes.js';
 import type { ActiveRunControl } from './monitor.js';
 import { createUserPresetStore } from './profileImport.js';
 import { registerHistoryRoutes } from './runHistory.js';
-import { registerInterventionRoutes } from './runIntervention.js';
+import { createCancelTrainingInternal, registerInterventionRoutes } from './runIntervention.js';
 import { registerSampleRoutes } from './sampleRoutes.js';
-import { createReattachHandler, registerTrainRoutes } from './trainRunner.js';
+import { createReattachHandler, createTrainStartController, registerTrainRoutes } from './trainRunner.js';
 
 export { parseModelProfileInput, createUserPresetStore, type UserTrainingPreset } from './profileImport.js';
 export {
@@ -41,6 +41,16 @@ export default defineServerPlugin({
       controls.delete(runId);
     };
 
+    const getLocalOutputRoot = (): string => {
+      const configured = ctx.settings.getCore<string>('outputDir', '').trim();
+      const dir = configured ? path.resolve(configured) : path.join(ctx.appDataRoot, 'output');
+      fs.mkdirSync(dir, { recursive: true });
+      return dir;
+    };
+
+    const startController = createTrainStartController(ctx, controls, cleanupControl, getLocalOutputRoot);
+    const cancelTrainingInternal = createCancelTrainingInternal(ctx, controls);
+
     ctx.subscriptions.push({
       dispose: () => {
         for (const ctrl of controls.values()) {
@@ -50,26 +60,46 @@ export default defineServerPlugin({
           ctrl.abort.abort();
         }
         controls.clear();
+        startController.clearCaches();
       },
     });
-
-    const getLocalOutputRoot = (): string => {
-      const configured = ctx.settings.getCore<string>('outputDir', '').trim();
-      const dir = configured ? path.resolve(configured) : path.join(ctx.appDataRoot, 'output');
-      fs.mkdirSync(dir, { recursive: true });
-      return dir;
-    };
 
     ctx.runs.registerReattachHandler(
       ctx.pluginId,
       createReattachHandler(ctx, controls, cleanupControl, getLocalOutputRoot),
     );
 
+    const workloadDisposable = ctx.registry.registerTrainingWorkload?.({
+      id: ctx.pluginId,
+      displayName: ctx.manifest?.name || '云端炼丹工坊',
+      startTraining: async (payload, opts) => {
+        const res = await startController.startTraining(payload, opts);
+        if (!res.ok) return { accepted: false, status: res.status, error: res.error };
+        return {
+          accepted: true,
+          runId: res.run.id,
+          run: res.run,
+          deduplicated: res.deduplicated,
+          status: res.status,
+        };
+      },
+      cancelTraining: async (runId, opts) => {
+        const res = cancelTrainingInternal(runId, opts);
+        return res.ok
+          ? { accepted: true, status: res.status }
+          : { accepted: false, status: res.status, error: res.error };
+      },
+      findRunByIdempotencyKey: (key) => startController.findRunByIdempotencyKey(key),
+    });
+    if (workloadDisposable && !ctx.subscriptions.includes(workloadDisposable)) {
+      ctx.subscriptions.push(workloadDisposable);
+    }
+
     registerCatalogRoutes(ctx, presetStore);
-    registerTrainRoutes(ctx, controls, cleanupControl, getLocalOutputRoot);
+    registerTrainRoutes(ctx, controls, cleanupControl, getLocalOutputRoot, startController);
     registerHistoryRoutes(ctx, getLocalOutputRoot);
     registerSampleRoutes(ctx);
-    registerInterventionRoutes(ctx, controls);
+    registerInterventionRoutes(ctx, controls, cancelTrainingInternal);
 
     ctx.registerRoute({
       method: 'POST',
