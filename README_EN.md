@@ -105,7 +105,8 @@ pnpm build:desktop
 
 ---
 
-## License
+## License & Disclaimer
 
-Released under the [MIT License](./LICENSE).  
-Copyright (c) 2026 clairwynn
+- Released under the [MIT License](./LICENSE) (Copyright (c) 2026 clairwynn).
+- Provided **"AS IS" without warranty**. Cloud GPU usage may incur charges with no hard spending cap; you are solely responsible for complying with third-party platform Terms of Service (Google Colab, HuggingFace, ModelScope, Civitai, etc.) and ensuring lawful use of models, datasets, and generated outputs. Third-party plugins execute locally without OS-level sandboxing — only install plugins from trusted sources. Nova Studio is not affiliated with any third-party platform mentioned above.
+- Please read the full **[Disclaimer (DISCLAIMER.md)](./DISCLAIMER.md)** before use.

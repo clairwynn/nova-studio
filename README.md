@@ -114,7 +114,8 @@ pnpm build:desktop
 
 ---
 
-## 开源许可
+## 开源许可与免责声明
 
-本项目基于 [MIT License](./LICENSE) 开源。  
-Copyright (c) 2026 clairwynn
+- 本项目基于 [MIT License](./LICENSE) 开源（Copyright (c) 2026 clairwynn）。
+- 软件**按“现状”提供，不作任何担保**。使用云端算力可能产生费用且无硬封顶，请自行遵守各第三方平台（Google Colab、HuggingFace、ModelScope、Civitai 等）的服务条款并确保模型、数据集与生成内容合法合规；第三方插件运行于本机进程内（非沙箱），请仅安装受信任来源的插件；本项目与上述第三方平台均无官方隶属关系。
+- 完整条款请阅读 **[免责声明（DISCLAIMER.md）](./DISCLAIMER.md)**。
