@@ -499,7 +499,7 @@ describe('provider-colab native standalone engine invariants', () => {
   it('normalizes Windows verbatim and WSL UNC paths cleanly in winPathToWsl', () => {
     expect(winPathToWsl('\\\\?\\D:\\云端\\data\\out.tar')).toBe('/mnt/d/云端/data/out.tar');
     expect(winPathToWsl('C:\\Users\\demo\\a.txt')).toBe('/mnt/c/Users/demo/a.txt');
-    expect(winPathToWsl('\\\\wsl.localhost\\Ubuntu-24.04\\home\\wzc\\test.py')).toBe('/home/wzc/test.py');
+    expect(winPathToWsl('\\\\wsl.localhost\\Ubuntu-24.04\\home\\demo\\test.py')).toBe('/home/demo/test.py');
     expect(winPathToWsl('\\\\wsl$\\Ubuntu\\tmp\\demo')).toBe('/tmp/demo');
     expect(winPathToWsl('/mnt/d/already/posix')).toBe('/mnt/d/already/posix');
   });

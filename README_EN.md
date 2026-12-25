@@ -1,0 +1,111 @@
+<div align="center">
+
+# Nova Studio (星枢)
+
+**A lightweight, plugin-driven desktop workspace for cloud GPU compute, LoRA training, and ComfyUI tunneling.**
+
+[![Release](https://img.shields.io/github/v/release/clairwynn/nova-studio?label=release&color=0071e3)](https://github.com/clairwynn/nova-studio/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4.svg)](https://github.com/clairwynn/nova-studio/releases/latest)
+[![Tauri 2](https://img.shields.io/badge/Tauri-2-24c8db.svg)](https://v2.tauri.app/)
+
+[简体中文](./README.md) · **English** · [Download Installer](https://github.com/clairwynn/nova-studio/releases/latest) · [Plugin Guide](./docs/PLUGIN_DEVELOPMENT.md) · [Contributing](./CONTRIBUTING.md)
+
+</div>
+
+---
+
+## Overview
+
+**Nova Studio** is a clean, extensible desktop client built with **Tauri 2 (thin Rust shell) + Node.js TypeScript microkernel + React UI**. It brings cloud GPU session management, dataset preparation, LoRA training monitoring, remote ComfyUI workflows, and model asset management into one calm, focused workspace.
+
+- **Ready to use**: Ships with a Windows installer — no heavy local training environment needed.
+- **Minimal & calm**: Light-first macOS-inspired design (with optional dark mode) and progressive disclosure.
+- **Truly pluggable**: Every major capability runs as a hot-pluggable extension that community creators can build, package, and distribute independently.
+
+---
+
+## Key Features
+
+- **Native Desktop Experience**: Slim sidebar, frameless title bar, system tray guard, native file dialogs, and `Ctrl+K` Spotlight command palette.
+- **3-Step Training Wizard**: Dataset & Model → Parameters (with live VRAM/time estimates) → Compute & Launch, paired with a focused monitoring view, real-time loss chart, and sample gallery.
+- **Safety & Reliability Guards**: Graceful stop with checkpoint verification, artifact integrity checks, per-run isolated output folders, resume support, and protected GPU release guards.
+- **Remote ComfyUI Tunneling**: Declarative presets, safe local port forwarding, workflow and LoRA hot-sync, and read-only local asset browsing (never modifies `Comfy Desktop\installations.json`).
+- **Cloud Model Downloads & Caching**: Supports HuggingFace / mirrors, ModelScope, Civitai, and direct URLs with opt-in SHA-256 caching and multi-target atomic archiving.
+- **Workflow Automation**: Task queueing, grid sweeps (up to 12 combinations), auto-relay on disconnects, and redacted notifications.
+- **Hot-Pluggable Ecosystem**: Install plugins from local folders or `.zip` archives with live reload and error isolation.
+
+---
+
+## Built-in Official Plugins
+
+| Plugin | ID | Description |
+| --- | --- | --- |
+| Compute Pool | `nova.provider-colab` | Multi-account Google Colab sessions, smart routing, and proxy bridge |
+| Dataset Studio | `nova.dataset-studio` | Image health checks, safe UTF-8 caption editing, dedupe, and undo |
+| Headless LoRA Engine | `nova.engine-headless-lora` | Declarative model profiles, VRAM estimation, and config compiler |
+| Custom Script Engine | `nova.engine-custom-script` | Bring any training script via the JSONL telemetry protocol |
+| Trainer Studio | `nova.trainer-studio` | 3-step wizard, live monitor, sample preview, and history resume |
+| ComfyUI Workload | `nova.workload-comfyui` | Standalone remote ComfyUI workflow and LoRA hot-sync |
+| Storage Cloud | `nova.storage-cloud` | Multi-source model downloads, caching, and artifact archiving |
+| Workflow Automation | `nova.workflow-automation` | Queue scheduler, grid sweeps, circuit breaker, and alerts |
+
+---
+
+## Quick Start
+
+### Option 1: Download the Installer (Recommended)
+
+Grab the latest Windows installer from [GitHub Releases](https://github.com/clairwynn/nova-studio/releases/latest):
+
+- `NovaStudio-2.0.0-win-x64-setup.exe` (with `SHA256SUMS.txt` for checksum verification)
+
+**Requirements**
+- Windows 10 / 11 (x64, WebView2)
+- Node.js `>= 24.0.0`
+- For Google Colab cloud GPUs: WSL2 (`Ubuntu-24.04`) and `google-colab-cli >= 0.8.1`
+
+### Option 2: Run from Source
+
+```powershell
+git clone https://github.com/clairwynn/nova-studio.git
+cd nova-studio
+pnpm install
+pnpm build
+
+# Web dev mode (no Rust required, http://localhost:5173)
+pnpm dev
+
+# Tauri 2 desktop dev mode (start pnpm dev:server in another terminal first)
+pnpm dev:desktop
+
+# Run typecheck, tests, and build verification
+pnpm verify
+
+# Build Windows NSIS installer (requires Rust / Cargo)
+pnpm build:desktop
+```
+
+---
+
+## Privacy & Security
+
+- Nova Studio does **not** collect or upload telemetry about your accounts, datasets, logs, or models.
+- All credentials and tokens stay locally in your SQLite database / OS keyring and are automatically redacted from UI and diagnostics.
+- Local third-party configs (such as `Comfy Desktop\installations.json`) are never modified.
+- Please do not include real tokens, cookies, local private paths, or private datasets in issues, PRs, or plugin packages.
+
+---
+
+## Documentation
+
+- [Plugin Development Guide](./docs/PLUGIN_DEVELOPMENT.md) *(Chinese)* — Manifest schema, SDK contracts, shared UI exports, packaging, and hot-install workflow
+- [Architecture Overview](./ARCHITECTURE.md) *(Chinese)* — Microkernel, Tauri shell, database schema, and SSE event bus
+- [Contributing Guide](./CONTRIBUTING.md) *(Chinese)* — PR workflow, plugin collaboration guidelines, and security rules
+
+---
+
+## License
+
+Released under the [MIT License](./LICENSE).  
+Copyright (c) 2026 clairwynn

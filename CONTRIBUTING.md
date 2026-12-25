@@ -1,39 +1,48 @@
-# 团队协作与安全规范（CONTRIBUTING）
+# 贡献与协作指南（CONTRIBUTING）
 
-本项目采用 **小团队高效直推 `main` 工作流**，请所有协作者遵守以下约定：
+感谢你关注并参与 **星枢（Nova Studio）** 开源项目！无论是提交 Bug 反馈、改进文档、修复问题，还是开发社区插件，都非常欢迎。
 
-## 1. 邀请协作者加入私人仓库
-在 GitHub 仓库页 **Settings → Collaborators → Add people** 添加成员，或运行：
-```powershell
-gh api -X PUT "repos/clairwynn/nova-studio/collaborators/<github_username>" -f permission=push
-```
+## 1. 协作工作流（Fork + Pull Request）
 
-## 2. 日常同步与提交流程（PowerShell 5.1）
-首次克隆后建议开启 rebase 拉取：
-```powershell
-git config pull.rebase true
-```
+1. Fork 本仓库并克隆到本地：
+   ```powershell
+   git clone https://github.com/<your-name>/nova-studio.git
+   cd nova-studio
+   pnpm install
+   ```
+2. 从 `main` 创建功能分支：
+   ```powershell
+   git checkout -b feat/my-improvement
+   ```
+3. 开发并运行完整校验门禁（Windows PowerShell 5.1）：
+   ```powershell
+   pnpm verify
+   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+   ```
+   > 若本机 `PATH` 中 `Microsoft\WindowsApps\python3.exe` 抢在真实 Python 前面，可先执行：  
+   > `$env:PATH = "<你的 Python 安装目录>;$env:PATH"`
+4. 确认变更干净且不含任何敏感信息后，提交并推送到你的 Fork，再发起 Pull Request：
+   ```powershell
+   git status --short
+   git diff --cached | Select-String -Pattern "hf_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|ya29\.[A-Za-z0-9._-]{20,}|AIza[A-Za-z0-9_-]{25,}|GOCSPX-[A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+   git commit -m "feat(scope): 简要说明改动"
+   git push origin feat/my-improvement
+   ```
 
-每次开发与提交：
-```powershell
-# 1. 拉取他人最新改动
-git pull --rebase origin main
+## 2. 开发与插件协作约定
 
-# 2. 运行全量类型检查、单测与构建门禁
-pnpm verify
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+- **插件隔离**：插件仅依赖 `@nova/plugin-sdk` 与 `@nova/ui`，禁止跨插件直接 `import` 内部代码或引用 `packages/core` 内部模块；第三方插件请使用反向域名 ID（如 `acme.my-plugin`），不要占用 `nova.*` 官方前缀。
+- **小文件与强类型**：建议单个业务文件保持精炼（≤ 300 行），外部输入使用 Zod 或显式校验函数做运行时校验。
+- **单条 SSE 原则**：前端禁止使用 `setInterval` 轮询后端接口，状态变更通过事件总线推送。
+- **外部插件无需改主仓**：如果你只想为社区制作新插件，推荐在独立仓库开发并通过 `.zip` 发布，详情参考 [`docs/PLUGIN_DEVELOPMENT.md`](./docs/PLUGIN_DEVELOPMENT.md)。
 
-# 3. 检查变更清单并扫描暂存区确认零密钥泄露
-git status --short
-git add <改动文件>
-git diff --cached | Select-String -Pattern "hf_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|ya29\.[A-Za-z0-9._-]{20,}|AIza[A-Za-z0-9_-]{25,}|GOCSPX-[A-Za-z0-9_-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+## 3. 隐私与安全红线
 
-# 4. 提交并推送
-git commit -m "feat(plugin): 简要说明改动"
-git pull --rebase origin main
-git push origin main
-```
+- **严禁提交**：任何真实 API Token、OAuth 凭据、Cookie、`.env*`、`data/`、`*.db`、`dist/`、`target/`、本机用户名或盘符绝对路径。
+- **测试数据脱敏**：所有测试夹具与示例均须使用占位符（如 `demo`、`example.com`），绝不使用真实个人账号或邮箱。
+- **本机保护**：代码不得修改用户的 `Comfy Desktop\installations.json` 或其他第三方软件配置。
+- **漏洞反馈**：如发现涉及凭据泄露或远程执行的安全问题，请勿直接在公开 Issue 贴出可复现的攻击细节或真实敏感信息，建议通过 GitHub 私密安全公告（Security Advisory）联系维护者。
 
-## 3. 禁止提交项
-- 任何密钥、Token、`.env*`、`data/`、`*.db`、`colab-playground/`、构建产物 `dist/` 与 `target/`。
-- 严禁在代码中硬编码个人本机盘符路径（所有个性化路径通过「系统设置」存入本机 `data/nova.db`）。
+## 4. 开源许可
+
+向本仓库提交贡献即表示你同意你的代码在项目的 [MIT License](./LICENSE) 下开源发布。

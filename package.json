@@ -2,6 +2,7 @@
   "name": "nova-studio",
   "version": "2.0.0",
   "private": true,
+  "license": "MIT",
   "description": "星枢 Nova Studio — 原生轻盈、动态热插拔插件化的云端 AI 算力与训练工作台",
   "packageManager": "pnpm@11.25.0",
   "engines": {
