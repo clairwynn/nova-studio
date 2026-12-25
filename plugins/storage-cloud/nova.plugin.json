@@ -1,0 +1,109 @@
+{
+  "id": "nova.storage-cloud",
+  "name": "模型与云端存储",
+  "version": "2.0.0",
+  "apiVersion": "2",
+  "category": "storage",
+  "description": "多源云端模型并发直下、镜像加速、持久化卷缓存复用与产物多目标归档：支持 HuggingFace / HF-Mirror、ModelScope、Civitai 与直链，支持断点续传、SHA-256 校验、显式缓存写回清理及本机/云盘/ComfyUI 原子归档",
+  "author": "Nova Studio",
+  "entry": {
+    "server": "./dist/server.mjs",
+    "client": "./dist/client.mjs"
+  },
+  "contributes": {
+    "group": "storage",
+    "navItems": [
+      {
+        "id": "storage-cloud",
+        "label": "模型与存储",
+        "description": "多源模型清单、云端缓存复用与产物归档",
+        "path": "/p/nova.storage-cloud",
+        "icon": "HardDrive",
+        "order": 25,
+        "section": "assets"
+      }
+    ],
+    "topbarWidget": false,
+    "settings": [
+      {
+        "key": "hfEndpoint",
+        "label": "HuggingFace 端点",
+        "description": "默认 https://huggingface.co，可选国内镜像 https://hf-mirror.com",
+        "type": "text",
+        "defaultValue": "https://huggingface.co",
+        "placeholder": "https://huggingface.co 或 https://hf-mirror.com"
+      },
+      {
+        "key": "civitaiToken",
+        "label": "Civitai API Token",
+        "description": "选填，仅以 0600 临时文件注入云端并在退出时销毁，绝不写入日志",
+        "type": "password",
+        "secret": true,
+        "placeholder": "选填"
+      },
+      {
+        "key": "modelscopeToken",
+        "label": "ModelScope Access Token",
+        "description": "选填，用于访问 ModelScope 受限模型仓库，仅以 0600 临时文件注入云端",
+        "type": "password",
+        "secret": true,
+        "placeholder": "选填"
+      },
+      {
+        "key": "downloadConcurrency",
+        "label": "云端下载并发连接数",
+        "description": "单个文件的并发分片连接数（范围 1–16，默认 8）",
+        "type": "number",
+        "defaultValue": 8,
+        "placeholder": "8"
+      },
+      {
+        "key": "remoteCacheEnabled",
+        "label": "启用云端持久化缓存",
+        "description": "默认关闭；仅在用户已手动挂载持久化卷时启用缓存复用，绝不自动挂载 Google Drive",
+        "type": "boolean",
+        "defaultValue": false
+      },
+      {
+        "key": "remoteCacheDir",
+        "label": "云端缓存卷目录",
+        "description": "云端持久化缓存根目录，未挂载时自动回退常规直下",
+        "type": "text",
+        "defaultValue": "/content/drive/MyDrive/NovaCache",
+        "placeholder": "/content/drive/MyDrive/NovaCache"
+      },
+      {
+        "key": "remoteCacheWriteBack",
+        "label": "显式写回云端缓存",
+        "description": "默认关闭；仅在启用云端缓存且显式打开此项时，下载校验通过后原子写回持久化卷",
+        "type": "boolean",
+        "defaultValue": false
+      },
+      {
+        "key": "localCacheVolumeDir",
+        "label": "离线持久化缓存卷路径",
+        "description": "选填，本机或模拟持久化卷路径，供离线查看缓存占用、最近命中与逐项清理",
+        "type": "path",
+        "defaultValue": "",
+        "placeholder": "选填，例如 D:\\NovaCache"
+      },
+      {
+        "key": "cloudArchiveRootDir",
+        "label": "云盘归档根目录",
+        "description": "选填，已挂载或模拟云盘归档根目录，用于多目标训练产物归档（绝不自动挂载）",
+        "type": "path",
+        "defaultValue": "",
+        "placeholder": "选填，已挂载云盘根目录"
+      },
+      {
+        "key": "comfyLoraDir",
+        "label": "ComfyUI LoRA 目录",
+        "description": "选填，用户显式指定的 ComfyUI LoRA 根目录（只读路径配置，按任务隔离至 nova/<jobName>/）",
+        "type": "path",
+        "defaultValue": "",
+        "placeholder": "选填，例如 D:\\ComfyUI\\models\\loras"
+      }
+    ]
+  },
+  "permissions": ["network.remote", "fs.output"]
+}
