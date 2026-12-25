@@ -9,6 +9,7 @@ import {
   parseSeedInput,
   validateStartTopLevelFields,
 } from './fieldGuards.js';
+import { isProtectedG4Hardware } from './sessionReleaseGuard.js';
 
 export {
   checkSafeOptionalString,
@@ -179,8 +180,16 @@ export const StartTrainPayloadSchema = {
     if (!profileId) return { success: false, error: '缺少模型画像或配方 profileId / recipeId' };
     const datasetId = typeof input.datasetId === 'string' ? input.datasetId.trim() : '';
     if (!datasetId) return { success: false, error: '缺少数据集 datasetId' };
-    const hw = typeof input.hardware === 'string' && input.hardware.trim() ? input.hardware.trim() : 'L4';
-    if (!GPU_SET.has(hw)) return { success: false, error: `不支持的显卡档位：${hw}` };
+    const rawHw = typeof input.hardware === 'string' && input.hardware.trim() ? input.hardware.trim() : 'L4';
+    const upperHw = rawHw.toUpperCase();
+    const hw = GPU_SET.has(rawHw)
+      ? rawHw
+      : GPU_SET.has(upperHw)
+        ? upperHw
+        : isProtectedG4Hardware(rawHw)
+          ? 'G4'
+          : rawHw;
+    if (!GPU_SET.has(hw)) return { success: false, error: `不支持的显卡档位：${rawHw}` };
     const extraConfig = input.extraConfig === undefined ? {} : isPlainRecord(input.extraConfig) ? cleanSafeRecord(input.extraConfig) : null;
     if (!extraConfig) return { success: false, error: 'extraConfig 必须为对象' };
 

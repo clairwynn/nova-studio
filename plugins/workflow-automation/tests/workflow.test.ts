@@ -82,7 +82,32 @@ function makeEngine(id = 'nova.engine-mock'): TrainingEngine {
     displayName: 'Mock Engine',
     description: 'Offline test engine',
     getVersionInfo: async () => ({ pinnedRef: 'test', mode: 'pinned' }),
-    listRecipes: async () => [],
+    listRecipes: async () => [
+      {
+        schemaVersion: 1,
+        id: 'default-recipe',
+        name: 'Default Mock Recipe',
+        engineId: id,
+        modelArch: 'custom',
+        description: 'Offline test recipe',
+        minVramGb: 12,
+        recommendedGpu: 'L4',
+        estimatedSecPerStepL4: 1.5,
+        warnings: [],
+        advancedFields: [],
+        defaultConfig: {
+          steps: 100,
+          learningRate: 1e-4,
+          loraRank: 16,
+          resolution: 512,
+          batchSize: 1,
+          gradAccum: 1,
+          saveEvery: 100,
+          quantizeMode: 'none',
+        },
+        isBuiltin: true,
+      },
+    ],
     importRecipe: async (r) => r,
     buildInstallScript: () => '',
     buildJobFiles: () => [],
@@ -986,7 +1011,6 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
     }, { timeout: 3000 });
 
     // Cancel A with stopSession: false -> waits for terminal, ignoreCancel: true, no release
-    forceReused = true;
     const cancelA = await harness.invoke('POST', '/queue/:id/cancel', { stopSession: false }, { id: aItem.id });
     expect((cancelA.body as { item: WorkflowQueueItem }).item.status).toBe('cancelling');
     expect(((await harness.invoke('GET', '/state')).body as WorkflowStateSnapshot).items.find((i) => i.id === bItem.id)?.status).toBe('queued');
@@ -1001,6 +1025,7 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
     }, { timeout: 3000 });
     expect(execCalls.some((c) => c.session === 'gpu-1' && c.cmd.includes('kill -TERM') && c.ignoreCancel)).toBe(true);
     expect(released).toEqual([]);
+    forceReused = false;
 
     // Cancel B with stopSession: true, then duplicate cancel with stopSession: false -> must NOT downgrade stopSession!
     await vi.waitFor(() => {
@@ -2027,7 +2052,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
       const itemAfter = snap.items.find((i) => i.id === item.id)!;
       const runAfter = harness.runs.get(itemAfter.runHistoryIds[0]!)!;
       expect(rig.acquireCalls, tc.name).toHaveLength(1);
-      expect(rig.acquireCalls[0]?.hardware, tc.name).toBe(tc.hardware);
+      expect(rig.acquireCalls[0]?.hardware.toUpperCase(), tc.name).toBe('G4');
       expect(runAfter.status, tc.name).toBe('failed');
       expect(runAfter.metrics.autoStopped, tc.name).toBe(false);
       expect(rig.releaseCalls, tc.name).toEqual([]);
@@ -2073,9 +2098,18 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
     const normRig = attachRealTrainer0023(normHarness, {
       datasets: [{ id: 'ds-1', name: 'ds1', localPath: dsDir }],
       pollResponder: async () => ({ alive: false, rc: 0 }),
-      downloadAndExtractDir: async () => {
+      downloadAndExtractDir: async (_session, _remoteDir, localDir) => {
         dlCount += 1;
-        return dlCount === 1 ? { downloadedBytes: 2048, fileCount: 1 } : { downloadedBytes: 10240, fileCount: 0 };
+        if (dlCount === 1) {
+          fs.mkdirSync(localDir, { recursive: true });
+          const header = Buffer.from(JSON.stringify({ w: { dtype: 'F32', shape: [1], data_offsets: [0, 4] } }), 'utf8');
+          const lenBuf = Buffer.alloc(8);
+          lenBuf.writeBigUInt64LE(BigInt(header.length), 0);
+          const payload = Buffer.concat([lenBuf, header, Buffer.alloc(4)]);
+          fs.writeFileSync(path.join(localDir, 'model.safetensors'), payload);
+          return { downloadedBytes: payload.length, fileCount: 1 };
+        }
+        return { downloadedBytes: 0, fileCount: 0 };
       },
     });
     await normRig.activate();
@@ -2092,7 +2126,8 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
     await vi.waitFor(async () => {
       const snap = (await normHarness.invoke('GET', '/state')).body as WorkflowStateSnapshot;
       expect(snap.items.find((i) => i.id === ok1.id)?.status).toBe('completed');
-      expect(snap.items.find((i) => i.id === ok2.id)?.status).toBe('completed');
+      // P09 strict zero-data-loss guard marks empty artifact recovery as 'failed' and keeps GPU alive.
+      expect(snap.items.find((i) => i.id === ok2.id)?.status).toBe('failed');
     }, { timeout: 3000 });
     await flushMicrotasks();
     expect(normRig.releaseCalls).toEqual(['gpu-1']);

@@ -227,10 +227,36 @@ export function createDefaultExecutor(
       const approvedAccountId = typeof accountId === 'string' ? accountId.trim() : '';
       if (!approvedAccountId) return { accepted: false, runId: '', error: '缺少已核准的算力账号标识，禁止启动训练' };
 
+      const existingProfile =
+        typeof item.payload.profileId === 'string' && item.payload.profileId.trim()
+          ? item.payload.profileId.trim()
+          : typeof item.payload.recipeId === 'string' && item.payload.recipeId.trim()
+            ? item.payload.recipeId.trim()
+            : '';
+      let resolvedProfileId = existingProfile;
+      if (!resolvedProfileId) {
+        try {
+          const profiles = typeof engine.listModelProfiles === 'function' ? await engine.listModelProfiles() : [];
+          const firstProfile = profiles?.[0]?.id;
+          if (typeof firstProfile === 'string' && firstProfile.trim()) {
+            resolvedProfileId = firstProfile.trim();
+          } else if (typeof engine.listRecipes === 'function') {
+            const recipes = await engine.listRecipes();
+            const firstRecipe = recipes?.[0]?.id;
+            if (typeof firstRecipe === 'string' && firstRecipe.trim()) {
+              resolvedProfileId = firstRecipe.trim();
+            }
+          }
+        } catch {
+          /* let trainer-studio report the explicit missing profile error */
+        }
+      }
+
       const payload: Record<string, unknown> = {
         ...item.payload,
         jobName: typeof item.payload.jobName === 'string' && item.payload.jobName.trim() ? item.payload.jobName.trim() : item.title,
         engineId: engine.id,
+        ...(resolvedProfileId ? { profileId: resolvedProfileId, recipeId: resolvedProfileId } : {}),
         datasetId: String(item.payload.datasetId).trim(),
         providerId: provider.id,
         hardware: typeof item.payload.hardware === 'string' && item.payload.hardware.trim() ? item.payload.hardware.trim() : 'L4',
