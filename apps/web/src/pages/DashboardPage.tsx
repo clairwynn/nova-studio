@@ -54,7 +54,21 @@ const runTones = (s: RunRecord['status']) =>
 const short18 = (s: string) => summarizeDescription(s, 18).short;
 const stateBox = (err: boolean) => <div role={err ? 'alert' : undefined} className="py-8 text-center text-xs" style={err ? ERR : SUB}>{err ? FAIL : LOAD}</div>;
 const useApi = <T,>(queryKey: readonly unknown[], path: string, enabled = true) =>
-  useQuery({ queryKey, enabled, queryFn: () => apiFetch<T>(`/api/core/${path}`) });
+  useQuery({ queryKey, enabled, queryFn: ({ signal }: { signal?: AbortSignal } = {}) => apiFetch<T>(`/api/core/${path}`, { signal }) });
+
+interface DashboardBusiness {
+  balanceCu?: number | null;
+  cachedBytes?: number | null;
+  queuedCount?: number | null;
+}
+
+const metricValue = (value: number | null | undefined) =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+const formatBytes = (bytes: number) => {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  const unit = bytes > 0 ? Math.min(units.length - 1, Math.max(0, Math.floor(Math.log(bytes) / Math.log(1024)))) : 0;
+  return `${+(bytes / 1024 ** unit).toFixed(1)} ${units[unit]}`;
+};
 
 export const DashboardPage: React.FC<DashboardPageProps> = ({
   plugins, groups, navigation, pluginsLoading, pluginsError, onRetryPlugins,
@@ -63,7 +77,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const [inspectRunId, setInspectRunId] = useState<string | null>(null);
 
   const healthQuery = useApi<{ runsActive: number }>(['runs', 'health'], 'health');
-  const runsQuery = useApi<{ runs: RunRecord[] }>(['runs'], 'runs?limit=20');
+  const runsQuery = useApi<{ runs: RunRecord[] }>(['runs'], 'runs?limit=5');
   const capQuery = useApi<CoreCapabilitiesSummary>(['capabilities'], 'capabilities');
   const detailQuery = useApi<{ run: RunRecord; logs: RunEventRecord[] }>(
     ['run-detail', inspectRunId],
@@ -71,7 +85,21 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     Boolean(inspectRunId),
   );
 
-  const refresh = () => { void healthQuery.refetch(); void runsQuery.refetch(); void capQuery.refetch(); if (onRetryPlugins) onRetryPlugins(); };
+  const retiredIds = new Set(plugins.filter((p) => !p.enabled || p.status !== 'active').map((p) => p.manifest.id));
+  const hasPort = (ports: readonly { id: string }[] | undefined, fallback?: boolean) =>
+    ports ? ports.some((port) => !retiredIds.has(port.id)) : fallback === true;
+  const hasCompute = hasPort(capQuery.data?.computeProviders);
+  const hasStorage = hasPort(capQuery.data?.storageProviders, capQuery.data?.hasStorageProvider);
+  const hasWorkflow = hasPort(capQuery.data?.workflowPorts, capQuery.data?.hasWorkflowPort);
+  const hasBusiness = hasCompute || hasStorage || hasWorkflow;
+  const business = useApi<DashboardBusiness>(['dashboard-business'], 'dashboard', hasBusiness);
+  const refresh = () => {
+    void healthQuery.refetch();
+    void runsQuery.refetch();
+    void capQuery.refetch();
+    if (hasBusiness) void business.refetch();
+    onRetryPlugins?.();
+  };
 
   const hd = healthQuery.data;
   const globalActive = hd && !healthQuery.isError && Number.isSafeInteger(hd.runsActive) && hd.runsActive >= 0 ? hd.runsActive : null;
@@ -81,14 +109,17 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const rSt = qSt(runsQuery);
   const pSt = pluginsError ? 2 : pluginsLoading ? 1 : 0;
 
-  const runs = runsQuery.data ? runsQuery.data.runs : [];
+  const runs = runsQuery.data?.runs.slice(0, 5) ?? [];
   const activeRuns = runs.filter((r) => isActiveRunStatus(r.status));
   const activeCount = plugins.filter((p) => p.status === 'active').length;
   const errorCount = plugins.filter((p) => p.status === 'error').length;
   const resolvedGroups = resolvePluginGroupsWithFallback(plugins, groups);
   const tracks = resolveMainTracks(plugins, groups, navigation, cap);
-  const cp = (cap && cap.computeProviders) || [];
-  const te = (cap && cap.trainingEngines) || [];
+  const te = (cap?.trainingEngines ?? []).filter((engine) => !retiredIds.has(engine.id));
+  const businessData = business.isError || business.isFetching ? undefined : business.data;
+  const balance = metricValue(businessData?.balanceCu);
+  const cache = metricValue(businessData?.cachedBytes);
+  const queue = metricValue(businessData?.queuedCount);
   const groupErr = (id: PluginGroup) => resolvedGroups.some((g) => g.id === id && g.plugins.some((p) => p.status === 'error'));
 
   const card = (label: string, st: number, value: string | number, hint: string, ok: unknown, err?: unknown) => (
@@ -96,14 +127,14 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   );
   const capCard = (label: string, items: readonly { displayName: string }[], err?: boolean) =>
     card(label, cSt, items.length, short18(items.map((x) => x.displayName).join(' · ')) || (err ? '激活异常' : '未启用'), items.length, err);
-  const pill = (group: PluginGroup, label: string, items?: readonly unknown[], has?: boolean) => {
+  const pill = (group: PluginGroup, label: string, present: boolean, value: string | null) => {
     const err = groupErr(group);
-    const count = (items && items.length) || (has ? 1 : 0);
+    if (!cSt && !present && !err) return null;
     return (
       <button key={group} type="button" onClick={() => navigate(`/plugins?group=${group}`)} style={BOX} className="flex items-center gap-1.5 h-6 px-2 rounded-full text-[11px] cursor-pointer">
-        <StatusDot tone={stDot(cSt, count, err)} />
+        <StatusDot tone={stDot(cSt, value !== null, err)} />
         <span style={SUB}>{label}</span>
-        <span className="font-medium tabular-nums">{stText(cSt, count ? `${count} 就绪` : err ? '异常' : '未启用')}</span>
+        <span className="font-medium tabular-nums">{stText(cSt, value ?? (err ? '异常' : '未知'))}</span>
       </button>
     );
   };
@@ -120,21 +151,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         <Button size="sm" onClick={refresh}><RefreshCw className="w-4 h-4" />刷新</Button>
       </div>
 
-      <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
-        {card('活跃任务', hSt, globalActive || 0, globalActive ? ((activeRuns[0] && short18(activeRuns[0].title)) || `${globalActive} 运行中`) : '暂无活跃任务', globalActive)}
-        {capCard('算力池', cp, groupErr('compute'))}
-        {capCard('训练引擎', te)}
-        {card('已启用插件', pSt, `${activeCount} / ${plugins.length}`, errorCount ? `${errorCount} 异常` : activeCount ? '已就绪' : '未启用', !errorCount && activeCount, errorCount)}
-      </div>
-
       <section className="space-y-3" aria-label="主线入口">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold">主线入口</h2>
-          <div className="flex flex-wrap items-center gap-2">
-            {pill('compute', '算力', cp)}
-            {pill('storage', '存储', cap && cap.storageProviders, cap && cap.hasStorageProvider)}
-            {pill('automation', '自动化', cap && cap.workflowPorts, cap && cap.hasWorkflowPort)}
-          </div>
         </div>
 
         <div className="grid sm:grid-cols-2 gap-3">
@@ -175,7 +194,21 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             );
           })}
         </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {pill('compute', '算力', hasCompute, balance === null ? null : `${balance} CU`)}
+          {pill('storage', '存储', hasStorage, cache === null ? null : formatBytes(cache))}
+          {pill('automation', '自动化', hasWorkflow, queue === null ? null : `${queue} 排队`)}
+        </div>
       </section>
+
+      <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        {card('活跃任务', hSt, globalActive || 0, globalActive ? ((activeRuns[0] && short18(activeRuns[0].title)) || `${globalActive} 运行中`) : '暂无活跃任务', globalActive)}
+        {(cSt > 0 || hasCompute || groupErr('compute')) && card(
+          '算力池', cSt, balance === null ? '未知' : `${balance} CU`, groupErr('compute') ? '激活异常' : '可用额度', balance !== null, groupErr('compute'),
+        )}
+        {(cSt > 0 || te.length > 0) && capCard('训练引擎', te)}
+        {card('已启用插件', pSt, `${activeCount} / ${plugins.length}`, errorCount ? `${errorCount} 异常` : activeCount ? '已就绪' : '未启用', !errorCount && activeCount, errorCount)}
+      </div>
 
       <Card elevated className="overflow-hidden">
         <div style={{ borderBottom: BD }} className={`${ROW} px-4 py-3`}>
@@ -184,7 +217,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             {stText(rSt, `${runPrefix ? `${runPrefix} 运行中 · ` : ''}最近 ${runs.length} 条`)}
           </span>
         </div>
-        {rSt ? stateBox(rSt > 1) : !runs.length ? <EmptyState title="暂无运行记录" /> : runs.slice(0, 10).map((run, i) => {
+        {rSt ? stateBox(rSt > 1) : !runs.length ? <EmptyState title="暂无运行记录" /> : runs.map((run, i) => {
           const m = run.metrics;
           return (
             <button

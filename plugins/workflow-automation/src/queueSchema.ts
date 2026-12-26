@@ -243,6 +243,7 @@ export async function validateDatasetAvailability(
   ctx: PluginContext,
   payload: Record<string, unknown>,
 ): Promise<TrainingReadinessResult> {
+  if (payload.localDatasetPath !== undefined) return { available: false, reason: '本机文件夹需直接启动训练，队列需要托管数据集' };
   const datasetId = typeof payload.datasetId === 'string' ? payload.datasetId.trim() : '';
   if (!datasetId) return { available: false, reason: '未选择有效数据集，请先选择可用数据集' };
   const reqProviderId =

@@ -70,10 +70,11 @@ export function listActiveRunsForPluginInDb(storage: NovaDatabase, pluginId: str
     .prepare(
       `SELECT * FROM runs
        WHERE status IN (${ACTIVE_STATUS_SQL_PLACEHOLDERS})
-         AND (plugin_id = ? OR provider_id = ? OR engine_id = ?)
+         AND (plugin_id = ? OR provider_id = ? OR engine_id = ?
+           OR CASE WHEN json_valid(config_json) THEN json_extract(config_json, '$.__novaStorageProviderId') END = ?)
        ORDER BY started_at DESC`,
     )
-    .all(...ACTIVE_RUN_STATUSES, pluginId, pluginId, pluginId) as unknown as RunRow[];
+    .all(...ACTIVE_RUN_STATUSES, pluginId, pluginId, pluginId, pluginId) as unknown as RunRow[];
   return rows.map((row) => mapRunRow(row));
 }
 

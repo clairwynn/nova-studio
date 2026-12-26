@@ -255,8 +255,15 @@ async function createIntegratedRig(opts: {
     {
       id: 'nova.compute-mock',
       displayName: 'Mock Compute',
+      supportsAccountBoundAcquire: true,
       getOverview: async () => makeHealthyOverview(),
-      acquire: async () => makeSession(),
+      acquire: async (request) => {
+        const session = makeSession();
+        if (request.expectedAccountId !== undefined && request.expectedAccountId !== session.accountId) {
+          throw new Error('核准账号与离线算力替身的活跃账号不一致');
+        }
+        return session;
+      },
       release: async () => {},
       extend: async () => ({ ok: true }),
       exec: async () => ({ ok: true, exitCode: 0, stdout: '', stderr: '' }),

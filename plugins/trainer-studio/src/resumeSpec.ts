@@ -210,7 +210,8 @@ export function buildResumeStartPayload(run: RunRecord, verified: SyncedCheckpoi
   if (patch.triggerWord !== undefined) payload.triggerWord = scrubString(patch.triggerWord);
   if (patch.seed !== null && patch.seed !== undefined) payload.seed = patch.seed;
   if (patch.samplePrompts !== undefined) payload.samplePrompts = patch.samplePrompts.map(scrubString);
-  if (patch.modelNameOrPath !== undefined) payload.modelNameOrPath = scrubString(patch.modelNameOrPath);
+  if (patch.storageFavorite) { payload.storageFavorite = patch.storageFavorite; payload.storageFavoriteIdentity = patch.storageFavoriteIdentity; }
+  else if (patch.modelNameOrPath !== undefined) payload.modelNameOrPath = scrubString(patch.modelNameOrPath);
   return payload;
 }
 

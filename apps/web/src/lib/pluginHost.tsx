@@ -11,7 +11,7 @@ import {
   Info, Key, Link2, CheckCircle2, XCircle, Loader2, Activity, Globe, Wrench,
   Monitor, Flame, LayoutGrid, Save, Sun, Moon, Server, Package,
 } from 'lucide-react';
-import type { PluginClientHost, PluginClientModule } from '@nova/plugin-sdk';
+import type { PluginClientHost, PluginClientModule, PluginDescriptor } from '@nova/plugin-sdk';
 import { getApiBase } from './desktopBridge.js';
 
 export const HOST_ICONS = {
@@ -51,6 +51,14 @@ export function installPluginHostGlobals(): void {
 
 const moduleCache = new Map<string, PluginClientModule>();
 
+export function retainActivePluginClients(plugins: readonly PluginDescriptor[]): void {
+  const current = new Set(plugins.filter((plugin) => plugin.enabled && plugin.status === 'active')
+    .map((plugin) => `${plugin.manifest.id}@${plugin.loadedAt}`));
+  for (const key of moduleCache.keys()) {
+    if (!current.has(key)) moduleCache.delete(key);
+  }
+}
+
 export function usePluginClientModule(
   pluginId: string | null,
   loadedAt: number | null,
@@ -68,8 +76,8 @@ export function usePluginClientModule(
     let off = false;
     setSt({ k: key, mod: null, loading: true, error: null });
     import(/* @vite-ignore */ `${getApiBase()}/api/core/plugins/${encodeURIComponent(pluginId)}/client.mjs?v=${loadedAt}`)
-      .then((res: { default?: PluginClientModule }) => {
-        if (off) return;
+      .then((res: { default?: PluginClientModule & { retired?: true } }) => {
+        if (off || res.default?.retired) return;
         const mod = res.default ?? null;
         if (!mod) throw new Error('插件未导出默认模块');
         for (const k of moduleCache.keys()) if (k.startsWith(`${pluginId}@`) && k !== key) moduleCache.delete(k);

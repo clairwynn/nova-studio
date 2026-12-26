@@ -21,7 +21,7 @@ interface EngineCatalogEntry {
   id: string; displayName: string; description: string;
   versionInfo: Awaited<ReturnType<TrainingEngine['getVersionInfo']>>;
   profiles: CatalogProfileWithSmoke[]; recipes: TrainingRecipe[];
-  supportsProfileImport: boolean; supportsUpdateCheck: boolean;
+  supportsProfileImport: boolean; supportsUpdateCheck: boolean; supportsStorageFavorite: boolean;
   supportsOneStepSmoke: boolean; smokeUnsupportedReason?: string;
 }
 
@@ -89,6 +89,7 @@ export function registerCatalogRoutes(ctx: PluginContext, presetStore: UserPrese
             versionInfo, profiles, recipes,
             supportsProfileImport: typeof e.importModelProfile === 'function',
             supportsUpdateCheck: typeof e.checkUpstreamUpdate === 'function',
+            supportsStorageFavorite: e.supportsStorageFavorite === true,
             supportsOneStepSmoke: engCap.supportsOneStepSmoke,
             ...(engCap.reason ? { smokeUnsupportedReason: engCap.reason } : {}),
           };

@@ -262,6 +262,7 @@ interface MockHarnessOptions {
   coreSettings?: Record<string, unknown>;
   computeProviders?: ComputeProvider[];
   storageProviders?: StorageCloudProvider[];
+  getTrainingWorkload?: PluginContext['registry']['getTrainingWorkload'];
   deps?: ComfyServerDeps;
 }
 
@@ -383,6 +384,7 @@ function createHarness(options: MockHarnessOptions = {}): MockHarness {
       registerTrainingEngine: () => ({ dispose: () => {} }),
       getTrainingEngine: () => null,
       listTrainingEngines: () => [],
+      ...(options.getTrainingWorkload ? { getTrainingWorkload: options.getTrainingWorkload } : {}),
       registerDatasetProvider: () => ({ dispose: () => {} }),
       getDatasetProvider: () => null,
       listDatasetProviders: () => [],
@@ -1145,11 +1147,171 @@ describe('workload-comfyui presets & security validation', () => {
   });
 });
 
+describe('P17 ComfyUI cross-plugin selections', () => {
+  it('uses the verified selected LoRA for launch and hot sync, and blocks changed files before acquiring', async () => {
+    const outputDir = makeTmpDir('nova-p17-comfy-delivery-');
+    const jobDir = path.join(outputDir, 'job-45');
+    fs.mkdirSync(jobDir);
+    const runId = 'train-p17-delivery';
+    const artifacts = ['early.safetensors', 'final.safetensors'].map((file, index) => {
+      const value = Buffer.alloc(64, index + 1);
+      fs.writeFileSync(path.join(jobDir, file), value);
+      return { file, bytes: value.length, sha256: crypto.createHash('sha256').update(value).digest('hex') };
+    });
+    const manifest = JSON.stringify({ schemaVersion: 2, runId, artifacts });
+    fs.writeFileSync(path.join(jobDir, 'run_manifest.json'), manifest);
+    const compute = createMockComputeProvider();
+    const uploadedWeights: { path: string; sha256: string }[] = [];
+    const originalUpload = compute.provider.uploadFile.bind(compute.provider);
+    compute.provider.uploadFile = async (session, local, remote, opts) => {
+      if (remote.includes('/loras/nova/')) {
+        uploadedWeights.push({ path: remote, sha256: crypto.createHash('sha256').update(fs.readFileSync(local)).digest('hex') });
+      }
+      await originalUpload(session, local, remote, opts);
+    };
+    let trainerEnabled = true;
+    const trainer = {
+      id: 'nova.trainer-studio',
+      startTraining: async () => { throw new Error('training should not start'); },
+      cancelTraining: async () => { throw new Error('training should not cancel'); },
+      findRunByIdempotencyKey: () => null,
+    };
+    const h = createHarness({
+      computeProviders: [compute.provider], coreSettings: { outputDir },
+      getTrainingWorkload: (id) => trainerEnabled && id === trainer.id ? trainer : null,
+    });
+    h.ctx.runs.createRun({
+      id: runId, pluginId: trainer.id, kind: 'train', status: 'completed', title: '交付测试',
+      providerId: 'mock-compute', config: {}, session: null, autoStop: false,
+      metrics: { ...{ localOutputPath: jobDir, deliveryState: {
+        deliveryVerified: true, archivedAllRequiredTargets: true,
+        loraFiles: artifacts.map((item) => 'job-45/' + item.file),
+        primaryWeight: artifacts[1], manifestSha256: crypto.createHash('sha256').update(manifest).digest('hex'),
+      } } },
+    });
+    const defaultPick = { deliverySelection: { runId } };
+    const earlyPick = { deliverySelection: { runId, index: 0 } };
+    const launch = { hardware: 'L4', presetId: 'standard-image', localPort: 8188 };
+    const preview = await h.call('POST', '/launch-selection', { body: defaultPick });
+    expect(preview.body).toEqual({ ok: true, delivery: { label: '炼丹交付', fileName: 'final.safetensors' } });
+    expect(compute.acquireCalls).toBe(0);
+    expect((await h.call('GET', '/meta')).body.recentTrainedLoras).toEqual([
+      expect.objectContaining({ runId, index: 1, primary: true }),
+      expect.objectContaining({ runId, index: 0, primary: false }),
+    ]);
+
+    fs.writeFileSync(path.join(jobDir, 'early.safetensors'), Buffer.alloc(64, 9));
+    expect((await h.call('POST', '/start', { body: { ...launch, ...earlyPick } })).status).toBe(400);
+    expect(compute.acquireCalls).toBe(0);
+    expect(uploadedWeights).toEqual([]);
+
+    const start = await h.call('POST', '/start', { body: { ...launch, ...defaultPick } });
+    expect(start.status).toBe(200);
+    const comfyRunId = (start.body.run as RunRecord).id;
+    await h.waitForRun(comfyRunId, (run) => run.status === 'running');
+    expect(uploadedWeights).toEqual([{ path: '/content/ComfyUI/models/loras/nova/job-45/final.safetensors', sha256: artifacts[1]?.sha256 }]);
+
+    const hot = (pick: typeof earlyPick | typeof defaultPick) => h.call('POST', '/sync-lora', { body: { runId: comfyRunId, ...pick } });
+    expect((await hot(earlyPick)).status).toBe(400);
+    fs.writeFileSync(path.join(jobDir, 'early.safetensors'), Buffer.alloc(64, 1));
+    expect((await hot(earlyPick)).body).toMatchObject({ ok: true, syncedCount: 1 });
+    expect(uploadedWeights).toHaveLength(2);
+    expect(uploadedWeights[1]).toEqual({ path: '/content/ComfyUI/models/loras/nova/job-45/early.safetensors', sha256: artifacts[0]?.sha256 });
+
+    trainerEnabled = false;
+    expect((await h.call('GET', '/meta')).body.recentTrainedLoras).toEqual([]);
+    expect((await h.call('POST', '/launch-selection', { body: defaultPick })).body.ok).toBe(false);
+    expect((await hot(defaultPick)).status).toBe(400);
+    expect(uploadedWeights).toHaveLength(2);
+    expect(compute.acquireCalls).toBe(1);
+    expect(compute.releaseCalls).toBe(0);
+  });
+
+  it('fails before allocation for vanished manual LoRAs and an explicitly chosen reuse session', async () => {
+    const outputDir = makeTmpDir('nova-p17-comfy-retained-selection-');
+    const selectedPath = path.join(outputDir, 'picked.safetensors');
+    fs.writeFileSync(selectedPath, Buffer.alloc(64, 1));
+    const compute = createMockComputeProvider();
+    const h = createHarness({ computeProviders: [compute.provider], coreSettings: { outputDir } });
+    const initial = await h.call('GET', '/meta');
+    expect(initial.body.loras).toEqual([expect.objectContaining({ relPath: 'picked.safetensors' })]);
+    fs.unlinkSync(selectedPath);
+    const launch = { hardware: 'L4', presetId: 'standard-image', localPort: 8188 };
+    const missingFile = await h.call('POST', '/start', { body: { ...launch, syncLocalLoras: ['picked.safetensors'] } });
+    expect(missingFile.status).toBe(400);
+    expect(missingFile.body.error).toContain('已选本机 LoRA 不可用');
+    const missingSession = await h.call('POST', '/start', { body: { ...launch, reuseSession: 'removed', requireVisibleSession: true } });
+    expect(missingSession.status).toBe(400);
+    expect(missingSession.body.error).toContain('已选复用会话不可用');
+    expect(compute.acquireCalls).toBe(0);
+    const cleared = await h.call('POST', '/start', { body: launch });
+    expect(cleared.status).toBe(200);
+    await h.waitForRun((cleared.body.run as RunRecord).id, (run) => run.status === 'running');
+    expect(compute.acquireCalls).toBe(1);
+  });
+
+  it('loads an opaque uncached storage favorite as the exact selected file and rejects it after storage disappears', async () => {
+    const compute = createMockComputeProvider();
+    const storage = createMockStorageProvider({ cachedModels: [] });
+    const asset: ModelAssetSource = {
+      role: 'lora_base', sourceType: 'huggingface', repoOrUrl: 'model-owner/same-repo',
+      revision: 'second', filename: 'variants/second.safetensors', targetSubdir: 'unrelated',
+      requiresAuth: false,
+    };
+    const originalIdentity = 'a'.repeat(64);
+    let replacement = false;
+    storage.provider.resolveStorageFavorite = async (id) => {
+      if (id === 'selected-second') return {
+        id, name: '第二个变体', category: 'lora', identity: replacement ? 'b'.repeat(64) : originalIdentity,
+        asset: replacement ? { ...asset, revision: 'replacement' } : asset,
+      };
+      if (id === 'wrong-category') return { id, name: '不匹配的底模', category: 'base_model', identity: originalIdentity, asset };
+      return null;
+    };
+    const ensure = storage.provider.ensureAssetsOnSession.bind(storage.provider);
+    storage.provider.ensureAssetsOnSession = async (req) => {
+      const result = await ensure(req);
+      return { ...result, resolvedPaths: { lora_base: req.remoteTargetDir + '/' + req.assets[0]?.filename } };
+    };
+    const h = createHarness({ computeProviders: [compute.provider] });
+    const registration = h.ctx.registry.registerStorageProvider(storage.provider);
+    const pick = { storageFavorite: 'selected-second', storageFavoriteIdentity: originalIdentity };
+    const launch = { hardware: 'L4', presetId: 'standard-image', localPort: 8188 };
+    const preview = await h.call('POST', '/launch-selection', { body: pick });
+    expect(preview.body).toEqual({ ok: true, storage: { label: '第二个变体', category: 'lora', identity: originalIdentity } });
+    expect((await h.call('POST', '/start', { body: { ...launch, storageFavorite: 'selected-second' } })).status).toBe(400);
+    expect((await h.call('POST', '/start', { body: { ...launch, ...pick, storageFavorite: 'wrong-category' } })).status).toBe(400);
+    replacement = true;
+    expect((await h.call('POST', '/launch-selection', { body: pick })).body.ok).toBe(false);
+    expect((await h.call('POST', '/start', { body: { ...launch, ...pick } })).status).toBe(400);
+    replacement = false;
+    expect(compute.acquireCalls).toBe(0);
+    expect(storage.ensureCalls).toEqual([]);
+    const start = await h.call('POST', '/start', { body: { ...launch, ...pick, __novaStorageProviderId: 'spoofed-input' } });
+    expect(start.status).toBe(200);
+    const comfyRun = start.body.run as RunRecord;
+    expect(comfyRun.config.__novaStorageProviderId).toBe(storage.provider.id);
+    await h.waitForRun(comfyRun.id, (run) => run.status === 'running');
+    expect(storage.ensureCalls).toHaveLength(1);
+    expect(storage.ensureCalls[0]?.remoteTargetDir).toBe('/content/ComfyUI/models/loras');
+    expect(storage.ensureCalls[0]?.assets).toEqual([{ ...asset, targetSubdir: '' }]);
+    expect(JSON.stringify(h.getRun(comfyRun.id))).not.toContain(asset.repoOrUrl);
+    expect((await h.call('POST', '/stop', { body: { runId: comfyRun.id, stopSession: false } })).body.ok).toBe(true);
+    await registration.dispose();
+    expect((await h.call('POST', '/launch-selection', { body: pick })).body.ok).toBe(false);
+    expect((await h.call('POST', '/start', { body: { ...launch, ...pick } })).status).toBe(400);
+    expect(compute.acquireCalls).toBe(1);
+    expect(storage.ensureCalls).toHaveLength(1);
+  });
+});
+
 describe('workload-comfyui optional storage-cloud absent & present modes', () => {
-  it('degrades gracefully without crashing when storage-cloud is absent even if cloudModelAssets are requested', async () => {
+  it('blocks selected cloud models while storage is absent and permits explicit launch without them', async () => {
     const compute = createMockComputeProvider();
     const h = createHarness({ computeProviders: [compute.provider] });
-
+    const storage = h.ctx.registry.registerStorageProvider(createMockStorageProvider().provider);
+    expect((await h.call('GET', '/meta')).body.hasStorageCloud).toBe(true);
+    await storage.dispose();
     const meta = await h.call('GET', '/meta');
     expect(meta.status).toBe(200);
     expect(meta.body.hasStorageCloud).toBe(false);
@@ -1162,13 +1324,14 @@ describe('workload-comfyui optional storage-cloud absent & present modes', () =>
         cloudModelAssets: [SAMPLE_CLOUD_ASSET],
       },
     });
-    expect(start.status).toBe(200);
-    const runId = (start.body.run as RunRecord).id;
+    expect(start.status).toBe(400);
+    expect(start.body.error).toContain('已选云端模型不可用');
+    expect(compute.acquireCalls).toBe(0);
+    const cleared = await h.call('POST', '/start', { body: { hardware: 'L4', presetId: 'flux-anima', localPort: 8188 } });
+    expect(cleared.status).toBe(200);
+    const runId = (cleared.body.run as RunRecord).id;
     const done = await h.waitForRun(runId, (r) => r.status === 'running');
     expect(done.metrics.forwardUrl).toBe('http://127.0.0.1:8188');
-
-    const logText = h.listLogs(runId).map((l) => l.message).join('\n');
-    expect(logText).toContain('storage-cloud');
     expect(h.emittedEvents.some((e) => e.type === 'comfyui.ready' && e.runId === runId)).toBe(true);
     expect(compute.releaseCalls).toBe(0);
   });

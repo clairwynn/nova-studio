@@ -12,7 +12,9 @@ import {
   ACTIVE_DEPLOY_STATUSES, listPluginComfyRuns, lookupPluginComfyRun, parseControlRequestBody,
   parseStopOptions, UNKNOWN_RUN_ID_ERROR, type ParsedTargetRunId,
 } from './comfyTargetGuard.js';
-import { buildRemoteLoraPath } from './helpers.js';
+import { createRecentLoraReader } from './comfyRecentLoras.js';
+import { ensureLinksActive, prepareDeliveredLora, previewComfyLinkedSelection, uploadDeliveredLora, type PreparedDelivery } from './comfySelections.js';
+import { parseDeliverySelection } from './comfySelectionTypes.js';
 import { scanLocalDesktopAssets } from './localDesktopReader.js';
 import { checkPortAvailability, DEFAULT_COMFY_PORT } from './portProbe.js';
 
@@ -21,56 +23,15 @@ export interface ComfyServerDeps extends ComfyRunnerDeps {
   installationsJsonPath?: string;
 }
 
-export interface RecentTrainedLoraItem {
-  runId: string;
-  jobName: string;
-  relPath: string;
-  fileName: string;
-  comfyImported: boolean;
-  deliveredAt: number;
-}
-
-const MAX_RECENT_TRAINED_LORAS = 20;
-
-function normalizeDeliveredLoraRelPath(rawFile: string, outputRoot: string): string | null {
-  const trimmed = rawFile.trim();
-  if (!trimmed) return null;
-  let rel = trimmed;
-  if (path.isAbsolute(trimmed)) {
-    const computed = path.relative(outputRoot, trimmed);
-    if (!computed || computed.startsWith('..') || path.isAbsolute(computed)) return null;
-    rel = computed;
-  }
-  const normalized = rel.replace(/\\/g, '/').replace(/^\.\//, '');
-  if (!normalized.toLowerCase().endsWith('.safetensors')) return null;
-  try { buildRemoteLoraPath(normalized); return normalized; } catch { return null; }
-}
+export type { RecentTrainedLoraItem } from './comfyRecentLoras.js';
 
 export function createComfyServerPlugin(deps: ComfyServerDeps = {}): PluginServerModule {
   return defineServerPlugin({
     activate(ctx: PluginContext) {
       const presetStore = new ComfyPresetStore(ctx.dataDir);
       const runner = createComfyRunner(ctx, presetStore, deps);
-      const recentTrainedLoras: RecentTrainedLoraItem[] = [];
-
+      const recent = createRecentLoraReader(ctx, runner.getOutputRoot);
       ctx.subscriptions.push({ dispose: () => runner.dispose() });
-
-      // Optional cross-plugin subscription: zero errors if trainer-studio is absent or disabled
-      ctx.events.on('train.artifact.delivered', (ev) => {
-        const outputRoot = runner.getOutputRoot();
-        const now = Date.now();
-        for (const rawFile of ev.loraFiles) {
-          const relPath = normalizeDeliveredLoraRelPath(rawFile, outputRoot);
-          if (!relPath) continue;
-          const idx = recentTrainedLoras.findIndex((item) => item.relPath.toLowerCase() === relPath.toLowerCase());
-          if (idx >= 0) recentTrainedLoras.splice(idx, 1);
-          recentTrainedLoras.unshift({
-            runId: ev.runId, jobName: ev.jobName, relPath,
-            fileName: path.posix.basename(relPath), comfyImported: ev.comfyImported, deliveredAt: now,
-          });
-        }
-        if (recentTrainedLoras.length > MAX_RECENT_TRAINED_LORAS) recentTrainedLoras.length = MAX_RECENT_TRAINED_LORAS;
-      });
 
       const scanAssets = () => scanLocalDesktopAssets({
         desktopExe: ctx.settings.get<string>('comfyDesktopExe', '').trim(),
@@ -108,7 +69,7 @@ export function createComfyServerPlugin(deps: ComfyServerDeps = {}): PluginServe
         const cachedCloudModels: CachedModelEntry[] = primaryStorage ? await primaryStorage.listCachedModels().catch(() => []) : [];
         return {
           ...local,
-          recentTrainedLoras: recentTrainedLoras.map((item) => ({ ...item })),
+          recentTrainedLoras: recent.read(), hasTrainerWorkload: recent.active(),
           hasComputeProvider: providers.length > 0,
           providers,
           pendingAllocations,
@@ -212,17 +173,41 @@ export function createComfyServerPlugin(deps: ComfyServerDeps = {}): PluginServe
           const target = resolveRunningTarget(parsedBody.target);
           if (!target.ok) return target.response;
           const body = parsedBody.body;
-          const parsed = validateRelativePathsInput(body.loras ?? body.syncLocalLoras ?? body.syncLoras, '.safetensors', true);
+          const refs = body.deliverySelection === undefined ? body.deliverySelections : [body.deliverySelection];
+          const picks = refs === undefined ? [] : Array.isArray(refs) && refs.length > 0 && refs.length <= 20 ? refs.map(parseDeliverySelection) : [null];
+          if (picks.some((pick) => !pick) || (body.deliverySelection !== undefined && body.deliverySelections !== undefined)) {
+            return { status: 400, body: { ok: false, error: '交付权重选择无效' } };
+          }
+          const parsed = validateRelativePathsInput(body.loras ?? body.syncLocalLoras ?? body.syncLoras ?? [], '.safetensors', picks.length === 0);
           if (!parsed.ok) return { status: 400, body: { ok: false, error: parsed.error } };
+          const verified: PreparedDelivery[] = [];
           try {
+            for (const pick of picks) {
+              if (!pick || verified.some((entry) => entry.selection.runId === pick.runId && entry.selection.index === pick.index)) continue;
+              const file = await prepareDeliveredLora(ctx, runner.getOutputRoot(), pick, req.signal);
+              const prior = verified.find((entry) => entry.remotePath === file.remotePath);
+              if (prior) {
+                file.dispose();
+                if (prior.relPath !== file.relPath || prior.sha256 !== file.sha256) throw new Error('选中的交付权重同步位置冲突');
+              } else verified.push(file);
+            }
+            const current = lookupPluginComfyRun(ctx, target.run.id);
+            if (!current || current.status !== 'running' || current.session?.id !== target.session.id || req.signal?.aborted) {
+              return { status: 409, body: { ok: false, stale: true, error: '当前 ComfyUI 任务已变化，未执行同步' } };
+            }
+            for (const file of verified) {
+              ensureLinksActive(ctx, { delivery: file });
+              await uploadDeliveredLora(target.provider, target.session, file, req.signal);
+            }
             const res = await runner.syncAssets({
               runId: target.run.id, provider: target.provider, session: target.session,
-              syncLoras: parsed.items, strictMissing: true, signal: req.signal,
+              syncLoras: parsed.items.filter((item) => !verified.some((file) => file.relPath === item)), strictMissing: true, signal: req.signal,
             });
-            return { body: { ok: true, syncedCount: res.loraFiles, loraFiles: res.loraFiles, uploaded: res.uploaded } };
+            const count = res.loraFiles + verified.length;
+            return { body: { ok: true, syncedCount: count, loraFiles: count, uploaded: [...verified.map(({ relPath, remotePath }) => ({ relPath, remotePath })), ...res.uploaded] } };
           } catch (err) {
             return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
-          }
+          } finally { for (const file of verified) file.dispose(); }
         },
       });
 
@@ -255,7 +240,10 @@ export function createComfyServerPlugin(deps: ComfyServerDeps = {}): PluginServe
         },
       });
 
-      ctx.registerRoute({ method: 'POST', path: '/start', handler: (req) => runner.start(req.body) });
+      ctx.registerRoute({ method: 'POST', path: '/launch-selection', handler: async (req) => ({
+        body: await previewComfyLinkedSelection(ctx, runner.getOutputRoot(), req.body, req.signal),
+      }) });
+      ctx.registerRoute({ method: 'POST', path: '/start', handler: (req) => runner.start(req.body, req.signal) });
       ctx.registerRoute({
         method: 'POST', path: '/restart-service',
         handler: (req) => { const p = parseControlRequestBody(req.body); return p.ok ? runner.restartService(p.target.runId) : p.response; },

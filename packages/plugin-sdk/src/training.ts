@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { SettingsFieldSchema } from './manifest.js';
 import type { NonFiniteTrainingLoss, TrainingDiagnostic, TrainingDiagnosticInput } from './trainingDiagnostics.js';
-import type { ModelProfile } from './modelProfile.js';
+import type { ModelAssetRole, ModelProfile } from './modelProfile.js';
 
 export const TrainingRecipeSchema = z.object({
   id: z.string().min(1),
@@ -41,6 +41,8 @@ export interface TrainJobSpec {
   disableSampling: boolean;
   cacheTextEmbeddings: boolean;
   resumeCheckpointPath?: string;
+  /** Resolved by the training workload from a registered storage provider. */
+  storageFavoriteRole?: ModelAssetRole;
   extraConfig: Record<string, unknown>;
 }
 
@@ -124,6 +126,7 @@ export interface TrainingEngine extends TrainingEngineV2Extensions {
   readonly id: string;
   readonly displayName: string;
   readonly description: string;
+  readonly supportsStorageFavorite?: true;
   getVersionInfo(): Promise<{ repoUrl?: string; pinnedRef: string; mode: 'pinned' | 'branch' | 'custom' }>;
   setPinnedRef?(ref: string): Promise<void>;
   checkUpstreamUpdate?(): Promise<{ currentRef: string; latestCommit: string | null; hasUpdate: boolean; message: string }>;

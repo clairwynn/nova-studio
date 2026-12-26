@@ -1,4 +1,5 @@
 import { provideMockDeliveryInventory } from './deliveryFixture.js';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -327,6 +328,7 @@ interface StorageMockOptions {
 
 interface TestWorldOptions {
   enableStorageCloud?: boolean;
+  realStorageSettings?: Record<string, unknown>;
   storageMock?: StorageMockOptions;
   coreSettings?: Record<string, unknown>;
 }
@@ -633,7 +635,12 @@ async function createTestWorld(opts: TestWorldOptions = {}): Promise<TestWorld> 
     return disp;
   };
 
-  if (opts.enableStorageCloud !== false) {
+  if (opts.realStorageSettings) {
+    const storage = await loadRealSiblingPlugin('storage-cloud');
+    const storageCtx = makePluginCtx(storage.manifest, storage.rootDir, path.join(appDataRoot, 'plugins', storage.manifest.id), true);
+    for (const [key, value] of Object.entries(opts.realStorageSettings)) storageCtx.settings.set(key, value);
+    await storage.plugin.activate(storageCtx);
+  } else if (opts.enableStorageCloud !== false) {
     registerStorage(opts.storageMock);
   }
 
@@ -783,6 +790,132 @@ function makeStartPayload(overrides: Record<string, unknown> = {}): Record<strin
     ...overrides,
   };
 }
+
+describe('P17 storage favorite into actual trainer and headless compiler', () => {
+  beforeAll(async () => {
+    await Promise.all(['storage-cloud', 'dataset-studio', 'engine-headless-lora', 'engine-custom-script'].map(loadRealSiblingPlugin));
+  }, 60_000);
+
+  it('uses trusted B version, file, checksum and role, rejects missing auth or stale references before acquire', async () => {
+    const token = 'hf_FakeP17FavoriteCredential_001';
+    const fakeModel = Buffer.from('synthetic model B pinned release');
+    const checksum = crypto.createHash('sha256').update(fakeModel).digest('hex');
+    const world = await createTestWorld({ realStorageSettings: { remoteCacheEnabled: true } });
+    const archiveDir = path.join(world.rootDir, 'favorite-archive');
+    world.createDatasetOnDisk('clean_ds', buildValidDatasetFiles(4));
+    const source = {
+      id: 'p17-model-b', name: 'Model B pinned', category: 'base_model', role: 'unet',
+      sourceType: 'huggingface', repoOrUrl: 'fixtures/model-b', revision: 'release/b2', filename: 'weights/model-b.safetensors',
+      targetSubdir: 'specific-variant', requiresAuth: true, sha256: checksum, approxBytes: fakeModel.length,
+    };
+    const created = await world.invokeTrainer('POST', '/sources', { body: source });
+    expect(created.status).toBe(201);
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response(null, { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const rawRequest = makeStartPayload({
+        storageFavorite: source.id, modelNameOrPath: 'fixtures/old-untrusted-a',
+        extraConfig: { modelNameOrPath: 'fixtures/other-untrusted-a', storageLocalDir: archiveDir },
+      });
+      const preview = await world.invokeTrainer<{ favorite: { identity: string } }>('POST', '/storage-favorite', { body: rawRequest });
+      const identity = preview.body.favorite?.identity;
+      expect(identity).toMatch(/^[a-f0-9]{64}$/);
+      expect(preview.body).toEqual({ ok: true, favorite: { id: source.id, identity, name: source.name, revision: source.revision, filename: source.filename, role: source.role } });
+      const listing = await world.invokeTrainer('GET', '/sources');
+      expect(listing.body).toMatchObject({ sources: [expect.objectContaining({ id: source.id, identity })] });
+      const body = { ...rawRequest, storageFavoriteIdentity: identity };
+      expect((await world.invokeTrainer('POST', '/start', { body: rawRequest })).status).toBe(400);
+      const missingToken = await world.invokeTrainer('POST', '/start', { body });
+      expect(missingToken.status).toBe(400);
+      expect(JSON.stringify(missingToken.body)).toContain('TOKEN_ACCESS_DENIED');
+      expect(world.compute.acquireCalls).toBe(0);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      world.setCoreSetting('hfToken', token);
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
+      const unavailable = await world.invokeTrainer('POST', '/start', { body });
+      expect(unavailable.status).toBe(400);
+      expect(JSON.stringify(unavailable.body)).toContain('MODEL_SOURCE_NOT_FOUND');
+      expect(world.compute.acquireCalls).toBe(0);
+      fetchMock.mockClear();
+      const uploads = new Map<string, string>();
+      vi.spyOn(world.compute.provider, 'uploadFile').mockImplementation(async (_session, localFile, remotePath) => {
+        uploads.set(remotePath, fs.readFileSync(localFile, 'utf8'));
+      });
+      const previewReport = await world.invokeTrainer<PreflightRouteResponse>('POST', '/preflight', { body });
+      expect(extractReport(previewReport.body).ok).toBe(true);
+      expect(previewReport.body).toMatchObject({ report: { assetBytesTotal: fakeModel.length } });
+      const started = await world.invokeTrainer<{ run: RunRecord }>('POST', '/start', { body });
+      expect(started.status, JSON.stringify(started.body)).toBe(200);
+      const terminal = await world.waitForRunTerminal(started.body.run.id);
+      expect(terminal.status, JSON.stringify(terminal.metrics)).toBe('completed');
+      const archiveFolders = fs.readdirSync(archiveDir);
+      expect(archiveFolders).toHaveLength(1);
+      const archivedManifest = fs.readFileSync(path.join(archiveDir, archiveFolders[0]!, 'run_manifest.json'), 'utf8');
+      expect(JSON.parse(archivedManifest)).toMatchObject({ runId: terminal.id, config: { storageFavorite: source.id, storageFavoriteIdentity: identity } });
+      expect(archivedManifest).not.toMatch(/untrusted-a|hf_Fake/);
+      expect(world.compute.acquireCalls).toBe(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      for (const [url, init] of fetchMock.mock.calls) {
+        expect(url).toBe('https://huggingface.co/fixtures/model-b/resolve/release/b2/weights/model-b.safetensors');
+        expect(init.headers).toMatchObject({ Authorization: `Bearer ${token}` });
+      }
+      const yaml = [...uploads.entries()].find(([key]) => key.endsWith('/job_config.yaml'))?.[1] ?? '';
+      expect(yaml).toContain(`name_or_path: /content/models/anima/favorite-${identity}/specific-variant/weights/model-b.safetensors`);
+      expect(yaml).not.toMatch(/Anima|untrusted-a|hf_Fake/);
+      const downloads = world.compute.execCalls.map(({ script }) => script).filter((script) => script.includes('__NOVA_DL__'));
+      expect(downloads).toHaveLength(1);
+      const encodedTasks = /NOVA_DL_TASKS_B64='([A-Za-z0-9+/=]+)'/.exec(downloads[0]!)?.[1] ?? '';
+      const downloadTasks = Buffer.from(encodedTasks, 'base64').toString('utf8');
+      expect(downloadTasks).toContain(checksum);
+      expect(downloadTasks).toContain(source.filename);
+      expect(downloadTasks).toContain(source.revision);
+      expect(JSON.parse(downloadTasks)).toEqual([expect.objectContaining({ role: 'unet', downloadMode: 'file', approxBytes: fakeModel.length })]);
+      const keyFor = (repo: string, revision: string, filename: string) =>
+        crypto.createHash('sha256').update(`huggingface|${repo}|${revision}|${filename}`).digest('hex');
+      expect(downloadTasks).toContain(keyFor(source.repoOrUrl, source.revision, source.filename));
+      expect(downloadTasks).not.toContain(keyFor('circlestone-labs/Anima', 'main', ''));
+      expect(downloadTasks).not.toContain(keyFor(source.repoOrUrl, 'main', source.filename));
+      expect(downloadTasks).not.toContain(token);
+      expect([...uploads.values()].some((content) => content.startsWith('{') && content.includes(token))).toBe(true);
+      expect(terminal.config.storageFavorite).toBe(source.id);
+      expect(JSON.stringify([preview.body, previewReport.body, terminal, world.runs.listLogs(started.body.run.id)])).not.toContain(token);
+
+      const deleted = await world.invokeTrainer('DELETE', '/sources/:id', { params: { id: source.id } });
+      expect(deleted.status).toBe(200);
+      expect((await world.invokeTrainer('POST', '/storage-favorite', { body })).body).toMatchObject({ ok: false });
+      expect((await world.invokeTrainer('POST', '/start', { body })).status).toBe(400);
+      const rebound = await world.invokeTrainer('POST', '/sources', { body: { ...source, revision: 'release/b3' } });
+      expect(rebound.status).toBe(201);
+      fetchMock.mockClear();
+      expect((await world.invokeTrainer('POST', '/storage-favorite', { body })).body).toMatchObject({ ok: false });
+      expect((await world.invokeTrainer('POST', '/preflight', { body })).status).toBe(400);
+      expect((await world.invokeTrainer('POST', '/start', { body })).status).toBe(400);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(world.compute.acquireCalls).toBe(1);
+
+      const freshPreview = await world.invokeTrainer<{ favorite: { identity: string } }>('POST', '/storage-favorite', { body: rawRequest });
+      const freshBody = { ...rawRequest, storageFavoriteIdentity: freshPreview.body.favorite.identity };
+      fetchMock.mockImplementationOnce(async () => {
+        expect((await world.invokeTrainer('DELETE', '/sources/:id', { params: { id: source.id } })).status).toBe(200);
+        expect((await world.invokeTrainer('POST', '/sources', { body: { ...source, revision: 'release/b4' } })).status).toBe(201);
+        return new Response(null, { status: 200 });
+      });
+      const changedDuringProbe = await world.invokeTrainer('POST', '/start', { body: freshBody });
+      expect(changedDuringProbe.status).toBe(400);
+      expect(JSON.stringify(changedDuringProbe.body)).toContain('MODEL_SOURCE_CHANGED');
+      expect(world.compute.acquireCalls).toBe(1);
+
+      const credentialLink = await world.invokeTrainer('POST', '/sources', { body: {
+        ...source, id: 'invalid-signed-credential', sourceType: 'direct_url', repoOrUrl: `https://cdn.example.com/model.safetensors?access_token=${token}`,
+      } });
+      expect(credentialLink.status).toBe(400);
+      expect(JSON.stringify(credentialLink.body)).not.toContain(token);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  }, 30_000);
+});
 
 function makeCivitaiGatedProfile(id = 'test_civitai_gated'): ModelProfile {
   return {

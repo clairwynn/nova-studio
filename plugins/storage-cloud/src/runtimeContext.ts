@@ -145,6 +145,7 @@ export async function buildSourceProviderStatus(ctx: PluginContext): Promise<Sou
     downloadConcurrency: settings.downloadConcurrency,
     computeAvailable,
     activeSessions,
+    trainFavoritesAvailable: ctx.registry.listTrainingEngines().some((engine) => engine.supportsStorageFavorite === true),
     remoteCacheEnabled: settings.remoteCacheEnabled,
     remoteCacheWriteBack: settings.remoteCacheWriteBack,
   };

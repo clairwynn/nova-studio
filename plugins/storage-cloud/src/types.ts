@@ -3,6 +3,7 @@ import {
   ModelAssetRoleSchema,
   ModelAssetSourceSchema,
   ModelAssetSourceTypeSchema,
+  StorageFavoriteIdSchema,
   type CloudDownloadStage,
   type ComputeProvider,
   type EnsureAssetsRequest,
@@ -34,7 +35,7 @@ export type CloudSourceType = z.infer<typeof CloudSourceTypeSchema>;
 export const ModelSourceCategorySchema = z.enum(['base_model', 'vae', 'lora', 'text_encoder', 'controlnet', 'other']);
 export type ModelSourceCategory = z.infer<typeof ModelSourceCategorySchema>;
 
-export const SourceIdSchema = z.string().trim().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/, '源 ID 仅允许小写字母、数字、点、下划线和连字符');
+export const SourceIdSchema = StorageFavoriteIdSchema;
 
 export const Sha256Schema = z.string().trim().regex(/^[0-9a-f]{64}$/i, 'SHA-256 必须为 64 位十六进制字符');
 
@@ -150,9 +151,11 @@ export interface ActiveSessionBrief { id: string; name: string; providerId: stri
 export interface SourceProviderStatus {
   hfEndpoint: string; usingMirror: boolean; hfTokenConfigured: boolean; modelscopeTokenConfigured: boolean;
   civitaiTokenConfigured: boolean; downloadConcurrency: number; computeAvailable: boolean; activeSessions: ActiveSessionBrief[];
+  trainFavoritesAvailable?: boolean;
   remoteCacheEnabled?: boolean; remoteCacheWriteBack?: boolean;
 }
-export interface ListSourcesResponse { ok: true; sources: ModelSourceEntry[]; status: SourceProviderStatus; }
+export type ListedModelSource = ModelSourceEntry & { identity?: string };
+export interface ListSourcesResponse { ok: true; sources: ListedModelSource[]; status: SourceProviderStatus; }
 export interface CreateSourceResponse { ok: true; source: ModelSourceEntry; }
 export interface DeleteSourceResponse { ok: true; id: string; }
 export interface CheckAccessResponse extends SourceAccessCheckResult { statusCode?: number; endpoint?: string; }
@@ -187,13 +190,9 @@ export interface ResolvedSourcePlan {
 }
 
 export interface SourceCheckOptions extends SourceAccessCheckOptions {
-  revision?: string;
-  filename?: string;
   hfEndpoint?: string;
-  preferMirror?: boolean;
   followRedirects?: boolean;
   fetchImpl?: FetchLike;
-  timeoutMs?: number;
 }
 
 export interface ParsedDownloadProgressEvent {

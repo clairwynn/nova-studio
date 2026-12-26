@@ -190,7 +190,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, plugi
             const isUser = p.sourceType === 'user';
             const meta = perms.length ? `· ${perms.length} 权限` : gDeps.length ? '· 依赖' : '';
             return (
-              <Card key={id} elevated className="p-4 space-y-3 min-w-0">
+              <Card key={id} data-testid={`plugin-manager-${id}`} elevated className="p-4 space-y-3 min-w-0">
                 <div className="flex items-center justify-between gap-2 min-w-0">
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <StatusDot tone={p.status === 'disabled' ? 'idle' : p.status} />
@@ -198,7 +198,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, plugi
                     <Badge className="tabular-nums">v{version}</Badge>
                     <Badge tone={isUser ? 'accent' : 'neutral'}>{isUser ? '外部' : '内置'}</Badge>
                   </div>
-                  <Switch checked={p.enabled} disabled={busy} onChange={(next) => act(id, next ? 'enable' : 'disable')} />
+                  <Switch aria-label={`启停 ${name}`} checked={p.enabled} disabled={busy} onChange={(next) => act(id, next ? 'enable' : 'disable')} />
                 </div>
                 <div className="flex items-center gap-1.5 min-w-0">
                   <p className="text-xs truncate min-w-0" style={S_SEC}>{desc.short || '暂无说明'}</p>

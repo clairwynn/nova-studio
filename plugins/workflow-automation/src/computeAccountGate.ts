@@ -1,0 +1,88 @@
+import type { ComputeAccount, ComputeOverview, ComputeProvider } from '@nova/plugin-sdk';
+import type { WorkflowNotifierPort, WorkflowQueueItem, WorkflowSettings } from './types.js';
+
+export interface ComputeGateResult { ok: boolean; accountId?: string; blockReason?: string }
+
+const pendingSwitch = new WeakMap<ComputeProvider, string>();
+const deny = (blockReason: string): ComputeGateResult => ({ ok: false, blockReason });
+const accountId = (value: unknown): string => typeof value === 'string' ? value.trim() : '';
+const usableBalance = (account: ComputeAccount): account is ComputeAccount & { balanceCu: number } =>
+  typeof account.balanceCu === 'number' && Number.isFinite(account.balanceCu) && account.balanceCu >= 0 && account.usageStale !== true;
+
+function inspectOverview(overview: ComputeOverview, notifier: WorkflowNotifierPort):
+  { accounts: ComputeAccount[]; active: ComputeAccount & { balanceCu: number }; overview: ComputeOverview } | { blockReason: string } {
+  if (!overview || typeof overview !== 'object' || !overview.connected || overview.error) {
+    const detail = overview?.error?.message ? notifier.redactSensitiveText(overview.error.message) : '未连接';
+    return { blockReason: '算力池状态不明，禁止盲目发车（' + detail + '）' };
+  }
+  if (overview.canMutate !== true) return { blockReason: '算力池当前不可写或无操作权限，禁止发车' };
+
+  const accounts = Array.isArray(overview.accounts) ? overview.accounts : [];
+  const declared = accountId(overview.activeAccountId);
+  const active = declared ? accounts.find((account) => accountId(account.id) === declared)
+    : accounts.length === 1 && accounts[0]?.active === true && accountId(accounts[0].id) ? accounts[0] : undefined;
+  if (!active) return { blockReason: declared ? '当前活跃算力账号状态不明，禁止盲目发车' : '算力池当前活跃账号身份不明，禁止盲目发车' };
+
+  const total = overview.totalBalanceCu;
+  if ((total !== undefined && (typeof total !== 'number' || !Number.isFinite(total) || total < 0)) || !usableBalance(active)) {
+    return { blockReason: '算力账号余额未知或状态不明，禁止盲目发车' };
+  }
+  return { accounts, active, overview };
+}
+
+export async function inspectProviderOverview(
+  provider: ComputeProvider, notifier: WorkflowNotifierPort, item: WorkflowQueueItem, settings: WorkflowSettings,
+): Promise<ComputeGateResult> {
+  const expected = accountId(item.payload.expectedAccountId);
+  if (item.payload.expectedAccountId !== undefined && !expected) return deny('核准算力账号无效，禁止发车');
+  const fetchOverview = async () => inspectOverview(await provider.getOverview({ bypassCache: true }), notifier);
+  let available: Awaited<ReturnType<typeof fetchOverview>>;
+  try { available = await fetchOverview(); }
+  catch (error) {
+    return deny('算力池状态探测失败，禁止盲目发车（' + notifier.redactSensitiveText(error instanceof Error ? error.message : String(error)) + '）');
+  }
+  if ('blockReason' in available) return deny(available.blockReason);
+  if (provider.supportsAccountBoundAcquire !== true) return deny('当前算力插件无法绑定核准账号，禁止发车');
+
+  const current = accountId(available.active.id);
+  if (expected && current !== expected) return deny('当前活跃账号与原核准账号不一致，禁止发车');
+  const pending = pendingSwitch.get(provider);
+  if (pending) {
+    if (current !== pending) return deny('上次自动切号尚未核实，请在算力池确认账号后重试');
+    pendingSwitch.delete(provider);
+  }
+  if (available.active.balanceCu >= settings.minBalanceCu || settings.minBalanceCu <= 0) return { ok: true, accountId: current };
+  if (expected || !item.autoSwitchAccountOnLowCu || typeof provider.switchAccount !== 'function') {
+    return deny('当前账号余额低于安全阈值，禁止发车');
+  }
+
+  const { sessions, forwards } = available.overview;
+  if (!Array.isArray(sessions) || !Array.isArray(forwards)) return deny('会话或端口转发状态未知，禁止自动切号');
+  if (forwards.length) return deny('有现存的端口转发，禁止自动切号');
+  const protectedGpu = /(?:^|[^a-z0-9])(?:g4|rtx[\s_-]*pro[\s_-]*6000)(?:$|[^a-z0-9])/i;
+  if (sessions.some((session) => session.status !== 'stopped' && (protectedGpu.test(session.hardware) || protectedGpu.test(session.gpuName ?? '')))) {
+    return deny('有受保护的 G4 会话，禁止自动切号');
+  }
+
+  const target = available.accounts.filter((account) => {
+    const id = accountId(account.id);
+    return id && id !== current && usableBalance(account) && account.balanceCu >= settings.minBalanceCu;
+  }).sort((a, b) => (b.balanceCu ?? 0) - (a.balanceCu ?? 0))[0];
+  if (!target) return deny('算力池可用账号余额均低于安全阈值，禁止发车');
+  const targetId = accountId(target.id);
+  pendingSwitch.set(provider, targetId);
+  try {
+    const switched = await provider.switchAccount(targetId);
+    if (!switched.ok) {
+      return deny('低余额自动切号失败：' + notifier.redactSensitiveText(switched.message));
+    }
+    const confirmed = await fetchOverview();
+    if ('blockReason' in confirmed || accountId(confirmed.active.id) !== targetId || confirmed.active.balanceCu < settings.minBalanceCu) {
+      return deny('自动切号结果未核实，已暂停派发');
+    }
+    pendingSwitch.delete(provider);
+    return { ok: true, accountId: targetId };
+  } catch (error) {
+    return deny('低余额自动切号结果未核实：' + notifier.redactSensitiveText(error instanceof Error ? error.message : String(error)));
+  }
+}

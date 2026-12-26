@@ -4,115 +4,106 @@ import {
 } from 'lucide-react';
 import type { PluginClientHost } from '@nova/plugin-sdk';
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, Input, Modal, ProgressBar, Select, Tabs } from '@nova/ui';
-import type { GridComparisonRow, QueueItemStatus, WorkflowQueueItem, WorkflowStateSnapshot } from './types.js';
+import type { GridComparisonRow, QueueItemStatus, WorkflowQueueItem } from './types.js';
 
-interface DatasetOption { id: string; name: string; fileCount?: number; totalBytes?: number; providerId?: string }
-interface DatasetsResponse { ok?: boolean; datasets?: DatasetOption[]; error?: string }
+import { datasetSelectionKey, makeTrainingPayload, readTrainerDraft, type DatasetOption, type TrainerDraft } from './trainerDraft.js';
+import { useWorkflowPageData } from './useWorkflowPageData.js';
+import { useTrainerDraftEstimate, type DraftCostInputs } from './useTrainerDraftEstimate.js';
+import { evaluateGridInputs, formatGridLr, MAX_GRID } from './workflowGridClient.js';
 
-const MAX_GRID = 12;
 const STATUS_META: Record<QueueItemStatus, { label: string; tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' }> = {
   queued: { label: '排队中', tone: 'accent' }, waiting_schedule: { label: '定时等待', tone: 'accent' }, dispatching: { label: '派发中', tone: 'accent' }, running: { label: '运行中', tone: 'success' },
   cancelling: { label: '取消中', tone: 'warning' }, relay_pending: { label: '待接力', tone: 'warning' }, paused: { label: '已暂停', tone: 'warning' },
   completed: { label: '已完成', tone: 'success' }, failed: { label: '失败', tone: 'danger' }, cancelled: { label: '已取消', tone: 'neutral' },
 };
 
-function parsePositiveList(raw: string, integerOnly: boolean): { values: number[]; error: string | null } {
-  const tokens = raw.split(/[,\s，]+/).map((s) => s.trim()).filter(Boolean);
-  if (!tokens.length) return { values: [], error: '至少填写 1 项' };
-  const values: number[] = [];
-  for (const tok of tokens) {
-    const n = Number(tok);
-    if (!Number.isFinite(n) || n <= 0 || (integerOnly && !Number.isInteger(n))) return { values: [], error: `「${tok}」须为${integerOnly ? '正整数' : '正数'}` };
-    values.push(n);
-  }
-  return { values, error: null };
-}
-
 const fmtDuration = (sec?: number | null): string => sec == null || !Number.isFinite(sec) ? '—' : sec < 60 ? `${Math.round(sec)}s` : `${Math.floor(sec / 60)}m${Math.round(sec % 60) ? ` ${Math.round(sec % 60)}s` : ''}`;
-const fmtLr = (lr: number | null): string => lr == null || !Number.isFinite(lr) ? '—' : lr < 0.01 ? lr.toExponential().replace(/\.?0+e/, 'e').replace('e+', 'e') : String(lr);
 const isSafeImgUrl = (u: string | null | undefined): u is string => Boolean(u && ((u.startsWith('/') && !u.startsWith('//')) || u.startsWith('https://') || u.startsWith('http://')));
-const clearInvalidDs = <T extends { datasetId: string }>(list: DatasetOption[]) => (p: T): T => p.datasetId && !list.some((d) => d.id === p.datasetId) ? { ...p, datasetId: '' } : p;
+
+const EMPTY_JOB = { title: '', datasetId: '', lr: '1e-4', rank: '16', steps: '1000', relay: false };
+const EMPTY_GRID = { name: 'lora-sweep', datasetId: '', lr: '5e-5, 1e-4, 2e-4', rank: '16, 32', steps: '1000', estCu: '2', relay: false };
 
 const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pluginId }) => {
-  const [state, setState] = useState<WorkflowStateSnapshot | null>(null);
-  const [datasets, setDatasets] = useState<DatasetOption[]>([]); const [datasetsLoaded, setDatasetsLoaded] = useState(false); const [datasetsError, setDatasetsError] = useState<string | null>(null);
+  const { state, datasets, datasetsLoaded, datasetsError, loadAll, loadDatasets, loadState, invalidate } = useWorkflowPageData(host, pluginId);
+  const [jobDraft, setJobDraft] = useState<TrainerDraft | null>(null), [gridDraft, setGridDraft] = useState<TrainerDraft | null>(null);
+  const consumedHandoff = useRef<number | null>(null);
   const [tab, setTab] = useState('queue');
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
-  const dsReqRef = useRef(0);
-  const [addOpen, setAddOpen] = useState(false);
-  const [job, setJob] = useState({ title: '', datasetId: '', lr: '1e-4', rank: '16', steps: '1000', relay: false });
-  const [grid, setGrid] = useState({ name: 'lora-sweep', datasetId: '', lr: '5e-5, 1e-4, 2e-4', rank: '16, 32', steps: '1000', estCu: '2', relay: false });
-
-  const loadState = useCallback(async () => {
-    try { setState(await host.fetchJson<WorkflowStateSnapshot>(`/api/plugins/${pluginId}/state`)); }
-    catch (err) { host.toast('error', '读取自动化队列失败', err instanceof Error ? err.message : String(err)); }
-  }, [host, pluginId]);
-
-  const loadDatasets = useCallback(async () => {
-    const reqId = ++dsReqRef.current;
-    try {
-      const res = await host.fetchJson<DatasetsResponse>(`/api/plugins/${pluginId}/datasets`);
-      if (reqId !== dsReqRef.current) return;
-      if (res && res.ok === false) throw new Error(res.error || '读取数据集失败');
-      const list = Array.isArray(res?.datasets) ? res.datasets.filter((d) => d && typeof d.id === 'string' && d.id.trim().length > 0) : [];
-      setDatasets(list); setDatasetsError(null); setDatasetsLoaded(true);
-      setJob(clearInvalidDs(list)); setGrid(clearInvalidDs(list));
-    } catch (err) {
-      if (reqId !== dsReqRef.current) return;
-      setDatasets([]); setDatasetsError(err instanceof Error ? err.message : String(err)); setDatasetsLoaded(true);
-      setJob(clearInvalidDs([])); setGrid(clearInvalidDs([]));
-    }
-  }, [host, pluginId]);
-
-  const loadAll = useCallback(() => { void loadState(); void loadDatasets(); }, [loadState, loadDatasets]);
+  const [addOpen, setAddOpen] = useState(false), [autoSwitch, setAutoSwitch] = useState(false);
+  const [job, setJob] = useState(EMPTY_JOB), [grid, setGrid] = useState(EMPTY_GRID);
+  const draftEstimate = useTrainerDraftEstimate(host);
+  const discardJobDraft = () => { setJobDraft(null); setAutoSwitch(false); if (jobDraft) { draftEstimate.cancel(); setJob(EMPTY_JOB); } };
+  const discardGridDraft = () => { setGridDraft(null); if (gridDraft) { draftEstimate.cancel(); setGrid(EMPTY_GRID); } };
+  const closeAdd = () => { discardJobDraft(); setAddOpen(false); };
 
   useEffect(() => {
     loadAll();
-    return host.subscribe((ev) => {
+    let capabilityTimer: ReturnType<typeof setTimeout> | undefined;
+    const off = host.subscribe((ev) => {
       if (ev.type === 'dataset.changed') { void loadDatasets(); return; }
-      if (ev.type === 'plugin.changed') { loadAll(); return; }
+      if (ev.type === 'plugin.changed') { invalidate(); clearTimeout(capabilityTimer); capabilityTimer = setTimeout(loadAll, 100); return; }
       if (ev.type === 'workflow.queue.updated' || ev.type === 'run.updated' || (ev.type === 'settings.changed' && ev.scope === pluginId)) void loadState();
     });
-  }, [host, loadAll, loadDatasets, loadState, pluginId]);
+    return () => { off(); clearTimeout(capabilityTimer); invalidate(); };
+  }, [host, loadAll, loadDatasets, loadState, pluginId, invalidate]);
 
-  const findDataset = useCallback((id: string): DatasetOption | null => (datasetsError || !id ? null : datasets.find((d) => d.id === id) ?? null), [datasets, datasetsError]);
-  const jobDs = findDataset(job.datasetId), gridDs = findDataset(grid.datasetId), engineId = state?.capabilities.trainingEngineIds[0] ?? '';
+  useEffect(() => {
+    const handoff = host.handoff;
+    if (!handoff || consumedHandoff.current === handoff.id) return;
+    consumedHandoff.current = handoff.id;
+    const parsed = readTrainerDraft(handoff);
+    if (!parsed) { host.toast('warning', '无法读取训练配置', '请返回训练页检查数据集与训练参数'); return; }
+    draftEstimate.cancel();
+    const { draft, estimatedCu, autoRelayOnDisconnect: relay } = parsed;
+    const common = { datasetId: datasetSelectionKey({ id: draft.datasetId, providerId: draft.datasetProviderId, name: '' }), lr: String(draft.learningRate), rank: String(draft.loraRank), steps: String(draft.steps), relay };
+    if (parsed.mode === 'queue') {
+      setGridDraft(null); setGrid(EMPTY_GRID);
+      setJob({ title: draft.jobName, ...common }); setJobDraft(parsed); setAutoSwitch(false); setTab('queue'); setAddOpen(true);
+    } else {
+      setJobDraft(null); setJob(EMPTY_JOB); setAutoSwitch(false);
+      setGrid({ name: draft.jobName, estCu: String(estimatedCu ?? 0), ...common }); setGridDraft(parsed); setTab('grid'); setAddOpen(false);
+    }
+  }, [draftEstimate.cancel, host, host.handoff]);
+
+  const findDataset = useCallback((id: string): DatasetOption | null => (datasetsError || !id ? null : datasets.find((d) => datasetSelectionKey(d) === id) ?? null), [datasets, datasetsError]);
+  const jobDs = findDataset(job.datasetId), gridDs = findDataset(grid.datasetId);
+  const liveEngines = state?.capabilities.trainingEngineIds ?? [];
+  const engineId = liveEngines[0] ?? '';
+  const draftBlocked = (source: TrainerDraft | null): boolean => Boolean(source && (!state?.capabilities.trainingAvailable || !liveEngines.includes(source.draft.engineId)));
+  const draftNotice = (source: TrainerDraft | null) => source && <div className="text-xs" data-testid="workflow-trainer-draft">
+    {draftBlocked(source) ? '当前训练引擎不可用，等待插件恢复' : [source.draft.engineId, source.draft.profileId || source.draft.recipeId, source.draft.hardware || '默认显卡'].join(' · ')}
+  </div>;
   const datasetHint = (selectedId: string): string | null =>
     !datasetsLoaded ? '正在加载数据集...' : datasetsError ? '数据集列表读取失败' : !datasets.length ? '暂无可用数据集，请先在数据集插件导入' : !findDataset(selectedId) ? '请选择数据集后再提交' : null;
 
-  const renderDatasetSelect = (value: string, onPick: (v: string) => void) => {
+  const renderDatasetSelect = (id: string, value: string, onPick: (v: string) => void) => {
     const hint = datasetHint(value);
     const placeholder = !datasetsLoaded ? '加载中...' : datasetsError ? '数据集读取失败' : !datasets.length ? '暂无可用数据集' : '请选择数据集';
     return (
       <div>
-        <label className="text-xs font-medium">数据集</label>
-        <Select value={value} disabled={!datasetsLoaded || Boolean(datasetsError) || !datasets.length} onChange={(e) => onPick(e.target.value)}>
+        <label className="text-xs font-medium" htmlFor={id}>数据集</label>
+        <Select id={id} value={value} disabled={!datasetsLoaded || Boolean(datasetsError) || !datasets.length} onChange={(e) => onPick(e.target.value)}>
           <option value="">{placeholder}</option>
-          {datasets.map((d) => <option key={`${d.providerId ?? ''}:${d.id}`} value={d.id}>{d.name}{typeof d.fileCount === 'number' ? ` (${d.fileCount} 文件)` : ''}</option>)}
+          {datasets.map((d) => <option key={`${d.providerId ?? ''}:${d.id}`} value={datasetSelectionKey(d)}>{d.name}{typeof d.fileCount === 'number' ? ` (${d.fileCount} 文件)` : ''}</option>)}
         </Select>
         {hint ? <div className="text-[11px] mt-1" style={{ color: datasetsError || !datasets.length ? 'var(--nova-red)' : 'var(--nova-amber)' }}>{hint}</div> : null}
       </div>
     );
   };
 
-  const gridEval = useMemo(() => {
-    const lr = parsePositiveList(grid.lr, false), rk = parsePositiveList(grid.rank, true), st = parsePositiveList(grid.steps, true);
-    const est = Number(grid.estCu), perJobCu = Number.isFinite(est) && est >= 0 ? est : 0;
-    const errors: string[] = [];
-    if (lr.error) errors.push(`学习率：${lr.error}`); if (lr.values.length > 4) errors.push('学习率最多 4 项');
-    if (rk.error) errors.push(`Rank：${rk.error}`); if (rk.values.length > 4) errors.push('Rank 最多 4 项');
-    if (st.error) errors.push(`步数：${st.error}`); if (st.values.length > 3) errors.push('步数最多 3 项');
-    const total = lr.values.length * rk.values.length * st.values.length;
-    if (total > MAX_GRID) errors.push(`总组合数 ${total} 超过硬上限 ${MAX_GRID}，请缩减参数轴`);
-    const titles: string[] = [];
-    if (!errors.length) {
-      let i = 1;
-      for (const l of lr.values) for (const r of rk.values) for (const s of st.values) titles.push(`${grid.name.trim() || 'sweep'} #${String(i++).padStart(2, '0')} (lr=${fmtLr(l)}, r=${r}, s=${s})`);
-    }
-    const estTotal = Number((total * perJobCu).toFixed(2));
-    return { lr: lr.values, rk: rk.values, st: st.values, perJobCu, total, estTotal, overBudget: state ? estTotal > state.maxTotalCuBudget : false, errors, titles };
-  }, [grid, state]);
+  const gridEval = useMemo(() => evaluateGridInputs(grid), [grid]);
+
+  const jobInputs: DraftCostInputs = { datasetKey: job.datasetId, learningRates: [Number(job.lr)], loraRanks: [Number(job.rank)], stepsList: [Number(job.steps)] };
+  const gridInputs: DraftCostInputs = { datasetKey: grid.datasetId, learningRates: gridEval.lr, loraRanks: gridEval.rk, stepsList: gridEval.st };
+  const jobCu = draftEstimate.getCost(jobDraft, jobInputs), gridCu = draftEstimate.getCost(gridDraft, gridInputs);
+  const gridCost = gridDraft ? gridCu : gridEval.perJobCu;
+  const gridTotalCu = gridCost === null ? null : Number((gridEval.total * gridCost).toFixed(2));
+  const quoteStatus = (source: TrainerDraft | null, inputs: DraftCostInputs, amount: number | null, allowQuote: boolean) => source && (
+    <div className="flex items-center gap-2 text-xs" data-testid="workflow-draft-estimate">
+      {amount === null ? <>参数已修改或原估算缺失。<Button size="sm" variant="secondary" disabled={!allowQuote || draftEstimate.busy} onClick={() => void draftEstimate.reestimate(source, inputs)}>重新估算 CU</Button></> : <span>预计每项 {amount} CU</span>}
+    </div>
+  );
 
   const bestLoss = useMemo(() => {
     const vals = (state?.comparisons ?? []).filter((r) => r.status === 'completed' && typeof r.finalLoss === 'number' && Number.isFinite(r.finalLoss)).map((r) => r.finalLoss as number);
@@ -120,7 +111,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   }, [state]);
 
   const act = useCallback(async (path: string, body: unknown, okMsg: string): Promise<boolean> => {
-    if (busyRef.current) return false;
+    if (busyRef.current || host.isPluginActive?.(pluginId) === false) return false;
     busyRef.current = true; setBusy(true);
     try {
       const res = await host.fetchJson<{ ok?: boolean; error?: string }>(`/api/plugins/${pluginId}${path}`, { method: 'POST', body: JSON.stringify(body) });
@@ -132,26 +123,28 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   }, [host, loadState, pluginId]);
 
   const handleAddSingle = async () => {
+    if (draftBlocked(jobDraft) || (jobDraft && jobCu === null)) return;
     if (!jobDs) { host.toast('warning', datasetHint(job.datasetId) || '请选择有效数据集'); return; }
     const title = job.title.trim(), lr = Number(job.lr), rank = Number(job.rank), steps = Number(job.steps);
     if (!title || !Number.isFinite(lr) || lr <= 0 || !Number.isInteger(rank) || rank <= 0 || !Number.isInteger(steps) || steps <= 0) {
       host.toast('warning', '请填写合法的任务标题、LR、Rank 与步数'); return;
     }
-    const payload: Record<string, unknown> = { datasetId: jobDs.id, learningRate: lr, loraRank: rank, steps, ...(jobDs.providerId ? { datasetProviderId: jobDs.providerId } : {}), ...(engineId ? { engineId } : {}) };
-    if (await act('/queue', { kind: 'train_single', title, payload, autoRelayOnDisconnect: job.relay, notifyOnFinish: true }, '已加入队列')) {
-      setAddOpen(false); setJob((p) => ({ ...p, title: '' }));
+    const payload = makeTrainingPayload(jobDraft, jobDs, jobDraft?.draft.engineId ?? engineId, { ...(jobDraft ? { jobName: title } : {}), learningRate: lr, loraRank: rank, steps, autoRelayOnDisconnect: job.relay });
+    if (await act('/queue', { kind: 'train_single', title, payload, ...(jobCu !== null ? { estimatedCu: jobCu } : {}), autoRelayOnDisconnect: job.relay, autoSwitchAccountOnLowCu: autoSwitch, notifyOnFinish: true }, '已加入队列')) {
+      closeAdd();
+      if (!jobDraft) setJob((p) => ({ ...p, title: '' }));
     }
   };
 
   const handleGridSubmit = async () => {
-    if (gridEval.errors.length) return;
+    if (gridEval.errors.length || draftBlocked(gridDraft) || gridCost === null) return;
     if (!gridDs) { host.toast('warning', datasetHint(grid.datasetId) || '请选择有效数据集'); return; }
     const name = grid.name.trim() || 'lora-sweep';
-    const baseJobSpec: Record<string, unknown> = { title: name, datasetId: gridDs.id, ...(gridDs.providerId ? { datasetProviderId: gridDs.providerId } : {}), ...(engineId ? { engineId } : {}) };
+    const baseJobSpec = makeTrainingPayload(gridDraft, gridDs, gridDraft?.draft.engineId ?? engineId, { title: name, autoRelayOnDisconnect: grid.relay });
     if (await act('/grid-enqueue', {
       batchName: name, baseJobSpec, axes: { learningRates: gridEval.lr, loraRanks: gridEval.rk, stepsList: gridEval.st },
-      maxCombinations: MAX_GRID, estimatedCuPerJob: gridEval.perJobCu, autoRelayOnDisconnect: grid.relay, notifyOnFinish: true,
-    }, `已创建 ${gridEval.total} 组网格任务`)) setTab('queue');
+      maxCombinations: MAX_GRID, estimatedCuPerJob: gridCost, autoRelayOnDisconnect: grid.relay, notifyOnFinish: true,
+    }, `已创建 ${gridEval.total} 组网格任务`)) { discardGridDraft(); setTab('queue'); }
   };
 
   const counts = state?.counts ?? { running: 0, queued: 0, paused: 0, completed: 0, failed: 0, cancelled: 0, total: 0 };
@@ -169,7 +162,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         <div className="flex items-center gap-2">
           <Button variant="secondary" size="sm" onClick={loadAll}><RefreshCw className="w-3.5 h-3.5" />刷新</Button>
           <Button variant="secondary" size="sm" disabled={busy} onClick={() => void act('/notify-test', {}, '通知测试已发送')}><Shield className="w-3.5 h-3.5" />通知测试</Button>
-          <Button variant="secondary" size="sm" onClick={() => { void loadDatasets(); setAddOpen(true); }}><Plus className="w-3.5 h-3.5" />入队</Button>
+          <Button variant="secondary" size="sm" disabled={busy} onClick={() => { discardJobDraft(); discardGridDraft(); void loadDatasets(); setTab('queue'); setAddOpen(true); }}><Plus className="w-3.5 h-3.5" />入队</Button>
           <Button variant={state?.paused ? 'primary' : 'secondary'} size="sm" disabled={busy || !state} onClick={() => void act(state?.paused ? '/resume' : '/pause', state?.paused ? { resetCircuitBreaker: state.circuitBreaker.tripped } : { reason: '用户手动暂停' }, state?.paused ? '队列已恢复' : '队列已暂停')}>
             {state?.paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}{state?.paused ? '恢复队列' : '暂停队列'}
           </Button>
@@ -192,7 +185,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       ) : null}
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <Tabs value={tab} onChange={setTab} options={[{ value: 'queue', label: '队列' }, { value: 'grid', label: '网格实验' }, { value: 'compare', label: '对比矩阵' }]} />
+        <Tabs value={tab} onChange={(next) => { if (next !== 'grid') discardGridDraft(); setTab(next); }} options={[{ value: 'queue', label: '队列' }, { value: 'grid', label: '网格实验' }, { value: 'compare', label: '对比矩阵' }]} />
         {state ? <div className="flex items-center gap-3 min-w-[220px] text-xs tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}><span>CU {state.totalSpentCu.toFixed(1)} / {state.maxTotalCuBudget}</span><ProgressBar value={budgetPct} className="w-28" /></div> : null}
       </div>
 
@@ -231,13 +224,14 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
             <CardHeader><CardTitle className="flex items-center gap-2"><Sliders className="w-4 h-4" />参数轴配置</CardTitle></CardHeader>
             <CardContent className="space-y-3">
               <div><label className="text-xs font-medium">批次名称</label><Input value={grid.name} onChange={(e) => setGrid((p) => ({ ...p, name: e.target.value }))} /></div>
-              {renderDatasetSelect(grid.datasetId, (datasetId) => setGrid((p) => ({ ...p, datasetId })))}
+              {draftNotice(gridDraft)}
+              {renderDatasetSelect('workflow-grid-dataset', grid.datasetId, (datasetId) => setGrid((p) => ({ ...p, datasetId })))}
               <div><label className="text-xs font-medium">学习率 (≤4 项，逗号分隔)</label><Input value={grid.lr} onChange={(e) => setGrid((p) => ({ ...p, lr: e.target.value }))} /></div>
               <div><label className="text-xs font-medium">LoRA Rank (≤4 项，逗号分隔)</label><Input value={grid.rank} onChange={(e) => setGrid((p) => ({ ...p, rank: e.target.value }))} /></div>
               <div><label className="text-xs font-medium">训练步数 (≤3 项，逗号分隔)</label><Input value={grid.steps} onChange={(e) => setGrid((p) => ({ ...p, steps: e.target.value }))} /></div>
-              <div><label className="text-xs font-medium">单任务预计 CU</label><Input type="number" min="0" step="0.5" value={grid.estCu} onChange={(e) => setGrid((p) => ({ ...p, estCu: e.target.value }))} /></div>
+              {gridDraft ? quoteStatus(gridDraft, gridInputs, gridCu, Boolean(gridDs && !gridEval.errors.length && !draftBlocked(gridDraft))) : <div><label className="text-xs font-medium">单任务预计 CU</label><Input type="number" min="0" step="0.5" value={grid.estCu} onChange={(e) => setGrid((p) => ({ ...p, estCu: e.target.value }))} /></div>}
               <label className="inline-flex items-center gap-2 text-xs cursor-pointer"><input type="checkbox" checked={grid.relay} onChange={(e) => setGrid((p) => ({ ...p, relay: e.target.checked }))} />掉卡自动接力续训（上限 3 次）</label>
-              <div className="flex justify-end"><Button variant="primary" disabled={busy || gridEval.errors.length > 0 || !gridDs} onClick={() => void handleGridSubmit()}>加入队列 ({gridEval.total}/{MAX_GRID})</Button></div>
+              <div className="flex justify-end"><Button variant="primary" disabled={busy || gridEval.errors.length > 0 || !gridDs || draftBlocked(gridDraft) || gridCost === null} onClick={() => void handleGridSubmit()}>加入队列 ({gridEval.total}/{MAX_GRID})</Button></div>
             </CardContent>
           </Card>
           <Card elevated>
@@ -245,7 +239,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
             <CardContent className="space-y-2.5 text-xs">
               {gridEval.errors.map((err) => <div key={err} className="flex items-center gap-1.5 font-medium" style={{ color: 'var(--nova-red)' }}><XCircle className="w-3.5 h-3.5 shrink-0" />{err}</div>)}
               {!gridEval.errors.length ? <>
-                <div className="tabular-nums" style={{ color: gridEval.overBudget ? 'var(--nova-amber)' : 'var(--nova-text-secondary)' }}>预计总消耗：{gridEval.estTotal} CU{gridEval.overBudget ? '（超过当前预算上限）' : ''}</div>
+                <div className="tabular-nums">{gridTotalCu === null ? '等候重新估算 CU' : <>预计总消耗：{gridTotalCu} CU{state && gridTotalCu > state.maxTotalCuBudget ? '（超过当前预算上限）' : ''}</>}</div>
                 <div className="space-y-1 max-h-64 overflow-y-auto">{gridEval.titles.map((t) => <div key={t} className="px-2.5 py-1.5 rounded-lg font-mono text-[11px]" style={{ background: 'var(--nova-surface)' }}>{t}</div>)}</div>
               </> : null}
             </CardContent>
@@ -263,7 +257,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
             return (
               <tr key={row.queueId} style={{ borderBottom: '1px solid var(--nova-border)' }}>
                 <td className="py-2.5 pr-3 font-medium">{row.title}</td>
-                <td className="py-2.5 px-2 tabular-nums">{fmtLr(row.learningRate)}</td>
+                <td className="py-2.5 px-2 tabular-nums">{row.learningRate === null ? '—' : formatGridLr(row.learningRate)}</td>
                 <td className="py-2.5 px-2 tabular-nums">{row.loraRank ?? '—'}</td>
                 <td className="py-2.5 px-2 tabular-nums">{row.finalLoss != null ? row.finalLoss.toFixed(4) : '—'}{isBest ? <CheckCircle2 className="w-3.5 h-3.5 inline ml-1" style={{ color: 'var(--nova-green)' }} /> : null}</td>
                 <td className="py-2.5 px-2 tabular-nums">{fmtDuration(row.durationSec)}</td>
@@ -275,17 +269,20 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         </table></CardContent></Card>
       )}
 
-      <Modal open={addOpen} title="新增排队任务" onClose={() => setAddOpen(false)}>
+      <Modal open={addOpen} title="新增排队任务" onClose={closeAdd}>
         <div className="space-y-3">
-          <div><label className="text-xs font-medium">任务标题</label><Input value={job.title} onChange={(e) => setJob((p) => ({ ...p, title: e.target.value }))} placeholder="anima_run_v1" /></div>
-          {renderDatasetSelect(job.datasetId, (datasetId) => setJob((p) => ({ ...p, datasetId })))}
+          <div><label className="text-xs font-medium">任务标题</label><Input data-testid="workflow-job-title" value={job.title} onChange={(e) => setJob((p) => ({ ...p, title: e.target.value }))} placeholder="anima_run_v1" /></div>
+          {draftNotice(jobDraft)}
+          {renderDatasetSelect('workflow-job-dataset', job.datasetId, (datasetId) => setJob((p) => ({ ...p, datasetId })))}
           <div className="grid grid-cols-3 gap-2">
             <div><label className="text-xs font-medium">LR</label><Input value={job.lr} onChange={(e) => setJob((p) => ({ ...p, lr: e.target.value }))} /></div>
             <div><label className="text-xs font-medium">Rank</label><Input value={job.rank} onChange={(e) => setJob((p) => ({ ...p, rank: e.target.value }))} /></div>
-            <div><label className="text-xs font-medium">步数</label><Input value={job.steps} onChange={(e) => setJob((p) => ({ ...p, steps: e.target.value }))} /></div>
+            <div><label className="text-xs font-medium">步数</label><Input data-testid="workflow-job-steps" value={job.steps} onChange={(e) => setJob((p) => ({ ...p, steps: e.target.value }))} /></div>
           </div>
           <label className="inline-flex items-center gap-2 text-xs cursor-pointer"><input type="checkbox" checked={job.relay} onChange={(e) => setJob((p) => ({ ...p, relay: e.target.checked }))} />掉卡自动接力续训</label>
-          <div className="flex justify-end gap-2"><Button variant="secondary" onClick={() => setAddOpen(false)}>取消</Button><Button variant="primary" disabled={busy || !job.title.trim() || !jobDs} onClick={() => void handleAddSingle()}>确认入队</Button></div>
+          {!jobDraft?.draft.expectedAccountId && <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={autoSwitch} onChange={(e) => setAutoSwitch(e.target.checked)} />余额低于阈值时切换至可核实账号</label>}
+          {quoteStatus(jobDraft, jobInputs, jobCu, Boolean(jobDs && !draftBlocked(jobDraft)))}
+          <div className="flex justify-end gap-2"><Button variant="secondary" onClick={closeAdd}>取消</Button><Button variant="primary" disabled={busy || !job.title.trim() || !jobDs || draftBlocked(jobDraft) || Boolean(jobDraft && jobCu === null)} onClick={() => void handleAddSingle()}>确认入队</Button></div>
         </div>
       </Modal>
     </div>

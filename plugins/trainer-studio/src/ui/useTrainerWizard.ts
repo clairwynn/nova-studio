@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ModelProfile, PluginClientHost, RunRecord, TrainingRecipe } from '@nova/plugin-sdk';
-import { applyRunConfigToWizardState, getRunMetrics, type ApplyRunConfigOptions } from './monitorTypes.js';
+import { applyRunConfigToWizardState, type ApplyRunConfigOptions } from './monitorTypes.js';
 import {
   applyAutoFixPatch, applyPresetToState, applyProfileDefaultsRespectingDirty,
   applyRecipeDefaultsRespectingDirty, buildEstimateRequest, buildStartTrainRequest,
   createDefaultWizardState, DEFAULT_GPU_TIERS, extractDatasetIdFromUrl,
   extractPreflightReportFromError, extractPreflightReportFromResponse, extractPresetConfig,
   findCatalogSmokeSupport, pruneUnsupportedDirtyFields, resolveDefaultEnableSmokeTest, serializeTrainJson,
-  type CatalogResponse, type DatasetCatalogItem, type EstimateResponse,
+  type CatalogResponse, type DatasetCatalogItem, type EngineCatalogItem, type EstimateResponse,
   type TrainerPreflightReport, type UserTrainingPreset, type WizardFormState, type WizardPreflightResponse,
 } from './wizardTypes.js';
+import { useFavoriteSource } from './useFavoriteSource.js';
+import { useTrainerCatalogEvents } from './useTrainerCatalogEvents.js';
 
 const EMPTY_CATALOG: CatalogResponse = {
   engines: [], profiles: [], datasets: [], providers: [], presets: [],
@@ -23,6 +25,13 @@ const RESTORED_DIRTY_KEYS: readonly string[] = [
   'disableSampling', 'sampleEvery', 'samplePrompts', 'resumeCheckpointPath', 'modelNameOrPath',
 ];
 const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+const supportsFavoriteLanding = (engine?: EngineCatalogItem): boolean =>
+  engine?.supportsStorageFavorite === true && (engine.profiles.length > 0 || engine.recipes.length > 0);
+const findUniqueDataset = (datasets: DatasetCatalogItem[], id: string): DatasetCatalogItem | undefined => {
+  if (!id) return undefined;
+  const matches = datasets.filter((dataset) => dataset.id === id);
+  return matches.length === 1 ? matches[0] : undefined;
+};
 
 export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPath?: string) {
   const [catalog, setCatalog] = useState<CatalogResponse>(EMPTY_CATALOG);
@@ -39,37 +48,59 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [updateMsg, setUpdateMsg] = useState('');
 
-  const dirtyRef = useRef<Set<string>>(new Set()), smokeSeenRef = useRef<string[]>([]), seenSmokeRunsRef = useRef<Set<string>>(new Set());
-  const pendingDatasetRef = useRef(''), lastUrlDatasetRef = useRef('');
+  const dirtyRef = useRef<Set<string>>(new Set()), smokeSeenRef = useRef<string[]>([]);
+  const pendingDatasetRef = useRef(''), lastUrlDatasetRef = useRef(''), lastFavoriteRef = useRef(''), catalogSeqRef = useRef(0);
+  const pendingFavoriteEngineRef = useRef(false);
+  const lastEstimateBodyRef = useRef('');
   const estimateSeqRef = useRef(0), preflightSeqRef = useRef(0), immediateEstimateRef = useRef(false);
 
-  const clearPreflight = useCallback(() => { setPreflightReport(null); setPreflightModalOpen(false); }, []);
+  const clearPreflight = useCallback(() => { preflightSeqRef.current++; setPreflighting(false); setPreflightReport(null); setPreflightModalOpen(false); }, []);
   const syncDatasetFromLocation = useCallback(() => {
-    if (typeof window === 'undefined') return '';
+    if (typeof window === 'undefined') return false;
     const id = extractDatasetIdFromUrl(window.location.search, window.location.hash);
-    if (id && id !== lastUrlDatasetRef.current) { lastUrlDatasetRef.current = id; pendingDatasetRef.current = id; }
-    return id;
-  }, []);
-  const hasUrlDataset = useMemo(() => (typeof window !== 'undefined' ? Boolean(extractDatasetIdFromUrl(window.location.search, window.location.hash)) : false), []);
+    if (id && id !== lastUrlDatasetRef.current) pendingDatasetRef.current = id;
+    lastUrlDatasetRef.current = id;
+    const params = new URLSearchParams(window.location.search);
+    const favorite = params.get('storageFavorite')?.trim() || '', identity = params.get('storageFavoriteIdentity')?.trim() || '';
+    const selected = favorite ? JSON.stringify([favorite, identity]) : '';
+    const newFavorite = Boolean(selected && selected !== lastFavoriteRef.current);
+    if (newFavorite) {
+      pendingFavoriteEngineRef.current = true;
+      clearPreflight(); setForm((prev) => ({ ...prev, storageFavorite: favorite, storageFavoriteIdentity: identity }));
+    }
+    lastFavoriteRef.current = selected;
+    return newFavorite;
+  }, [clearPreflight]);
+  const hasUrlDataset = useMemo(() => typeof window !== 'undefined' && Boolean(
+    extractDatasetIdFromUrl(window.location.search, window.location.hash) || new URLSearchParams(window.location.search).has('storageFavorite'),
+  ), [subPath]);
 
   const loadCatalog = useCallback(async () => {
+    if (host.isPluginActive?.(pluginId) === false) return;
+    const seq = ++catalogSeqRef.current;
     try {
       const res = await host.fetchJson<CatalogResponse>(`/api/plugins/${pluginId}/catalog`);
+      if (seq !== catalogSeqRef.current) return;
       const seen = Array.isArray(res.smokeSeenProfileIds) ? res.smokeSeenProfileIds : [];
       const norm: CatalogResponse = { ...EMPTY_CATALOG, ...res, smokeSeenProfileIds: seen, gpuTiers: res.gpuTiers?.length ? res.gpuTiers : [...DEFAULT_GPU_TIERS] };
       smokeSeenRef.current = seen;
       setCatalog(norm);
       syncDatasetFromLocation();
       const wantedDs = pendingDatasetRef.current;
-      const matchedDs = wantedDs ? norm.datasets.find((d) => d.id === wantedDs || d.name === wantedDs) : undefined;
+      const matchedDs = findUniqueDataset(norm.datasets, wantedDs);
       if (matchedDs) pendingDatasetRef.current = '';
+      const compatibleEngine = pendingFavoriteEngineRef.current ? norm.engines.find(supportsFavoriteLanding) : undefined;
+      if (compatibleEngine) pendingFavoriteEngineRef.current = false;
       setForm((prev) => {
         let next = { ...prev };
         next.providerId = norm.providers.some((p) => p.id === next.providerId) ? next.providerId : norm.providers[0]?.id || '';
-        const chosenDs = matchedDs ?? norm.datasets.find((d) => d.id === next.datasetId) ?? norm.datasets[0] ?? null;
+        if (matchedDs) next.localDatasetPath = '';
+        const chosenDs = matchedDs ?? (wantedDs || next.localDatasetPath?.trim() ? null
+          : norm.datasets.find((d) => d.id === next.datasetId && d.providerId === next.datasetProviderId) ?? norm.datasets[0]);
         next.datasetId = chosenDs?.id || '';
         next.datasetProviderId = chosenDs?.providerId || '';
-        const eng = norm.engines.find((e) => e.id === next.engineId) ?? norm.engines[0] ?? null;
+        const current = norm.engines.find((e) => e.id === next.engineId);
+        const eng = (compatibleEngine && !supportsFavoriteLanding(current) ? compatibleEngine : current) ?? norm.engines[0] ?? null;
         if (!eng) return { ...next, engineId: '', profileId: '', recipeId: '' };
         const engChanged = eng.id !== next.engineId;
         next.engineId = eng.id;
@@ -86,59 +117,67 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
         }
         return next;
       });
-    } catch (err) { host.toast('error', '加载炼丹目录失败', errMsg(err)); }
+    } catch (err) { if (seq === catalogSeqRef.current) host.toast('error', '加载炼丹目录失败', errMsg(err)); }
   }, [host, pluginId, syncDatasetFromLocation]);
 
   useEffect(() => { syncDatasetFromLocation(); void loadCatalog(); }, [loadCatalog, syncDatasetFromLocation]);
   useEffect(() => {
     const applyUrl = () => {
-      syncDatasetFromLocation();
+      if (syncDatasetFromLocation()) void loadCatalog();
       const wanted = pendingDatasetRef.current;
-      const found = wanted ? catalog.datasets.find((d) => d.id === wanted || d.name === wanted) : undefined;
-      if (found) { pendingDatasetRef.current = ''; setForm((prev) => ({ ...prev, datasetId: found.id, datasetProviderId: found.providerId })); }
+      const found = findUniqueDataset(catalog.datasets, wanted);
+      if (wanted) {
+        clearPreflight();
+        if (found) pendingDatasetRef.current = '';
+        setForm((prev) => ({ ...prev, datasetId: found?.id || '', datasetProviderId: found?.providerId || '', localDatasetPath: '' }));
+      }
     };
     applyUrl();
     if (typeof window === 'undefined') return;
     window.addEventListener('popstate', applyUrl); window.addEventListener('hashchange', applyUrl);
     return () => { window.removeEventListener('popstate', applyUrl); window.removeEventListener('hashchange', applyUrl); };
-  }, [subPath, catalog.datasets, syncDatasetFromLocation]);
+  }, [subPath, catalog.datasets, clearPreflight, loadCatalog, syncDatasetFromLocation]);
 
-  useEffect(() => host.subscribe((ev) => {
-    if (ev.type === 'dataset.ready_for_train') { pendingDatasetRef.current = ev.datasetId; void loadCatalog(); }
-    else if (ev.type === 'dataset.changed' || ev.type === 'plugin.changed') void loadCatalog();
-    else if (ev.type === 'run.updated' && ev.run.pluginId === pluginId) {
-      const m = getRunMetrics(ev.run), smoke = m.smokeSummary ?? m.preflightReport?.smokeSummary;
-      if (smoke?.executed && smoke.ok && (smoke.executedSteps ?? 1) >= 1 && !seenSmokeRunsRef.current.has(ev.run.id)) {
-        seenSmokeRunsRef.current.add(ev.run.id); void loadCatalog();
-      }
-    }
-  }), [host, loadCatalog, pluginId]);
+  useTrainerCatalogEvents(host, pluginId, loadCatalog, clearPreflight, pendingDatasetRef, catalogSeqRef);
 
   const estimateBody = useMemo(() => (form.engineId && (form.profileId || form.recipeId) ? serializeTrainJson(buildEstimateRequest(form)) : ''), [form]);
   useEffect(() => {
-    if (!estimateBody) { setEstimate(null); setEstimateError(null); setEstimating(false); return; }
     const seq = ++estimateSeqRef.current;
+    if (!estimateBody) { setEstimate(null); setEstimateError(null); setEstimating(false); return; }
     const delay = immediateEstimateRef.current ? 0 : 250;
     immediateEstimateRef.current = false;
     setEstimating(true);
     const timer = setTimeout(() => {
       host.fetchJson<EstimateResponse>(`/api/plugins/${pluginId}/estimate`, { method: 'POST', body: estimateBody })
-        .then((res) => { if (estimateSeqRef.current === seq) { setEstimate(res); setEstimateError(null); } })
+        .then((res) => { if (estimateSeqRef.current === seq) { lastEstimateBodyRef.current = estimateBody; setEstimate(res); setEstimateError(null); } })
         .catch((err) => { if (estimateSeqRef.current === seq) { setEstimate(null); setEstimateError(errMsg(err)); } })
         .finally(() => { if (estimateSeqRef.current === seq) setEstimating(false); });
     }, delay);
-    return () => clearTimeout(timer);
+    return () => { clearTimeout(timer); if (estimateSeqRef.current === seq) estimateSeqRef.current++; };
   }, [estimateBody, host, pluginId]);
 
   const currentProvider = useMemo(() => catalog.providers.find((p) => p.id === form.providerId) ?? catalog.providers[0] ?? null, [catalog.providers, form.providerId]);
   const currentEngine = useMemo(() => catalog.engines.find((e) => e.id === form.engineId) ?? null, [catalog.engines, form.engineId]);
   const currentProfile = useMemo(() => currentEngine?.profiles.find((p) => p.id === form.profileId) ?? null, [currentEngine, form.profileId]);
   const currentRecipe = useMemo(() => currentEngine?.recipes.find((r) => r.id === form.recipeId) ?? null, [currentEngine, form.recipeId]);
+  const hasWorkflow = catalog.hasWorkflowAutomation && host.isPluginActive?.('nova.workflow-automation') !== false;
+  const hasStorage = catalog.hasStorageCloud && host.isPluginActive?.('nova.storage-cloud') !== false;
+  const favoriteSource = useFavoriteSource(host, pluginId, form.storageFavorite, form.storageFavoriteIdentity, form.engineId, form.profileId || form.recipeId, hasStorage);
+  const resolvedFavoriteIdentity = favoriteSource && 'favorite' in favoriteSource ? favoriteSource.favorite.identity : undefined;
+  useEffect(() => {
+    if (!form.storageFavorite || form.storageFavoriteIdentity || !resolvedFavoriteIdentity) return;
+    setForm((previous) => previous.storageFavorite === form.storageFavorite && !previous.storageFavoriteIdentity
+      ? { ...previous, storageFavoriteIdentity: resolvedFavoriteIdentity } : previous);
+  }, [form.storageFavorite, form.storageFavoriteIdentity, resolvedFavoriteIdentity]);
+  const favoriteBlocked = Boolean(favoriteSource && !('favorite' in favoriteSource));
+  const getStartRequest = useCallback(() => buildStartTrainRequest({ ...form, storageFavoriteIdentity: form.storageFavoriteIdentity || resolvedFavoriteIdentity }, { supportsStorageMount: currentProvider?.supportsStorageMount ?? false, hasStorageCloud: hasStorage, hasWorkflowAutomation: hasWorkflow }), [currentProvider, form, hasStorage, hasWorkflow, resolvedFavoriteIdentity]);
 
   const updateField = useCallback(<K extends keyof WizardFormState>(k: K, v: WizardFormState[K], dirty = false) => {
     if (dirty) dirtyRef.current.add(k);
-    if (k === 'hardware' || k === 'highMem' || k === 'datasetId' || k === 'enableSmokeTest') clearPreflight();
-    setForm((prev) => ({ ...prev, [k]: v }));
+    if (k === 'hardware' || k === 'highMem' || k === 'datasetId' || k === 'enableSmokeTest' || k === 'localDatasetPath' || k === 'storageFavorite') clearPreflight();
+    if (k === 'localDatasetPath') pendingDatasetRef.current = '';
+    if (k === 'storageFavorite') pendingFavoriteEngineRef.current = false;
+    setForm((prev) => ({ ...prev, ...(k === 'localDatasetPath' ? { datasetId: '', datasetProviderId: '' } : k === 'storageFavorite' ? { storageFavoriteIdentity: '' } : {}), [k]: v }));
   }, [clearPreflight]);
   const updateExtraField = useCallback((k: string, v: unknown) => {
     dirtyRef.current.add(`extraConfig.${k}`);
@@ -154,9 +193,11 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
     });
   }, [catalog, clearPreflight]);
   const onSelectDataset = useCallback((ds: DatasetCatalogItem) => {
-    clearPreflight(); setForm((p) => ({ ...p, datasetId: ds.id, datasetProviderId: ds.providerId }));
+    pendingDatasetRef.current = '';
+    clearPreflight(); setForm((p) => ({ ...p, datasetId: ds.id, datasetProviderId: ds.providerId, localDatasetPath: '' }));
   }, [clearPreflight]);
   const onSelectEngine = useCallback((nextId: string) => {
+    pendingFavoriteEngineRef.current = false;
     setUpdateMsg(''); clearPreflight(); dirtyRef.current.delete('enableSmokeTest');
     const eng = catalog.engines.find((e) => e.id === nextId);
     if (eng?.profiles[0]) pruneUnsupportedDirtyFields(dirtyRef.current, eng.profiles[0]);
@@ -179,6 +220,7 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
     setForm((p) => applyRecipeDefaultsRespectingDirty(p, rec, dirtyRef.current, { smokeSeenProfileIds: smokeSeenRef.current, supportsOneStepSmoke: supported }));
   }, [catalog, clearPreflight, form.engineId, form.profileId, form.recipeId]);
   const onSelectPreset = useCallback((preset: UserTrainingPreset) => {
+    pendingFavoriteEngineRef.current = false;
     dirtyRef.current.clear(); clearPreflight();
     setForm((p) => {
       const next = applyPresetToState(p, preset);
@@ -194,6 +236,7 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
     setForm((p) => applyAutoFixPatch(p, patch)); host.toast('success', '已应用推荐修复');
   }, [clearPreflight, host]);
   const applyRunSnapshot = useCallback((rawConfig: Record<string, unknown>, opts: ApplyRunConfigOptions) => {
+    pendingFavoriteEngineRef.current = false;
     immediateEstimateRef.current = true; clearPreflight();
     setForm((prev) => {
       const next = applyRunConfigToWizardState(prev, rawConfig, opts);
@@ -235,15 +278,15 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
     catch { host.toast('info', '该引擎无需远端更新检查'); } finally { setCheckingUpdate(false); }
   }, [checkingUpdate, form.engineId, host, pluginId]);
   const onRunPreflight = useCallback(async (): Promise<TrainerPreflightReport | null> => {
-    if (preflighting || !form.engineId || (!form.profileId && !form.recipeId)) return null;
+    if (preflighting || favoriteBlocked || !form.engineId || (!form.profileId && !form.recipeId)) return null;
     const seq = ++preflightSeqRef.current;
     setPreflighting(true);
     try {
-      const body = buildStartTrainRequest(form, { supportsStorageMount: currentProvider?.supportsStorageMount ?? false, hasStorageCloud: catalog.hasStorageCloud });
+      const body = getStartRequest();
       const res = await host.fetchJson<WizardPreflightResponse>(`/api/plugins/${pluginId}/preflight`, { method: 'POST', body: serializeTrainJson(body) });
       if (preflightSeqRef.current !== seq) return null;
       const report = extractPreflightReportFromResponse(res);
-      if (res.estimate) { setEstimate(res.estimate); setEstimateError(null); }
+      if (res.estimate) { lastEstimateBodyRef.current = estimateBody; setEstimate(res.estimate); setEstimateError(null); }
       setPreflightReport(report);
       if (report && !report.ok) setPreflightModalOpen(true); else if (report) host.toast('success', '免费预检通过');
       return report;
@@ -253,12 +296,12 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
       if (report) { setPreflightReport(report); setPreflightModalOpen(true); return report; }
       host.toast('error', '预检失败', errMsg(err)); return null;
     } finally { if (preflightSeqRef.current === seq) setPreflighting(false); }
-  }, [catalog.hasStorageCloud, currentProvider, form, host, pluginId, preflighting]);
+  }, [estimateBody, favoriteBlocked, form, getStartRequest, host, pluginId, preflighting]);
   const onStart = useCallback(async (): Promise<RunRecord | null> => {
-    if (starting) return null;
+    if (starting || favoriteBlocked) return null;
     setStarting(true);
     try {
-      const body = buildStartTrainRequest(form, { supportsStorageMount: currentProvider?.supportsStorageMount ?? false, hasStorageCloud: catalog.hasStorageCloud });
+      const body = getStartRequest();
       const res = await host.fetchJson<{ run: RunRecord }>(`/api/plugins/${pluginId}/start`, { method: 'POST', body: serializeTrainJson(body) });
       clearPreflight(); host.toast('success', '训练已启动', res.run.title); return res.run;
     } catch (err) {
@@ -266,7 +309,7 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
       if (report) { setPreflightReport(report); setPreflightModalOpen(true); return null; }
       host.toast('error', '启动训练失败', errMsg(err)); return null;
     } finally { setStarting(false); }
-  }, [catalog.hasStorageCloud, clearPreflight, currentProvider, form, host, pluginId, starting]);
+  }, [clearPreflight, favoriteBlocked, getStartRequest, host, pluginId, starting]);
   const onProfileImported = useCallback(async (prof: ModelProfile, engId: string) => {
     await loadCatalog();
     const { supported } = findCatalogSmokeSupport(catalog, engId, prof.id);
@@ -275,9 +318,10 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
 
   return {
     catalog, form, estimate, estimating, estimateError, hasUrlDataset, refreshCatalog: loadCatalog,
+    estimatedCuForHandoff: estimateBody && lastEstimateBodyRef.current === estimateBody ? estimate?.estimatedCu : undefined,
     preflightReport, preflighting, preflightModalOpen, setPreflightModalOpen, clearPreflight, onRunPreflight,
     starting, savingPreset, checkingUpdate, deletingId, updateMsg,
-    currentProvider, currentEngine, currentProfile, currentRecipe,
+    currentProvider, currentEngine, currentProfile, currentRecipe, favoriteSource, favoriteBlocked, hasWorkflow, getStartRequest,
     updateField, updateExtraField, onSelectDataset, onSelectEngine, onSelectProfile, onSelectRecipe,
     onSelectPreset, onApplyAutoFix, applyRunSnapshot, onSavePreset, onDeleteProfile, onDeletePreset,
     onCheckUpdate, onStart, onProfileImported,

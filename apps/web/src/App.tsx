@@ -1,33 +1,71 @@
-import React, { useMemo } from 'react';
-import { Navigate, Route, Routes, useNavigate } from 'react-router-dom';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import type { PluginClientHost, PluginDescriptor } from '@nova/plugin-sdk';
+import type { PluginClientHandoff, PluginClientHost, PluginDescriptor } from '@nova/plugin-sdk';
 import { AppShell } from './components/AppShell.js';
 import { apiFetch } from './lib/api.js';
 import { getApiBase, openExternalUrl, pickDirectory, pickFile } from './lib/desktopBridge.js';
 import { useEventStream } from './lib/eventStream.js';
 import type { PluginsApiResponse } from './lib/hostDiscovery.js';
+import { activePluginVersion, fetchActivePlugin, pluginIdFromPath } from './lib/pluginRequests.js';
+import { retainActivePluginClients } from './lib/pluginHost.js';
 import { useToast } from './lib/toast.js';
 import { DashboardPage } from './pages/DashboardPage.js';
 import { PluginRoutePage } from './pages/PluginRoutePage.js';
 import { PluginsPage } from './pages/PluginsPage.js';
 import { SettingsPage } from './pages/SettingsPage.js';
 
+const pluginsQuery = {
+  queryKey: ['plugins'],
+  queryFn: ({ signal }: { signal: AbortSignal }) => apiFetch<PluginsApiResponse>('/api/core/plugins', { signal }),
+};
+
 export const App: React.FC = () => {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const { toast } = useToast();
   const { subscribe } = useEventStream();
-  const q = useQuery({ queryKey: ['plugins'], queryFn: () => apiFetch<PluginsApiResponse>('/api/core/plugins') });
+  const q = useQuery(pluginsQuery);
+  const location = useLocation();
+  const path = location.pathname + location.search + location.hash;
+  const nextHandoffId = useRef(0);
+  const [pending, setPending] = useState<{
+    path: string; pluginId: string; version: number | null; handoff: PluginClientHandoff;
+  } | null>(null);
+  const handoff = pending?.path === path
+    && activePluginVersion(q.data?.plugins, pending.pluginId) === pending.version ? pending.handoff : undefined;
+  useEffect(() => {
+    setPending((current) => current && current.path !== path ? null : current);
+  }, [path]);
+  const readVersion = useCallback((id: string) =>
+    activePluginVersion(qc.getQueryData<PluginsApiResponse>(pluginsQuery.queryKey)?.plugins, id), [qc]);
   const { plugins = [], groups, navigation } = q.data ?? {};
   const pluginsLoading = q.isPending && !q.data;
+  useEffect(() => { if (q.data) retainActivePluginClients(q.data.plugins); }, [q.data]);
   const pluginsError = q.isError ? ((q.error instanceof Error && q.error.message) || '无法读取插件列表') : null;
   const retry = () => { void q.refetch(); };
 
-  const host = useMemo<PluginClientHost>(
-    () => ({ apiBase: getApiBase(), fetchJson: apiFetch, toast, pickDirectory, pickFile, openExternal: openExternalUrl, subscribe, navigate }),
-    [toast, subscribe, navigate],
-  );
+  const host = useMemo<PluginClientHost>(() => ({
+    apiBase: getApiBase(),
+    fetchJson: <T,>(requestPath: string, init?: RequestInit): Promise<T> => {
+      if (requestPath === '/api/core/plugins' && (!init?.method || init.method === 'GET')) {
+        return qc.ensureQueryData(pluginsQuery) as Promise<T>;
+      }
+      return fetchActivePlugin<T>(readVersion, subscribe, requestPath, init);
+    },
+    toast, pickDirectory, pickFile, openExternal: openExternalUrl, subscribe,
+    isPluginActive: (id) => readVersion(id) !== undefined,
+    navigate: (destination, data) => {
+      const id = pluginIdFromPath(destination, '/p/');
+      const version = id ? readVersion(id) : undefined;
+      if (id && version === undefined) return;
+      setPending(id && data && version !== undefined ? {
+        path: destination, pluginId: id, version,
+        handoff: { id: ++nextHandoffId.current, kind: data.kind, payload: structuredClone(data.payload) },
+      } : null);
+      navigate(destination);
+    },
+  }), [qc, readVersion, toast, subscribe, navigate]);
 
   const runOp = async (id?: string) => {
     const verb = id ? '重载' : '扫描';
@@ -50,7 +88,7 @@ export const App: React.FC = () => {
         <Route path="/" element={<DashboardPage plugins={plugins} groups={groups} navigation={navigation} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRetryPlugins={retry} />} />
         <Route path="/plugins" element={<PluginsPage plugins={plugins} groups={groups} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRefresh={retry} />} />
         <Route path="/settings" element={<SettingsPage />} />
-        <Route path="/p/:pluginId/*" element={<PluginRoutePage plugins={plugins} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRetryPlugins={retry} host={host} onReloadPlugin={runOp} />} />
+        <Route path="/p/:pluginId/*" element={<PluginRoutePage plugins={plugins} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRetryPlugins={retry} host={host} readPluginVersion={readVersion} handoff={handoff} onReloadPlugin={runOp} />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </AppShell>

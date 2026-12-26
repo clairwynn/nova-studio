@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import type { RunEventRecord, RunRecord } from '@nova/plugin-sdk';
 import { Badge, Button, Card, CardContent, InfoTooltip, StatusDot, TerminalLog } from '@nova/ui';
+import type { DeliverySelection } from '../comfySelectionTypes.js';
 import { ComfySyncStopModals, type SyncLoraCandidate } from './ComfySyncStopModals.js';
 import { collectMetaPendingCount, isPendingOutcomeMessage } from './comfyPayload.js';
 import { isTunnelClosePendingRun, STAGE_LABELS, type ComfyMetaResponse, type RecentTrainedLora } from './comfyTypes.js';
@@ -18,7 +19,7 @@ export interface ComfyRunningPanelProps {
   dismissedBanner: boolean;
   onDismissBanner: () => void;
   onOpenExternal: (url: string) => void;
-  onSyncLoras: (loraPaths: string[]) => Promise<boolean>;
+  onSyncLoras: (loraPaths: string[], deliveries?: DeliverySelection[]) => Promise<boolean>;
   onRestartService: () => Promise<void>;
   onStop: (stopSession: boolean) => Promise<void>;
   onConfirmDrive: () => Promise<void>;
@@ -31,6 +32,9 @@ export interface ComfyRunningPanelProps {
   confirmingDrive: boolean;
   launchingDesktop: boolean;
 }
+
+const loraChoiceKey = (item: RecentTrainedLora): string => item.index === undefined
+  ? item.relPath : `delivery:${item.runId}:${item.index}`;
 
 export const ComfyRunningPanel: React.FC<ComfyRunningPanelProps> = (p) => {
   const [logsExpanded, setLogsExpanded] = useState(false);
@@ -53,7 +57,9 @@ export const ComfyRunningPanel: React.FC<ComfyRunningPanelProps> = (p) => {
   const localPort = p.run.metrics.localPort ?? p.meta?.defaultPort ?? 8188;
   const localUrl = resolvedReadyUrl || '';
   const showAuthBanner = p.run.status === 'awaiting_auth' && Boolean(p.run.metrics.authUrl);
-  const showNewLoraBanner = isReady && !p.dismissedBanner && p.recentTrainedLoras.length > 0;
+  const newest = p.recentTrainedLoras[0];
+  const latest = newest && (p.recentTrainedLoras.find((item) => item.runId === newest.runId && item.primary) ?? newest);
+  const showNewLoraBanner = isReady && !p.dismissedBanner && Boolean(latest);
   const stageLabel = p.run.status === 'running' && !isReady ? '验证隧道' : (STAGE_LABELS[p.run.status] ?? p.run.status);
   const isPendingOutcome = isFailed && (
     isPendingOutcomeMessage(p.run.metrics.message) ||
@@ -63,26 +69,45 @@ export const ComfyRunningPanel: React.FC<ComfyRunningPanelProps> = (p) => {
 
   const candidates = useMemo<SyncLoraCandidate[]>(() => {
     const map = new Map<string, SyncLoraCandidate>();
-    for (const item of p.recentTrainedLoras) map.set(item.relPath, { relPath: item.relPath, label: item.relPath, badge: item.jobName || '新炼成', isNew: true });
+    const deliveredPaths = new Set(p.recentTrainedLoras.map((item) => item.relPath));
+    for (const item of p.recentTrainedLoras) {
+      const key = loraChoiceKey(item);
+      map.set(key, { relPath: key, label: item.relPath, badge: item.jobName || '新炼成', isNew: true });
+    }
     for (const item of p.meta?.loras ?? []) {
-      if (!map.has(item.relPath)) map.set(item.relPath, { relPath: item.relPath, label: item.relPath, badge: `${item.sizeMb} MB`, isNew: false });
+      if (!deliveredPaths.has(item.relPath)) map.set(item.relPath, { relPath: item.relPath, label: item.relPath, badge: `${item.sizeMb} MB`, isNew: false });
     }
     return [...map.values()];
   }, [p.recentTrainedLoras, p.meta?.loras]);
+
+  useEffect(() => {
+    setPickedSyncLoras((prev) => prev.filter((key) => candidates.some((candidate) => candidate.relPath === key)));
+  }, [candidates]);
 
   const handleCopyUrl = async () => {
     try { await navigator.clipboard?.writeText(localUrl); setCopiedUrl(true); setTimeout(() => setCopiedUrl(false), 1500); } catch { /* ignore */ }
   };
   const openSyncDrawer = () => {
-    if (pickedSyncLoras.length === 0 && p.recentTrainedLoras.length > 0) setPickedSyncLoras(p.recentTrainedLoras.map((x) => x.relPath));
+    if (pickedSyncLoras.length === 0 && latest) setPickedSyncLoras([loraChoiceKey(latest)]);
     setSyncDrawerOpen(true);
   };
   const handleQuickSync = async () => {
-    const targets = p.recentTrainedLoras.map((x) => x.relPath).filter(Boolean);
-    if (targets.length === 0) return openSyncDrawer();
-    if (await p.onSyncLoras(targets)) p.onDismissBanner();
+    if (!latest) return openSyncDrawer();
+    const synced = latest.index === undefined ? await p.onSyncLoras([latest.relPath])
+      : await p.onSyncLoras([], [{ runId: latest.runId, index: latest.index }]);
+    if (synced) p.onDismissBanner();
   };
-  const handleDrawerSync = async () => { if (pickedSyncLoras.length > 0 && await p.onSyncLoras(pickedSyncLoras)) setSyncDrawerOpen(false); };
+  const handleDrawerSync = async () => {
+    const local: string[] = [];
+    const delivered: DeliverySelection[] = [];
+    for (const relPath of pickedSyncLoras) {
+      if (!candidates.some((candidate) => candidate.relPath === relPath)) continue;
+      const item = p.recentTrainedLoras.find((entry) => loraChoiceKey(entry) === relPath);
+      if (item?.index !== undefined) delivered.push({ runId: item.runId, index: item.index });
+      else local.push(relPath);
+    }
+    if ((local.length || delivered.length) && await p.onSyncLoras(local, delivered)) setSyncDrawerOpen(false);
+  };
 
   return (
     <div className="max-w-4xl mx-auto space-y-4">
@@ -93,11 +118,10 @@ export const ComfyRunningPanel: React.FC<ComfyRunningPanelProps> = (p) => {
         >
           <div className="flex items-center gap-2 text-xs font-medium min-w-0">
             <Sparkles className="w-4 h-4 shrink-0" style={{ color: 'var(--nova-accent)' }} />
-            <span>发现新炼成 LoRA，一键同步到当前 ComfyUI</span>
-            <Badge tone="accent" className="tabular-nums">{p.recentTrainedLoras.length}</Badge>
+            <span className="break-all">最近交付 · {latest?.fileName}</span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
-            <Button type="button" variant="primary" size="sm" disabled={p.syncing || controlLocked} onClick={() => void handleQuickSync()}>
+            <Button type="button" variant="primary" size="sm" data-testid="btn-sync-latest-delivery" disabled={p.syncing || controlLocked} onClick={() => void handleQuickSync()}>
               {p.syncing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <UploadCloud className="w-3.5 h-3.5" />}
               {p.syncing ? '同步中...' : '一键同步'}
             </Button>

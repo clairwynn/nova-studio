@@ -945,9 +945,10 @@ describe('0019 Defect 3: SSE plugin.changed invalidation, App wiring, and 409 gu
       expect(intervalSpy).not.toHaveBeenCalled();
 
       const es = FakeEventSource.instances[0]!;
-      es.emit('connected');
+      es.emit('connected', JSON.stringify({ ts: Date.now() }));
       await flush();
-      expect(pluginsCalls).toBe(1);
+      // Refresh once after subscribing to cover transitions between bootstrap and connection.
+      expect(pluginsCalls).toBe(2);
 
       const loaded = h.render(readProps());
       expect(loaded.fullText).toContain('TrainLab');
@@ -961,10 +962,19 @@ describe('0019 Defect 3: SSE plugin.changed invalidation, App wiring, and 409 gu
       qc.setQueryData(['settings'], { scopes: [] });
 
       shouldFail = true;
-      es.emit('nova', JSON.stringify({ type: 'plugin.changed' }));
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const snapshot = JSON.stringify({ type: 'plugin.changed', plugins: responsePlugins, revision: 1 });
+        es.emit('nova', snapshot);
+        es.emit('nova', snapshot);
+        expect(pluginsCalls).toBe(2);
+        await vi.advanceTimersByTimeAsync(100);
+      } finally {
+        vi.useRealTimers();
+      }
       await flush();
 
-      expect(pluginsCalls).toBe(2);
+      expect(pluginsCalls).toBe(3);
       expect(FakeEventSource.instances).toHaveLength(1);
       expect(qc.getQueryState(['plugins'])?.status).toBe('error');
       expect(qc.getQueryState(['plugins'])?.data).toBeDefined();
@@ -991,7 +1001,7 @@ describe('0019 Defect 3: SSE plugin.changed invalidation, App wiring, and 409 gu
       failed.clickButton('重试');
       await flush();
 
-      expect(pluginsCalls).toBe(3);
+      expect(pluginsCalls).toBe(4);
       expect(FakeEventSource.instances).toHaveLength(1);
       const recovered = h.render(readProps());
       expect(recovered.groupParam).toBe('training');

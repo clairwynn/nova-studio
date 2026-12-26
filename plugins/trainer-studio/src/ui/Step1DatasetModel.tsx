@@ -1,7 +1,7 @@
 import React from 'react';
 import { AlertTriangle, ArrowRight, Check, Database, RefreshCw, Sparkles, Trash2, Upload } from 'lucide-react';
 import type { ModelProfile, TrainingRecipe } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, Select } from '@nova/ui';
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, Input, Select } from '@nova/ui';
 import type {
   CatalogResponse,
   DatasetCatalogItem,
@@ -9,6 +9,7 @@ import type {
   UserTrainingPreset,
   WizardFormState,
 } from './wizardTypes.js';
+import type { FavoriteSource } from './useFavoriteSource.js';
 
 export interface Step1DatasetModelProps {
   catalog: CatalogResponse;
@@ -18,6 +19,10 @@ export interface Step1DatasetModelProps {
   checkingUpdate: boolean;
   deletingId: string | null;
   onSelectDataset: (dataset: DatasetCatalogItem) => void;
+  onLocalDatasetPath?: (path: string) => void;
+  onPickLocalDataset?: () => void;
+  favoriteSource?: FavoriteSource | null;
+  onClearFavorite?: () => void;
   onSelectEngine: (engineId: string) => void;
   onSelectProfile: (profile: ModelProfile) => void;
   onSelectRecipe: (recipe: TrainingRecipe) => void;
@@ -40,8 +45,10 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
   catalog, state, currentEngine, updateMsg, checkingUpdate, deletingId,
   onSelectDataset, onSelectEngine, onSelectProfile, onSelectRecipe, onSelectPreset,
   onOpenImportProfile, onDeleteProfile, onDeletePreset, onCheckUpdate, onNavigate, onNext,
+  onLocalDatasetPath, onPickLocalDataset, favoriteSource, onClearFavorite,
 }) => {
-  const hasSelection = Boolean(state.datasetId && state.engineId && (state.profileId || state.recipeId));
+  const hasSelection = Boolean((state.datasetId || state.localDatasetPath?.trim()) && state.engineId
+    && (state.profileId || state.recipeId) && (!favoriteSource || 'favorite' in favoriteSource));
   const profiles = currentEngine?.profiles ?? [];
   const recipes = currentEngine?.recipes ?? [];
 
@@ -59,7 +66,16 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
           )}
         </CardHeader>
         <CardContent>
-          {!catalog.hasDatasetProvider ? (
+          {onLocalDatasetPath && (!catalog.hasDatasetProvider || state.localDatasetPath) ? (
+            <div className="space-y-2">
+              <label className="text-xs font-medium" htmlFor="trainer-local-dataset-path">本机数据文件夹</label>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input id="trainer-local-dataset-path" value={state.localDatasetPath ?? ''} onChange={(e) => onLocalDatasetPath(e.target.value)} placeholder="输入训练图片所在的绝对路径" className="flex-1 min-w-52" />
+                {onPickLocalDataset && <Button variant="secondary" size="sm" onClick={onPickLocalDataset}>选择文件夹</Button>}
+                {catalog.hasDatasetProvider && <Button variant="ghost" size="sm" onClick={() => onLocalDatasetPath('')}>选择数据集</Button>}
+              </div>
+            </div>
+          ) : !catalog.hasDatasetProvider ? (
             <div style={WARN_BOX} className="rounded-xl border px-3.5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="flex items-center gap-2 min-w-0">
                 <AlertTriangle className="w-4 h-4 shrink-0" />
@@ -76,7 +92,7 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 min-w-0">
               {catalog.datasets.map((ds) => {
-                const selected = ds.id === state.datasetId;
+                const selected = ds.id === state.datasetId && ds.providerId === state.datasetProviderId;
                 const h = ds.health;
                 const issueCount = h ? h.corruptedCount + h.captionReadErrorCount : 0;
                 const imgCount = h ? h.totalImages : ds.fileCount;
@@ -131,6 +147,11 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
+          {favoriteSource && <div className="flex flex-wrap items-center gap-2 text-xs" data-testid="trainer-storage-favorite">
+            <Badge tone={'error' in favoriteSource ? 'warning' : 'accent'}>云存储模型收藏</Badge>
+            <span>{'favorite' in favoriteSource ? [favoriteSource.favorite.name, favoriteSource.favorite.filename, favoriteSource.favorite.revision].filter(Boolean).join(' · ') : 'error' in favoriteSource ? favoriteSource.error : '正在核验收藏…'}</span>
+            <Button size="sm" variant="ghost" onClick={onClearFavorite}>取消使用收藏</Button>
+          </div>}
           {catalog.engines.length === 0 ? (
             <div style={WARN_BOX} className="rounded-xl border px-3.5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="flex items-center gap-2 min-w-0">

@@ -8,6 +8,7 @@ export const DEFAULT_SOURCE_CHECK_TIMEOUT_MS = 8_000;
 
 export interface TokenAccessPreflightOptions {
   profile: Pick<ModelProfile, 'assets'> & { id?: string; name?: string };
+  selectedAsset?: ModelAssetSource;
   storageProvider?: StorageCloudProvider | null;
   ctx?: Pick<PluginContext, 'registry' | 'settings'>;
   hfToken?: string;
@@ -18,10 +19,6 @@ export interface TokenAccessPreflightOptions {
   signal?: AbortSignal;
 }
 
-interface ExtendedSourceCheckOpts extends SourceAccessCheckOptions {
-  revision?: string; filename?: string; preferMirror?: boolean; timeoutMs?: number; signal?: AbortSignal;
-}
-interface ExtendedSourceCheckRes extends SourceAccessCheckResult { statusCode?: number; }
 interface ProbeOutcome { result?: SourceAccessCheckResult; error?: unknown; timedOut: boolean; aborted: boolean; }
 interface AssetEval { status: 'ok' | 'warning' | 'error'; code: string; detail: string; action?: PreflightActionHint; }
 interface LocalTokens { hfToken: string; civitaiToken: string; modelscopeToken: string; }
@@ -108,7 +105,7 @@ function readErrorMeta(err: unknown): { name: string; code: string; statusCode?:
 }
 
 async function invokeCheckWithTimeout(
-  storageProvider: StorageCloudProvider, checkOpts: ExtendedSourceCheckOpts, timeoutMs: number, externalSignal?: AbortSignal,
+  storageProvider: StorageCloudProvider, checkOpts: SourceAccessCheckOptions, timeoutMs: number, externalSignal?: AbortSignal,
 ): Promise<ProbeOutcome> {
   if (externalSignal?.aborted) return { timedOut: false, aborted: true };
   const inner = new AbortController();
@@ -128,7 +125,7 @@ async function invokeCheckWithTimeout(
     const onExternalAbort = (): void => { aborted = true; inner.abort(); finish({ timedOut: false, aborted: true }); };
     externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
     timer = setTimeout(() => { timedOut = true; inner.abort(); finish({ timedOut: true, aborted: false }); }, timeoutMs);
-    const payload: ExtendedSourceCheckOpts = { ...checkOpts, timeoutMs, signal: inner.signal };
+    const payload: SourceAccessCheckOptions = { ...checkOpts, timeoutMs, signal: inner.signal };
     Promise.resolve()
       .then(() => storageProvider.checkSourceAccess(payload))
       .then((result) => finish({ result, timedOut, aborted }), (error: unknown) => finish({ error, timedOut, aborted }));
@@ -136,17 +133,21 @@ async function invokeCheckWithTimeout(
 }
 
 function classifyFailure(
-  asset: ModelAssetSource, label: string, outcome: ProbeOutcome, timeoutMs: number, secrets: readonly (string | undefined)[],
+  asset: ModelAssetSource, label: string, outcome: ProbeOutcome, timeoutMs: number, secrets: readonly (string | undefined)[], selected = false,
 ): AssetEval {
   if (outcome.timedOut) return { status: 'warning', code: 'TOKEN_CHECK_TIMEOUT', detail: `源站权限探测超时（>${timeoutMs}ms），暂无法预判受限底模 ${label} 权限` };
   if (outcome.aborted) return { status: 'warning', code: 'TOKEN_CHECK_ABORTED', detail: `源站权限探测已中断，暂无法预判受限底模 ${label} 权限` };
 
   const errMeta = outcome.error !== undefined ? readErrorMeta(outcome.error) : null;
-  const resCode = outcome.result ? (outcome.result as ExtendedSourceCheckRes).statusCode : undefined;
+  const resCode = outcome.result?.statusCode;
   const statusCode = typeof resCode === 'number' && Number.isInteger(resCode) ? resCode : errMeta?.statusCode;
-  const cleanDetail = clampText(redactSecretText(outcome.result ? String(outcome.result.detail ?? '') : (errMeta?.message ?? ''), secrets).split('\n')[0]?.trim() ?? '');
+  const rawDetail = outcome.result ? String(outcome.result.detail ?? '') : (errMeta?.message ?? '');
+  const cleanDetail = clampText(redactSecretText(selected ? rawDetail.replace(URL_STRIP_RE, '') : rawDetail, secrets).split('\n')[0]?.trim() ?? '');
   const stripped = cleanDetail.replace(URL_STRIP_RE, '');
 
+  if (selected && statusCode === 404) {
+    return { status: 'error', code: 'MODEL_SOURCE_NOT_FOUND', detail: '收藏模型的仓库、版本或文件已不存在，请重新选择模型源' };
+  }
   if (statusCode === 401 || statusCode === 403 || AUTH_ERROR_RE.test(stripped)) {
     const codeTag = statusCode === 401 || statusCode === 403 ? String(statusCode) : HTTP_AUTH_STATUS_RE.exec(stripped)?.[1];
     const reason = codeTag ? `HTTP ${codeTag}` : cleanDetail || '未授权或缺少有效凭据';
@@ -177,7 +178,9 @@ function dedupeAuthAssets(assets: readonly ModelAssetSource[]): ModelAssetSource
 }
 
 export async function checkTokenAccessPreflight(opts: TokenAccessPreflightOptions): Promise<TrainerPreflightCheckItem> {
-  const authAssets = dedupeAuthAssets(opts.profile.assets ?? []);
+  const selected = opts.selectedAsset;
+  const authAssets = dedupeAuthAssets((opts.profile.assets ?? []).filter((asset) => asset !== selected));
+  if (selected) authAssets.unshift(selected);
   if (authAssets.length === 0) {
     return makeCheck('ok', 'TOKEN_NOT_REQUIRED', '当前底模均为公开资产，无需源站 Token 鉴权', { requiredAuthCount: 0, checkedCount: 0 });
   }
@@ -191,6 +194,7 @@ export async function checkTokenAccessPreflight(opts: TokenAccessPreflightOption
   const timeoutMs = normalizeTimeoutMs(opts.timeoutMs);
 
   if (!storageProvider) {
+    if (selected) return makeCheck('error', 'MODEL_SOURCE_UNAVAILABLE', '收藏模型所需的存储插件已停用，请重新选择模型源', {});
     for (const asset of authAssets) {
       if (asset.sourceType === 'direct_url' || pickLocalToken(asset.sourceType, tokens)) continue;
       const label = assetLabel(asset, secrets);
@@ -206,19 +210,21 @@ export async function checkTokenAccessPreflight(opts: TokenAccessPreflightOption
   }
 
   const evaluations = await Promise.all(authAssets.map(async (asset): Promise<AssetEval> => {
-    const label = assetLabel(asset, secrets);
+    const isSelected = asset === selected;
+    const label = isSelected ? '收藏模型' : assetLabel(asset, secrets);
     const token = pickLocalToken(asset.sourceType, tokens);
-    const checkOpts: ExtendedSourceCheckOpts = {
+    const checkOpts: SourceAccessCheckOptions = {
       sourceType: asset.sourceType, repoOrUrl: asset.repoOrUrl,
       ...(token ? { token } : {}), ...(asset.revision ? { revision: asset.revision } : {}),
       ...(asset.filename ? { filename: asset.filename } : {}),
       ...(opts.preferMirror !== undefined ? { preferMirror: opts.preferMirror } : {}),
+      ...(isSelected ? { role: asset.role, requiresAuth: asset.requiresAuth } : {}),
     };
     const outcome = await invokeCheckWithTimeout(storageProvider, checkOpts, timeoutMs, opts.signal);
     if (outcome.result && typeof outcome.result === 'object' && outcome.result.ok === true) {
-      return { status: 'ok', code: 'TOKEN_ACCESS_OK', detail: `受限底模 ${label} 权限校验通过` };
+      return { status: 'ok', code: 'TOKEN_ACCESS_OK', detail: `${label}源站校验通过` };
     }
-    return classifyFailure(asset, label, outcome, timeoutMs, secrets);
+    return classifyFailure(asset, label, outcome, timeoutMs, secrets, isSelected);
   }));
 
   const firstErr = evaluations.find((e) => e.status === 'error');
@@ -233,6 +239,6 @@ export async function checkTokenAccessPreflight(opts: TokenAccessPreflightOption
     return makeCheck('warning', firstWarn.code, redactSecretText(firstWarn.detail, secrets),
       { requiredAuthCount: authAssets.length, checkedCount: evaluations.length, warningCount, timeoutMs });
   }
-  return makeCheck('ok', 'TOKEN_ACCESS_OK', `受限底模源站权限校验通过（共 ${evaluations.length} 项）`,
+  return makeCheck('ok', 'TOKEN_ACCESS_OK', `${selected ? '收藏模型及附带资产' : '受限底模'}源站校验通过（共 ${evaluations.length} 项）`,
     { requiredAuthCount: authAssets.length, checkedCount: evaluations.length, timeoutMs });
 }

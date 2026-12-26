@@ -10,6 +10,8 @@ import {
   validateStartTopLevelFields,
 } from './fieldGuards.js';
 import { isProtectedG4Hardware } from './sessionReleaseGuard.js';
+import { parseTrainingDatasetInput } from './trainingDatasetInput.js';
+import { parseTrainingFavoriteInput, type TrainingFavoriteInput } from './trainingFavoriteInput.js';
 
 export {
   checkSafeOptionalString,
@@ -57,13 +59,14 @@ export interface EstimateRequest {
   config: Record<string, unknown>;
 }
 
-export interface StartTrainPayload {
+export interface StartTrainPayload extends TrainingFavoriteInput {
   jobName?: string;
   engineId: string;
   profileId: string;
   recipeId: string;
   datasetId: string;
   datasetProviderId?: string;
+  localDatasetPath?: string;
   providerId?: string;
   hardware: GpuTier;
   highMem?: boolean;
@@ -179,8 +182,10 @@ export const StartTrainPayloadSchema = {
           ? input.recipeId.trim()
           : '';
     if (!profileId) return { success: false, error: '缺少模型画像或配方 profileId / recipeId' };
-    const datasetId = typeof input.datasetId === 'string' ? input.datasetId.trim() : '';
-    if (!datasetId) return { success: false, error: '缺少数据集 datasetId' };
+    const dataset = parseTrainingDatasetInput(input);
+    if (!dataset.success) return dataset;
+    const favorite = parseTrainingFavoriteInput(input);
+    if (!favorite.success) return favorite;
     const rawHw = typeof input.hardware === 'string' && input.hardware.trim() ? input.hardware.trim() : 'L4';
     const upperHw = rawHw.toUpperCase();
     const hw = GPU_SET.has(rawHw)
@@ -224,8 +229,8 @@ export const StartTrainPayloadSchema = {
     return {
       success: true,
       data: {
-        jobName: str('jobName'), engineId, profileId, recipeId: profileId, datasetId,
-        datasetProviderId: str('datasetProviderId')?.trim() || undefined,
+        jobName: str('jobName'), engineId, profileId, recipeId: profileId, ...dataset.data,
+        ...favorite.data,
         providerId: str('providerId')?.trim() || undefined,
         hardware: hw as GpuTier, highMem: bool('highMem'), gpuVramGb: gpuVramGb as number | undefined,
         minVramMib: minVramMib !== undefined ? Math.round(minVramMib as number) : undefined,

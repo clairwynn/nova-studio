@@ -1,5 +1,7 @@
 import type { CachedModelEntry, GpuTier, ModelAssetSource, RunRecord, RunStatus } from '@nova/plugin-sdk';
 
+import type { ComfyLinkedSelection } from '../comfySelectionTypes.js';
+
 export interface ComfyCustomNodeSpec {
   name: string;
   repoUrl: string;
@@ -42,6 +44,8 @@ export interface RecentTrainedLora {
   fileName: string;
   comfyImported: boolean;
   deliveredAt: number;
+  index?: number;
+  primary?: boolean;
 }
 
 export interface ProviderSessionSummary {
@@ -99,6 +103,7 @@ export interface ComfyMetaResponse {
   hasComputeProvider: boolean;
   providers: ComfyProviderSummary[];
   hasStorageCloud: boolean;
+  hasTrainerWorkload?: boolean;
   storageProviders: { id: string; displayName: string }[];
   cachedCloudModels: CachedModelEntry[];
   defaultPort: number;
@@ -154,10 +159,11 @@ export interface PortCheckResponse {
   error?: string;
 }
 
-export interface ComfyLaunchPayload {
+export interface ComfyLaunchPayload extends ComfyLinkedSelection {
   providerId?: string;
   hardware: GpuTier;
   reuseSession?: string;
+  requireVisibleSession?: boolean;
   presetId: string;
   localPort: number;
   customNodes?: ComfyCustomNodeSpec[];

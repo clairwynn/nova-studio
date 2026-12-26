@@ -6,6 +6,8 @@ import {
   validateIdempotencyKey, validateSafeNodeDirName, writeJsonAtomicUtf8,
 } from './helpers.js';
 import { DEFAULT_COMFY_PORT, validateForwardPort } from './portProbe.js';
+import { parseComfyLinkedSelection } from './comfySelections.js';
+import type { ComfyLinkedSelection } from './comfySelectionTypes.js';
 
 export interface SchemaIssue { path: (string | number)[]; message: string; }
 export type SchemaParseResult<T> = { success: true; data: T } | { success: false; error: { issues: SchemaIssue[]; message: string } };
@@ -14,8 +16,8 @@ export interface ComfyPreset {
   id: string; name: string; description: string; isBuiltin: boolean; recommendedHardware: GpuTier;
   comfyRef?: string; customNodes: ComfyCustomNodeSpec[]; recommendedCloudAssets?: ModelAssetSource[]; extraPipPackages?: string[];
 }
-export interface ComfyLaunchRequest {
-  providerId?: string; hardware: GpuTier; reuseSession?: string; presetId: string; localPort: number;
+export interface ComfyLaunchRequest extends ComfyLinkedSelection {
+  providerId?: string; hardware: GpuTier; reuseSession?: string; requireVisibleSession?: boolean; presetId: string; localPort: number;
   customNodes?: ComfyCustomNodeSpec[]; syncWorkflows?: boolean | string[]; syncLocalLoras?: string[]; syncLoras?: string[];
   cloudModelAssets?: ModelAssetSource[]; autoStopMin?: number | null; useDrive?: boolean; driveSubdir?: string; idempotencyKey?: string;
 }
@@ -171,6 +173,7 @@ export const ComfyLaunchRequestSchema = {
     const hw = input.hardware === undefined ? 'L4' : input.hardware;
     if (typeof hw !== 'string' || !GPU_TIER_SET.has(hw)) issues.push({ path: ['hardware'], message: `不支持的显卡规格：${String(hw)}` });
     const reuseSession = optStr(input, 'reuseSession', 128, issues, true);
+    const requireVisibleSession = input.requireVisibleSession === true;
     const presetId = input.presetId === undefined ? 'standard-image' : typeof input.presetId === 'string' ? input.presetId.trim() : '';
     if (!PRESET_ID_RE.test(presetId) || FORBIDDEN_IDS.has(presetId)) issues.push({ path: ['presetId'], message: '无效的预设 ID' });
     const portOkType = input.localPort === undefined || typeof input.localPort === 'number' || (typeof input.localPort === 'string' && /^\d+$/.test(input.localPort.trim()));
@@ -191,13 +194,15 @@ export const ComfyLaunchRequestSchema = {
     if (input.useDrive !== undefined && typeof input.useDrive !== 'boolean') issues.push({ path: ['useDrive'], message: 'useDrive 必须为布尔值' });
     const driveSubdir = optStr(input, 'driveSubdir', 64, issues, true);
     let idempotencyKey: string | undefined;
+    const selection = parseComfyLinkedSelection(input);
+    if (!selection.ok) return fail([{ path: ['selection'], message: selection.error }]);
     const rawKey = optStr(input, 'idempotencyKey', 64, issues, true);
     if (rawKey) { try { idempotencyKey = validateIdempotencyKey(rawKey); } catch (e) { issues.push({ path: ['idempotencyKey'], message: errMsg(e) }); } }
     if (issues.length > 0) return fail(issues);
     return {
       success: true,
       data: {
-        providerId, hardware: hw as GpuTier, reuseSession, presetId, localPort, customNodes, syncWorkflows,
+        ...selection.selection, providerId, hardware: hw as GpuTier, reuseSession, ...(requireVisibleSession ? { requireVisibleSession } : {}), presetId, localPort, customNodes, syncWorkflows,
         syncLocalLoras, syncLoras, cloudModelAssets, autoStopMin, useDrive: typeof input.useDrive === 'boolean' ? input.useDrive : false, driveSubdir, idempotencyKey,
       },
     };

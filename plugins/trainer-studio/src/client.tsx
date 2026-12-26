@@ -67,7 +67,8 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string; subPath?: strin
       return;
     }
     if (action.kind === 'open_dataset') {
-      host.navigate(action.route || w.catalog.datasetManagePath || '/p/nova.dataset-studio');
+      if (w.form.localDatasetPath || !w.catalog.hasDatasetProvider) { setViewMode('wizard'); setActiveStep(0); }
+      else host.navigate(action.route || w.catalog.datasetManagePath || '/p/nova.dataset-studio');
       return;
     }
     if (action.kind === 'open_plugins') {
@@ -110,8 +111,9 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string; subPath?: strin
   const blockingSummary = useMemo(() => resolvePreflightBlockingSummary(w.preflightReport), [w.preflightReport]);
   const hasErrors = Boolean(w.estimate?.conflicts.some((c) => c.severity === 'error'));
   const hasWarnings = Boolean(w.estimate?.conflicts.some((c) => c.severity === 'warning'));
-  const canProceedStep1 = Boolean(w.form.datasetId && w.form.engineId && (w.form.profileId || w.form.recipeId));
-  const hasComfyUi = Boolean((w.catalog as { hasComfyUi?: boolean }).hasComfyUi);
+  const canProceedStep1 = Boolean((w.form.datasetId || w.form.localDatasetPath?.trim()) && w.form.engineId
+    && (w.form.profileId || w.form.recipeId) && !w.favoriteBlocked);
+  const hasComfyUi = host.isPluginActive?.('nova.workload-comfyui') ?? Boolean((w.catalog as { hasComfyUi?: boolean }).hasComfyUi);
 
   const wizardSteps: StepWizardItem[] = useMemo(
     () => [
@@ -186,6 +188,9 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string; subPath?: strin
             <Step1DatasetModel
               catalog={w.catalog} state={w.form} currentEngine={w.currentEngine} updateMsg={w.updateMsg}
               checkingUpdate={w.checkingUpdate} deletingId={w.deletingId} onSelectDataset={w.onSelectDataset}
+              onLocalDatasetPath={(path) => w.updateField('localDatasetPath', path)}
+              onPickLocalDataset={() => { void host.pickDirectory('选择本机训练数据文件夹').then((path) => { if (path) w.updateField('localDatasetPath', path); }).catch(() => host.toast('error', '无法打开文件夹选择器')); }}
+              favoriteSource={w.favoriteSource} onClearFavorite={() => w.updateField('storageFavorite', '')}
               onSelectEngine={w.onSelectEngine} onSelectProfile={w.onSelectProfile} onSelectRecipe={w.onSelectRecipe}
               onSelectPreset={w.onSelectPreset} onOpenImportProfile={() => setImportOpen(true)}
               onDeleteProfile={(p) => void w.onDeleteProfile(p)} onDeletePreset={(p) => void w.onDeletePreset(p)}
@@ -202,15 +207,18 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string; subPath?: strin
           )}
           {activeStep === 2 && (
             <Step3ComputeLaunch
-              catalog={w.catalog} state={w.form} currentProvider={w.currentProvider} estimate={w.estimate}
+              catalog={{ ...w.catalog, hasWorkflowAutomation: w.hasWorkflow }} state={w.form} currentProvider={w.currentProvider} estimate={w.estimate} favoriteBlocked={w.favoriteBlocked}
               estimating={w.estimating} preflightReport={w.preflightReport} preflighting={w.preflighting}
               starting={w.starting} isRunning={m.hasAnyActiveRun} onUpdateField={w.updateField}
               onApplyAutoFix={w.onApplyAutoFix} onRunPreflight={() => void w.onRunPreflight()}
               onExecutePreflightAction={handlePreflightAction} onPrev={() => setActiveStep(1)}
               onStart={() => void handleStart()}
               onWorkflowAction={(mode) => {
-                host.toast('info', mode === 'queue' ? '前往自动化队列' : '前往批量对比实验');
-                host.navigate('/p/nova.workflow-automation');
+                if (!w.hasWorkflow || host.isPluginActive?.('nova.workflow-automation') === false || w.favoriteBlocked || !w.form.datasetId || w.form.localDatasetPath?.trim()) return;
+                const draft = w.getStartRequest();
+                host.navigate('/p/nova.workflow-automation', { kind: 'trainer.workflow-draft', payload: {
+                  mode: mode === 'queue' ? 'queue' : 'grid', draft, autoRelayOnDisconnect: Boolean(draft.autoRelayOnDisconnect), estimatedCu: w.estimatedCuForHandoff,
+                } });
               }}
               onNavigate={host.navigate}
             />

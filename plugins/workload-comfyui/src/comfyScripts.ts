@@ -151,10 +151,11 @@ export async function ensureCloudModelAssets(
     assets: ModelAssetSource[];
     hfToken: string;
     signal: AbortSignal;
+    favorite?: import('./comfySelections.js').ResolvedComfyFavorite;
   },
 ): Promise<void> {
   if (opts.assets.length === 0) return;
-  const storage = ctx.registry.getStorageProvider();
+  const storage = opts.favorite?.provider ?? ctx.registry.getStorageProvider();
   if (!storage) {
     ctx.runs.appendLog(opts.runId, 'warn', `[!] 未启用 storage-cloud 插件，已跳过 ${opts.assets.length} 项云端底模直下`);
     return;
@@ -163,15 +164,27 @@ export async function ensureCloudModelAssets(
   const ensured = await storage.ensureAssetsOnSession({
     session: opts.session,
     assets: opts.assets,
-    remoteTargetDir: '/content/ComfyUI/models',
+    remoteTargetDir: opts.favorite?.targetDir ?? '/content/ComfyUI/models',
     hfToken: opts.hfToken || undefined,
     signal: opts.signal,
     onProgress: (p) => {
-      ctx.runs.updateRun(opts.runId, { metrics: { downloadProgress: p } });
-      ctx.events.emit({ type: 'storage.download.progress', runId: opts.runId, progress: p });
+      const progress = opts.favorite ? {
+        taskId: p.taskId, assetRole: p.assetRole, sourceLabel: '已选模型收藏',
+        downloadedBytes: p.downloadedBytes, totalBytes: p.totalBytes, speedBytesPerSec: p.speedBytesPerSec,
+        cacheHit: p.cacheHit, stage: p.stage,
+      } : p;
+      ctx.runs.updateRun(opts.runId, { metrics: { downloadProgress: progress } });
+      ctx.events.emit({ type: 'storage.download.progress', runId: opts.runId, progress });
     },
+  }).catch((error: unknown) => {
+    if (opts.favorite) throw new Error('收藏模型下载失败，请在存储中核对');
+    throw error;
   });
-  if (!ensured.ok) throw new Error(ensured.error || '云端底模拉取失败');
+  if (opts.favorite) {
+    const selected = opts.favorite;
+    const resolved = ensured.resolvedPaths[selected.asset.role];
+    if (!ensured.ok || resolved !== selected.targetDir + '/' + selected.targetFile) throw new Error('收藏模型下载失败或文件位置不符，请核对收藏');
+  } else if (!ensured.ok) throw new Error(ensured.error || '云端底模拉取失败');
   ctx.runs.appendLog(opts.runId, 'info', `[+] 云端底模就绪（缓存命中 ${ensured.cacheHits} 项）`);
 }
 

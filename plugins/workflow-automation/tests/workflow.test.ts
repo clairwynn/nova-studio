@@ -17,6 +17,7 @@ import type {
   PluginRouteDefinition,
   RunEventRecord,
   RunRecord,
+  StorageCloudProvider,
   TrainingEngine,
   TrainingWorkloadPort,
   WorkflowAutomationPort,
@@ -25,6 +26,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import trainerPlugin from '../../trainer-studio/src/server.js';
 import headlessPlugin from '../../engine-headless-lora/src/server.js';
 import { expandGridSweep, GridValidationError, validateGridSweepRequest } from '../src/gridExpander.js';
+import { makeTrainingPayload, readTrainerDraft } from '../src/trainerDraft.js';
 import {
   createWorkflowNotifier,
   detectWebhookFormat,
@@ -838,17 +840,18 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
 
   it('switches account on low balance when enabled and respects scheduleAt ordering', async () => {
     const switchedTo: string[] = [];
+    let activeAccountId = 'acct-low';
     const rig = createSchedulerRig({ maxTotalCuBudget: 50, minBalanceCu: 10 });
     rig.harness.setComputeProviders([makeComputeProvider(
       async () => ({
-        providerId: 'nova.compute-mock', connected: true, canMutate: true, activeAccountId: 'acct-low',
+        providerId: 'nova.compute-mock', connected: true, canMutate: true, activeAccountId,
         accounts: [
           { id: 'acct-low', label: 'Low', active: true, balanceCu: 2 },
           { id: 'acct-rich', label: 'Rich', active: false, balanceCu: 40 },
         ],
         sessions: [], forwards: [], totalBalanceCu: 42,
       }),
-      async (id) => { switchedTo.push(id); return { ok: true, message: 'switched' }; },
+      async (id) => { switchedTo.push(id); activeAccountId = id; return { ok: true, message: 'switched' }; },
     )]);
 
     const futureAt = rig.now() + 60_000;
@@ -866,6 +869,66 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
     expect(switchedTo).toEqual(['acct-rich']);
     expect(rig.dispatched).toHaveLength(1);
     expect(rig.dispatched[0]!.accountId).toBe('acct-rich');
+  });
+
+  it('holds an unconfirmed low-CU switch through repeated events, then issues one bound dispatch', async () => {
+    const rig = createSchedulerRig({ maxTotalCuBudget: 50, minBalanceCu: 10 });
+    let active = 'acct-low';
+    const switchFn = vi.fn(async () => ({ ok: true, message: 'accepted' }));
+    const provider = makeComputeProvider(
+      async () => ({
+        ...makeHealthyOverview(42), activeAccountId: active,
+        accounts: [
+          { id: 'acct-low', label: 'Low', active: active === 'acct-low', balanceCu: 2 },
+          { id: 'acct-rich', label: 'Rich', active: active === 'acct-rich', balanceCu: 40 },
+        ],
+      }),
+      switchFn,
+    );
+    rig.harness.setComputeProviders([provider]);
+    const job = await rig.scheduler.enqueue({ kind: 'train_single', title: 'bound-switch', payload: {}, autoSwitchAccountOnLowCu: true });
+    expect(switchFn).toHaveBeenCalledExactlyOnceWith('acct-rich');
+    expect(rig.store.getItem(job.id)?.blockedReason).toContain('未核实');
+    await Promise.all([rig.scheduler.tick(), rig.scheduler.tick(), rig.scheduler.tick()]);
+    expect(switchFn).toHaveBeenCalledTimes(1);
+    expect(rig.dispatched).toHaveLength(0);
+    active = 'acct-rich';
+    await Promise.all([rig.scheduler.tick(), rig.scheduler.tick()]);
+    expect(rig.dispatched.map(({ accountId }) => accountId)).toEqual(['acct-rich']);
+    expect(switchFn).toHaveBeenCalledTimes(1);
+
+    const bound = createSchedulerRig({ maxTotalCuBudget: 50, minBalanceCu: 10 });
+    bound.harness.setComputeProviders([provider]);
+    const rejected = await bound.scheduler.enqueue({
+      kind: 'train_single', title: 'explicit', payload: { expectedAccountId: 'acct-low' }, autoSwitchAccountOnLowCu: true,
+    });
+    expect(bound.store.getItem(rejected.id)?.blockedReason).toContain('不一致');
+    expect(bound.dispatched).toHaveLength(0);
+    expect(switchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks low-CU account switching while a connection or a G4 session is present', async () => {
+    const rig = createSchedulerRig({ maxTotalCuBudget: 50, minBalanceCu: 10 });
+    const switchFn = vi.fn(async () => ({ ok: true, message: 'unexpected' }));
+    let overview: ComputeOverview = {
+      ...makeHealthyOverview(42), activeAccountId: 'acct-low',
+      accounts: [
+        { id: 'acct-low', label: 'Low', active: true, balanceCu: 2 },
+        { id: 'acct-rich', label: 'Rich', active: false, balanceCu: 40 },
+      ],
+      forwards: [{ localPort: 8188, remotePort: 8188, sessionName: 'existing-workload', url: 'http://127.0.0.1:8188', state: 'up' }],
+    };
+    rig.harness.setComputeProviders([makeComputeProvider(async () => overview, switchFn)]);
+    const item = await rig.scheduler.enqueue({ kind: 'train_single', title: 'blocked-switch', payload: {}, autoSwitchAccountOnLowCu: true });
+    expect(rig.store.getItem(item.id)?.blockedReason).toContain('端口转发');
+    overview = {
+      ...overview, forwards: [],
+      sessions: [{ id: 'held', name: 'held', providerId: overview.providerId, hardware: 'unknown', gpuName: 'NVIDIA RTX PRO 6000', status: 'running' }],
+    };
+    await rig.scheduler.tick();
+    expect(rig.store.getItem(item.id)?.blockedReason).toContain('G4');
+    expect(switchFn).not.toHaveBeenCalled();
+    expect(rig.dispatched).toHaveLength(0);
   });
 
   it('recovers corrupt queue store JSON safely without crashing', () => {
@@ -1344,6 +1407,7 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
       sessionAccountId?: string;
       omitAccountId?: boolean;
       captureLaunch?: (datasetId: string) => void;
+      storageProvider?: StorageCloudProvider;
     } = {},
   ) {
     const execCalls: Array<{ session: string; cmd: string; ignoreCancel: boolean }> = [];
@@ -1354,6 +1418,7 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
 
     const engine: TrainingEngine = {
       ...makeEngine('engine'),
+      ...(opts.storageProvider ? { supportsStorageFavorite: true as const } : {}),
       buildInstallScript: () => 'echo install',
       buildLaunchScript: (spec) => {
         launchCalls.push({ datasetId: spec.datasetId, jobName: spec.jobName });
@@ -1401,7 +1466,7 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
       totalBytes: 7,
       createdAt: 1_000,
     }));
-    harness.setEngines([engine]);
+    harness.setEngines([makeEngine('other-engine'), engine]);
     harness.setComputeProviders([computeProvider]);
     harness.setDatasetProviders(
       records.length > 0
@@ -1417,6 +1482,7 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
     const trainerCtx: PluginContext = {
       ...harness.ctx,
       pluginId: 'nova.trainer-studio',
+      registry: opts.storageProvider ? { ...harness.ctx.registry, getStorageProvider: (id) => !id || id === opts.storageProvider?.id ? opts.storageProvider ?? null : null } : harness.ctx.registry,
       runs: {
         ...harness.ctx.runs,
         updateRun: (id, patch) => {
@@ -1502,23 +1568,35 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
     const rig = attachRealTrainer(harness, { datasets: [{ id: 'ds-1', name: 'ds1', localPath: dsDir }] });
     await rig.activate();
 
+    const draft = {
+      jobName: 'pinned_draft', datasetId: 'ds-1', datasetProviderId: 'nova.dataset-mock', engineId: 'engine',
+      profileId: 'default-recipe', recipeId: 'default-recipe', providerId: 'nova.compute-mock',
+      learningRate: 0.00013, loraRank: 24, steps: 100, saveEvery: 50, hardware: 'A100', dtype: 'fp16',
+      autoRetry: false, autoStopOnFinish: false, minVramMib: 15013, seed: 0, extraConfig: { optimizerWarmup: 11 },
+    };
+    const source = readTrainerDraft({ id: 1, kind: 'trainer.workflow-draft', payload: { mode: 'queue', draft, autoRelayOnDisconnect: true } });
+    expect(source?.draft).toEqual(draft);
+    const payload = makeTrainingPayload(source, { id: 'ds-1', name: 'offline', providerId: 'nova.dataset-mock' }, 'engine', {});
     const singleRes = await harness.invoke('POST', '/queue', {
       title: 'single-ok',
       kind: 'train_single',
-      payload: { engineId: 'engine', datasetId: 'ds-1', learningRate: 1e-4, loraRank: 16, steps: 100 },
+      payload, autoRelayOnDisconnect: true,
     });
     const singleItem = (singleRes.body as { item: WorkflowQueueItem }).item;
     expect(singleItem.status).toBe('running');
+    expect(singleItem.payload).toMatchObject(draft);
+    expect(harness.runs.get(singleItem.activeRunId!)?.config).toMatchObject({ ...draft, expectedAccountId: 'acct-a' });
 
     const gridRes = await harness.invoke('POST', '/grid-enqueue', {
       batchName: 'grid-ok',
-      baseJobSpec: { title: 'grid-ok', engineId: 'engine', datasetId: 'ds-1' },
+      baseJobSpec: { ...payload, title: 'grid-ok' },
       axes: { learningRates: [5e-5, 1e-4], loraRanks: [16] },
       maxCombinations: 12,
     });
     const gridItems = (gridRes.body as { items: WorkflowQueueItem[] }).items;
     expect(gridItems).toHaveLength(2);
     expect(gridItems.every((i) => i.payload.datasetId === 'ds-1')).toBe(true);
+    expect(gridItems[0]?.payload).toMatchObject({ ...draft, learningRate: 5e-5, loraRank: 16 });
 
     await vi.waitFor(() => {
       expect(rig.execCalls.some((c) => c.session === 'gpu-1' && c.cmd.includes('NOVA_POLL:'))).toBe(true);
@@ -1531,6 +1609,49 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
     }, { timeout: 3000 });
     expect(rig.launchCalls).toHaveLength(2);
     expect(rig.launchCalls[1]?.datasetId).toBe('ds-1');
+    const gridRun = [...harness.runs.values()].find((run) => run.session?.name === 'gpu-2');
+    const dispatched = gridItems.find((item) => item.id === gridRun?.config.queueId);
+    expect(dispatched).toBeDefined();
+    expect(gridRun?.config).toMatchObject({ ...draft, learningRate: dispatched?.payload.learningRate, loraRank: 16 });
+    await harness.disposeAll();
+  });
+
+  it('P17 rejects a favorite replaced under the same ID after enqueue, before real trainer acquire', async () => {
+    const dsDir = makeTmpDir();
+    const harness = createFakeHarness(makeTmpDir(), { maxTotalCuBudget: 100 });
+    const identityA = 'a'.repeat(64), identityB = 'b'.repeat(64);
+    let identity = identityA;
+    const resolve = vi.fn<NonNullable<StorageCloudProvider['resolveStorageFavorite']>>(async (id) => ({
+      id, identity, category: 'base_model', name: 'Offline favorite',
+      asset: { role: 'transformer', sourceType: 'huggingface', repoOrUrl: 'local-fixture/base', targetSubdir: 'models', requiresAuth: false, revision: identity === identityA ? 'v1' : 'v2', filename: 'weight.safetensors' },
+    }));
+    const storageProvider: StorageCloudProvider = {
+      id: 'nova.storage-cloud', displayName: 'Offline favorite store',
+      resolveStorageFavorite: resolve,
+      ensureAssetsOnSession: vi.fn(async () => { throw new Error('stale favorite reached preparation'); }),
+      listCachedModels: async () => [], evictCacheEntry: async () => false,
+      archiveArtifacts: async () => ({ ok: true, destinations: [] }), checkSourceAccess: async () => ({ ok: true, detail: 'offline fixture' }),
+    };
+    const rig = attachRealTrainer(harness, { datasets: [{ id: 'ds-1', name: 'ds1', localPath: dsDir }], storageProvider });
+    await rig.activate();
+    await harness.invoke('POST', '/pause', { reason: 'fixture paused' });
+    const result = await harness.invoke('POST', '/queue', {
+      title: 'pinned-source', kind: 'train_single',
+      payload: { engineId: 'engine', datasetId: 'ds-1', storageFavorite: 'same-id', storageFavoriteIdentity: identityA },
+    });
+    const item = (result.body as { item: WorkflowQueueItem }).item;
+    expect(item.status).toBe('paused');
+    expect(item.payload.storageFavoriteIdentity).toBe(identityA);
+    identity = identityB;
+    await harness.invoke('POST', '/resume');
+    await vi.waitFor(async () => {
+      const snapshot = (await harness.invoke('GET', '/state')).body as WorkflowStateSnapshot;
+      expect(snapshot.items.find((entry) => entry.id === item.id)).toMatchObject({ status: 'failed', lastError: expect.stringContaining('收藏模型的来源已更改') });
+    });
+    expect(resolve).toHaveBeenCalledExactlyOnceWith('same-id');
+    expect(rig.acquireCalls).toHaveLength(0);
+    expect(rig.launchCalls).toHaveLength(0);
+    expect(storageProvider.ensureAssetsOnSession).not.toHaveBeenCalled();
     await harness.disposeAll();
   });
 

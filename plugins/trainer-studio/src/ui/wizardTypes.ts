@@ -206,7 +206,9 @@ export function buildEstimateRequest(state: WizardFormState): EstimateTrainReque
 export function buildStartTrainRequest(state: WizardFormState, opts: BuildStartTrainOptions = {}): StartTrainRequest {
   const profileId = state.profileId.trim() || undefined, recipeId = state.recipeId.trim() || profileId || '';
   const quantizeMode = state.quantizeMode.trim() || 'none', quantize = quantizeMode.toLowerCase() !== 'none';
-  const cleanModel = state.modelNameOrPath.trim(), cleanResume = state.resumeCheckpointPath.trim(), cleanReuse = state.reuseSession.trim();
+  const storageFavorite = state.storageFavorite?.trim(), localDatasetPath = state.localDatasetPath?.trim();
+  const cleanModel = storageFavorite ? '' : state.modelNameOrPath.trim();
+  const cleanResume = state.resumeCheckpointPath.trim(), cleanReuse = state.reuseSession.trim();
   const prompts = toPrompts(state.samplePrompts);
   const seed: number | undefined = state.seed !== null && state.seed !== undefined ? (state.seed === 0 ? 0 : state.seed) : undefined;
   const extraConfig: Record<string, unknown> = {
@@ -216,9 +218,13 @@ export function buildStartTrainRequest(state: WizardFormState, opts: BuildStartT
     gradientCheckpointing: Boolean(state.gradientCheckpointing), sampleEvery: posInt(state.sampleEvery, 500),
     samplePrompts: prompts, ...(seed !== undefined ? { seed } : {}), ...(cleanModel ? { modelNameOrPath: cleanModel } : {}),
   };
+  if (storageFavorite) delete extraConfig.modelNameOrPath;
   return {
     jobName: state.jobName.trim() || 'nova_lora_v1', engineId: state.engineId, ...(profileId ? { profileId } : {}), recipeId,
-    datasetId: state.datasetId, ...(state.datasetProviderId.trim() ? { datasetProviderId: state.datasetProviderId.trim() } : {}),
+    datasetId: localDatasetPath ? '' : state.datasetId,
+    ...(localDatasetPath ? { localDatasetPath } : state.datasetProviderId.trim() ? { datasetProviderId: state.datasetProviderId.trim() } : {}),
+    ...(storageFavorite ? { storageFavorite, storageFavoriteIdentity: state.storageFavoriteIdentity } : {}),
+    ...(opts.hasWorkflowAutomation && !localDatasetPath && state.autoRelayOnDisconnect ? { autoRelayOnDisconnect: true } : {}),
     ...(state.providerId.trim() ? { providerId: state.providerId.trim() } : {}), hardware: state.hardware,
     ...(state.hardware === 'A100' && state.highMem ? { highMem: true } : {}),
     minVramMib: Math.max(0, Math.round((Number.isFinite(state.minVramGb) ? state.minVramGb : 0) * 1024)),

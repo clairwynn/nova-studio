@@ -86,6 +86,7 @@ export default defineServerPlugin({
       displayName: '通用无头 LoRA 引擎（ModelProfile v2）',
       description: '基于声明式 ModelProfile 的通用无头 LoRA 训练引擎，支持热插拔画像、显存估算与版本回滚',
       supportsOneStepSmoke: true,
+      supportsStorageFavorite: true,
       smokeCapability: 'one_step_train',
       supportsOneStepSmokeForSpec: () => true,
       getVersionInfo: async () => versionStore.getVersionInfo(),

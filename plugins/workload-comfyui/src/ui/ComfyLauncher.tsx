@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Loader2, Play, Trash2 } from 'lucide-react';
 import type { GpuTier, ModelAssetSource, RunRecord } from '@nova/plugin-sdk';
 import { Badge, Button, Card, CardContent, InfoTooltip, Input, Select } from '@nova/ui';
@@ -41,8 +41,10 @@ export interface ComfyLauncherProps {
   driveSubdir: string;
   onChangeDriveSubdir: (val: string) => void;
   selectedCloudAssetIds: string[];
+  storageAvailable?: boolean;
   onChangeSelectedCloudAssetIds: (next: string[]) => void;
   starting: boolean;
+  linkedSelectionBlocked?: boolean;
   onStart: (cloudAssets: ModelAssetSource[]) => void;
   onOpenPlugins: () => void;
   dismissedFailedRun?: RunRecord | null;
@@ -52,6 +54,7 @@ export interface ComfyLauncherProps {
 export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
   const [customJsonValid, setCustomJsonValid] = useState(true);
   const [deletingPresetId, setDeletingPresetId] = useState<string | null>(null);
+  const cloudLabels = useRef(new Map<string, string>());
 
   const providers = p.meta?.providers ?? [];
   const hasCompute = p.meta ? p.meta.hasComputeProvider && providers.length > 0 : true;
@@ -60,10 +63,16 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
   const activePreset = p.presets.find((item) => item.id === p.presetId) ?? p.presets[0] ?? null;
   const localPortCheck = validateLocalPortInput(p.localPort);
 
+  const hasStorage = p.storageAvailable !== false && Boolean(p.meta?.hasStorageCloud);
   const cloudOptions = useMemo(
-    () => (p.meta?.hasStorageCloud ? buildCloudModelOptions(activePreset, p.meta.cachedCloudModels ?? []) : []),
-    [p.meta?.hasStorageCloud, p.meta?.cachedCloudModels, activePreset],
+    () => hasStorage ? buildCloudModelOptions(activePreset, p.meta?.cachedCloudModels ?? []) : [],
+    [hasStorage, p.meta?.cachedCloudModels, activePreset],
   );
+  for (const option of cloudOptions) cloudLabels.current.set(option.id, option.label);
+  const missingCloud = p.selectedCloudAssetIds.filter((id) => !cloudOptions.some((option) => option.id === id));
+  const missingLoras = p.selectedLoras.filter((file) => !p.meta?.loras.some((item) => item.relPath === file));
+  const missingReuseSession = Boolean(p.reuseSession && !sessions.some((session) => session.name === p.reuseSession));
+  const missingAssets = missingLoras.length > 0 || missingCloud.length > 0;
 
   const portInvalid = !localPortCheck.ok || (p.portCheck !== null && !p.portCheck.valid);
   const portConflict = Boolean(p.portCheck && p.portCheck.valid && p.portCheck.occupied);
@@ -72,11 +81,11 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
   const hasPendingNotice = pendingCount > 0 || Boolean(p.meta?.latestRetryableRun?.pendingVerification) || isPendingOutcomeMessage(p.dismissedFailedRun?.metrics.message);
 
   const disabledHint = !hasCompute ? '请先启用算力插件' : portInvalid ? '请填写有效本地端口' : portConflict ? '本地端口冲突，请切换端口' : p.presetId === 'custom' && !customJsonValid ? '自定义节点 JSON 有误' : null;
-  const canStart = !p.starting && !p.checkingPort && !disabledHint && Boolean(p.meta);
+  const canStart = !missingAssets && !missingReuseSession && !p.linkedSelectionBlocked && !p.starting && !p.checkingPort && !disabledHint && Boolean(p.meta);
 
   const handleLaunch = () => {
     if (!canStart) return;
-    const picked = p.meta?.hasStorageCloud ? cloudOptions.filter((o) => p.selectedCloudAssetIds.includes(o.id)).map((o) => o.asset) : [];
+    const picked = cloudOptions.filter((o) => p.selectedCloudAssetIds.includes(o.id)).map((o) => o.asset);
     p.onStart(picked);
   };
 
@@ -207,8 +216,9 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
                   <label className="text-xs font-medium">云端会话</label>
                   <InfoTooltip content="选择已有实例直接复用，不重开新卡" />
                 </div>
-                <Select value={p.reuseSession} onChange={(e) => p.onChangeReuseSession(e.target.value)}>
+                <Select value={p.reuseSession} data-testid="comfy-reuse-session" onChange={(e) => p.onChangeReuseSession(e.target.value)}>
                   <option value="">新建云端实例</option>
+                  {missingReuseSession ? <option value={p.reuseSession} disabled>{p.reuseSession}（不可用）</option> : null}
                   {sessions.map((s) => (
                     <option key={s.name} value={s.name}>复用 · {s.name} ({s.gpuName || s.hardware}) · 不重开卡</option>
                   ))}
@@ -223,7 +233,9 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
               </div>
             </div>
 
-            {p.reuseSession ? (
+            {missingReuseSession ? (
+              <p className="text-xs" data-testid="comfy-missing-reuse-session" style={{ color: 'var(--nova-amber)' }}>已选会话「{p.reuseSession}」不可用，请重新选择云端会话。</p>
+            ) : p.reuseSession ? (
               <div className="flex items-center gap-1.5 text-xs" style={{ color: 'var(--nova-green)' }}>
                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                 <span>已选复用实例「{p.reuseSession}」，直接复用不重开卡</span>
@@ -268,17 +280,35 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
             onChangeUseDrive={p.onChangeUseDrive}
             driveSubdir={p.driveSubdir}
             onChangeDriveSubdir={p.onChangeDriveSubdir}
-            hasStorageCloud={Boolean(p.meta?.hasStorageCloud)}
+            hasStorageCloud={hasStorage}
             cloudOptions={cloudOptions}
             selectedCloudAssetIds={p.selectedCloudAssetIds}
             onChangeSelectedCloudAssetIds={p.onChangeSelectedCloudAssetIds}
           />
 
+          {missingAssets ? (
+            <div className="space-y-1.5 text-xs" data-testid="comfy-missing-assets" style={{ color: 'var(--nova-amber)' }}>
+              <p>已选资产当前不可用，请恢复后刷新，或移除后重新选择。</p>
+              {missingLoras.map((file) => (
+                <div key={file} className="flex flex-wrap items-center gap-2">
+                  <span className="break-all">本机 LoRA · {file}</span>
+                  <Button size="sm" variant="ghost" onClick={() => p.onChangeSelectedLoras(p.selectedLoras.filter((item) => item !== file))}>移除</Button>
+                </div>
+              ))}
+              {missingCloud.map((id) => (
+                <div key={id} className="flex flex-wrap items-center gap-2">
+                  <span className="break-all">云端模型 · {cloudLabels.current.get(id) ?? '已选模型'}</span>
+                  <Button size="sm" variant="ghost" onClick={() => p.onChangeSelectedCloudAssetIds(p.selectedCloudAssetIds.filter((item) => item !== id))}>移除</Button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
           <div style={{ borderColor: 'var(--nova-border)' }} className="pt-3 border-t flex flex-wrap items-center justify-between gap-3">
             <span className="text-xs tabular-nums" style={{ color: disabledHint ? 'var(--nova-amber)' : 'var(--nova-text-muted)' }}>
               {disabledHint ?? (p.reuseSession ? `复用 ${p.reuseSession} · :${p.localPort}` : `${p.hardware} · :${p.localPort}`)}
             </span>
-            <Button type="button" variant="primary" size="lg" disabled={!canStart} onClick={handleLaunch}>
+            <Button type="button" variant="primary" size="lg" data-testid="btn-comfy-start" disabled={!canStart} onClick={handleLaunch}>
               {p.starting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
               {p.starting ? '启动中...' : '启动云端 ComfyUI'}
             </Button>

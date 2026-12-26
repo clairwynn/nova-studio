@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { GpuTier, ModelAssetSource, PluginClientHost, RunEventRecord, RunRecord } from '@nova/plugin-sdk';
+import type { ComfyLinkedSelection, DeliverySelection } from '../comfySelectionTypes.js';
+import { canUseComfyLinks, isComfyPluginAvailable } from './useComfyLinkedSelection.js';
 import {
   confirmComfyDrive, deleteComfyPreset, extractControlError, fetchLatestComfyRun, isCrossTaskControlResponse,
   isInvalidOrStaleControlError, launchComfyDesktop, normalizeOptionalRunId, resolveRestartFeedback, resolveStopFeedback,
@@ -20,7 +22,7 @@ const errMsg = (err: unknown): string => (err instanceof Error ? err.message : S
 const mergePayload = (prev: ComfyLaunchPayload | null, next: ComfyLaunchPayload | null): ComfyLaunchPayload | null =>
   (prev && next && prev.idempotencyKey === next.idempotencyKey ? prev : next);
 
-export function useComfyState(host: PluginClientHost, pluginId: string) {
+export function useComfyState(host: PluginClientHost, pluginId: string, links?: ComfyLinkedSelection) {
   const [meta, setMeta] = useState<ComfyMetaResponse | null>(null);
   const [presets, setPresets] = useState<ComfyPreset[]>([]);
   const [presetId, setPresetId] = useState('standard-image'); const [customNodes, setCustomNodes] = useState<ComfyCustomNodeSpec[]>([]);
@@ -40,8 +42,9 @@ export function useComfyState(host: PluginClientHost, pluginId: string) {
   const activeRunRef = useRef<RunRecord | null>(null); activeRunRef.current = activeRun;
   const supersededRunIdsRef = useRef<Set<string>>(new Set());
   const busyRef = useRef(false); const restartingRef = useRef(false);
+  const metaSeqRef = useRef(0);
   const controlSeqRef = useRef(0); const portSeqRef = useRef(0); const initAssetsRef = useRef(false);
-  const isControlLocked = () => busy || restarting || busyRef.current || restartingRef.current;
+  const isControlLocked = () => !isComfyPluginAvailable(host, pluginId) || busy || restarting || busyRef.current || restartingRef.current;
   const resolveControlRunId = (explicitRunId?: string): { invalid: boolean; runId: string | undefined } => {
     if (explicitRunId !== undefined) {
       const valid = normalizeOptionalRunId(explicitRunId);
@@ -72,68 +75,96 @@ export function useComfyState(host: PluginClientHost, pluginId: string) {
   }, []);
 
   const refreshLatestRun = useCallback(async () => {
-    try { const latest = await fetchLatestComfyRun(host, pluginId); if (latest) applyRunSnapshot(latest, false); }
+    if (!isComfyPluginAvailable(host, pluginId)) return;
+    try { const latest = await fetchLatestComfyRun(host, pluginId); if (latest && isComfyPluginAvailable(host, pluginId)) applyRunSnapshot(latest, false); }
     catch { /* ignore refresh error */ }
   }, [host, pluginId, applyRunSnapshot]);
 
   const checkPort = useCallback(async (rawPort: string) => {
     const seq = ++portSeqRef.current; const trimmed = rawPort.trim();
-    if (!trimmed || !/^\d+$/.test(trimmed)) { setPortCheck(null); setCheckingPort(false); return; }
+    if (!isComfyPluginAvailable(host, pluginId) || !trimmed || !/^\d+$/.test(trimmed)) { setPortCheck(null); setCheckingPort(false); return; }
     setCheckingPort(true);
     try {
       const res = await host.fetchJson<PortCheckResponse>(`/api/plugins/${pluginId}/port-check?port=${encodeURIComponent(trimmed)}`);
-      if (portSeqRef.current === seq) setPortCheck(res);
+      if (portSeqRef.current === seq && isComfyPluginAvailable(host, pluginId)) setPortCheck(res);
     } catch { if (portSeqRef.current === seq) setPortCheck(null); }
     finally { if (portSeqRef.current === seq) setCheckingPort(false); }
   }, [host, pluginId]);
 
   const loadMetaAndPresets = useCallback(async () => {
+    if (!isComfyPluginAvailable(host, pluginId)) return;
+    const seq = ++metaSeqRef.current;
     try {
       const [m, p] = await Promise.all([
         host.fetchJson<ComfyMetaResponse>(`/api/plugins/${pluginId}/meta`),
         host.fetchJson<{ presets: ComfyPreset[] }>(`/api/plugins/${pluginId}/presets`),
       ]);
-      setMeta(m); setPresets(p.presets ?? []); setRecentTrainedLoras(m.recentTrainedLoras ?? []);
+      if (seq !== metaSeqRef.current || !isComfyPluginAvailable(host, pluginId)) return;
+      setMeta(m); setPresets(p.presets ?? []);
+      setRecentTrainedLoras(isComfyPluginAvailable(host, 'nova.trainer-studio') ? m.recentTrainedLoras ?? [] : []);
       const wfSet = new Set((m.workflows ?? []).map((w) => w.relPath));
-      const loraSet = new Set((m.loras ?? []).map((l) => l.relPath));
       if (!initAssetsRef.current) { initAssetsRef.current = true; setSelectedWorkflows((m.workflows ?? []).map((w) => w.relPath)); }
       else setSelectedWorkflows((prev) => prev.filter((x) => wfSet.has(x)));
-      setSelectedLoras((prev) => prev.filter((x) => loraSet.has(x)));
       const provs = m.providers ?? [];
       setProviderId((prev) => (prev && provs.some((x) => x.id === prev) ? prev : provs[0]?.id ?? ''));
-      setReuseSession((prev) => (prev && provs.some((pr) => (pr.sessions ?? []).some((s) => s.name === prev)) ? prev : ''));
     } catch { /* ignore initial load error */ }
   }, [host, pluginId]);
 
   useEffect(() => {
+    if (!isComfyPluginAvailable(host, pluginId)) return;
     let cancelled = false; void loadMetaAndPresets();
     fetchLatestComfyRun(host, pluginId).then((latest) => {
-      if (cancelled || !latest || !applyRunSnapshot(latest, true)) return;
+      if (cancelled || !isComfyPluginAvailable(host, pluginId) || !latest || !applyRunSnapshot(latest, true)) return;
       host.fetchJson<{ logs: RunEventRecord[] }>(`/api/core/runs/${encodeURIComponent(latest.id)}/logs?limit=300`)
         .then((l) => { if (!cancelled && activeRunRef.current?.id === latest.id) setLogs(l.logs); }).catch(() => {});
     }).catch(() => {});
-    return () => { cancelled = true; };
+    return () => { cancelled = true; ++metaSeqRef.current; ++portSeqRef.current; };
   }, [host, pluginId, loadMetaAndPresets, applyRunSnapshot]);
 
   useEffect(() => { const timer = setTimeout(() => void checkPort(localPort), 180); return () => clearTimeout(timer); }, [localPort, checkPort]);
 
-  useEffect(() => host.subscribe((ev) => {
-    if (ev.type === 'run.updated' && ev.run.pluginId === pluginId) { applyRunSnapshot(ev.run, false); }
-    else if (ev.type === 'run.log' && activeRunRef.current?.id && ev.runId === activeRunRef.current.id) { setLogs((prev) => [...prev.slice(-299), ev.entry]); }
-    else if (ev.type === 'comfyui.ready') {
-      const cur = activeRunRef.current;
-      if (cur && cur.id === ev.runId && cur.status === 'running' && !supersededRunIdsRef.current.has(ev.runId)) setReadyUrl(ev.localUrl);
-    } else if (ev.type === 'train.artifact.delivered') {
-      if (ev.loraFiles.length > 0) { setRecentTrainedLoras((prev) => mergeDeliveredTrainedLoras(prev, ev)); setDismissedBanner(false); }
-      void loadMetaAndPresets();
-    } else if (
-      ev.type === 'plugin.changed' || ev.type === 'compute.changed' ||
-      (ev.type === 'settings.changed' && (ev.scope === pluginId || ev.scope === 'core'))
-    ) { void loadMetaAndPresets(); }
-  }), [host, pluginId, loadMetaAndPresets, applyRunSnapshot]);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const unsubscribe = host.subscribe((ev) => {
+      if (ev.type === 'plugin.changed') {
+        ++metaSeqRef.current; ++portSeqRef.current;
+        setRecentTrainedLoras([]);
+        setCheckingPort(false);
+        clearTimeout(timer);
+        timer = setTimeout(() => void loadMetaAndPresets(), 180);
+        return;
+      }
+      if (!isComfyPluginAvailable(host, pluginId)) return;
+      if (ev.type === 'run.updated' && ev.run.pluginId === pluginId) { applyRunSnapshot(ev.run, false); }
+      else if (ev.type === 'run.log' && activeRunRef.current?.id && ev.runId === activeRunRef.current.id) { setLogs((prev) => [...prev.slice(-299), ev.entry]); }
+      else if (ev.type === 'comfyui.ready') {
+        const cur = activeRunRef.current;
+        if (cur && cur.id === ev.runId && cur.status === 'running' && !supersededRunIdsRef.current.has(ev.runId)) setReadyUrl(ev.localUrl);
+      } else if (ev.type === 'train.artifact.delivered') {
+        if (!isComfyPluginAvailable(host, 'nova.trainer-studio')) return;
+        if (ev.loraFiles.length > 0) {
+          if (!host.isPluginActive) setRecentTrainedLoras((prev) => mergeDeliveredTrainedLoras(prev, ev));
+          setDismissedBanner(false);
+        }
+        void loadMetaAndPresets();
+      } else if (
+        ev.type === 'compute.changed' ||
+        (ev.type === 'settings.changed' && (ev.scope === pluginId || ev.scope === 'core'))
+      ) { void loadMetaAndPresets(); }
+    });
+    return () => { unsubscribe(); clearTimeout(timer); };
+  }, [host, pluginId, loadMetaAndPresets, applyRunSnapshot]);
 
   const executeLaunch = async (payload: ComfyLaunchPayload) => {
     if (isControlLocked()) return;
+    if (payload.cloudModelAssets?.length && !isComfyPluginAvailable(host, 'nova.storage-cloud')) {
+      host.toast('warning', '已选云端模型不可用', '请恢复存储或重新选择');
+      return;
+    }
+    if (!canUseComfyLinks(host, payload)) {
+      host.toast('warning', '关联插件当前未启用', '清除选择后可使用默认环境');
+      return;
+    }
     const nextPayload: ComfyLaunchPayload = { ...payload, idempotencyKey: payload.idempotencyKey?.trim() || makeFreshIdempotencyKey() };
     const prevRun = activeRunRef.current; const prevPayload = lastPayload;
     const launchSeq = ++controlSeqRef.current; busyRef.current = true; setBusy(true); setLastPayload(nextPayload);
@@ -160,7 +191,7 @@ export function useComfyState(host: PluginClientHost, pluginId: string) {
     const oldRunKey = typeof curRun?.config?.idempotencyKey === 'string' ? curRun.config.idempotencyKey : undefined;
     void executeLaunch(buildStartLaunchPayload({
       meta, providerId, hardware, reuseSession, presetId, localPort: portRes.port, customNodes,
-      selectedWorkflows, selectedLoras, cloudAssets, useDrive, driveSubdir,
+      selectedWorkflows, selectedLoras, cloudAssets, useDrive, driveSubdir, links,
       avoidKeys: [lastPayload?.idempotencyKey, oldRunKey, meta?.latestRetryableRun?.idempotencyKey],
     }));
   };
@@ -184,6 +215,7 @@ export function useComfyState(host: PluginClientHost, pluginId: string) {
   };
 
   const handleSavePreset = async (input: { id: string; name: string; customNodes: ComfyCustomNodeSpec[] }) => {
+    if (!isComfyPluginAvailable(host, pluginId)) return false;
     setSavingPreset(true);
     try { const res = await saveComfyPreset(host, pluginId, { ...input, hardware }); setPresets(res.presets ?? []); setPresetId(res.preset.id); host.toast('success', '已保存预设', res.preset.name); return true; }
     catch (err) { host.toast('error', '保存预设失败', errMsg(err)); return false; }
@@ -191,16 +223,18 @@ export function useComfyState(host: PluginClientHost, pluginId: string) {
   };
 
   const handleDeletePreset = async (id: string) => {
+    if (!isComfyPluginAvailable(host, pluginId)) return;
     try { setPresets(await deleteComfyPreset(host, pluginId, id)); if (presetId === id) setPresetId('standard-image'); host.toast('info', '已删除自定义预设'); }
     catch (err) { host.toast('error', '删除预设失败', errMsg(err)); }
   };
 
-  const handleSyncLoras = async (loraPaths: string[]) => {
+  const handleSyncLoras = async (loraPaths: string[], deliveries: DeliverySelection[] = []) => {
     const targetRunId = normalizeOptionalRunId((activeRunRef.current ?? activeRun)?.id);
-    if (!targetRunId || syncing || isControlLocked() || loraPaths.length === 0) return false;
+    if (!targetRunId || syncing || isControlLocked() || (!loraPaths.length && !deliveries.length)) return false;
+    if (deliveries.length && !isComfyPluginAvailable(host, 'nova.trainer-studio')) return false;
     setSyncing(true);
     try {
-      const n = await syncComfyLoras(host, pluginId, targetRunId, loraPaths);
+      const n = await syncComfyLoras(host, pluginId, targetRunId, loraPaths, deliveries);
       if (isCrossTaskControlResponse(targetRunId, activeRunRef.current?.id)) return false;
       host.toast('success', '热同步完成', `已同步 ${n} 个 LoRA`); return true;
     } catch (err) {
@@ -256,7 +290,7 @@ export function useComfyState(host: PluginClientHost, pluginId: string) {
   };
 
   const handleConfirmDrive = async () => {
-    if (confirmingDrive) return;
+    if (confirmingDrive || !isComfyPluginAvailable(host, pluginId)) return;
     const targetRunId = resolveControlRunId().runId; setConfirmingDrive(true);
     try {
       await confirmComfyDrive(host, pluginId, targetRunId);
@@ -269,7 +303,7 @@ export function useComfyState(host: PluginClientHost, pluginId: string) {
   };
 
   const handleLaunchDesktop = async () => {
-    if (launchingDesktop) return;
+    if (launchingDesktop || !isComfyPluginAvailable(host, pluginId)) return;
     setLaunchingDesktop(true);
     try { await launchComfyDesktop(host, pluginId); host.toast('success', '已启动 Comfy Desktop'); }
     catch (err) { host.toast('error', '启动失败', errMsg(err)); }

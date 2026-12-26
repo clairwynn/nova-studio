@@ -66,11 +66,11 @@ export function resolveModelAssetSource(
     } else {
       repoId = validateRepoId(asset.repoOrUrl, 'HuggingFace 仓库');
     }
-    const isRepo = asset.role === 'repo' || !filename;
+    const isRepo = !filename;
     const filePath = !isRepo ? filename! : undefined;
     const probeUrl = filePath
       ? `${hfEndpoint}/${repoId}/resolve/${encodePathSegments(revision)}/${encodePathSegments(filePath)}`
-      : `${hfEndpoint}/api/models/${repoId}`;
+      : `${hfEndpoint}/api/models/${repoId}${revision === 'main' ? '' : `/revision/${encodeURIComponent(revision)}`}`;
     const tag = hfEndpoint === HF_MIRROR_ENDPOINT ? 'HF-Mirror' : 'HuggingFace';
     return {
       asset: normAsset,
@@ -98,11 +98,11 @@ export function resolveModelAssetSource(
     } else {
       repoId = validateRepoId(asset.repoOrUrl, 'ModelScope 仓库');
     }
-    const isRepo = asset.role === 'repo' || !filename;
+    const isRepo = !filename;
     const filePath = !isRepo ? filename! : undefined;
     const probeUrl = filePath
       ? `https://modelscope.cn/models/${repoId}/resolve/${encodePathSegments(revision)}/${encodePathSegments(filePath)}`
-      : `https://modelscope.cn/api/v1/models/${repoId}`;
+      : `https://modelscope.cn/api/v1/models/${repoId}${revision === 'main' ? '' : `?Revision=${encodeURIComponent(revision)}`}`;
     return {
       asset: normAsset,
       sourceType: 'modelscope',
@@ -196,13 +196,13 @@ export async function checkSourceAccess(opts: SourceCheckOptions): Promise<Check
   try {
     plan = resolveModelAssetSource(
       {
-        role: 'transformer',
+        role: opts.role ?? 'transformer',
         sourceType: opts.sourceType,
         repoOrUrl: opts.repoOrUrl,
         revision: opts.revision ?? 'main',
         filename: opts.filename,
         targetSubdir: '',
-        requiresAuth: Boolean(opts.token),
+        requiresAuth: opts.requiresAuth ?? Boolean(opts.token),
       },
       { hfEndpoint: opts.hfEndpoint, preferMirror: opts.preferMirror },
     );
@@ -212,6 +212,9 @@ export async function checkSourceAccess(opts: SourceCheckOptions): Promise<Check
   }
 
   const safeEndpoint = sanitizeSecretText(plan.probeUrl, secrets);
+  if (opts.requiresAuth && (!opts.token?.trim() || plan.authKind === 'none')) {
+    return { ok: false, statusCode: 401, detail: '该模型源缺少可用的鉴权凭据' };
+  }
   let headers: Record<string, string>;
   try {
     const creds: SourceCredentials =
@@ -230,6 +233,9 @@ export async function checkSourceAccess(opts: SourceCheckOptions): Promise<Check
 
   const fetchFn: FetchLike = opts.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
   const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (opts.signal?.aborted) abort();
+  else opts.signal?.addEventListener('abort', abort, { once: true });
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 10_000);
   const followRedirects = opts.followRedirects === true;
   const maxRedirects = 5;
@@ -290,5 +296,6 @@ export async function checkSourceAccess(opts: SourceCheckOptions): Promise<Check
     return { ok: false, endpoint: safeEndpoint, detail: `源站探测失败：${sanitizeSecretText(msg, secrets)}` };
   } finally {
     clearTimeout(timer);
+    opts.signal?.removeEventListener('abort', abort);
   }
 }

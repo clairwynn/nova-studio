@@ -1101,6 +1101,42 @@ describe('P08 real multi-plugin integration: catalog, degradation & pre-flight b
     expect(catBack.body.hasWorkflowAutomation).toBe(false);
   });
 
+  it('P17 preflights and uploads a real local folder with no dataset provider, and blocks an empty folder before acquire', async () => {
+    const world = await createRealPluginWorld({ enableDatasetStudio: false });
+    const catalog = (await world.invokeTrainer<CatalogResponse>('GET', '/catalog')).body;
+    const profile = catalog.profiles.find((entry) => entry.id === 'anima')!;
+    const folder = path.join(world.rootDir, 'local-input');
+    fs.mkdirSync(folder);
+    const form = { ...applyProfileDefaultsRespectingDirty(createDefaultWizardState(), profile),
+      localDatasetPath: folder, enableSmokeTest: false, autoStopOnFinish: false, steps: 100, saveEvery: 100 };
+    const body = buildStartTrainRequest(form);
+    const transfer = world.compute.provider.packAndUploadDir!;
+    const upload = vi.fn<NonNullable<ComputeProvider['packAndUploadDir']>>(transfer);
+    world.compute.provider.packAndUploadDir = upload;
+    const emptyPreflight = await world.invokeTrainer('POST', '/preflight', { body });
+    expect(emptyPreflight.body.report).toMatchObject({ ok: false, blockingCheck: { code: 'DATASET_EMPTY' } });
+    expect((await world.invokeTrainer('POST', '/start', { body })).status).toBe(400);
+    expect(world.compute.acquireCalls).toBe(0);
+    expect(upload).not.toHaveBeenCalled();
+
+    fs.writeFileSync(path.join(folder, 'sample.png'), createValidPngBuffer());
+    fs.writeFileSync(path.join(folder, 'sample.txt'), 'sks training image');
+    const preflight = await world.invokeTrainer('POST', '/preflight', { body });
+    expect(preflight.body.report, JSON.stringify(preflight.body.report)).toMatchObject({ ok: true });
+    expect(world.compute.acquireCalls).toBe(0);
+    expect(world.registry.listDatasetProviders()).toEqual([]);
+
+    const started = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', { body });
+    expect(started.status).toBe(200);
+    expect(started.body.run.config).toMatchObject({ localDatasetPath: folder, datasetId: '' });
+    const done = await world.waitForRunTerminal(started.body.run.id);
+    expect(done.status, String(done.metrics.message)).toBe('completed');
+    expect(world.compute.acquireCalls).toBe(1);
+    expect(upload.mock.calls).toHaveLength(1);
+    expect(upload.mock.calls[0]?.[1]).toBe(fs.realpathSync(folder));
+    expect(world.compute.releaseCalls).toBe(0);
+  });
+
   it('surfaces real P05 dataset health in /catalog, blocks empty dataset & missing checkpoint with zero acquireCalls', async () => {
     const world = await createRealPluginWorld();
     const png1024 = createValidPngBuffer(1024, 1024);

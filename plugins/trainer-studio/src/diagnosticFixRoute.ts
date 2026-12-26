@@ -1,7 +1,8 @@
-import { TrainingDiagnosticSchema, type PluginContext, type RunRecord } from '@nova/plugin-sdk';
+import { StorageFavoriteIdentitySchema, TrainingDiagnosticSchema, type PluginContext, type RunRecord } from '@nova/plugin-sdk';
 import { readRunDeliveryState } from './delivery.js';
 import { redactManifestConfig, redactManifestText } from './manifestRedaction.js';
 import { buildWizardPatchFromRunConfig } from './runHistory.js';
+import { resolveTrainingModelSource } from './trainingModelSource.js';
 import { createDiagnosticContext, diagnosticSecrets, resolveDiagnosticProfile } from './trainingDiagnosis.js';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -41,6 +42,14 @@ export function registerDiagnosticFixRoute(ctx: PluginContext): void {
       const profile = engine ? await resolveDiagnosticProfile(engine, run) : null;
       if (!engine || !createDiagnosticContext(run, engine, run.session, profile).isPatchSupported?.(patch)) {
         return fail(409, '当前模型、显卡或参数已不支持这项修复，请手动检查');
+      }
+      const { storageFavorite, storageFavoriteIdentity } = run.config;
+      if (storageFavorite !== undefined || storageFavoriteIdentity !== undefined) {
+        if (!profile || !StorageFavoriteIdentitySchema.safeParse(storageFavoriteIdentity).success) {
+          return fail(409, '原模型收藏身份无法核验，请重新选择模型收藏');
+        }
+        const modelSource = await resolveTrainingModelSource(ctx, engine, profile, storageFavorite, storageFavoriteIdentity);
+        if (!modelSource.ok) return fail(409, modelSource.error);
       }
       const latest = ctx.runs.getRun(id);
       if (req.signal.aborted || !latest || latest.status !== 'failed' || latest.updatedAt !== run.updatedAt

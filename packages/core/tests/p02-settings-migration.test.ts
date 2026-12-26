@@ -193,7 +193,13 @@ describe('P02 atomic settings migration & isolation', () => {
     writePlugin(h1.builtinDir, mkManifest('ext.idem'), `${traceHeader(h1.traceFile)}export default { onMigrateSettings(from, to, cur) { rec({ kind: 'migrate', pluginId: 'ext.idem', from, to }); return { current: cur.legacy + '->v2' }; }, activate() { rec({ kind: 'activate', pluginId: 'ext.idem' }); } };`);
 
     await h1.pm.discoverAndLoadAll();
-    await h1.pm.enablePlugin('ext.idem');
+    const firstActivation = h1.pm.getPlugin('ext.idem')?.loadedAt;
+    expect(firstActivation).toBeDefined();
+    expect((await h1.pm.enablePlugin('ext.idem')).loadedAt).toBe(firstActivation);
+    expect(readTrace(h1.traceFile).filter((e) => e.kind === 'activate')).toHaveLength(1);
+
+    await h1.pm.disablePlugin('ext.idem');
+    expect((await h1.pm.enablePlugin('ext.idem')).status).toBe('active');
     await h1.pm.reloadPlugin('ext.idem');
     await h1.pm.shutdownAll();
     h1.db.close();

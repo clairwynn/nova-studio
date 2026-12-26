@@ -2,6 +2,7 @@ import type { ModelAssetSource, PluginContext, PluginHttpResponse } from '@nova/
 import { archiveArtifacts } from './artifactArchiver.js';
 import { CacheKeySchema, evictCacheEntry } from './cacheIndex.js';
 import { ModelLibraryError, toModelAssetSource } from './modelLibrary.js';
+import { buildStorageFavorite } from './favoriteIdentity.js';
 import {
   executeRemoteDownload,
   resolveBatchDownloadTargets,
@@ -62,7 +63,12 @@ export function registerStorageRoutes(
         sourceType: st?.data,
         query: req.query.q?.trim() || undefined,
       });
-      return { status: 200, body: { ok: true, sources, status: await buildSourceProviderStatus(ctx) } };
+      const endpoint = readStorageSettings(ctx).hfEndpoint;
+      const listed = sources.map((entry) => {
+        const favorite = buildStorageFavorite(entry, toModelAssetSource(entry), endpoint);
+        return favorite ? { ...entry, identity: favorite.identity } : { ...entry, repoOrUrl: '请重新核对模型源地址' };
+      });
+      return { status: 200, body: { ok: true, sources: listed, status: await buildSourceProviderStatus(ctx) } };
     },
   });
 
@@ -117,17 +123,21 @@ export function registerStorageRoutes(
       const d = parsed.data;
       const settings = readStorageSettings(ctx);
       let { sourceType, repoOrUrl, revision, filename } = d;
+      let source: ReturnType<typeof library.get> = null;
       if (d.sourceId) {
-        const entry = library.get(d.sourceId);
-        if (!entry) return { status: 404, body: { ok: false, error: `模型源「${d.sourceId}」不存在` } };
-        sourceType = entry.sourceType;
-        repoOrUrl = entry.repoOrUrl;
-        revision = revision ?? entry.revision;
-        filename = filename ?? entry.filename;
+        source = library.get(d.sourceId);
+        if (!source) return { status: 404, body: { ok: false, error: `模型源「${d.sourceId}」不存在` } };
+        if (!buildStorageFavorite(source, toModelAssetSource(source), settings.hfEndpoint)) {
+          return { status: 400, body: { ok: false, error: '模型收藏的源地址需要重新核对' } };
+        }
+        sourceType = source.sourceType;
+        repoOrUrl = source.repoOrUrl;
+        revision = revision ?? source.revision;
+        filename = filename ?? source.filename;
       }
       try {
         resolveModelAssetSource(
-          { role: 'transformer', sourceType: sourceType!, repoOrUrl: repoOrUrl!, revision: revision ?? 'main', filename, targetSubdir: '', requiresAuth: false },
+          { role: source?.role ?? 'transformer', sourceType: sourceType!, repoOrUrl: repoOrUrl!, revision: revision ?? 'main', filename, targetSubdir: '', requiresAuth: source?.requiresAuth ?? false },
           { hfEndpoint: settings.hfEndpoint, preferMirror: d.preferMirror },
         );
       } catch (err) {
@@ -137,6 +147,7 @@ export function registerStorageRoutes(
       const token = d.token ?? pickTokenForSource(sourceType!, ctx, settings);
       const res = await checkSourceAccess({
         sourceType: sourceType!, repoOrUrl: repoOrUrl!, revision, filename, token,
+        role: source?.role, requiresAuth: source?.requiresAuth, signal: req.signal,
         hfEndpoint: settings.hfEndpoint, preferMirror: d.preferMirror,
       });
       return { status: 200, body: res };
@@ -207,13 +218,15 @@ export function registerStorageRoutes(
       const parsed = DownloadToSessionRequestSchema.safeParse(req.body);
       if (!parsed.success) return downloadErrorResponse(400, formatZodError(parsed.error.issues));
       const d = parsed.data;
+      const settings = readStorageSettings(ctx);
       const assets: ModelAssetSource[] = [...(d.assets ?? [])];
       for (const id of d.sourceIds ?? []) {
         const entry = library.get(id);
         if (!entry) return downloadErrorResponse(404, `模型源「${id}」不存在`);
-        assets.push(toModelAssetSource(entry));
+        const favorite = buildStorageFavorite(entry, toModelAssetSource(entry), settings.hfEndpoint);
+        if (!favorite) return downloadErrorResponse(400, '模型收藏的源地址需要重新核对');
+        assets.push(favorite.asset);
       }
-      const settings = readStorageSettings(ctx);
       try {
         validateRemoteTargetDir(d.remoteTargetDir);
         const plans = assets.map((a) =>

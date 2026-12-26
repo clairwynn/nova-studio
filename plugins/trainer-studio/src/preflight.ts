@@ -16,6 +16,10 @@ import { INTERNAL_SMOKE_PROBE_ID_KEY, type PreflightActionHint, type TrainerPref
 import { checkVramPreflight, probeRemoteGpuVramGb } from './preflightVram.js';
 import { cleanSafeRecord, isPlainRecord, parseSamplePrompts, parseSeedInput, resolveGpuVramGb, toFiniteNum } from './requestSchemas.js';
 import { evaluateTrainingEstimate, type EstimateResult } from './validator.js';
+import { parseTrainingDatasetInput } from './trainingDatasetInput.js';
+import { parseTrainingFavoriteInput } from './trainingFavoriteInput.js';
+import { resolveTrainingDataset } from './trainingDataset.js';
+import { CHANGED_TRAINING_FAVORITE, isTrainingModelSourceActive, isTrainingModelSourceStillBound, registerTrainingFavoritePreview, resolveTrainingModelSource, type TrainingModelSource } from './trainingModelSource.js';
 
 const SMOKE_SEEN_FILENAME = 'smoke-seen-profiles.json';
 export const SMOKE_UNSUPPORTED_CODE = 'SMOKE_UNSUPPORTED';
@@ -42,6 +46,7 @@ export interface PreAcquirePreflightOptions {
   ctx: PluginContext; engine: TrainingEngine; profile: ModelProfile;
   dataset?: DatasetRecord | null; datasetId?: string; datasetProviderId?: string;
   datasetProvider?: DatasetProvider | null; datasetHealth?: DatasetHealthSummary | null;
+  datasetError?: string; modelSource?: TrainingModelSource;
   hardware: GpuTier; gpuVramGb?: number; highMem?: boolean;
   config?: Record<string, unknown>; estimate?: EstimateResult; localOutputDir?: string;
   storageProvider?: StorageCloudProvider | null; preferMirror?: boolean; enableSmokeTest?: boolean;
@@ -161,23 +166,22 @@ export function markProfileSmokeSeen(dataDir: string, profileId: string): string
   return next;
 }
 
-async function resolveDatasetRecord(ctx: PluginContext, datasetId: string, datasetProviderId?: string): Promise<{ dataset: DatasetRecord; provider: DatasetProvider } | null> {
-  if (!datasetId) return null;
-  const providers = datasetProviderId ? [ctx.registry.getDatasetProvider(datasetProviderId)].filter((p): p is DatasetProvider => Boolean(p)) : ctx.registry.listDatasetProviders();
-  for (const dp of providers) { const found = await dp.getDataset(datasetId).catch(() => null); if (found) return { dataset: found, provider: dp }; }
-  return null;
-}
-
 export async function runPreAcquirePreflight(opts: PreAcquirePreflightOptions): Promise<TrainerPreflightReport> {
   const hfToken = (opts.hfToken ?? opts.ctx.settings.getCore<string>('hfToken', '')).trim();
   const civitaiToken = (opts.civitaiToken ?? opts.ctx.settings.getCore<string>('civitaiToken', '')).trim();
-  const storageProvider = opts.storageProvider !== undefined ? opts.storageProvider : opts.ctx.registry.getStorageProvider();
+  const storageProvider = opts.modelSource?.favorite
+    ? isTrainingModelSourceActive(opts.ctx, opts.modelSource) ? opts.modelSource.storageProvider ?? null : null
+    : opts.storageProvider !== undefined ? opts.storageProvider : opts.ctx.registry.getStorageProvider();
   let dataset = opts.dataset ?? null, datasetProvider = opts.datasetProvider ?? null;
+  let resolvedHealth = opts.datasetHealth;
   if (!dataset && opts.dataset === undefined && opts.datasetId?.trim()) {
-    const resolvedDs = await resolveDatasetRecord(opts.ctx, opts.datasetId.trim(), opts.datasetProviderId);
-    if (resolvedDs) { dataset = resolvedDs.dataset; datasetProvider = resolvedDs.provider; }
+    const resolvedDs = await resolveTrainingDataset(opts.ctx, { datasetId: opts.datasetId, datasetProviderId: opts.datasetProviderId });
+    if ('dataset' in resolvedDs) {
+      dataset = resolvedDs.dataset; datasetProvider = resolvedDs.provider;
+      if (resolvedHealth === undefined) resolvedHealth = resolvedDs.health;
+    }
   }
-  const datasetHealth = opts.datasetHealth !== undefined ? opts.datasetHealth : dataset && datasetProvider ? await readDatasetHealth(datasetProvider, dataset.id) : null;
+  const datasetHealth = resolvedHealth !== undefined ? resolvedHealth : dataset && datasetProvider ? await readDatasetHealth(datasetProvider, dataset.id) : null;
   const cfgOutDir = opts.ctx.settings.getCore<string>('outputDir', '').trim();
   const localDir = opts.localOutputDir || (cfgOutDir ? path.resolve(cfgOutDir) : path.join(opts.ctx.appDataRoot, 'output'));
   const vramRes = checkVramPreflight({
@@ -185,10 +189,12 @@ export async function runPreAcquirePreflight(opts: PreAcquirePreflightOptions): 
     highMem: opts.highMem, config: opts.config, estimate: opts.estimate, phase: 'pre_acquire',
   });
   const tokenCheck = await checkTokenAccessPreflight({
-    profile: opts.profile, storageProvider, ctx: opts.ctx, hfToken: hfToken || undefined, civitaiToken: civitaiToken || undefined,
+    profile: opts.profile, selectedAsset: opts.modelSource?.favorite?.asset,
+    storageProvider, ctx: opts.ctx, hfToken: hfToken || undefined, civitaiToken: civitaiToken || undefined,
     preferMirror: opts.preferMirror, timeoutMs: opts.sourceCheckTimeoutMs ?? DEFAULT_SOURCE_CHECK_TIMEOUT_MS, signal: opts.signal,
   });
   const datasetCheck = await checkDatasetPreflight({ dataset, datasetProvider, datasetId: opts.datasetId, health: datasetHealth, datasetRoute: datasetProvider ? `/p/${datasetProvider.id}` : undefined });
+  if (opts.datasetError && !datasetCheck.ok) datasetCheck.detail = opts.datasetError;
   const localDiskCheck = checkLocalDiskPreflight(localDir);
   const checks: TrainerPreflightCheckItem[] = [tokenCheck, datasetCheck, vramRes.check, localDiskCheck];
   if (opts.enableSmokeTest === true) {
@@ -205,6 +211,9 @@ export async function runPreAcquirePreflight(opts: PreAcquirePreflightOptions): 
   for (const c of vramRes.estimate.conflicts) {
     if (c.severity !== 'error' || VRAM_CONFLICT_IDS.has(c.id) || profileRuleIds.has(c.id) || checks.some((x) => x.code === c.id)) continue;
     checks.push({ id: 'vram', phase: 'pre_acquire', code: c.id, label: '训练参数校验', ok: false, severity: 'error', detail: c.message, ...(c.autoFixPatch ? { action: { kind: 'apply_autofix', label: '自动应用推荐修复', autoFixPatch: c.autoFixPatch } } : {}) });
+  }
+  if (opts.modelSource?.favorite && !await isTrainingModelSourceStillBound(opts.ctx, opts.modelSource)) {
+    checks.unshift({ id: 'token', phase: 'pre_acquire', code: 'MODEL_SOURCE_CHANGED', label: '收藏模型', ok: false, severity: 'error', detail: CHANGED_TRAINING_FAVORITE });
   }
   return finalizeReport('pre_acquire', checks, [hfToken, civitaiToken], opts.profile, vramRes.estimatedVramGb, vramRes.availableVramGb, vramRes.autoFixPatch ?? vramRes.estimate.autoFixPatch, readNumMetric(localDiskCheck, ['localFreeBytes', 'freeBytes', 'availableBytes']));
 }
@@ -251,6 +260,7 @@ function validatePreflightBody(raw: unknown): { ok: true; body: Record<string, u
 }
 
 export function registerPreflightRoutes(ctx: PluginContext, getLocalOutputRoot: () => string): void {
+  registerTrainingFavoritePreview(ctx);
   ctx.registerRoute({
     method: 'POST', path: '/preflight',
     handler: async (req) => {
@@ -261,9 +271,14 @@ export function registerPreflightRoutes(ctx: PluginContext, getLocalOutputRoot: 
       if (!engine) return { status: 404, body: { ok: false, error: redactSecretText(`找不到或未启用训练器引擎：${engineId}`) } };
       const resolved = await resolveEngineProfile(engine, profileId);
       if (!resolved) return { status: 404, body: { ok: false, error: redactSecretText(`找不到训练模型画像或配方：${profileId}`) } };
-      const datasetId = typeof body.datasetId === 'string' ? body.datasetId.trim() : '';
-      const dsResolved = await resolveDatasetRecord(ctx, datasetId, typeof body.datasetProviderId === 'string' ? body.datasetProviderId.trim() || undefined : undefined);
-      const dsHealth = dsResolved ? await readDatasetHealth(dsResolved.provider, dsResolved.dataset.id) : null;
+      const dataset = parseTrainingDatasetInput(body, false);
+      if (!dataset.success) return { status: 400, body: { ok: false, error: dataset.error } };
+      const favorite = parseTrainingFavoriteInput(body);
+      if (!favorite.success) return { status: 400, body: { ok: false, error: favorite.error } };
+      const modelSource = await resolveTrainingModelSource(ctx, engine, resolved.profile, favorite.data.storageFavorite, favorite.data.storageFavoriteIdentity);
+      if (!modelSource.ok) return { status: 400, body: modelSource };
+      const dsResult = await resolveTrainingDataset(ctx, dataset.data);
+      const dsResolved = 'dataset' in dsResult ? dsResult : null;
       let effectiveHardware = parsed.hardware;
       const reuseSession = typeof body.reuseSession === 'string' ? body.reuseSession.trim() : '';
       const provider = ctx.registry.getComputeProvider(typeof body.providerId === 'string' ? body.providerId.trim() || undefined : undefined);
@@ -276,10 +291,12 @@ export function registerPreflightRoutes(ctx: PluginContext, getLocalOutputRoot: 
       const config: Record<string, unknown> = { ...(isPlainRecord(body.config) ? cleanSafeRecord(body.config) : {}), ...(isPlainRecord(body.extraConfig) ? cleanSafeRecord(body.extraConfig) : {}) };
       delete config[INTERNAL_SMOKE_PROBE_ID_KEY];
       for (const k of TOP_CONFIG_KEYS) if (body[k] !== undefined) config[k] = k === 'samplePrompts' ? parseSamplePrompts(body[k]) : body[k];
-      const estimate = evaluateTrainingEstimate({ engine, profile: resolved.profile, hardware: effectiveHardware, gpuVramGb: cappedVramGb, highMem, config });
+      if (modelSource.favorite) { delete config.modelNameOrPath; delete config.resolvedAssetPaths; }
+      const estimate = evaluateTrainingEstimate({ engine, profile: modelSource.profile, hardware: effectiveHardware, gpuVramGb: cappedVramGb, highMem, config });
       const report = await runPreAcquirePreflight({
-        ctx, engine, profile: resolved.profile, dataset: dsResolved?.dataset ?? null, datasetId: datasetId || undefined,
-        datasetProvider: dsResolved?.provider ?? null, datasetHealth: dsHealth, hardware: effectiveHardware,
+        ctx, engine, profile: modelSource.profile, modelSource, dataset: dsResolved?.dataset ?? null, datasetId: dataset.data.datasetId || undefined,
+        datasetProvider: dsResolved?.provider ?? null, datasetHealth: dsResolved?.health ?? null, hardware: effectiveHardware,
+        ...(dataset.data.localDatasetPath && 'error' in dsResult ? { datasetError: dsResult.error } : {}),
         gpuVramGb: cappedVramGb, highMem, config, estimate, localOutputDir: getLocalOutputRoot(),
         preferMirror: typeof body.preferMirror === 'boolean' ? body.preferMirror : undefined,
         enableSmokeTest: typeof body.enableSmokeTest === 'boolean' ? body.enableSmokeTest : undefined, signal: req.signal,

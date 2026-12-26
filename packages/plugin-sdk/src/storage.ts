@@ -1,5 +1,19 @@
 import type { ComputeSession } from './compute.js';
-import type { ModelAssetSource } from './modelProfile.js';
+import { z } from 'zod';
+import type { ModelAssetRole, ModelAssetSource } from './modelProfile.js';
+
+export const StorageFavoriteIdSchema = z.string().trim().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/, '源 ID 仅允许小写字母、数字、点、下划线和连字符');
+
+export const StorageFavoriteIdentitySchema = z.string().regex(/^[a-f0-9]{64}$/);
+
+export interface StorageFavorite {
+  id: string;
+  /** Stable identity of the credential-free source, version, and file resolved by this provider. */
+  identity: string;
+  name: string;
+  category: 'base_model' | 'vae' | 'lora' | 'text_encoder' | 'controlnet' | 'other';
+  asset: ModelAssetSource;
+}
 
 export type CloudDownloadStage =
   | 'checking_cache'
@@ -77,11 +91,19 @@ export interface SourceAccessCheckOptions {
   sourceType: ModelAssetSource['sourceType'];
   repoOrUrl: string;
   token?: string;
+  revision?: string;
+  filename?: string;
+  role?: ModelAssetRole;
+  requiresAuth?: boolean;
+  preferMirror?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface SourceAccessCheckResult {
   ok: boolean;
   detail: string;
+  statusCode?: number;
 }
 
 export interface StorageCloudProvider {
@@ -89,6 +111,7 @@ export interface StorageCloudProvider {
   readonly displayName: string;
   ensureAssetsOnSession(req: EnsureAssetsRequest): Promise<EnsureAssetsResult>;
   listCachedModels(): Promise<CachedModelEntry[]>;
+  resolveStorageFavorite?(id: string): Promise<StorageFavorite | null>;
   evictCacheEntry(key: string): Promise<boolean>;
   archiveArtifacts(req: ArchiveArtifactRequest): Promise<ArchiveArtifactResult>;
   checkSourceAccess(opts: SourceAccessCheckOptions): Promise<SourceAccessCheckResult>;

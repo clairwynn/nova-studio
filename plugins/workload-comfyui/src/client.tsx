@@ -4,10 +4,14 @@ import type { PluginClientHost } from '@nova/plugin-sdk';
 import { Button } from '@nova/ui';
 import { ComfyLauncher } from './ui/ComfyLauncher.js';
 import { ComfyRunningPanel } from './ui/ComfyRunningPanel.js';
+import { ComfyLinkedSelectionNotice } from './ui/ComfyLinkedSelectionNotice.js';
+import { isComfyPluginAvailable, useComfyLinkedSelection } from './ui/useComfyLinkedSelection.js';
 import { useComfyState } from './ui/useComfyState.js';
 
 const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pluginId }) => {
-  const s = useComfyState(host, pluginId);
+  const selection = useComfyLinkedSelection(host, pluginId, typeof window === 'undefined' ? '' : window.location.search);
+  const s = useComfyState(host, pluginId, selection.links);
+  const linkedDelivery = selection.links?.deliverySelection;
 
   return (
     <div className="max-w-5xl mx-auto px-6 py-6 space-y-5">
@@ -32,6 +36,12 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           ) : null}
         </div>
       </div>
+
+      {selection.present ? (
+        <ComfyLinkedSelectionNotice preview={selection.preview} clear={selection.clear} syncing={s.syncing || s.busy || s.restarting}
+          onSync={linkedDelivery && s.activeRun?.status === 'running' && s.readyUrl ? () => void s.handleSyncLoras([], [linkedDelivery]) : undefined}
+        />
+      ) : null}
 
       {s.showRunningPanel && s.activeRun ? (
         <ComfyRunningPanel
@@ -95,9 +105,11 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           onChangeUseDrive={s.setUseDrive}
           driveSubdir={s.driveSubdir}
           onChangeDriveSubdir={s.setDriveSubdir}
+          storageAvailable={isComfyPluginAvailable(host, 'nova.storage-cloud')}
           selectedCloudAssetIds={s.selectedCloudAssetIds}
           onChangeSelectedCloudAssetIds={s.setSelectedCloudAssetIds}
           starting={s.busy}
+          linkedSelectionBlocked={selection.blocked}
           onStart={s.handleStart}
           onOpenPlugins={() => host.navigate('/plugins')}
           dismissedFailedRun={s.dismissedFailedRun}

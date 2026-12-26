@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ModelAssetSource } from '@nova/plugin-sdk';
 import { SourceValidationError, resolveModelAssetSource } from './sources.js';
+import { assertPublicFavoriteSource } from './favoriteIdentity.js';
 import {
   CreateModelSourceInputSchema,
   ModelSourceEntrySchema,
@@ -151,6 +152,7 @@ export function createModelLibrary(opts: ModelLibraryOptions): ModelLibrary {
     const data = parsed.data;
     let resolvedAsset: ModelAssetSource;
     try {
+      assertPublicFavoriteSource(data.repoOrUrl);
       resolvedAsset = resolveModelAssetSource({
         role: data.role,
         sourceType: data.sourceType,

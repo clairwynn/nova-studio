@@ -6,7 +6,8 @@ import {
 } from '@nova/plugin-sdk';
 import { archiveArtifacts } from './artifactArchiver.js';
 import { evictCacheEntry, listCachedModels } from './cacheIndex.js';
-import { createModelLibrary } from './modelLibrary.js';
+import { buildStorageFavorite } from './favoriteIdentity.js';
+import { createModelLibrary, toModelAssetSource } from './modelLibrary.js';
 import { executeRemoteDownload } from './remoteDownloader.js';
 import { registerStorageRoutes } from './routes.js';
 import {
@@ -26,26 +27,42 @@ export default defineServerPlugin({
   activate(ctx: PluginContext) {
     const library = createModelLibrary({ dataDir: ctx.dataDir, logger: ctx.logger });
     const activeControllers = new Set<AbortController>();
+    let active = true;
     const abortAll = (): void => {
+      active = false;
       for (const ctrl of activeControllers) ctrl.abort();
       activeControllers.clear();
       activeAbortCleanups.delete(abortAll);
     };
     activeAbortCleanups.add(abortAll);
     ctx.subscriptions.push({ dispose: abortAll });
+    const withActiveRequest = async <T>(signal: AbortSignal | undefined, run: (scoped: AbortSignal) => Promise<T>): Promise<T> => {
+      const ctrl = new AbortController();
+      const abort = () => ctrl.abort();
+      if (!active || signal?.aborted) abort();
+      else signal?.addEventListener('abort', abort, { once: true });
+      activeControllers.add(ctrl);
+      try { return await run(ctrl.signal); }
+      finally { activeControllers.delete(ctrl); signal?.removeEventListener('abort', abort); }
+    };
 
     const provider: StorageCloudProvider = {
       id: STORAGE_PLUGIN_ID,
       displayName: STORAGE_DISPLAY_NAME,
-      ensureAssetsOnSession: async (req) => {
+      resolveStorageFavorite: async (id) => {
+        if (!active) return null;
+        const entry = library.get(id);
+        return entry ? buildStorageFavorite(entry, toModelAssetSource(entry), readStorageSettings(ctx).hfEndpoint) : null;
+      },
+      ensureAssetsOnSession: (req) => withActiveRequest(req.signal, async (signal) => {
         const settings = readStorageSettings(ctx);
-        const computeProvider =
-          ctx.registry.getComputeProvider(req.session?.providerId) ??
-          ctx.registry.getComputeProvider();
+        const computeProvider = ctx.registry.getComputeProvider(req.session?.providerId);
         const result = await executeRemoteDownload({
           computeProvider,
           request: {
             ...req,
+            signal,
+            onProgress: (progress) => { if (active && !signal.aborted) req.onProgress?.(progress); },
             hfToken: req.hfToken ?? (readCoreHfToken(ctx) || undefined),
             civitaiToken: req.civitaiToken ?? (settings.civitaiToken || undefined),
           },
@@ -55,18 +72,18 @@ export default defineServerPlugin({
           remoteCacheEnabled: settings.remoteCacheEnabled,
           remoteCacheDir: settings.remoteCacheDir,
           remoteCacheWriteBack: settings.remoteCacheWriteBack,
-          onEmitEvent: (ev) => ctx.events.emit(ev),
+          onEmitEvent: (ev) => { if (active && !signal.aborted) ctx.events.emit(ev); },
           logger: ctx.logger,
         });
         if (
-          result.ok &&
+          active && result.ok &&
           (result.cacheHits > 0 ||
             (settings.remoteCacheEnabled && settings.remoteCacheWriteBack && req.useRemoteCache !== false))
         ) {
           ctx.events.emit({ type: 'storage.cache.changed' });
         }
         return result;
-      },
+      }),
       listCachedModels: async () => {
         const { cacheDir, shouldInspect } = resolveManageableCacheRoot(readStorageSettings(ctx));
         return shouldInspect ? listCachedModels(cacheDir) : [];
@@ -87,12 +104,13 @@ export default defineServerPlugin({
           logger: ctx.logger,
         });
       },
-      checkSourceAccess: async (opts) => {
+      checkSourceAccess: (opts) => withActiveRequest(opts.signal, async (signal) => {
+        if (signal.aborted) return { ok: false, detail: '源站探测已取消' };
         const settings = readStorageSettings(ctx);
         const token = opts.token ?? pickTokenForSource(opts.sourceType, ctx, settings);
-        const res = await checkSourceAccess({ ...opts, token, hfEndpoint: settings.hfEndpoint });
-        return { ok: res.ok, detail: res.detail };
-      },
+        const res = await checkSourceAccess({ ...opts, signal, token, hfEndpoint: settings.hfEndpoint });
+        return { ok: res.ok, detail: res.detail, statusCode: res.statusCode };
+      }),
     };
 
     ctx.registry.registerStorageProvider(provider);

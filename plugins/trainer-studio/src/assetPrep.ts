@@ -8,6 +8,7 @@ import type {
 } from '@nova/plugin-sdk';
 import { createAssetDownloadTracker, sanitizeDownloadText } from './assetDownloadProgress.js';
 import type { AssetPrepSummary } from './preflightTypes.js';
+import { isTrainingModelSourceActive, UNAVAILABLE_TRAINING_FAVORITE, type TrainingModelSource } from './trainingModelSource.js';
 
 export const DEFAULT_REMOTE_MODELS_ROOT = '/content/models';
 export const STORAGE_DISABLED_SKIP_REASON = '未启用云端存储插件，由训练引擎按原始模型源拉取';
@@ -25,6 +26,7 @@ export interface EnsureTrainingAssetsOptions {
   runId: string;
   session: ComputeSession;
   profile: Pick<ModelProfile, 'id' | 'assets'> & { name?: string };
+  modelSource?: TrainingModelSource;
   assets?: readonly ModelAssetSource[];
   preferMirror?: boolean;
   useRemoteCache?: boolean;
@@ -147,7 +149,14 @@ export async function ensureTrainingAssets(opts: EnsureTrainingAssetsOptions): P
   const remoteAssets = (opts.assets ?? profile.assets ?? []).filter((a) => a.sourceType !== 'local_path');
   const approxTotalBytes = sumRemoteAssetBytes(remoteAssets);
 
-  const storage = ctx.registry.getStorageProvider();
+  const storage = opts.modelSource?.storageProvider ?? ctx.registry.getStorageProvider();
+  const favorite = opts.modelSource?.favorite;
+  if (favorite && !isTrainingModelSourceActive(ctx, opts.modelSource)) {
+    return {
+      ok: false, resolvedPaths: {}, cacheHits: 0, totalAssets: remoteAssets.length,
+      downloadedBytes: 0, totalBytes: approxTotalBytes, elapsedMs: 0, error: UNAVAILABLE_TRAINING_FAVORITE,
+    };
+  }
   if (!storage) {
     return skipAssetPrep(ctx, runId, remoteAssets, STORAGE_DISABLED_SKIP_REASON, remoteAssets.length, approxTotalBytes);
   }
@@ -167,7 +176,8 @@ export async function ensureTrainingAssets(opts: EnsureTrainingAssetsOptions): P
   }
 
   const startedAt = Date.now();
-  const remoteTargetDir = buildRemoteModelTargetDir(profile.id, opts.remoteTargetRoot);
+  const targetDir = buildRemoteModelTargetDir(profile.id, opts.remoteTargetRoot);
+  const remoteTargetDir = favorite ? `${targetDir}/favorite-${favorite.identity}` : targetDir;
   const currentRun = ctx.runs.getRun(runId);
   if (!currentRun || currentRun.status !== 'downloading') {
     ctx.runs.updateRun(runId, { status: 'downloading', metrics: { message: '正在准备云端模型资产...' } });
@@ -212,6 +222,17 @@ export async function ensureTrainingAssets(opts: EnsureTrainingAssetsOptions): P
 
     const validated = validateResolvedAssetPaths(res.resolvedPaths, remoteAssets);
     if (!validated.ok) return makeFailure(validated.error, toNonNegInt(res.downloadedBytes, 0), elapsedMs);
+    if (favorite) {
+      const asset = favorite.asset;
+      const primaryPath = validated.resolvedPaths[asset.role]!;
+      const isSelectedPath = asset.filename
+        ? primaryPath === path.posix.join(remoteTargetDir, asset.targetSubdir, asset.filename)
+        : primaryPath.startsWith(`${remoteTargetDir}/`);
+      if (!isTrainingModelSourceActive(ctx, opts.modelSource) || !isSelectedPath
+          || Object.values(validated.resolvedPaths).some((p) => !p.startsWith(`${remoteTargetDir}/`))) {
+        return makeFailure('收藏模型未返回所选文件或当前下载目录中的资产路径');
+      }
+    }
 
     const snap = tracker.getState();
     const downloadedBytes = toNonNegInt(res.downloadedBytes, snap.downloadedBytes);

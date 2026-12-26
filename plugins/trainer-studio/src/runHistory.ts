@@ -25,6 +25,7 @@ export interface RunHistoryItem {
   sampleCount: number; lossHistory: LossHistoryPoint[];
 }
 export interface RunWizardPatch {
+  localDatasetPath?: string; storageFavorite?: string; storageFavoriteIdentity?: string; autoRelayOnDisconnect?: boolean;
   datasetId?: string; datasetProviderId?: string; engineId?: string; profileId?: string; recipeId?: string; providerId?: string;
   jobName?: string; triggerWord?: string; steps?: number; loraRank?: number; learningRate?: number; resolution?: number;
   batchSize?: number; gradAccum?: number; optimizer?: string; scheduler?: string; dtype?: 'bf16' | 'fp16' | 'fp32';
@@ -181,7 +182,8 @@ export function buildWizardPatchFromRunConfig(run: RunRecord, opts: { mode: 'res
   const pickPos = (raw: unknown): number | undefined => (typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : undefined);
   const pickBool = (a: unknown, b?: unknown): boolean | undefined => (typeof a === 'boolean' ? a : typeof b === 'boolean' ? b : undefined);
   const assign = <K extends keyof RunWizardPatch>(k: K, v: RunWizardPatch[K] | undefined): void => { if (v !== undefined) patch[k] = v; };
-  assign('datasetId', pickStr(cfg.datasetId)); assign('datasetProviderId', pickStr(cfg.datasetProviderId)); assign('engineId', pickStr(cfg.engineId) ?? pickStr(run.engineId));
+  assign('localDatasetPath', pickStr(cfg.localDatasetPath)); assign('storageFavorite', pickStr(cfg.storageFavorite));
+  assign('storageFavoriteIdentity', pickStr(cfg.storageFavoriteIdentity)); assign('autoRelayOnDisconnect', pickBool(cfg.autoRelayOnDisconnect)); assign('datasetId', pickStr(cfg.datasetId)); assign('datasetProviderId', pickStr(cfg.datasetProviderId)); assign('engineId', pickStr(cfg.engineId) ?? pickStr(run.engineId));
   const profileId = getRunProfileId(run);
   if (profileId) { patch.profileId = profileId; patch.recipeId = pickStr(cfg.recipeId) ?? profileId; }
   assign('providerId', pickStr(cfg.providerId) ?? pickStr(run.providerId)); assign('jobName', pickStr(cfg.jobName) ?? pickStr(run.title)); assign('triggerWord', pickStr(cfg.triggerWord, true));

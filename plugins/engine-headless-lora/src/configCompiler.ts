@@ -1,6 +1,6 @@
 import YAML from 'yaml';
 import type {
-  ModelAssetSource, ModelProfile, RemoteTrainContext, TrainingRecipe, TrainJobSpec,
+  ModelAssetRole, ModelAssetSource, ModelProfile, RemoteTrainContext, TrainingRecipe, TrainJobSpec,
 } from '@nova/plugin-sdk';
 import {
   parseOptionalDtype, parseOptionalSafeString, parseOptionalSampleEvery, parseOptionalSeed,
@@ -92,6 +92,14 @@ function pickPrimaryResolvedEntry(
     if (resolved[role]) return { role, path: resolved[role] };
   }
   return undefined;
+}
+
+function resolveFavoritePrimary(spec: TrainJobSpec, resolved: Record<string, string>): { role: ModelAssetRole; path: string } | undefined {
+  if (spec.storageFavoriteRole === undefined) return undefined;
+  const role = spec.storageFavoriteRole;
+  const assetPath = PRIMARY_ROLES.includes(role) ? resolved[role] : undefined;
+  if (!assetPath) throw new Error('缺少收藏主底模的已校验远端资产路径');
+  return { role, path: assetPath };
 }
 
 function buildModelSection(p: TrainerYamlParams): Record<string, unknown> {
@@ -189,7 +197,8 @@ export function compileProfileConfig(
   const label = `模型画像「${profile.name}」`;
   const resolved = mergeResolvedPaths(extra, resolvedAssetPaths);
   const primaryAsset = pickPrimaryAsset(profile);
-  const prePrimary = pickPrimaryResolvedEntry(resolved, primaryAsset?.role);
+  const favoritePrimary = resolveFavoritePrimary(spec, resolved);
+  const prePrimary = favoritePrimary ?? pickPrimaryResolvedEntry(resolved, primaryAsset?.role);
 
   const hasExplicitModelProp = Object.prototype.hasOwnProperty.call(extra, 'modelNameOrPath');
   if (hasExplicitModelProp && extra.modelNameOrPath !== undefined && extra.modelNameOrPath !== null && typeof extra.modelNameOrPath !== 'string') {
@@ -209,6 +218,7 @@ export function compileProfileConfig(
   const finalResolvedAssets: Record<string, string> = {};
   let usedPreDownloadedAssets = Boolean(prePrimary);
   for (const asset of profile.assets) {
+    if (favoritePrimary && asset === primaryAsset && asset.role !== favoritePrimary.role) continue;
     const pre = resolved[asset.role];
     finalResolvedAssets[asset.role] = pre ?? (asset === primaryAsset ? modelPath : asset.repoOrUrl);
     if (pre) usedPreDownloadedAssets = true;
@@ -254,7 +264,7 @@ export function buildHeadlessYamlConfig(
   const merged: Record<string, unknown> = { ...recipe.defaultConfig, ...spec.extraConfig };
   const label = `配方「${recipe.name}」`;
   const resolved = mergeResolvedPaths(spec.extraConfig, resolvedAssetPaths);
-  const prePrimary = pickPrimaryResolvedEntry(resolved);
+  const prePrimary = resolveFavoritePrimary(spec, resolved) ?? pickPrimaryResolvedEntry(resolved);
   if (merged.modelNameOrPath !== undefined && merged.modelNameOrPath !== null && typeof merged.modelNameOrPath !== 'string') {
     throw new Error(`${label}的底模路径 modelNameOrPath 必须为字符串`);
   }

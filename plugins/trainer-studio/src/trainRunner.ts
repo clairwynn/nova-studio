@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
 import {
   isTerminalRunStatus, VALID_GPU_TIERS,
-  type ComputeProvider, type DatasetProvider, type DatasetRecord, type GpuTier, type PluginContext, type RunRecord, type TrainingWorkloadStartOptions,
+  type ComputeProvider, type GpuTier, type PluginContext, type RunRecord, type TrainingWorkloadStartOptions,
 } from '@nova/plugin-sdk';
 import { INTERNAL_RESUME_FINGERPRINT_KEY, validateResumeCheckpointFile, type WeightFingerprint } from './artifactPolicy.js';
-import { readDatasetHealth, resolveEngineProfile } from './datasetHealth.js';
+import { resolveEngineProfile } from './datasetHealth.js';
+import { resolveTrainingDataset } from './trainingDataset.js';
+import { resolveTrainingModelSource } from './trainingModelSource.js';
 import { validateStartExtraConfig } from './fieldGuards.js';
 import type { ActiveRunControl } from './monitor.js';
 import { isProtectedGpu, sanitizeJobName } from './policy.js';
@@ -71,14 +73,6 @@ export function buildEngineExtraConfig(resolvedConfig: Record<string, unknown>, 
   return extra;
 }
 
-async function resolveDataset(ctx: PluginContext, datasetId: string, datasetProviderId?: string): Promise<{ dataset: DatasetRecord; provider: DatasetProvider } | null> {
-  const providers = datasetProviderId
-    ? [ctx.registry.getDatasetProvider(datasetProviderId)].filter((p): p is DatasetProvider => Boolean(p))
-    : ctx.registry.listDatasetProviders();
-  for (const dp of providers) { const found = await dp.getDataset(datasetId).catch(() => null); if (found) return { dataset: found, provider: dp }; }
-  return null;
-}
-
 function hasActiveControl(ctx: PluginContext, controls: Map<string, ActiveRunControl>): boolean {
   for (const [id, ctrl] of controls) {
     if (ctrl.pluginDisposing) continue;
@@ -110,7 +104,7 @@ export function createTrainStartController(
   cleanupControl: (runId: string) => void, getLocalOutputRoot: () => string,
 ): TrainStartController {
   const idempotencyRunIds = new Map<string, string>();
-  const inflightStarts = new Map<string, { expectedAccountId: string; promise: Promise<StartTrainInternalResult> }>();
+  const inflightStarts = new Map<string, { expectedAccountId: string; storageFavorite: string; storageFavoriteIdentity: string; promise: Promise<StartTrainInternalResult> }>();
   let startInFlight = false;
 
   const findRunByIdempotencyKey = (rawKey: string): RunRecord | null => {
@@ -131,7 +125,8 @@ export function createTrainStartController(
     const optAcc = normalizeTrimmed(opts?.expectedAccountId), bodyAcc = normalizeTrimmed(rawBody.expectedAccountId);
     if ((hasOptAcc && !optAcc) || (hasBodyAcc && !bodyAcc)) return { ok: false, status: 400, error: '核准算力账号标识无效，拒绝启动训练' };
     if (optAcc && bodyAcc && optAcc !== bodyAcc) return { ok: false, status: 400, error: '核准算力账号标识不一致，拒绝启动训练' };
-    const expectedAccountId = optAcc || bodyAcc;
+    const expectedAccountId = optAcc || bodyAcc, storageFavorite = normalizeTrimmed(rawBody.storageFavorite);
+    const storageFavoriteIdentity = normalizeTrimmed(rawBody.storageFavoriteIdentity);
 
     const idempotencyKey = normalizeTrimmed(opts?.idempotencyKey) || normalizeTrimmed(rawBody._idempotencyKey);
     if (idempotencyKey) {
@@ -139,6 +134,11 @@ export function createTrainStartController(
       const pending = inflightStarts.get(idempotencyKey);
       const boundId = existing ? normalizeTrimmed(existing.config?.expectedAccountId) : pending?.expectedAccountId;
       if (boundId !== undefined && boundId !== expectedAccountId) return { ok: false, status: 409, error: '相同请求已绑定不同的核准账号，已拒绝启动' };
+      const boundFavorite = existing ? normalizeTrimmed(existing.config.storageFavorite) : pending?.storageFavorite;
+      const boundIdentity = existing ? normalizeTrimmed(existing.config.storageFavoriteIdentity) : pending?.storageFavoriteIdentity;
+      if (boundFavorite !== undefined && (boundFavorite !== storageFavorite || boundIdentity !== storageFavoriteIdentity)) {
+        return { ok: false, status: 409, error: '相同请求已绑定不同的模型收藏，已拒绝启动' };
+      }
       if (existing) return { ok: true, status: 200, run: existing, deduplicated: true };
       if (pending) { const res = await pending.promise; return res.ok ? { ...res, deduplicated: true } : res; }
     }
@@ -153,6 +153,11 @@ export function createTrainStartController(
       if (relayError) return { ok: false, status: 400, error: relayError };
       if (relayCheckpoint) delete body.extraConfig.resumeCheckpointPath;
       delete body.extraConfig[INTERNAL_SMOKE_PROBE_ID_KEY];
+      if (body.storageFavorite) {
+        delete body.modelNameOrPath;
+        delete body.extraConfig.modelNameOrPath;
+        delete body.extraConfig.resolvedAssetPaths;
+      }
       const extraErr = validateStartExtraConfig(body);
       if (extraErr) return { ok: false, status: 400, error: extraErr };
       if (startInFlight || hasActiveControl(ctx, controls)) return { ok: false, status: 409, error: '当前已有训练任务正在启动或运行中，请勿重复启动' };
@@ -166,10 +171,12 @@ export function createTrainStartController(
         if (!engine) return { ok: false, status: 400, error: `找不到或未启用训练器引擎：${body.engineId}` };
         const profileResolved = await resolveEngineProfile(engine, body.profileId);
         if (!profileResolved) return { ok: false, status: 400, error: `找不到训练模型画像或配方：${body.profileId}` };
-        const dsResolved = await resolveDataset(ctx, body.datasetId, body.datasetProviderId);
-        if (!dsResolved) return { ok: false, status: 400, error: `找不到数据集：${body.datasetId}` };
-        const { dataset, provider: dsProvider } = dsResolved;
-        const dsHealth = await readDatasetHealth(dsProvider, dataset.id);
+        const dsResolved = await resolveTrainingDataset(ctx, body);
+        if ('error' in dsResolved) return { ok: false, status: 400, error: dsResolved.error };
+        const { dataset, provider: dsProvider, health: dsHealth } = dsResolved;
+        const modelSource = await resolveTrainingModelSource(ctx, engine, profileResolved.profile, body.storageFavorite, body.storageFavoriteIdentity);
+        if (!modelSource.ok) return { ok: false, status: 400, error: modelSource.error };
+        const profile = modelSource.profile;
         const reused = await inspectReusedSession(provider, body.reuseSession, body.hardware, expectedAccountId);
         if (!reused.ok) return { ok: false, status: 400, error: reused.error };
         const effectiveHardware = reused.hardware, reusedGpuName = reused.gpuName;
@@ -177,14 +184,14 @@ export function createTrainStartController(
         const tierCapGb = resolveGpuVramGb(effectiveHardware, { highMem: body.highMem });
         const cappedGpuVramGb = body.gpuVramGb !== undefined && body.gpuVramGb < tierCapGb ? body.gpuVramGb : tierCapGb;
         const estimateCfg = mergeStartConfigForEstimate(body);
-        const estimate = evaluateTrainingEstimate({ engine, profile: profileResolved.profile, hardware: effectiveHardware, gpuVramGb: cappedGpuVramGb, highMem: body.highMem, config: estimateCfg });
-        const smokeSupport = resolveEngineSmokeSupport(engine, { profile: profileResolved.profile, extraConfig: estimateCfg });
+        const estimate = evaluateTrainingEstimate({ engine, profile, hardware: effectiveHardware, gpuVramGb: cappedGpuVramGb, highMem: body.highMem, config: estimateCfg });
+        const smokeSupport = resolveEngineSmokeSupport(engine, { profile, extraConfig: estimateCfg });
         const effectiveEnableSmokeTest = body.enableSmokeTest !== undefined
-          ? body.enableSmokeTest : (smokeSupport.supportsOneStepSmoke ? !listSmokeSeenProfileIds(ctx.dataDir).includes(profileResolved.profile.id) : false);
+          ? body.enableSmokeTest : (smokeSupport.supportsOneStepSmoke ? !listSmokeSeenProfileIds(ctx.dataDir).includes(profile.id) : false);
 
         const localOutputRoot = getLocalOutputRoot();
         const preReport = await runPreAcquirePreflight({
-          ctx, engine, profile: profileResolved.profile, dataset, datasetId: body.datasetId,
+          ctx, engine, profile, modelSource, dataset, datasetId: body.datasetId || dataset.id,
           datasetProviderId: body.datasetProviderId, datasetProvider: dsProvider, datasetHealth: dsHealth,
           hardware: effectiveHardware, gpuVramGb: cappedGpuVramGb, highMem: body.highMem, config: estimateCfg,
           estimate, localOutputDir: localOutputRoot, preferMirror: body.preferMirror, enableSmokeTest: effectiveEnableSmokeTest, signal: opts?.signal,
@@ -227,7 +234,7 @@ export function createTrainStartController(
         const remoteOutputDir = `${remoteRunDir}/output`, remoteSecretsPath = `${remoteRunDir}/secrets.env`;
         const driveSubdir = (body.driveSubdir || 'ai-toolkit').replace(/[^a-zA-Z0-9_-]/g, '_');
         const driveOutputDir = effectiveUseDrive ? `/content/drive/MyDrive/${driveSubdir}/output/${buildIsolatedOutputSegment(safeJobName, runId)}` : undefined;
-        const autoRelayOnDisconnect = typeof rawBody.autoRelayOnDisconnect === 'boolean' ? rawBody.autoRelayOnDisconnect : undefined;
+        const autoRelayOnDisconnect = dsProvider && typeof rawBody.autoRelayOnDisconnect === 'boolean' ? rawBody.autoRelayOnDisconnect : undefined;
 
         let localOutputDir: string, run: RunRecord, ctrl: ActiveRunControl;
         try {
@@ -238,6 +245,7 @@ export function createTrainStartController(
             providerId: provider.id, engineId: engine.id, session: null, remoteRunDir,
             config: {
               ...effectiveBody, ...rc, extraConfig, useDrive: effectiveUseDrive, jobName: safeJobName, localOutputDir, driveOutputDir,
+              __novaStorageProviderId: modelSource.favorite ? modelSource.storageProvider?.id : undefined,
               autoStop: effectiveAutoStop, autoStopOnFinish: effectiveAutoStop, enableSmokeTest: effectiveEnableSmokeTest, protectedG4,
               ...(body.reuseSession ? { reuseSession: body.reuseSession } : {}), ...(queueId ? { queueId } : {}),
               ...(autoRelayOnDisconnect !== undefined ? { autoRelayOnDisconnect } : {}),
@@ -251,7 +259,7 @@ export function createTrainStartController(
           ctrl = {
             runId, abort: new AbortController(), cancelled: false, stopSessionRequested: false, provider, engine,
             remoteRunDir, remoteDatasetDir, remoteOutputDir, remoteSecretsPath, driveOutputDir, localOutputDir,
-            profileId: profileResolved.profile.id, sampleDedupeSet: new Set<string>(),
+            profileId: profile.id, sampleDedupeSet: new Set<string>(),
             ...(resumeFingerprint ? { resumeInputFingerprint: resumeFingerprint } : {}),
           };
           controls.set(runId, ctrl);
@@ -262,7 +270,7 @@ export function createTrainStartController(
         }
 
         void executeTrainPipeline({
-          ctx, run, ctrl, grabLock, cleanupControl, provider, engine, profile: profileResolved.profile, profileId: profileResolved.profile.id,
+          ctx, run, ctrl, grabLock, cleanupControl, provider, engine, profile, modelSource, profileId: profile.id,
           dataset, body: effectiveBody, resolvedConfig: rc, extraConfig, safeJobName, remoteRunDir, remoteDatasetDir, remoteOutputDir,
           remoteSecretsPath, effectiveUseDrive, driveSubdir, driveOutputDir, localOutputDir, resumePath, protectedG4, relayCheckpoint,
           expectedAccountId: expectedAccountId || undefined, preReport, enableSmokeTest: effectiveEnableSmokeTest,
@@ -273,7 +281,7 @@ export function createTrainStartController(
 
     if (!idempotencyKey) return executeStart();
     const promise = executeStart();
-    inflightStarts.set(idempotencyKey, { expectedAccountId, promise });
+    inflightStarts.set(idempotencyKey, { expectedAccountId, storageFavorite, storageFavoriteIdentity, promise });
     try { return await promise; } finally { inflightStarts.delete(idempotencyKey); }
   };
 

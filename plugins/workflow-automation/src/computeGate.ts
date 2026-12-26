@@ -1,4 +1,5 @@
-import type { ComputeOverview, ComputeProvider, PluginContext, RunRecord, TrainingWorkloadPort } from '@nova/plugin-sdk';
+import type { PluginContext, RunRecord, TrainingWorkloadPort } from '@nova/plugin-sdk';
+import { inspectProviderOverview, type ComputeGateResult } from './computeAccountGate.js';
 import { listAvailableDatasets, validateDatasetAvailability } from './queueSchema.js';
 import type { WorkflowQueueStore } from './queueStore.js';
 import type {
@@ -18,11 +19,7 @@ export {
   validateDatasetAvailability,
 } from './queueSchema.js';
 
-export interface ComputeGateResult {
-  ok: boolean;
-  accountId?: string;
-  blockReason?: string;
-}
+export type { ComputeGateResult } from './computeAccountGate.js';
 
 export function findBudgetExceededReason(
   store: WorkflowQueueStore,
@@ -46,71 +43,6 @@ export function findBudgetExceededReason(
     }
   }
   return null;
-}
-
-async function inspectProviderOverview(
-  provider: ComputeProvider,
-  notifier: WorkflowNotifierPort,
-  item: WorkflowQueueItem,
-  settings: WorkflowSettings,
-): Promise<ComputeGateResult> {
-  let ov: ComputeOverview;
-  try {
-    ov = await provider.getOverview({ bypassCache: true });
-  } catch (err) {
-    const msg = notifier.redactSensitiveText(err instanceof Error ? err.message : String(err));
-    return { ok: false, blockReason: `算力池状态探测失败，禁止盲目发车（${msg}）` };
-  }
-  if (!ov || typeof ov !== 'object' || !ov.connected || ov.error) {
-    const detail = ov?.error?.message ? notifier.redactSensitiveText(ov.error.message) : '未连接';
-    return { ok: false, blockReason: `算力池状态不明，禁止盲目发车（${detail}）` };
-  }
-  if (ov.canMutate !== true) {
-    return { ok: false, blockReason: '算力池当前不可写或无操作权限，禁止发车' };
-  }
-
-  const accounts = Array.isArray(ov.accounts) ? ov.accounts : [];
-  const activeAccountId = typeof ov.activeAccountId === 'string' ? ov.activeAccountId.trim() : '';
-  if (!activeAccountId) {
-    return { ok: false, blockReason: '算力池当前活跃账号身份不明，禁止盲目发车' };
-  }
-  const activeAcc = accounts.find((a) => a.id === activeAccountId);
-  if (!activeAcc) {
-    return { ok: false, blockReason: '当前活跃算力账号状态不明，禁止盲目发车' };
-  }
-
-  const totalExplicitInvalid =
-    ov.totalBalanceCu === null ||
-    (ov.totalBalanceCu !== undefined && (!Number.isFinite(ov.totalBalanceCu) || ov.totalBalanceCu < 0));
-  const activeBalanceInvalid =
-    activeAcc.balanceCu == null ||
-    !Number.isFinite(activeAcc.balanceCu) ||
-    activeAcc.balanceCu < 0 ||
-    activeAcc.usageStale === true;
-  if (totalExplicitInvalid || activeBalanceInvalid) {
-    return { ok: false, blockReason: '算力账号余额未知或状态不明，禁止盲目发车' };
-  }
-
-  const activeBalance = activeAcc.balanceCu!;
-  if (settings.minBalanceCu > 0 && activeBalance < settings.minBalanceCu) {
-    if (item.autoSwitchAccountOnLowCu && typeof provider.switchAccount === 'function') {
-      const candidates = accounts
-        .filter((a) => typeof a.id === 'string' && a.id.trim().length > 0 && a.id !== activeAcc.id && typeof a.balanceCu === 'number' && Number.isFinite(a.balanceCu) && a.usageStale !== true && a.balanceCu >= settings.minBalanceCu)
-        .sort((a, b) => (b.balanceCu ?? 0) - (a.balanceCu ?? 0));
-      const target = candidates[0];
-      if (!target) return { ok: false, blockReason: `算力池可用账号余额均低于 ${settings.minBalanceCu} CU，禁止发车` };
-      try {
-        const switched = await provider.switchAccount(target.id);
-        if (!switched.ok) return { ok: false, blockReason: `低余额自动切号失败：${notifier.redactSensitiveText(switched.message)}` };
-      } catch (err) {
-        const msg = notifier.redactSensitiveText(err instanceof Error ? err.message : String(err));
-        return { ok: false, blockReason: `低余额自动切号失败：${msg}` };
-      }
-      return { ok: true, accountId: target.id.trim() };
-    }
-    return { ok: false, blockReason: `当前账号余额（${activeBalance.toFixed(1)} CU）低于安全阈值 ${settings.minBalanceCu} CU，禁止发车` };
-  }
-  return { ok: true, accountId: activeAcc.id.trim() };
 }
 
 export async function evaluateComputeGate(

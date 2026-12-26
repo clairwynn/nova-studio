@@ -115,7 +115,7 @@ export interface RunEventRecord {
 }
 
 export type NovaEventV1 =
-  | { type: 'plugin.changed'; plugins: PluginDescriptor[] }
+  | { type: 'plugin.changed'; plugins: PluginDescriptor[]; revision?: number }
   | { type: 'run.updated'; run: RunRecord }
   | { type: 'run.log'; runId: string; entry: RunEventRecord }
   | { type: 'compute.changed'; providerId: string }
@@ -283,22 +283,4 @@ export function defineServerPlugin(mod: PluginServerModule): PluginServerModule 
   return mod;
 }
 
-export interface PluginClientHost {
-  apiBase: string;
-  fetchJson<T = unknown>(path: string, init?: RequestInit): Promise<T>;
-  toast(level: 'info' | 'success' | 'warning' | 'error', title: string, detail?: string): void;
-  pickDirectory(title?: string): Promise<string | null>;
-  pickFile(opts?: { title?: string; extensions?: string[] }): Promise<string | null>;
-  openExternal(url: string): Promise<void>;
-  subscribe(listener: (event: NovaEvent) => void): () => void;
-  navigate(path: string): void;
-}
-
-export interface PluginClientModule {
-  Page?: (props: { host: PluginClientHost; pluginId: string; subPath?: string }) => unknown;
-  TopbarWidget?: (props: { host: PluginClientHost; pluginId: string }) => unknown;
-}
-
-export function defineClientPlugin(mod: PluginClientModule): PluginClientModule {
-  return mod;
-}
+export * from './pluginClient.js';

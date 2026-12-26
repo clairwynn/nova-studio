@@ -27,7 +27,7 @@ export interface EngineCatalogItem {
   versionInfo: { repoUrl?: string; pinnedRef: string; mode: 'pinned' | 'branch' | 'custom' };
   profiles: Array<ModelProfile & { supportsOneStepSmoke?: boolean; smokeUnsupportedReason?: string }>;
   recipes: TrainingRecipe[];
-  supportsProfileImport: boolean; supportsUpdateCheck: boolean;
+  supportsProfileImport: boolean; supportsUpdateCheck: boolean; supportsStorageFavorite?: boolean;
   supportsOneStepSmoke?: boolean; smokeUnsupportedReason?: string;
 }
 
@@ -80,6 +80,7 @@ export interface PreflightBlockingSummary {
 
 export interface WizardFormState {
   datasetId: string; datasetProviderId: string; engineId: string; profileId: string; recipeId: string;
+  localDatasetPath?: string; storageFavorite?: string; storageFavoriteIdentity?: string; autoRelayOnDisconnect?: boolean;
   jobName: string; triggerWord: string; steps: number; loraRank: number; learningRate: number;
   resolution: number; batchSize: number; gradAccum: number; optimizer: string; scheduler: string;
   dtype: ModelProfileDtype; seed: number | null; quantizeMode: string;
@@ -97,12 +98,13 @@ export interface EstimateTrainRequest {
 }
 
 export interface BuildStartTrainOptions {
-  supportsStorageMount?: boolean; hasStorageCloud?: boolean;
+  supportsStorageMount?: boolean; hasStorageCloud?: boolean; hasWorkflowAutomation?: boolean;
 }
 
 export interface StartTrainRequest {
   jobName: string; engineId: string; profileId?: string; recipeId: string;
   datasetId: string; datasetProviderId?: string; providerId?: string;
+  localDatasetPath?: string; storageFavorite?: string; storageFavoriteIdentity?: string; autoRelayOnDisconnect?: boolean;
   hardware: GpuTier; highMem?: boolean; minVramMib: number; reuseSession?: string;
   autoRetry: boolean; retryIntervalSec: number; maxAttempts: number; expectedAccountId?: string;
   useDrive: boolean; driveSubdir: string; autoStopOnFinish: boolean; enableSmokeTest: boolean;

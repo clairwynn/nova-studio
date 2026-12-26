@@ -1,4 +1,5 @@
 import type { GpuTier, PluginClientHost, RunRecord } from '@nova/plugin-sdk';
+import type { DeliverySelection } from '../comfySelectionTypes.js';
 import {
   isActiveComfyStatus,
   makeIdempotencyKey,
@@ -58,9 +59,13 @@ export async function syncComfyLoras(
   pluginId: string,
   runId: string | undefined,
   loraPaths: string[],
+  deliveries: DeliverySelection[] = [],
 ): Promise<number> {
   const validRunId = normalizeOptionalRunId(runId);
-  const body = validRunId ? { runId: validRunId, loras: loraPaths } : { loras: loraPaths };
+  const body = {
+    ...(validRunId ? { runId: validRunId } : {}), loras: loraPaths,
+    ...(deliveries.length === 1 ? { deliverySelection: deliveries[0] } : deliveries.length ? { deliverySelections: deliveries } : {}),
+  };
   const res = await host.fetchJson<{ syncedCount: number }>(`/api/plugins/${pluginId}/sync-lora`, {
     method: 'POST',
     body: JSON.stringify(body),

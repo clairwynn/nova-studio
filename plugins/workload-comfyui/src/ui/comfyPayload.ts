@@ -1,4 +1,5 @@
 import type { GpuTier, ModelAssetSource, RunRecord } from '@nova/plugin-sdk';
+import { parseDeliverySelection, type ComfyLinkedSelection } from '../comfySelectionTypes.js';
 import {
   makeIdempotencyKey,
   type ComfyCustomNodeSpec,
@@ -97,10 +98,17 @@ export function extractLaunchPayloadFromConfig(opts: {
     : undefined;
   const reuseSession = opts.sessionName || readNonEmptyString(cfg, 'reuseSession') || undefined;
   const idempotencyKey = opts.idempotencyKey?.trim() || readNonEmptyString(cfg, 'idempotencyKey');
+  const deliverySelection = parseDeliverySelection(cfg.deliverySelection);
+  const storageFavorite = readNonEmptyString(cfg, 'storageFavorite');
+  const storageFavoriteIdentity = readNonEmptyString(cfg, 'storageFavoriteIdentity');
   return {
+    ...(deliverySelection ? { deliverySelection } : {}),
+    ...(storageFavorite ? { storageFavorite } : {}),
+    ...(storageFavoriteIdentity ? { storageFavoriteIdentity } : {}),
     providerId: readNonEmptyString(cfg, 'providerId') ?? (opts.providerId || undefined),
     hardware,
     reuseSession,
+    ...(cfg.requireVisibleSession === true ? { requireVisibleSession: true } : {}),
     presetId: readNonEmptyString(cfg, 'presetId') ?? 'standard-image',
     localPort,
     customNodes,
@@ -151,12 +159,15 @@ export function buildStartLaunchPayload(opts: {
   useDrive: boolean;
   driveSubdir: string;
   avoidKeys: (string | undefined)[];
+  links?: ComfyLinkedSelection;
 }): ComfyLaunchPayload {
   const curProv = (opts.meta?.providers ?? []).find((p) => p.id === opts.providerId) ?? opts.meta?.providers?.[0];
   return {
+    ...opts.links,
     providerId: opts.providerId || undefined,
     hardware: opts.hardware,
     reuseSession: opts.reuseSession.trim() || undefined,
+    ...(opts.reuseSession.trim() ? { requireVisibleSession: true } : {}),
     presetId: opts.presetId,
     localPort: opts.localPort,
     customNodes: opts.presetId === 'custom' ? opts.customNodes : undefined,

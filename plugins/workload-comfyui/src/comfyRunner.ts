@@ -7,6 +7,7 @@ import {
   listPluginComfyRuns, toDriveOutDir, type ComfyControl, type RunnerOwnershipState,
 } from './comfyLifecycleOps.js';
 import { ComfyLaunchRequestSchema, type ComfyLaunchRequest, type ComfyPresetStore } from './comfyPresets.js';
+import { createManualAssetGuard, ensureLinksActive, prepareComfyLinks, refreshFavoriteSelection, uploadDeliveredLora, type PreparedComfyLinks } from './comfySelections.js';
 import {
   findBlockingPendingAllocation, findReusableOverviewSession, readProviderPendingAllocations,
 } from './comfyProviderInspect.js';
@@ -75,12 +76,15 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
     ...opts, workflowsDir: getWorkflowsDir(), outputDir: getOutputRoot(), localLorasDir: getLocalLorasDir() || undefined,
   });
 
-  const start = async (rawBody: unknown) => {
+  const start = async (rawBody: unknown, signal?: AbortSignal) => {
     const parsedRes = ComfyLaunchRequestSchema.safeParse(rawBody ?? {});
     if (!parsedRes.success) return { status: 400, body: { ok: false, error: parsedRes.error.message } };
     const req: ComfyLaunchRequest = parsedRes.data;
     const provider = ctx.registry.getComputeProvider(req.providerId);
     if (!provider) return { status: 400, body: { ok: false, error: '未启用任何算力插件，请先在插件中心启用云端算力插件' } };
+    const manualLoras = [...new Set([...(req.syncLocalLoras ?? []), ...(req.syncLoras ?? [])])];
+    const verifyManualAssets = createManualAssetGuard(ctx, manualLoras, Boolean(req.cloudModelAssets?.length),
+      () => ({ outputDir: getOutputRoot(), localLorasDir: getLocalLorasDir() || undefined }));
     const preset = presetStore.get(req.presetId);
     if (!preset) return { status: 400, body: { ok: false, error: `找不到 ComfyUI 环境预设：${req.presetId}` } };
 
@@ -95,18 +99,27 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
     }
     startingSyncLock = true;
     const epochAtEntry = opEpoch; let startEpoch = 0;
-    let run: RunRecord; let ctrl: ComfyControl;
+    let run: RunRecord; let ctrl: ComfyControl; let links: PreparedComfyLinks = {}; let handedOff = false;
     let grabLock: { dispose(): void | Promise<void> } | null = null;
     const runId = `comfy-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
     const effectiveIdempotencyKey = req.idempotencyKey ?? runId;
     let ovBefore: Awaited<ReturnType<ComputeProvider['getOverview']>> | null = null;
     try {
+      verifyManualAssets();
+      links = await prepareComfyLinks(ctx, getOutputRoot(), req, signal);
       ovBefore = await provider.getOverview().catch(() => null);
       if (epochAtEntry !== opEpoch || stoppingSyncLock) return STALE_START_409;
       const managedPorts = new Set<number>((ovBefore?.forwards ?? []).filter((f) => f.remotePort === 8188).map((f) => f.localPort));
       const portInfo = await checkPortAvailability(req.localPort, { isPortOccupied: deps.isPortOccupied, managedPorts });
       if (epochAtEntry !== opEpoch || stoppingSyncLock) return STALE_START_409;
       if (!portInfo.available) return { status: 409, body: { ok: false, error: portInfo.error || `本机端口 :${req.localPort} 已被占用`, suggestedPort: portInfo.suggestedPort } };
+      if (links.favorite) links.favorite = await refreshFavoriteSelection(ctx, links.favorite);
+      if (epochAtEntry !== opEpoch || stoppingSyncLock) return STALE_START_409;
+      verifyManualAssets(); ensureLinksActive(ctx, links);
+      if (req.reuseSession && req.requireVisibleSession && !findReusableOverviewSession(ovBefore, req.reuseSession, [])) {
+        throw new Error('已选复用会话不可用，请返回并重新选择');
+      }
+      if (signal?.aborted) return STALE_START_409;
       grabLock = ctx.runs.acquireGlobalGrabLock(runId);
       if (!grabLock) return { status: 409, body: { ok: false, error: '当前有另一项抢卡任务正在进行，请稍候' } };
       if (epochAtEntry !== opEpoch || stoppingSyncLock) { grabLock.dispose(); return STALE_START_409; }
@@ -127,20 +140,23 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
       }
       if (startEpoch !== opEpoch || stoppingSyncLock) { grabLock.dispose(); return STALE_START_409; }
       if (runningRuns.length > 0) clearActive();
+      verifyManualAssets(); ensureLinksActive(ctx, links);
+      const storageProviderId = links.favorite?.provider.id ?? (req.cloudModelAssets?.length ? ctx.registry.getStorageProvider()?.id : undefined);
       run = ctx.runs.createRun({
         id: runId, pluginId: ctx.pluginId, kind: 'comfyui', title: `ComfyUI (${req.hardware} · :${req.localPort})`,
         status: 'grabbing', providerId: provider.id, session: null,
-        config: { ...req, providerId: req.providerId ?? provider.id, idempotencyKey: effectiveIdempotencyKey },
+        config: { ...req, providerId: req.providerId ?? provider.id, idempotencyKey: effectiveIdempotencyKey,
+          ...(storageProviderId ? { __novaStorageProviderId: storageProviderId } : {}) },
         metrics: { localPort: req.localPort, message: '正在申请云端 GPU...' }, autoStop: false,
       });
-      clearActive(); ctrl = { runId, epoch: startEpoch, abort: new AbortController(), deploying: true }; activeCtrl = ctrl;
+      clearActive(); ctrl = { runId, epoch: startEpoch, abort: new AbortController(), deploying: true }; activeCtrl = ctrl; handedOff = true;
     } catch (err) {
       grabLock?.dispose();
       return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
-    } finally { startingSyncLock = false; }
+    } finally { if (!handedOff) links.delivery?.dispose(); startingSyncLock = false; }
 
     const effectiveNodes = req.customNodes ?? preset.customNodes;
-    const mergedLoras = Array.from(new Set([...(req.syncLocalLoras ?? []), ...(req.syncLoras ?? [])]));
+    const mergedLoras = manualLoras.filter((item) => item !== links.delivery?.relPath);
     const heldLock = grabLock;
     void (async () => {
       let session: ComputeSession | null = null;
@@ -150,7 +166,8 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
       try {
         checkAborted();
         const pendingBefore = await readProviderPendingAllocations(provider, ovBefore);
-        checkAborted();
+        if (links.favorite) links.favorite = await refreshFavoriteSelection(ctx, links.favorite);
+        checkAborted(); verifyManualAssets(); ensureLinksActive(ctx, links);
         const directReuse = findReusableOverviewSession(ovBefore, req.reuseSession, pendingBefore);
         if (directReuse) {
           session = directReuse;
@@ -161,6 +178,7 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
           if (blockingPending) {
             throw new Error(`存在待核清的挂起开卡记录（请求键 ${blockingPending.idempotencyKey ?? effectiveIdempotencyKey}，会话 ${blockingPending.sessionName}）；未核清前禁止另开新卡，请先刷新核对`);
           }
+          if (req.reuseSession && req.requireVisibleSession) throw new Error('已选复用会话不可用，请重新选择');
           const acquireReq: AcquireReqWithIdem = {
             hardware: req.hardware, reuseSession: req.reuseSession || undefined,
             autoRetry: true, retryIntervalSec: 15, maxAttempts: 20, labelPrefix: 'nova-comfy',
@@ -187,13 +205,23 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
         checkAborted();
         if (!installRes.ok) throw new Error(installRes.error || installRes.stderr || 'ComfyUI 部署失败');
         const hfToken = ctx.settings.getCore<string>('hfToken', '').trim();
+        verifyManualAssets();
         if (req.cloudModelAssets?.length) {
           await ensureCloudModelAssets(ctx, { runId, session, assets: req.cloudModelAssets, hfToken, signal: ctrl.abort.signal });
           checkAborted();
         }
-        if (req.syncWorkflows || mergedLoras.length > 0) {
+        ensureLinksActive(ctx, links);
+        if (links.favorite) {
+          const favorite = await refreshFavoriteSelection(ctx, links.favorite);
+          checkAborted();
+          await ensureCloudModelAssets(ctx, { runId, session, assets: [favorite.asset], hfToken, signal: ctrl.abort.signal, favorite });
+          checkAborted();
+        }
+        if (req.syncWorkflows || mergedLoras.length > 0 || links.delivery) {
           ctx.runs.updateRun(runId, { status: 'uploading', metrics: { message: '正在同步工作流与本地 LoRA...' } });
-          await syncAssets({ runId, provider, session, syncWorkflows: req.syncWorkflows, syncLoras: mergedLoras, signal: ctrl.abort.signal });
+          await syncAssets({ runId, provider, session, syncWorkflows: req.syncWorkflows, syncLoras: mergedLoras, strictMissing: true, signal: ctrl.abort.signal });
+          checkAborted(); ensureLinksActive(ctx, links);
+          if (links.delivery) await uploadDeliveredLora(provider, session, links.delivery, ctrl.abort.signal);
           checkAborted();
         }
         secretsUploaded = await uploadComfySecrets(provider, session, hfToken, ctrl.abort.signal);
@@ -220,7 +248,7 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
         if (ctrl.pluginDisposing) { if (activeCtrl === ctrl) clearActive(); return; }
         await handleDeployFailure({ ctx, runId, ctrl, provider, localPort: req.localPort, session, secretsUploaded, comfyStarted, forwardOpened, isStale: isDeployStale, canRollbackForward: () => canRollbackForward(runId, req.localPort), err });
         if (activeCtrl === ctrl) clearActive();
-      } finally { heldLock.dispose(); }
+      } finally { links.delivery?.dispose(); heldLock.dispose(); }
     })();
 
     return { status: 200, body: { ok: true, run, idempotencyKey: effectiveIdempotencyKey } };

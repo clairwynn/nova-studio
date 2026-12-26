@@ -75,11 +75,11 @@ const hostExternalsPlugin = {
   },
 };
 
-async function buildPlugin(pluginDir) {
+async function buildPlugin(pluginDir, productDir = pluginDir) {
   const manifestPath = path.join(pluginDir, 'nova.plugin.json');
   if (!fs.existsSync(manifestPath)) return;
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  const distDir = path.join(pluginDir, 'dist');
+  const distDir = path.join(productDir, 'dist');
   fs.mkdirSync(distDir, { recursive: true });
 
   const serverSrc = path.join(pluginDir, 'src', 'server.ts');
@@ -133,8 +133,13 @@ async function main() {
     return;
   }
   const entries = fs.readdirSync(pluginsRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
+  const outArg = process.argv.slice(2);
+  if (outArg.length && (outArg.length !== 2 || outArg[0] !== '--output-root' || !outArg[1]?.trim())) {
+    throw new Error('Usage: node scripts/build-plugins.mjs [--output-root <directory>]');
+  }
+  const productRoot = outArg.length ? path.resolve(outArg[1]) : pluginsRoot;
   for (const entry of entries) {
-    await buildPlugin(path.join(pluginsRoot, entry.name));
+    await buildPlugin(path.join(pluginsRoot, entry.name), path.join(productRoot, entry.name));
   }
 }
 

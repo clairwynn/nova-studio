@@ -3,6 +3,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import type { NovaEvent, RunEventRecord } from '@nova/plugin-sdk';
 import { getApiBase, sendDesktopNotification } from './desktopBridge.js';
 import { useToast } from './toast.js';
+import type { PluginsApiResponse } from './hostDiscovery.js';
 
 type EventListener = (event: NovaEvent) => void;
 
@@ -39,6 +40,14 @@ export const EventStreamProvider: React.FC<{ children: React.ReactNode }> = ({ c
     let hasConnectedOnce = false;
     let es: EventSource | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let catalogTimer: ReturnType<typeof setTimeout> | null = null;
+    let catalogRevision = 0;
+
+    const refreshCatalog = () => {
+      void queryClient.invalidateQueries({ queryKey: ['plugins'] });
+      void queryClient.invalidateQueries({ queryKey: ['capabilities'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard-business'] });
+    };
 
     const connect = () => {
       if (closed) return;
@@ -46,25 +55,46 @@ export const EventStreamProvider: React.FC<{ children: React.ReactNode }> = ({ c
         clearTimeout(retryTimer);
         retryTimer = null;
       }
-      es = new EventSource(url);
-      es.addEventListener('connected', () => {
+      const stream = new EventSource(url);
+      es = stream;
+      stream.addEventListener('connected', () => {
+        if (closed || es !== stream) return;
         setConnected(true);
+        catalogRevision = 0;
+        // Bootstrap again after the stream is subscribed so a transition before connection cannot be missed.
+        void queryClient.cancelQueries({ queryKey: ['plugins'] });
+        void queryClient.cancelQueries({ queryKey: ['capabilities'] });
+        void queryClient.cancelQueries({ queryKey: ['dashboard-business'] });
+        refreshCatalog();
         if (hasConnectedOnce) {
-          queryClient.invalidateQueries({ queryKey: ['plugins'] });
-          queryClient.invalidateQueries({ queryKey: ['capabilities'] });
           queryClient.invalidateQueries({ queryKey: ['runs'] });
           queryClient.invalidateQueries({ queryKey: ['settings'] });
           queryClient.invalidateQueries({ queryKey: ['datasets'] });
         }
         hasConnectedOnce = true;
       });
-      es.addEventListener('nova', (ev) => {
+      stream.addEventListener('nova', (ev) => {
+        if (closed || es !== stream) return;
         try {
           const parsed = JSON.parse((ev as MessageEvent).data) as NovaEvent;
           if (parsed.type === 'plugin.changed') {
-            queryClient.invalidateQueries({ queryKey: ['plugins'] });
-            queryClient.invalidateQueries({ queryKey: ['capabilities'] });
-            queryClient.invalidateQueries({ queryKey: ['settings'] });
+            if (!Array.isArray(parsed.plugins)) return;
+            if (typeof parsed.revision === 'number' && Number.isSafeInteger(parsed.revision)) {
+              if (parsed.revision <= catalogRevision) return;
+              catalogRevision = parsed.revision;
+            }
+            void queryClient.cancelQueries({ queryKey: ['plugins'] });
+            void queryClient.cancelQueries({ queryKey: ['capabilities'] });
+            void queryClient.cancelQueries({ queryKey: ['dashboard-business'] });
+            queryClient.setQueryData<PluginsApiResponse>(['plugins'], { plugins: parsed.plugins });
+            if (catalogTimer) clearTimeout(catalogTimer);
+            catalogTimer = setTimeout(() => {
+              catalogTimer = null;
+              refreshCatalog();
+              void queryClient.invalidateQueries({ queryKey: ['settings'] });
+            }, 100);
+          } else if (parsed.type === 'workflow.queue.updated' || parsed.type === 'compute.changed' || parsed.type === 'storage.cache.changed') {
+            void queryClient.invalidateQueries({ queryKey: ['dashboard-business'] });
           } else if (parsed.type === 'run.updated') {
             queryClient.invalidateQueries({ queryKey: ['runs'] });
             queryClient.invalidateQueries({ queryKey: ['run-detail', parsed.run.id] });
@@ -96,9 +126,10 @@ export const EventStreamProvider: React.FC<{ children: React.ReactNode }> = ({ c
           // ignore malformed SSE frame
         }
       });
-      es.onerror = () => {
+      stream.onerror = () => {
+        if (closed || es !== stream) return;
         setConnected(false);
-        es?.close();
+        stream.close();
         es = null;
         if (!closed && !retryTimer) {
           retryTimer = setTimeout(connect, 2500);
@@ -110,6 +141,7 @@ export const EventStreamProvider: React.FC<{ children: React.ReactNode }> = ({ c
     return () => {
       closed = true;
       if (retryTimer) clearTimeout(retryTimer);
+      if (catalogTimer) clearTimeout(catalogTimer);
       es?.close();
     };
   }, [queryClient, toast]);

@@ -1,8 +1,9 @@
-import React from 'react';
-import { useParams } from 'react-router-dom';
-import type { PluginClientHost, PluginDescriptor } from '@nova/plugin-sdk';
+import React, { useMemo } from 'react';
+import { useLocation, useParams } from 'react-router-dom';
+import type { PluginClientHandoff, PluginClientHost, PluginDescriptor } from '@nova/plugin-sdk';
 import { Button, EmptyState } from '@nova/ui';
 import { PluginErrorBoundary, usePluginClientModule } from '../lib/pluginHost.js';
+import { activePluginVersion, scopePluginHost } from '../lib/pluginRequests.js';
 
 export const PluginRoutePage: React.FC<{
   plugins: PluginDescriptor[];
@@ -10,12 +11,19 @@ export const PluginRoutePage: React.FC<{
   pluginsError?: string | null;
   onRetryPlugins?: () => void;
   host: PluginClientHost;
+  handoff?: PluginClientHandoff;
+  readPluginVersion?: (pluginId: string) => number | null | undefined;
   onReloadPlugin: (pluginId: string) => void;
-}> = ({ plugins, pluginsLoading, pluginsError, onRetryPlugins, host, onReloadPlugin }) => {
+}> = ({ plugins, pluginsLoading, pluginsError, onRetryPlugins, host, handoff, readPluginVersion, onReloadPlugin }) => {
+  useLocation();
   const params = useParams<{ pluginId: string; '*': string }>();
   const pluginId = params.pluginId;
   const subPath = params['*'] || '';
   const desc = plugins.find((p) => p.manifest.id === pluginId);
+  const loadedAt = desc?.loadedAt ?? null;
+  const scopedHost = useMemo(() => pluginId
+    ? scopePluginHost(host, readPluginVersion ?? ((id) => activePluginVersion(plugins, id)), pluginId, loadedAt, handoff)
+    : host, [host, pluginId, loadedAt, handoff, readPluginVersion, readPluginVersion ? null : plugins]);
 
   const { mod, loading, error } = usePluginClientModule(
     desc?.manifest.id ?? null,
@@ -111,7 +119,9 @@ export const PluginRoutePage: React.FC<{
       resetKey={`${desc.manifest.id}@${desc.loadedAt}`}
       onReload={() => onReloadPlugin(desc.manifest.id)}
     >
-      <PageComp key={`${desc.manifest.id}@${desc.loadedAt}`} host={host} pluginId={desc.manifest.id} subPath={subPath} />
+      <div data-plugin-page={desc.manifest.id} style={{ display: 'contents' }}>
+        <PageComp key={`${desc.manifest.id}@${desc.loadedAt}`} host={scopedHost} pluginId={desc.manifest.id} subPath={subPath} />
+      </div>
     </PluginErrorBoundary>
   );
 };

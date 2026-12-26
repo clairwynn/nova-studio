@@ -14,6 +14,7 @@ import {
 import type { ComputeSession } from '@nova/plugin-sdk';
 import { registerControlApi } from './controlApi.js';
 import { registerCoreDiscoveryRoutes } from './coreDiscoveryRoutes.js';
+import { getDashboardBusiness } from './coreDashboard.js';
 import { registerCoreSettingsRoutes } from './settingsRoutes.js';
 
 export interface NovaServerOptions {
@@ -36,6 +37,12 @@ export interface NovaServerContext {
   controlTokenFile: string;
   publishControlToken: (port: number) => void;
   close: () => Promise<void>;
+}
+
+function readActivationVersion(value: unknown): number | undefined {
+  if (typeof value !== 'string' || !/^\d{1,16}$/.test(value)) return undefined;
+  const version = Number(value);
+  return Number.isSafeInteger(version) ? version : undefined;
 }
 
 export async function createNovaServer(opts: NovaServerOptions): Promise<NovaServerContext> {
@@ -199,6 +206,7 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
 
   // --- Core Discovery API (/plugins, /capabilities, /diagnostics) ---
   registerCoreDiscoveryRoutes({ app, plugins, registry });
+  app.get('/api/core/dashboard', async () => getDashboardBusiness(registry));
 
   // --- Plugin Management API ---
   app.post('/api/core/plugins/scan', async () => {
@@ -259,17 +267,24 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
 
   app.get('/api/core/plugins/:pluginId/client.mjs', async (req, reply) => {
     const { pluginId } = req.params as { pluginId: string };
+    const version = readActivationVersion((req.query as { v?: unknown }).v);
+    const retired = () => version !== undefined && plugins.isRetiredClient(pluginId, version);
+    const retiredModule = () => reply.header('Content-Type', 'application/javascript; charset=utf-8')
+      .header('Cache-Control', 'no-store').send('export default { retired: true };');
+    if (retired()) return retiredModule();
     const filePath = plugins.getClientBundlePath(pluginId);
     if (!filePath) {
       return reply.code(404).send({ error: '插件客户端模块不可用' });
     }
     try {
       const content = await fs.promises.readFile(filePath, 'utf8');
+      if (retired()) return retiredModule();
       return reply
         .header('Content-Type', 'application/javascript; charset=utf-8')
         .header('Cache-Control', 'no-store')
         .send(content);
     } catch {
+      if (retired()) return retiredModule();
       return reply.code(404).send({ error: '插件客户端模块不可用' });
     }
   });
@@ -360,10 +375,16 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
   // --- Dynamic Plugin Route Dispatcher ---
   app.all('/api/plugins/:pluginId/*', { bodyLimit: 512 * 1024 * 1024 }, async (req, reply) => {
     const params = req.params as { pluginId: string; '*': string };
-    const matched = plugins.matchRoute(params.pluginId, req.method, `/${params['*'] || ''}`);
-    if (!matched) {
-      return reply.code(404).send({ ok: false, error: `插件路由未找到或插件未启用：${params.pluginId}/${params['*']}` });
+    const retiredResponse = { ok: false, code: 'PLUGIN_LIFECYCLE_CHANGED', error: '插件状态已变更，请重试' };
+    const subPath = `/${params['*'] || ''}`;
+    const version = readActivationVersion(req.headers['x-nova-plugin-activation']);
+    if (plugins.isRetiredRoute(params.pluginId, version, req.method, subPath)) return retiredResponse;
+    const matched = plugins.matchRoute(params.pluginId, req.method, subPath);
+    if (!matched) return reply.code(404).send({ ok: false, error: `插件路由未找到或插件未启用：${params.pluginId}/${params['*']}` });
+    if (version !== undefined && version !== plugins.getPlugin(params.pluginId)?.loadedAt) {
+      return reply.code(409).send({ ok: false, code: 'PLUGIN_VERSION_MISMATCH', error: retiredResponse.error });
     }
+    if (matched.signal.aborted) return retiredResponse;
     const abortCtrl = new AbortController();
     const onClose = () => {
       if (!reply.raw.writableEnded) abortCtrl.abort();
@@ -379,9 +400,10 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
         headers: req.headers as Record<string, string | undefined>,
         rawRequest: req,
         rawReply: reply,
-        signal: abortCtrl.signal,
+        signal: AbortSignal.any([abortCtrl.signal, matched.signal]),
       });
-      if (res.handled) return;
+      if (res.handled || reply.sent) return;
+      if (matched.signal.aborted) return retiredResponse;
       if (res.headers) {
         for (const [hk, hv] of Object.entries(res.headers)) {
           reply.header(hk, hv);
@@ -389,6 +411,8 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
       }
       return reply.code(res.status ?? 200).send(res.body ?? { ok: true });
     } catch (err) {
+      if (reply.sent) return;
+      if (matched.signal.aborted) return retiredResponse;
       const message = err instanceof Error ? err.message : String(err);
       return reply.code(500).send({ ok: false, error: message });
     } finally {

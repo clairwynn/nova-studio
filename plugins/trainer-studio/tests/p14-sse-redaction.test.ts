@@ -83,7 +83,7 @@ interface NovaServerPluginsLike {
     pluginId: string,
     method: string,
     subPath: string,
-  ): { route: PluginRouteDefinition; params: Record<string, string> } | null;
+  ): { route: PluginRouteDefinition; params: Record<string, string>; signal: AbortSignal } | null;
 }
 
 interface NovaServerHandle {
@@ -799,15 +799,17 @@ async function createRealServerHarness(opts: {
   fs.mkdirSync(trainerDataDir, { recursive: true });
   const trainerRoutes: PluginRouteDefinition[] = [];
   const trainerSubs: Disposable[] = [];
+  const trainerRouteScope = new AbortController();
 
   const origMatchRoute = server.plugins.matchRoute.bind(server.plugins);
   server.plugins.matchRoute = (pluginId, method, subPath) => {
     if (pluginId === trainerManifest.id) {
+      if (trainerRouteScope.signal.aborted) return null;
       const cleanSub = subPath.startsWith('/') ? subPath : `/${subPath}`;
       for (const route of trainerRoutes) {
         if (route.method !== method.toUpperCase()) continue;
         const params = matchPathTemplate(route.path, cleanSub);
-        if (params !== null) return { route, params };
+        if (params !== null) return { route, params, signal: trainerRouteScope.signal };
       }
       return null;
     }
@@ -880,6 +882,7 @@ async function createRealServerHarness(opts: {
   const cleanup = async () => {
     if (cleaned) return;
     cleaned = true;
+    trainerRouteScope.abort();
     for (const c of sseClients) await c.disconnect().catch(() => undefined);
     busSub.dispose();
     for (const d of trainerSubs.splice(0).reverse()) {

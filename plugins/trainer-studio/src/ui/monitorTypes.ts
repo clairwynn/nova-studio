@@ -276,6 +276,7 @@ export function applyRunConfigToWizardState(current: WizardFormState, rawConfig:
   const resumeCheckpointPath = opts.mode === 'reproduce' ? '' : opts.resumeCheckpointPath !== undefined ? opts.resumeCheckpointPath.trim() : pickStr(cfg.resumeCheckpointPath, '');
   return {
     ...base, datasetId: pickStr(cfg.datasetId, base.datasetId), datasetProviderId: pickStr(cfg.datasetProviderId, base.datasetProviderId),
+    localDatasetPath: pickStr(cfg.localDatasetPath, ''), storageFavorite: pickStr(cfg.storageFavorite, ''), storageFavoriteIdentity: pickStr(cfg.storageFavoriteIdentity, ''), autoRelayOnDisconnect: cfg.autoRelayOnDisconnect === true,
     engineId: pickStr(cfg.engineId, '') || (opts.engineId ?? '') || current.engineId, profileId, recipeId: pickStr(cfg.recipeId, '') || profileId,
     jobName: pickStr(cfg.jobName, base.jobName) || base.jobName, triggerWord: typeof cfg.triggerWord === 'string' ? cfg.triggerWord.trim() : '',
     steps: pickPosInt(cfg.steps, base.steps), loraRank: pickPosInt(cfg.loraRank, base.loraRank), learningRate: pickPosNum(cfg.learningRate, base.learningRate),

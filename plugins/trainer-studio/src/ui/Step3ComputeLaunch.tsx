@@ -17,6 +17,7 @@ export interface Step3ComputeLaunchProps {
   estimate: EstimateResponse | null; estimating: boolean;
   preflightReport?: TrainerPreflightReport | null; preflighting?: boolean;
   starting: boolean; isRunning: boolean;
+  favoriteBlocked?: boolean;
   onUpdateField: <K extends keyof WizardFormState>(key: K, value: WizardFormState[K], markDirty?: boolean) => void;
   onApplyAutoFix: (patch: Record<string, unknown>) => void;
   onRunPreflight?: () => void; onExecutePreflightAction?: (action: PreflightActionHint) => void;
@@ -40,7 +41,7 @@ function PreflightActionIcon({ kind }: { kind: PreflightActionHint['kind'] }) {
 
 export const Step3ComputeLaunch: React.FC<Step3ComputeLaunchProps> = ({
   catalog, state, currentProvider, estimate, estimating,
-  preflightReport, preflighting = false, starting, isRunning,
+  preflightReport, preflighting = false, starting, isRunning, favoriteBlocked = false,
   onUpdateField, onApplyAutoFix, onRunPreflight, onExecutePreflightAction,
   onPrev, onStart, onWorkflowAction, onNavigate,
 }) => {
@@ -53,15 +54,18 @@ export const Step3ComputeLaunch: React.FC<Step3ComputeLaunchProps> = ({
   const vramWarn = Boolean(estimate && !vramOver && estimate.estimatedVramGb > estimate.gpuVramGb * 0.85);
   const preflightSummary = resolvePreflightBlockingSummary(preflightReport ?? null);
   const preflightHasWarn = Boolean(preflightReport?.checks.some((c) => c.severity === 'warning'));
+  const hasData = Boolean(state.datasetId || state.localDatasetPath?.trim());
+  const canHandoff = catalog.hasWorkflowAutomation && Boolean(state.datasetId && !state.localDatasetPath?.trim());
   const disabledReason = isRunning
     ? '当前已有训练运行中'
     : catalog.providers.length === 0 ? '请先启用云端算力插件'
       : currentProvider && !currentProvider.supportsDirTransfer ? '当前算力插件不支持目录传输'
-        : !state.datasetId ? '请先选择数据集'
+        : !hasData ? '请先选择训练数据'
+          : favoriteBlocked ? '请先核验模型收藏'
           : !state.engineId ? '请先启用训练引擎'
             : errorConflicts.length > 0 ? '存在未解决的参数错误' : '';
   const canStart = !starting && !estimating && !disabledReason;
-  const canPreflight = Boolean(onRunPreflight) && !preflighting && Boolean(state.datasetId && state.engineId);
+  const canPreflight = Boolean(onRunPreflight) && !preflighting && hasData && Boolean(state.engineId) && !favoriteBlocked;
   const handleInlineAction = (action: PreflightActionHint) => {
     if (onExecutePreflightAction) { onExecutePreflightAction(action); return; }
     if (action.kind === 'disable_smoke') onUpdateField('enableSmokeTest', false, true);
@@ -254,8 +258,9 @@ export const Step3ComputeLaunch: React.FC<Step3ComputeLaunchProps> = ({
               {preflighting ? '预检中...' : '启动前免费预检'}
             </Button>
           )}
-          {catalog.hasWorkflowAutomation && (
+          {canHandoff && (
             <>
+              <label className="inline-flex items-center gap-1.5 text-xs"><input type="checkbox" checked={Boolean(state.autoRelayOnDisconnect)} onChange={(event) => onUpdateField('autoRelayOnDisconnect', event.target.checked)} />断卡自动接力</label>
               <Button variant="secondary" disabled={!canStart} onClick={() => onWorkflowAction('queue')}><Clock className="w-3.5 h-3.5" />加入队列</Button>
               <Button variant="secondary" disabled={!canStart} onClick={() => onWorkflowAction('sweep')}><Layers className="w-3.5 h-3.5" />批量对比实验</Button>
             </>

@@ -81,7 +81,7 @@ export const DeliveryCompleteCard: React.FC<DeliveryCompleteCardProps> = ({
     }
     return list;
   }, [deliveredLoraFiles, ds?.loraFiles, ds?.primaryWeight?.file]);
-  const comfyLoraPaths = useMemo(() => normalizeComfyLoraPaths([...allFiles, latestCheckpoint], metrics.localOutputPath), [allFiles, latestCheckpoint, metrics.localOutputPath]);
+  const canSendVerifiedWeight = Boolean(ds?.deliveryVerified && ds.manifestPath && ds.primaryWeight?.file.toLowerCase().endsWith('.safetensors'));
   const bestSample = useMemo(() => pickBestSample(samples), [samples]);
   const showRetryCard = Boolean(ds?.retryable && !ds.archivedAllRequiredTargets);
   const needsLocalRecovery = ds?.deliveryVerified === false;
@@ -103,9 +103,9 @@ export const DeliveryCompleteCard: React.FC<DeliveryCompleteCardProps> = ({
   const driveWarnOnlyLocal = hasLocal && !hasDrive && (Boolean(run.config?.useDrive) || /Drive.*(?:失败|刷新|未成功|异常)/i.test(metrics.message ?? ''));
   const copySourceLabel = hasLocal && hasDrive ? '本机 + Drive 双副本' : hasLocal ? '本机副本' : hasDrive ? 'Drive 副本' : '已交付';
   const openFolderDisabled = busy !== null || (!hasLocal && hasDrive && !ds?.completedTargets.includes('local'));
-  const comfyDisabled = !hasComfyUi || comfyLoraPaths.length === 0 || busy !== null;
+  const comfyDisabled = !hasComfyUi || !canSendVerifiedWeight || busy !== null;
   const comfyTooltip = !hasComfyUi ? '未启用 ComfyUI 插件（nova.workload-comfyui），请前往插件中心启用后再发送验丹'
-    : comfyLoraPaths.length === 0 ? '当前产物未包含可同步的 .safetensors 权重文件' : `发送 ${comfyLoraPaths[0]} 至 ComfyUI 验丹`;
+    : !canSendVerifiedWeight ? '当前交付无可同步的已核验权重' : `发送 ${primaryName} 至 ComfyUI 验丹`;
   const copyPath = (text: string) => { if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) void navigator.clipboard.writeText(text).then(() => host.toast('success', '已复制路径', text)).catch(() => {}); };
   const runAction = async (kind: 'folder' | 'comfy' | 'retry', errTitle: string, fn: () => Promise<void>) => {
     if (busy !== null) return;
@@ -120,16 +120,17 @@ export const DeliveryCompleteCard: React.FC<DeliveryCompleteCardProps> = ({
   }); };
   const handleSendComfy = () => { if (!comfyDisabled) void runAction('comfy', '发送到 ComfyUI 失败', async () => {
     const runsRes = await host.fetchJson<{ runs?: RunRecord[] }>('/api/core/runs?kind=comfyui&pluginId=nova.workload-comfyui&limit=5');
-    const running = (runsRes.runs ?? []).find((r) => r.status === 'running' && Boolean(r.session)) ?? (runsRes.runs ?? []).find((r) => r.status === 'running') ?? null;
+    if (host.isPluginActive?.('nova.workload-comfyui') === false) throw new Error('ComfyUI 插件已停用');
+    const running = (runsRes.runs ?? []).find((r) => r.status === 'running' && Boolean(r.session)) ?? null;
     if (running) {
-      const res = await host.fetchJson<{ ok?: boolean; syncedCount?: number; loraFiles?: number; error?: string }>('/api/plugins/nova.workload-comfyui/sync-lora', { method: 'POST', body: JSON.stringify({ runId: running.id, loras: comfyLoraPaths }) });
+      const res = await host.fetchJson<{ ok?: boolean; syncedCount?: number; loraFiles?: number; error?: string }>('/api/plugins/nova.workload-comfyui/sync-lora', { method: 'POST', body: JSON.stringify({ runId: running.id, deliverySelection: { runId: run.id } }) });
       if (res.ok === false) throw new Error(res.error || '同步 LoRA 到 ComfyUI 失败');
-      setFeedback({ tone: 'success', text: `已发送至 ComfyUI 验丹（同步 ${res.syncedCount ?? res.loraFiles ?? comfyLoraPaths.length} 个权重）：${comfyLoraPaths[0]}` });
-      host.toast('success', '已发送至 ComfyUI 验丹', comfyLoraPaths[0]);
+      setFeedback({ tone: 'success', text: `已发送至 ComfyUI 验丹（同步 ${res.syncedCount ?? res.loraFiles ?? 1} 个权重）：${primaryName}` });
+      host.toast('success', '已发送至 ComfyUI 验丹', primaryName);
     } else {
-      setFeedback({ tone: 'info', text: `ComfyUI 未运行，已前往 ComfyUI 页面：${comfyLoraPaths[0]}` });
+      setFeedback({ tone: 'info', text: `ComfyUI 未运行，已前往 ComfyUI 页面：${primaryName}` });
       host.toast('info', '正在前往 ComfyUI', '启动云端实例后即可加载该 LoRA 验丹');
-      (onNavigate ?? host.navigate)(`/p/nova.workload-comfyui?lora=${encodeURIComponent(comfyLoraPaths[0]!)}`);
+      (onNavigate ?? host.navigate)(`/p/nova.workload-comfyui?deliveryRunId=${encodeURIComponent(run.id)}`);
     }
   }); };
   const handleRetryDelivery = () => { void runAction('retry', `${retryLabel}失败`, async () => {
@@ -220,7 +221,7 @@ export const DeliveryCompleteCard: React.FC<DeliveryCompleteCardProps> = ({
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <Button type="button" variant="primary" size="sm" data-testid="btn-delivery-open-folder" disabled={openFolderDisabled} title={openFolderDisabled ? '无本机产物目录' : '在系统中定位并打开产物文件夹'} onClick={handleOpenFolder}><FolderOpen className="w-3.5 h-3.5" />{busy === 'folder' ? '打开中...' : '打开产物文件夹'}</Button>
-                  <Button type="button" variant="secondary" size="sm" data-testid="btn-delivery-send-comfyui" data-comfyui-state={!hasComfyUi ? 'disabled' : comfyLoraPaths.length === 0 ? 'no-lora' : 'enabled'} disabled={comfyDisabled} title={comfyTooltip} onClick={handleSendComfy}><Sparkles className="w-3.5 h-3.5" />{busy === 'comfy' ? '发送中...' : '发送到 ComfyUI 验丹'}</Button>
+                  <Button type="button" variant="secondary" size="sm" data-testid="btn-delivery-send-comfyui" data-comfyui-state={!hasComfyUi ? 'disabled' : !canSendVerifiedWeight ? 'no-lora' : 'enabled'} disabled={comfyDisabled} title={comfyTooltip} onClick={handleSendComfy}><Sparkles className="w-3.5 h-3.5" />{busy === 'comfy' ? '发送中...' : '发送到 ComfyUI 验丹'}</Button>
                   <Button type="button" variant="secondary" size="sm" data-testid="btn-delivery-retrain" onClick={onReproduceRun}><RotateCcw className="w-3.5 h-3.5" />以此配置再炼一轮</Button>
                 </div>
               </div>

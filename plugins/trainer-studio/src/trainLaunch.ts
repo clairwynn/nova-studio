@@ -20,11 +20,13 @@ import {
   mountDriveIfNeeded, PipelineBlockError, resolveSessionVramGb, uploadRemoteFile, uploadResumeIfNeeded,
 } from './trainLaunchHelpers.js';
 import type { StartTrainPayload } from './validator.js';
+import { CHANGED_TRAINING_FAVORITE, isTrainingModelSourceStillBound, type TrainingModelSource } from './trainingModelSource.js';
 
 export interface TrainPipelineArgs {
   ctx: PluginContext; run: RunRecord; ctrl: ActiveRunControl; grabLock: Disposable;
   cleanupControl: (runId: string) => void; provider: ComputeProvider; engine: TrainingEngine;
   profile: ModelProfile; profileId: string; dataset: DatasetRecord; body: StartTrainPayload;
+  modelSource?: TrainingModelSource;
   resolvedConfig: Record<string, unknown>; extraConfig: Record<string, unknown>;
   safeJobName: string; remoteRunDir: string; remoteDatasetDir: string;
   remoteOutputDir: string; remoteSecretsPath: string;
@@ -35,7 +37,7 @@ export interface TrainPipelineArgs {
 
 export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<void> {
   const {
-    ctx, run, ctrl, grabLock, cleanupControl, provider, engine, profile, profileId, dataset,
+    ctx, run, ctrl, grabLock, cleanupControl, provider, engine, profile, profileId, dataset, modelSource,
     body, resolvedConfig: rc, extraConfig, safeJobName, remoteRunDir, remoteDatasetDir,
     remoteOutputDir, remoteSecretsPath, effectiveUseDrive, driveOutputDir,
     localOutputDir, resumePath, protectedG4, expectedAccountId, preReport, enableSmokeTest,
@@ -56,6 +58,8 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
   });
 
   try {
+    checkCancel(ctrl);
+    if (modelSource?.favorite && !await isTrainingModelSourceStillBound(ctx, modelSource)) throw new Error(CHANGED_TRAINING_FAVORITE);
     checkCancel(ctrl);
     const expectedAcc = typeof expectedAccountId === 'string' ? expectedAccountId.trim() : '';
     if (expectedAcc && provider.supportsAccountBoundAcquire !== true) throw new Error('当前算力插件无法在开卡时核对核准账号，已拒绝启动');
@@ -117,7 +121,7 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
 
     checkCancel(ctrl);
     const assetRes = await ensureTrainingAssets({
-      ctx, runId, session, profile, preferMirror: body.preferMirror, useRemoteCache: body.useCloudCache !== false,
+      ctx, runId, session, profile, modelSource, preferMirror: body.preferMirror, useRemoteCache: body.useCloudCache !== false,
       hfToken: hfToken || undefined, civitaiToken: civitaiToken || undefined, signal: ctrl.abort.signal,
     });
     checkCancel(ctrl);
@@ -144,7 +148,11 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
     ctx.runs.appendLog(runId, 'info', `[+] 数据集已上传并校验（${up.fileCount} 文件，${(up.archiveBytes / (1024 * 1024)).toFixed(1)} MB）`);
 
     const remoteCkptPath = await uploadResumeIfNeeded(args, session, ckptRemoteDir);
-    const remoteSpec: TrainJobSpec = remoteCkptPath ? { ...spec, resumeCheckpointPath: remoteCkptPath } : spec;
+    const remoteSpec: TrainJobSpec = {
+      ...spec,
+      ...(remoteCkptPath ? { resumeCheckpointPath: remoteCkptPath } : {}),
+      ...(modelSource?.favorite ? { storageFavoriteRole: modelSource.favorite.asset.role } : {}),
+    };
     const files: RemoteFilePayload[] = [
       ...engine.buildJobFiles(remoteSpec, runCtx),
       { remotePath: `${remoteRunDir}/_run_train.sh`, content: engine.buildLaunchScript(remoteSpec, runCtx), mode: '0755' },

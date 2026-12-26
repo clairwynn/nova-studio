@@ -34,6 +34,14 @@ interface LoadedPluginEntry {
   subscriptions: Disposable[];
   routes: PluginRouteDefinition[];
   cancelScope?: () => void;
+  routeScope?: AbortController;
+  transitioning?: boolean;
+}
+
+interface RetiredActivation {
+  version: number;
+  hasClient: boolean;
+  routes: Array<Pick<PluginRouteDefinition, 'method' | 'path'>>;
 }
 
 export interface PluginManagerOptions {
@@ -80,8 +88,10 @@ function resolveContainedRealFile(rootDir: string, relativeEntry: string): strin
 
 export class PluginManager {
   private readonly entries = new Map<string, LoadedPluginEntry>();
+  private readonly retired = new Map<string, RetiredActivation[]>();
   private mutationQueue: Promise<unknown> = Promise.resolve();
   private loadSeq = 0;
+  private catalogRevision = 0;
 
   constructor(
     private readonly opts: PluginManagerOptions,
@@ -142,20 +152,33 @@ export class PluginManager {
     return resolveContainedRealFile(entry.descriptor.sourcePath, entry.descriptor.manifest.entry.client);
   }
 
+  isRetiredRoute(pluginId: string, version: number | undefined, method: string, subPath: string): boolean {
+    const activations = this.retired.get(pluginId);
+    const retired = version === undefined
+      ? (this.entries.get(pluginId)?.transitioning ? activations?.at(-1) : undefined)
+      : activations?.find((activation) => activation.version === version);
+    return retired?.routes.some((route) => route.method === method.toUpperCase()
+      && matchPathTemplate(route.path, subPath) !== null) ?? false;
+  }
+
+  isRetiredClient(pluginId: string, version: number): boolean {
+    return this.retired.get(pluginId)?.some((activation) => activation.version === version && activation.hasClient) ?? false;
+  }
+
   matchRoute(
     pluginId: string,
     method: string,
     subPath: string,
-  ): { route: PluginRouteDefinition; params: Record<string, string> } | null {
+  ): { route: PluginRouteDefinition; params: Record<string, string>; signal: AbortSignal } | null {
     const entry = this.entries.get(pluginId);
-    if (!entry || entry.descriptor.status !== 'active') return null;
+    if (!entry || entry.descriptor.status !== 'active' || !entry.routeScope || entry.transitioning) return null;
 
     const cleanSub = subPath.startsWith('/') ? subPath : `/${subPath}`;
     for (const route of entry.routes) {
       if (route.method !== method.toUpperCase()) continue;
       const params = matchPathTemplate(route.path, cleanSub);
       if (params !== null) {
-        return { route, params };
+        return { route, params, signal: entry.routeScope.signal };
       }
     }
     return null;
@@ -165,7 +188,10 @@ export class PluginManager {
     return this.enqueue(async () => {
       const found = this.scanDirectories();
       const foundIds = new Set(found.map((f) => f.manifest.id));
-      for (const [id, entry] of Array.from(this.entries.entries())) {
+      for (const [id, entry] of this.entries) {
+        if (!foundIds.has(id) && entry.descriptor.status === 'active') this.assertNotInUse(id);
+      }
+      for (const [id, entry] of this.entries) {
         if (!foundIds.has(id)) {
           if (entry.descriptor.status === 'active') {
             await this.deactivateEntry(entry);
@@ -231,6 +257,7 @@ export class PluginManager {
     return this.enqueue(async () => {
       const entry = this.entries.get(pluginId);
       if (!entry) throw new Error(`找不到插件：${pluginId}`);
+      if (entry.descriptor.status === 'active') return entry.descriptor;
       entry.descriptor.enabled = true;
       await this.activateEntry(entry);
       this.broadcastChange();
@@ -248,6 +275,7 @@ export class PluginManager {
       entry.descriptor.enabled = false;
       entry.descriptor.status = 'disabled';
       entry.descriptor.lastError = null;
+      entry.transitioning = false;
       this.persistState(entry.descriptor);
       this.broadcastChange();
       return entry.descriptor;
@@ -258,6 +286,8 @@ export class PluginManager {
     return this.enqueue(async () => {
       const entry = this.entries.get(pluginId);
       if (!entry) throw new Error(`找不到插件：${pluginId}`);
+      if (!entry.descriptor.enabled) return entry.descriptor;
+      this.assertNotInUse(pluginId);
       await this.deactivateEntry(entry);
       try {
         const freshManifest = validatePluginDir(entry.descriptor.sourcePath);
@@ -283,11 +313,11 @@ export class PluginManager {
               );
         entry.descriptor.status = 'error';
         entry.descriptor.lastError = safeError.message;
+        entry.transitioning = false;
         this.persistState(entry.descriptor);
         this.broadcastChange();
         throw safeError;
       }
-      entry.descriptor.enabled = true;
       await this.activateEntry(entry);
       this.broadcastChange();
       this.reconcileIfActive(entry);
@@ -426,9 +456,11 @@ export class PluginManager {
 
   private async activateEntry(entry: LoadedPluginEntry): Promise<void> {
     await this.deactivateEntry(entry);
+    entry.transitioning = true;
     const { manifest, sourcePath } = entry.descriptor;
     const seq = ++this.loadSeq;
     let scopeDisposed = false;
+    entry.routeScope = new AbortController();
     entry.cancelScope = () => {
       scopeDisposed = true;
     };
@@ -478,6 +510,7 @@ export class PluginManager {
       entry.descriptor.loadedAt = Date.now() * 1000 + (seq % 1000);
     } catch (err) {
       scopeDisposed = true;
+      entry.routeScope.abort();
       await this.disposeSubscriptions(entry);
       entry.module = null;
       entry.descriptor.status = 'error';
@@ -490,10 +523,20 @@ export class PluginManager {
         hasSensitiveConfig,
       });
     }
+    entry.transitioning = false;
     this.persistState(entry.descriptor);
   }
 
   private async deactivateEntry(entry: LoadedPluginEntry): Promise<void> {
+    const { manifest, loadedAt, status } = entry.descriptor;
+    if (status === 'active') entry.transitioning = true;
+    if (status === 'active' && loadedAt !== null && entry.routeScope && !entry.routeScope.signal.aborted) {
+      const records = this.retired.get(manifest.id) ?? [];
+      records.push({ version: loadedAt, hasClient: Boolean(manifest.entry.client),
+        routes: entry.routes.map(({ method, path }) => ({ method, path })) });
+      this.retired.set(manifest.id, records.slice(-8));
+    }
+    entry.routeScope?.abort();
     entry.cancelScope?.();
     entry.cancelScope = undefined;
     if (entry.module?.deactivate) {
@@ -506,6 +549,7 @@ export class PluginManager {
     await this.disposeSubscriptions(entry);
     entry.module = null;
     entry.routes = [];
+    entry.routeScope = undefined;
   }
 
   private async disposeSubscriptions(entry: LoadedPluginEntry): Promise<void> {
@@ -748,7 +792,7 @@ export class PluginManager {
   }
 
   private broadcastChange(): void {
-    this.events.emit({ type: 'plugin.changed', plugins: this.listPlugins() });
+    this.events.emit({ type: 'plugin.changed', plugins: this.listPlugins().map((plugin) => ({ ...plugin })), revision: ++this.catalogRevision });
   }
 }
 
