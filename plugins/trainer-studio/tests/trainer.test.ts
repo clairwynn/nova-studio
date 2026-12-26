@@ -1,3 +1,4 @@
+import { provideMockDeliveryInventory } from './deliveryFixture.js';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -225,6 +226,73 @@ interface MockComputeHarness {
   setBehavior: (patch: Partial<MockComputeBehavior>) => void;
 }
 
+function extractShellAssignment(script: string, varName: string): string {
+  const re = new RegExp(`(?:^|[\\s;])(?:export\\s+)?${varName}=(?:'([^']*)'|"([^"]*)"|([^\\s'";]+))`);
+  const match = script.match(re);
+  return (match?.[1] ?? match?.[2] ?? match?.[3] ?? '').trim();
+}
+
+function isMockControlledSmokeScript(script: string): boolean {
+  if (
+    script.includes("NOVA_SMOKE_CAPABILITY='unsupported'") ||
+    (script.includes('"status": "unsupported"') && !script.includes('NOVA_SMOKE_TEST_OK'))
+  ) {
+    return false;
+  }
+  return (
+    script.includes('__NOVA_SMOKE_RESULT__') &&
+    script.includes('NOVA_SMOKE_ID=') &&
+    (script.includes('NOVA_SMOKE_MODE=1') || script.includes("NOVA_SMOKE_MODE='1'"))
+  );
+}
+
+function buildMockSmokeOkStdout(script: string): string {
+  const probeId =
+    extractShellAssignment(script, 'NOVA_SMOKE_ID') ||
+    script.match(/\.nova_smoke_([A-Za-z0-9._-]+)/)?.[1] ||
+    'smoke-mock-probe';
+  const runId =
+    extractShellAssignment(script, 'NOVA_RUN_ID') ||
+    script.match(/\/content\/runs\/([A-Za-z0-9._-]+)\//)?.[1] ||
+    'mock-run';
+  const engine =
+    extractShellAssignment(script, 'NOVA_ENGINE_ID') ||
+    (script.includes('nova.engine-custom-script') ? 'nova.engine-custom-script' : 'nova.engine-headless-lora');
+  const rawStep = extractShellAssignment(script, 'NOVA_SMOKE_RESUME_STEP');
+  const startStep = rawStep && /^\d+$/.test(rawStep) ? Number.parseInt(rawStep, 10) : 0;
+  const smokeDir = extractShellAssignment(script, 'SMOKE_DIR') || extractShellAssignment(script, 'NOVA_SMOKE_DIR');
+  const isolatedOutputDir = smokeDir
+    ? `${smokeDir.replace(/\/+$/, '')}/output`
+    : `/content/runs/${runId}/.nova_smoke_${probeId}/output`;
+  const record = {
+    version: 1,
+    kind: 'one_step_train',
+    status: 'ok',
+    engine,
+    runId,
+    probeId,
+    cuda: true,
+    executedSteps: 1,
+    startStep,
+    endStep: startStep + 1,
+    ...(engine === 'nova.engine-headless-lora'
+      ? {
+          totalSteps: startStep + 1,
+          forwardSteps: 1,
+          backwardSteps: 1,
+          optimizerSteps: 1,
+          stepEvidenceSource: 'pytorch_hooks' as const,
+        }
+      : {}),
+    peakVramGb: 12.4,
+    peakVramSource: 'cuda_max_memory',
+    stepDurationSec: 0.5,
+    isolatedOutputDir,
+    savedCheckpoints: 0,
+  };
+  return `[smoke] mock 1-step ok\n__NOVA_SMOKE_RESULT__ ${JSON.stringify(record)}\n[+] NOVA_SMOKE_TEST_OK\n`;
+}
+
 function createMockComputeProvider(initial: MockComputeBehavior = {}): MockComputeHarness {
   let behavior: MockComputeBehavior = {
     supportsDirTransfer: true,
@@ -287,6 +355,9 @@ function createMockComputeProvider(initial: MockComputeBehavior = {}): MockCompu
       if (behavior.onExec) {
         const custom = await behavior.onExec(session, script, opts);
         if (custom) return custom;
+      }
+      if (isMockControlledSmokeScript(script)) {
+        return { ok: true, exitCode: 0, stdout: buildMockSmokeOkStdout(script), stderr: '' };
       }
       if (script.includes('kill -TERM')) {
         return { ok: true, exitCode: 0, stdout: '', stderr: '' };
@@ -363,6 +434,7 @@ function createMockComputeProvider(initial: MockComputeBehavior = {}): MockCompu
     }
   };
   applyOptionalCapabilities();
+  provideMockDeliveryInventory(baseProvider, 'mock training execution completed\n');
 
   return {
     provider: baseProvider,
@@ -1695,9 +1767,11 @@ describe('P08 real multi-plugin integration: quantization, low-VRAM hard error &
       }),
       recipe,
       ['jobName', 'triggerWord'],
+      { supportsOneStepSmoke: customEngine.supportsOneStepSmoke ?? false },
     );
     const customState = {
       ...baseCustom,
+      enableSmokeTest: false,
       steps: 600,
       loraRank: 16,
       learningRate: 0.0002,
@@ -2852,6 +2926,10 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
           fs.writeFileSync(localPath, Buffer.alloc(0));
           return;
         }
+        if (remotePath.toLowerCase().endsWith('.safetensors')) {
+          fs.writeFileSync(localPath, makeMiniSafetensors({ fillByte: 0x31 }));
+          return;
+        }
         fs.writeFileSync(localPath, validPng);
       },
     });
@@ -2873,9 +2951,9 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     });
     expect(startHeadless.status).toBe(200);
     const doneHeadless = await world.waitForRunTerminal(startHeadless.body.run.id);
-    expect(doneHeadless.status).toBe('completed');
-    expect(doneHeadless.metrics.autoStopped).toBe(true);
-    expect(world.compute.releaseCalls).toBe(1);
+    expect(doneHeadless.status).toBe('failed');
+    expect(doneHeadless.metrics.autoStopped).toBe(false);
+    expect(world.compute.releaseCalls).toBe(0);
 
     const hMetrics = doneHeadless.metrics as TrainerRunMetrics;
     expect(hMetrics.lossHistory?.length).toBe(200);
@@ -2892,6 +2970,8 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     );
     expect(ckptEvents).toHaveLength(1);
     expect(ckptEvents[0]?.remotePath).toBe('/content/runs/r1/output/ckpt_0100.safetensors');
+    expect(ckptEvents[0]?.syncedLocalPath).toBeTruthy();
+    expect(fs.existsSync(ckptEvents[0]!.syncedLocalPath!)).toBe(true);
 
     const sampleEvents = world.emittedEvents.filter(
       (e): e is Extract<NovaEvent, { type: 'train.sample.ready' }> =>
@@ -2913,8 +2993,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
       (e): e is Extract<NovaEvent, { type: 'train.artifact.delivered' }> =>
         e.type === 'train.artifact.delivered' && e.runId === doneHeadless.id,
     );
-    expect(deliveredEvents).toHaveLength(1);
-    expect(deliveredEvents[0]?.loraFiles).toContain('lora_final.safetensors');
+    expect(deliveredEvents).toHaveLength(0);
 
     // 2. Real engine-custom-script: __NOVA_TELEMETRY__ JSONL + regex fallback + event dedupe
     world.compute.resetCounters();
@@ -2930,13 +3009,24 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
         if (!script.includes('NOVA_POLL:')) return null;
         if (!customPolled) {
           customPolled = true;
-          const bytes = Buffer.byteLength(customChunk, 'utf8');
-          return makePollOutput({ offset: bytes, size: bytes, alive: false, rc: 0, chunk: customChunk });
+          const runLog = JSON.parse(script.match(/^log_p = (".+")$/m)?.[1] ?? '""') as string;
+          const chunk = customChunk.replaceAll('/content/custom/', path.posix.dirname(runLog) + '/output/');
+          const bytes = Buffer.byteLength(chunk, 'utf8');
+          return makePollOutput({ offset: bytes, size: bytes, alive: false, rc: 0, chunk });
         }
         return null;
       },
-      onDownloadFile: async (_session, _remotePath, localPath) => {
+      onDownloadFile: async (_session, remotePath, localPath) => {
+        if (remotePath.toLowerCase().endsWith('.safetensors')) {
+          fs.writeFileSync(localPath, makeMiniSafetensors({ fillByte: 0x32 }));
+          return;
+        }
         fs.writeFileSync(localPath, validPng);
+      },
+      onDownloadDir: async (_session, _remoteDir, dir) => {
+        fs.writeFileSync(path.join(dir, 'lora_final.safetensors'), makeExactSizeMiniSafetensors(128, 0x5a));
+        fs.writeFileSync(path.join(dir, 'sample_10.png'), validPng);
+        return { downloadedBytes: 128 + validPng.length, fileCount: 2 };
       },
     });
     const customState = applyRecipeDefaultsRespectingDirty(
@@ -2949,6 +3039,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
       }),
       customRecipe,
       ['jobName', 'triggerWord'],
+      { supportsOneStepSmoke: customEngine.supportsOneStepSmoke ?? false },
     );
     const startCustom = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
       body: buildStartTrainRequest(customState),
@@ -3139,6 +3230,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
           }),
           customRecipe,
           ['jobName'],
+          { supportsOneStepSmoke: customEngine.supportsOneStepSmoke ?? false },
         ),
       ),
     });
@@ -3441,7 +3533,9 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
           e.type === 'train.artifact.delivered' && e.runId === done.id,
       );
       expect(delivered, opts.jobName).toHaveLength(1);
-      expect(delivered[0]?.loraFiles).toContain('step_0050.safetensors');
+      expect(delivered[0]?.loraFiles).toEqual([
+        `${path.basename(done.metrics.localOutputPath!)}/step_0050.safetensors`,
+      ]);
     };
 
     await runGracefulNormalCase({ jobName: 'gs_l4_new', hardware: 'L4', expectedReleaseCalls: 1, expectedAutoStopped: true });
@@ -3557,6 +3651,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
           hardware: 'L4',
           quantizeMode: 'none',
           resolution: 512,
+          enableSmokeTest: false,
         }),
       ),
     });
@@ -4274,7 +4369,8 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
       onExec: (_session, script) => {
         if (script.includes('NOVA_POLL:') && !polledRace) {
           polledRace = true;
-          const chunk = 'step 20/20 [00:05<00:00, 1.0s/it, loss: 0.08]\nSaved sample /content/runs/race/s20.png\n';
+          const runLog = JSON.parse(script.match(/^log_p = (".+")$/m)?.[1] ?? '""') as string;
+          const chunk = 'step 20/20 [00:05<00:00, 1.0s/it, loss: 0.08]\nSaved sample ' + path.posix.dirname(runLog) + '/output/s20.png\n';
           const bytes = Buffer.byteLength(chunk, 'utf8');
           return {
             ok: true,
@@ -4289,6 +4385,11 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
         sampleDlStarted.resolve?.();
         await new Promise<void>((r) => { sampleDlGate.release = r; });
         fs.writeFileSync(localPath, validPng);
+      },
+      onDownloadDir: async (_session, _remoteDir, dir) => {
+        fs.writeFileSync(path.join(dir, 'lora_final.safetensors'), makeExactSizeMiniSafetensors(128, 0x5a));
+        fs.writeFileSync(path.join(dir, 's20.png'), validPng);
+        return { downloadedBytes: 128 + validPng.length, fileCount: 2 };
       },
     });
     const raceStart = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
@@ -4774,6 +4875,7 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
           },
         } as unknown as PluginContext;
 
+        provideMockDeliveryInventory(provider, 'mock training execution completed\n');
         await finishCompletedOrGracefulRun({
           ctx,
           run,
@@ -4832,27 +4934,32 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
         expect(row.delivered, row.name).toHaveLength(0);
       }
 
-      // Simulated Drive target verification (local download fails -> depends strictly on Drive verification)
+      // Simulated Drive target verification under P15 fail-closed AND:
+      // 1) Local valid + Drive invalid -> fails closed (0 releases, 0 delivered)
       const driveBadCases = [
-        await runFinishProbe('drive-empty', null, {
+        await runFinishProbe('drive-empty', good, {
           useDrive: true,
           driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_EMPTY\n', stderr: '' },
         }),
-        await runFinishProbe('drive-target-missing', null, {
+        await runFinishProbe('drive-target-missing', good, {
           useDrive: true,
           driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_TARGET_EMPTY\n', stderr: '' },
         }),
-        await runFinishProbe('drive-log-only', null, {
+        await runFinishProbe('drive-log-only', good, {
           useDrive: true,
           driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_WEIGHTS:metrics.json\nNOVA_DRIVE_SYNCED\n', stderr: '' },
         }),
-        await runFinishProbe('drive-silent-zero-no-weights', null, {
+        await runFinishProbe('drive-silent-zero-no-weights', good, {
           useDrive: true,
           driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_SYNCED\n', stderr: '' },
         }),
-        await runFinishProbe('drive-graceful-old-step', null, {
+        await runFinishProbe('drive-graceful-old-step', good, {
           useDrive: true,
           driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_WEIGHTS:model_100.safetensors\nNOVA_DRIVE_SYNCED\n', stderr: '' },
+        }),
+        await runFinishProbe('drive-ok-but-local-failed', null, {
+          useDrive: true,
+          driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_WEIGHTS:model_300.safetensors\nNOVA_DRIVE_SYNCED\n', stderr: '' },
         }),
       ];
       for (const row of driveBadCases) {
@@ -4862,15 +4969,15 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
         expect(row.delivered, row.name).toHaveLength(0);
       }
 
-      // Valid Drive current-step weight succeeds & respects L4 auto-stop vs G4 protection
-      const driveOkL4 = await runFinishProbe('drive-ok-l4', null, {
+      // 2) Both local + Drive current-step weight valid -> succeeds & respects L4 auto-stop vs G4 protection
+      const driveOkL4 = await runFinishProbe('drive-ok-l4', good, {
         useDrive: true,
         driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_WEIGHTS:model_300.safetensors\nNOVA_DRIVE_SYNCED\n', stderr: '' },
       });
       expect(driveOkL4).toMatchObject({ status: 'completed', autoStopped: true, releases: 1 });
       expect(driveOkL4.delivered).toEqual([['model_300.safetensors']]);
 
-      const driveOkG4 = await runFinishProbe('drive-ok-g4', null, {
+      const driveOkG4 = await runFinishProbe('drive-ok-g4', good, {
         useDrive: true,
         g4: true,
         driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_WEIGHTS:model_300.safetensors\nNOVA_DRIVE_SYNCED\n', stderr: '' },
@@ -4917,6 +5024,7 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
               hardware: 'L4',
               quantizeMode: 'none',
               autoStopOnFinish: true,
+              enableSmokeTest: false,
             }),
           );
       const res = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', { body: payload });
@@ -5138,7 +5246,9 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
           e.type === 'train.artifact.delivered' && e.runId === runId,
       );
       expect(delivered).toHaveLength(1);
-      expect(delivered[0]?.loraFiles).toEqual(['model_150.safetensors']);
+      expect(delivered[0]?.loraFiles).toEqual([
+        `${path.basename(done.metrics.localOutputPath!)}/model_150.safetensors`,
+      ]);
     }
 
     // 5. Force stop keeps kill -TERM with ignoreCancel: true
@@ -5167,6 +5277,14 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
     // 1. Two new jobs with IDENTICAL jobName under the SAME output root get isolated jobName__runId dirs and zero weight cross-talk
     const startSameName = async (weightTag: string) => {
       world.compute.setBehavior({
+        onExec: (_session, script) => {
+          if (!script.includes('NOVA_POLL:')) return null;
+          const step = weightTag === 'A' ? 100 : 50;
+          const chunk = 'step ' + step + '/' + step + ' loss=0.042\n';
+          return { ok: true, exitCode: 0, stdout: 'NOVA_POLL:' + JSON.stringify({
+            offset: Buffer.byteLength(chunk), size: Buffer.byteLength(chunk), alive: false, rc: 0, chunk, partial: false,
+          }), stderr: '' };
+        },
         onDownloadDir: async (_session, _remoteDir, localDir) => {
           fs.mkdirSync(localDir, { recursive: true });
           fs.writeFileSync(
@@ -5745,6 +5863,7 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
           },
         } as unknown as PluginContext;
 
+        provideMockDeliveryInventory(provider, 'mock training execution completed\n');
         await finishCompletedOrGracefulRun({
           ctx,
           run,
@@ -5842,15 +5961,14 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
         expect(res.delivered, rel).toEqual([[rel]]);
       }
 
-      // 5. knownStepBeforeStop (case_300.safetensors already recorded at step=300, non-resume new content) stays allowed
+      // 5. A file already present before stop does not prove a current save, even at the requested step.
       const knownStep = await runCase(
         'known-step-before-stop',
         'early',
         { 'case_300.safetensors': makeMiniSafetensors({ fillByte: 0x05 }) },
         { prior: 'case_300.safetensors' },
       );
-      expect(knownStep).toMatchObject({ status: 'completed', releases: 1, autoStopped: true });
-      expect(knownStep.delivered).toEqual([['case_300.safetensors']]);
+      expect(knownStep).toMatchObject({ status: 'failed', releases: 0, autoStopped: false, delivered: [] });
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -5971,12 +6089,17 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
           id: 'mock.compute',
           displayName: 'Mock',
           release: async () => { releases += 1; },
-          downloadAndExtractDir: async () => { throw new Error('local download failed (force drive path)'); },
+          downloadAndExtractDir: async (_s: ComputeSession, _rem: string, dst: string) => {
+            fs.mkdirSync(dst, { recursive: true });
+            fs.cpSync(sourceDir, dst, { recursive: true });
+            return { fileCount: Object.keys(opts.sourceFiles).length, downloadedBytes: 1024 };
+          },
           exec: async (_s: ComputeSession, script: string): Promise<ExecResult> => {
             const stripped = script
               .replace(/python3 - <<'PY'[\s\S]*?\nPY\n/, '')
               .replace(/^sync$/gm, opts.mutateBeforeReadbackBash ?? ':');
-            const res = spawnSync(bashExe, ['--noprofile', '--norc', '-c', stripped], {
+            const res = spawnSync(bashExe, ['--noprofile', '--norc', '-s'], {
+              input: stripped,
               cwd: caseDir,
               encoding: 'utf8',
               timeout: 20_000,
@@ -6008,6 +6131,7 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
           },
         } as unknown as PluginContext;
 
+        provideMockDeliveryInventory(provider, 'mock training execution completed\n');
         await finishCompletedOrGracefulRun({
           ctx,
           run,
@@ -6123,7 +6247,28 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
         useResume: true,
       });
       expect(resumeOnlyDrive).toMatchObject({ status: 'failed', releases: 0, autoStopped: false, delivered: [] });
-      expect(resumeOnlyDrive.stdout).toContain('NOVA_DRIVE_SKIPPED_RESUME:case/case_300.safetensors');
+      // Also verify real Git Bash driveSync script independently rejects unchanged renamed resume input
+      let directResumeStdout = '';
+      const directResumeSync = await driveSync.syncOutputsToDrive({
+        ctx: { pluginId: 'nova.trainer-studio', runs: { appendLog: () => undefined } } as unknown as PluginContext,
+        run: { id: 'drive-resume-direct', config: {}, metrics: {} } as unknown as RunRecord,
+        ctrl: { runId: 'drive-resume-direct', abort: new AbortController(), cancelled: false, stopSessionRequested: false },
+        provider: {
+          exec: async (_s: ComputeSession, script: string): Promise<ExecResult> => {
+            const stripped = script.replace(/python3 - <<'PY'[\s\S]*?\nPY\n/, '').replace(/^sync$/gm, ':');
+            const res = spawnSync(bashExe, ['--noprofile', '--norc', '-c', stripped], { cwd: tmpRoot, encoding: 'utf8', timeout: 20_000 });
+            directResumeStdout = res.stdout ?? '';
+            return { ok: res.status === 0, exitCode: res.status, stdout: directResumeStdout, stderr: res.stderr ?? '' };
+          },
+        } as unknown as ComputeProvider,
+        session: { id: 's-res', name: 'gpu-res', providerId: 'mock.compute', hardware: 'L4', status: 'running', reused: false },
+        remoteOutputDir: toPosixPath(resumeOnlyDrive.sourceDir),
+        driveOutputDir: toPosixPath(resumeOnlyDrive.driveDir),
+        useDrive: true,
+        resumeInputFingerprint: resumeFp,
+      });
+      expect(directResumeSync.syncedDrive).toBe(false);
+      expect(directResumeStdout).toContain('NOVA_DRIVE_SKIPPED_RESUME:case/case_300.safetensors');
 
       // 5. Graceful stop early old step vs current step (legitimate .pt model)
       const earlyOldDrive = await runRealDriveCase('drive-early-old-step', {
@@ -6805,7 +6950,8 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
               expect(localScript).not.toContain('flush_and_unmount');
               expect(localScript).not.toContain('google.colab');
             }
-            const res = spawnSync(bashExe, ['--noprofile', '--norc', '-c', localScript], {
+            const res = spawnSync(bashExe, ['--noprofile', '--norc', '-s'], {
+              input: localScript,
               cwd,
               encoding: 'utf8',
               env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
@@ -6842,6 +6988,7 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
           },
         } as unknown as PluginContext;
 
+        provideMockDeliveryInventory(provider, 'mock training execution completed\n');
         await finishCompletedOrGracefulRun({
           ctx,
           run,
@@ -6869,23 +7016,20 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
         };
       };
 
-      // 1. Exact 6 recover.cjs scenarios
+      // 1. Exact 6 recover.cjs scenarios (upgraded to P15 fail-closed AND semantics)
       const recOk = await runRecoverCase('rec-ok');
       const recResume = await runRecoverCase('rec-resume', { resumeSameFile: 'case_300.safetensors' });
       const recShort = await runRecoverCase('rec-short', { sourceFiles: { 'case_300.safetensors': truncated84 } });
       const recShortEarly = await runRecoverCase('rec-short-early', { sourceFiles: { 'case_300.safetensors': truncated84 }, early: true });
-      const recDriveOk = await runRecoverCase('rec-drive-ok', { localFail: true, useDrive: true });
-      const recDriveFail = await runRecoverCase('rec-drive-fail', { localFail: true, useDrive: true, flushFail: true });
+      const recDriveLocalFail = await runRecoverCase('rec-drive-local-fail', { localFail: true, useDrive: true });
+      const recDriveFail = await runRecoverCase('rec-drive-fail', { localFail: false, useDrive: true, flushFail: true });
 
       expect(recOk).toMatchObject({ status: 'completed', releases: 1, autoStopped: true, driveOutputPath: undefined });
       expect(recOk.localOutputPath).toBeTruthy();
       expect(recOk.delivered).toEqual([['case_300.safetensors']]);
 
-      expect(recDriveOk).toMatchObject({ status: 'completed', releases: 1, autoStopped: true, localOutputPath: undefined, driveOutputPath: 'drive' });
-      expect(recDriveOk.delivered).toEqual([['case_300.safetensors']]);
-      expect(recDriveOk.message).toContain('仅 Drive 副本');
-
-      for (const bad of [recResume, recShort, recShortEarly, recDriveFail]) {
+      // P15 fail-closed AND: local download failure blocks delivery & auto-stop even when useDrive is true
+      for (const bad of [recResume, recShort, recShortEarly, recDriveLocalFail]) {
         expect(bad.status, bad.id).toBe('failed');
         expect(bad.releases, bad.id).toBe(0);
         expect(bad.autoStopped, bad.id).toBe(false);
@@ -6893,52 +7037,44 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
         expect(bad.localOutputPath, bad.id).toBeUndefined();
         expect(bad.driveOutputPath, bad.id).toBeUndefined();
       }
+      expect(recShort.message).toContain('截断或损坏');
+
+      // 2. P15 fail-closed AND: Local succeeds while required Drive final flush fails -> failed, 0 delivered, 0 releases, local copy preserved for retry
+      expect(recDriveFail).toMatchObject({
+        status: 'failed',
+        autoStopped: false,
+        releases: 0,
+        delivered: [],
+        driveOutputPath: undefined,
+      });
+      expect(recDriveFail.localOutputPath).toBeTruthy();
       expect(recDriveFail.stdout).not.toContain('NOVA_DRIVE_SYNCED');
       expect(recDriveFail.stdout).toContain('NOVA_DRIVE_FLUSH_FAILED:');
       expect(recDriveFail.stdout).toContain('NOVA_DRIVE_FLUSH_ABORTED');
       expect(recDriveFail.message).toContain('刷新失败');
-      expect(recShort.message).toContain('截断或损坏');
 
-      // 2. Local download succeeds while Drive final flush fails -> completed, localOutputPath set, driveOutputPath=undefined, releases=1 (L4), explicit local copy feedback
-      const localOkDriveFlushFail = await runRecoverCase('local-ok-drive-flush-fail', {
-        localFail: false,
-        useDrive: true,
-        flushFail: true,
-      });
-      expect(localOkDriveFlushFail).toMatchObject({
-        status: 'completed',
-        autoStopped: true,
-        releases: 1,
-        driveOutputPath: undefined,
-      });
-      expect(localOkDriveFlushFail.localOutputPath).toBeTruthy();
-      expect(localOkDriveFlushFail.delivered).toEqual([['case_300.safetensors']]);
-      expect(localOkDriveFlushFail.message).toContain('本机副本');
-      expect(localOkDriveFlushFail.message).toContain('请以本机副本为准');
-      expect(localOkDriveFlushFail.stdout).not.toContain('NOVA_DRIVE_SYNCED');
-
-      // 3. Both copies succeed -> both localOutputPath & driveOutputPath set
+      // 3. Both copies succeed -> both localOutputPath & driveOutputPath set, L4 released once
       const dualOk = await runRecoverCase('dual-copy-ok', { localFail: false, useDrive: true });
       expect(dualOk).toMatchObject({ status: 'completed', autoStopped: true, releases: 1, driveOutputPath: 'drive' });
       expect(dualOk.localOutputPath).toBeTruthy();
       expect(dualOk.message).toContain('本机与 Drive 双副本');
 
-      // 4. Mixed complete + truncated files -> ONLY complete file delivered (both local & Drive), truncated skipped
+      // 4. A damaged older checkpoint is excluded. The independently verified current-step weight is delivered.
       const mixedFiles = {
         'good_300.safetensors': complete96,
-        'trunc_300.safetensors': truncated84,
-        'empty_300.safetensors': Buffer.alloc(0),
+        'trunc_200.safetensors': truncated84,
       };
       const mixedLocal = await runRecoverCase('mixed-local', { sourceFiles: mixedFiles });
       expect(mixedLocal).toMatchObject({ status: 'completed', releases: 1, autoStopped: true });
       expect(mixedLocal.delivered).toEqual([['good_300.safetensors']]);
 
-      const mixedDrive = await runRecoverCase('mixed-drive', { sourceFiles: mixedFiles, localFail: true, useDrive: true });
-      expect(mixedDrive).toMatchObject({ status: 'completed', releases: 1, autoStopped: true, localOutputPath: undefined, driveOutputPath: 'drive' });
+      const mixedDrive = await runRecoverCase('mixed-drive', { sourceFiles: mixedFiles, localFail: false, useDrive: true });
+      expect(mixedDrive).toMatchObject({ status: 'completed', releases: 1, autoStopped: true, driveOutputPath: 'drive' });
+      expect(mixedDrive.localOutputPath).toBeTruthy();
       expect(mixedDrive.delivered).toEqual([['good_300.safetensors']]);
-      expect(mixedDrive.stdout).toContain('NOVA_DRIVE_SKIPPED_CORRUPT:trunc_300.safetensors');
+      expect(mixedDrive.stdout).toMatch(/NOVA_DRIVE_VERIFIED:[^\n]+:good_300\.safetensors/);
       expect(fs.existsSync(path.join(mixedDrive.driveDir, 'good_300.safetensors'))).toBe(true);
-      expect(fs.existsSync(path.join(mixedDrive.driveDir, 'trunc_300.safetensors'))).toBe(false);
+      expect(fs.existsSync(path.join(mixedDrive.driveDir, 'trunc_200.safetensors'))).toBe(false);
 
       // Graceful stop with truncated current step (300) + valid pre-graceful old step (100) -> MUST FAIL (no fallback to old step!)
       const earlyTruncCurWithOld = await runRecoverCase('early-trunc-cur-with-old', {
@@ -6951,17 +7087,18 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
       });
       expect(earlyTruncCurWithOld).toMatchObject({ status: 'failed', releases: 0, autoStopped: false, delivered: [] });
 
-      // 5. Protected cards & reused session: G4 / RTX PRO 6000 / reused -> releases=0, reused does NOT call flush_and_unmount (only sync)
+      // 5. Protected cards & reused session: G4 / RTX PRO 6000 / reused -> releases=0 across fail & success, reused skips flush_and_unmount (only sync)
       const g4DriveFail = await runRecoverCase('g4-local-ok-drive-fail', { useDrive: true, flushFail: true, hardware: 'G4' });
       const rtxDriveFail = await runRecoverCase('rtx6000-local-ok-drive-fail', { useDrive: true, flushFail: true, hardware: 'L4', gpuName: 'NVIDIA RTX PRO 6000' });
-      const reuseDriveOnly = await runRecoverCase('reuse-drive-only-ok', { localFail: true, useDrive: true, reused: true });
-      const reuseSyncFail = await runRecoverCase('reuse-drive-sync-fail', { localFail: true, useDrive: true, reused: true, syncFail: true });
+      const reuseDriveOk = await runRecoverCase('reuse-drive-ok', { localFail: false, useDrive: true, reused: true });
+      const reuseSyncFail = await runRecoverCase('reuse-drive-sync-fail', { localFail: false, useDrive: true, reused: true, syncFail: true });
 
-      expect(g4DriveFail).toMatchObject({ status: 'completed', releases: 0, autoStopped: false, driveOutputPath: undefined });
-      expect(rtxDriveFail).toMatchObject({ status: 'completed', releases: 0, autoStopped: false, driveOutputPath: undefined });
-      expect(reuseDriveOnly).toMatchObject({ status: 'completed', releases: 0, autoStopped: false, localOutputPath: undefined, driveOutputPath: 'drive' });
-      expect(reuseDriveOnly.stdout).toContain('NOVA_DRIVE_FLUSH_SKIPPED_REUSED');
-      expect(reuseDriveOnly.stdout).toContain('NOVA_DRIVE_SYNCED');
+      expect(g4DriveFail).toMatchObject({ status: 'failed', releases: 0, autoStopped: false, delivered: [], driveOutputPath: undefined });
+      expect(rtxDriveFail).toMatchObject({ status: 'failed', releases: 0, autoStopped: false, delivered: [], driveOutputPath: undefined });
+      expect(reuseDriveOk).toMatchObject({ status: 'completed', releases: 0, autoStopped: false, driveOutputPath: 'drive' });
+      expect(reuseDriveOk.localOutputPath).toBeTruthy();
+      expect(reuseDriveOk.stdout).toContain('NOVA_DRIVE_FLUSH_SKIPPED_REUSED');
+      expect(reuseDriveOk.stdout).toContain('NOVA_DRIVE_SYNCED');
       expect(reuseSyncFail).toMatchObject({ status: 'failed', releases: 0, autoStopped: false, delivered: [] });
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });

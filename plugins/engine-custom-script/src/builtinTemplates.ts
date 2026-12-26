@@ -7,6 +7,8 @@ export interface CustomScriptTemplate {
   description: string;
   isBuiltin: boolean;
   isSimulation?: boolean;
+  supportsOneStepSmoke?: boolean;
+  smokeCommand?: string;
   installScript: string;
   launchCommand: string;
   stepRegex?: string;
@@ -24,6 +26,7 @@ export const BUILTIN_SCRIPT_TEMPLATES: readonly CustomScriptTemplate[] = Object.
       '基于 HuggingFace Diffusers 的标准 LoRA 启动包装器，强制校验入口与 diffusers 依赖并通过真实子进程执行训练、转发早停信号及核实落盘产物',
     isBuiltin: true,
     isSimulation: false,
+    supportsOneStepSmoke: false,
     installScript: 'pip install -q diffusers accelerate peft safetensors transformers',
     launchCommand: DIFFUSERS_LAUNCH,
     recommendedGpu: 'L4',
@@ -41,6 +44,7 @@ export const BUILTIN_SCRIPT_TEMPLATES: readonly CustomScriptTemplate[] = Object.
       '适配 kohya-ss/sd-scripts 与 accelerate launch 的真实训练启动包装器，强制校验入口与启动器依赖、透传参数及退出码并仅上报真实落盘产物',
     isBuiltin: true,
     isSimulation: false,
+    supportsOneStepSmoke: false,
     installScript:
       'pip install -q accelerate safetensors bitsandbytes && if [ ! -d /content/sd-scripts ]; then git clone --depth 1 https://github.com/kohya-ss/sd-scripts.git /content/sd-scripts; fi',
     launchCommand: KOHYA_LAUNCH,
@@ -59,6 +63,7 @@ export const BUILTIN_SCRIPT_TEMPLATES: readonly CustomScriptTemplate[] = Object.
       '【仅模拟调试，不产出正式模型】零第三方重依赖的纯 Python 遥测协议与早停联调示例，输出严格隔离在独立调试目录且绝不写入正式产物目录',
     isBuiltin: true,
     isSimulation: true,
+    supportsOneStepSmoke: false,
     installScript: 'python3 --version',
     launchCommand: PYTHON_DEBUG_LAUNCH,
     recommendedGpu: 'T4',

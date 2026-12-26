@@ -1,6 +1,24 @@
 import type { RemoteTrainContext, TrainJobSpec } from '@nova/plugin-sdk';
 import { parseOptionalSeed } from './configValidation.js';
 import { shQuote, validateGitRef, validateRepoUrl } from './security.js';
+import {
+  buildSmokeTestScriptText as buildIsolatedSmokeTestScriptText,
+  extractResumeStepHint,
+  HEADLESS_ENGINE_ID,
+  INTERNAL_SMOKE_PROBE_ID_KEY,
+  isMainSecretsPath,
+  resolveSmokeProbeId,
+  SMOKE_RESULT_PREFIX,
+} from './smokeScriptBuilder.js';
+
+export {
+  extractResumeStepHint,
+  HEADLESS_ENGINE_ID,
+  INTERNAL_SMOKE_PROBE_ID_KEY,
+  isMainSecretsPath,
+  resolveSmokeProbeId,
+  SMOKE_RESULT_PREFIX,
+};
 
 export const GRACEFUL_STOP_MARKER = '/content/.nova_graceful_stop';
 export const GRACEFUL_STOP_WAIT_SEC = 90;
@@ -74,44 +92,7 @@ exit $rc`;
 }
 
 export function buildSmokeTestScriptText(spec: TrainJobSpec, runCtx: RemoteTrainContext): string {
-  const qSecrets = shQuote(runCtx.remoteSecretsPath);
-  const qCfg = shQuote(`${runCtx.remoteRunDir}/job_config.yaml`);
-  const qSmokeCfg = shQuote(`${runCtx.remoteRunDir}/smoke_config.yaml`);
-  const qDataset = shQuote(runCtx.remoteDatasetDir);
-  const qJob = shQuote(spec.jobName);
-  return `#!/usr/bin/env bash
-set -euo pipefail
-cleanup() {
-  rm -f ${qSecrets} ${qSmokeCfg}
-}
-trap cleanup EXIT
-if [ -f ${qSecrets} ]; then
-  chmod 600 ${qSecrets}
-  set -a
-  source ${qSecrets}
-  set +a
-  rm -f ${qSecrets}
-fi
-test -x /content/nova_trainer_kernel/.venv/bin/python
-test -d ${qDataset}
-test -f ${qCfg}
-cd /content/nova_trainer_kernel
-NOVA_CFG=${qCfg} NOVA_SMOKE_CFG=${qSmokeCfg} NOVA_JOB=${qJob} .venv/bin/python - <<'PY'
-import os, torch, yaml
-assert torch.cuda.is_available(), "CUDA GPU unavailable"
-props = torch.cuda.get_device_properties(0)
-print(f"[smoke] GPU={props.name} VRAM={props.total_memory / (1024**3):.1f}GB job={os.environ['NOVA_JOB']}")
-with open(os.environ['NOVA_CFG'], 'r', encoding='utf-8') as f:
-    doc = yaml.safe_load(f)
-for proc in doc.get('config', {}).get('process', []):
-    proc.setdefault('train', {})['steps'] = 2
-    proc['train']['disable_sampling'] = True
-    proc.setdefault('save', {})['save_every'] = 2
-with open(os.environ['NOVA_SMOKE_CFG'], 'w', encoding='utf-8') as f:
-    yaml.safe_dump(doc, f, sort_keys=False)
-PY
-.venv/bin/python run.py ${qSmokeCfg}
-echo "[+] NOVA_SMOKE_TEST_OK"`;
+  return buildIsolatedSmokeTestScriptText(spec, runCtx);
 }
 
 export function buildGracefulStopScriptText(runCtx: RemoteTrainContext, graceSec = GRACEFUL_STOP_WAIT_SEC): string {

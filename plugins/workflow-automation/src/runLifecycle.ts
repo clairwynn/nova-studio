@@ -3,6 +3,7 @@ import {
   extractCheckpointFromRun, extractFinalLoss, extractSamplePreview,
   findBudgetExceededReason, findRunByDispatchKey, resolveRunSpentCu,
 } from './computeGate.js';
+import { extractAutoRelayCheckpoint } from './queueSchema.js';
 import type { WorkflowQueueStore } from './queueStore.js';
 import {
   isTerminalOrCancelledRunStatus, reconcileActiveInFlightItems, UNKNOWN_ACTIVE_RUN_MSG,
@@ -27,6 +28,8 @@ export function adoptDispatchedRun(store: WorkflowQueueStore, now: () => number,
     : null;
   store.mutateItem(itemId, (t) => {
     t.activeRunId = run.id;
+    t.relayCheckpoint = null;
+    t.latestCheckpointPath = null;
     t.activeDispatchKey = t.pendingDispatchKey || runKey || t.activeDispatchKey || `${t.id}:r${t.relayCount}`;
     t.pendingDispatchKey = null;
     t.blockedReason = null;
@@ -137,12 +140,13 @@ async function handleFailedRun(
     return;
   }
   const relayCap = Math.min(fresh.maxAutoRelays, MAX_AUTO_RELAYS);
-  if (fresh.autoRelayOnDisconnect && !fresh.userCancelled && fresh.latestCheckpointPath && fresh.relayCount < relayCap) {
+  const checkpoint = extractAutoRelayCheckpoint(run);
+  if (checkpoint && fresh.autoRelayOnDisconnect && !fresh.userCancelled && fresh.relayCount < relayCap) {
     const nextRelay = fresh.relayCount + 1;
     const isPaused = deps.store.getState().paused;
     deps.store.mutateItem(fresh.id, (t) => {
       t.relayCount = nextRelay; t.pendingDispatchKey = null; t.cancelRequested = false; t.lastError = failReason;
-      t.payload = { ...t.payload, resumeCheckpointPath: t.latestCheckpointPath };
+      t.relayCheckpoint = checkpoint;
       t.status = isPaused ? 'paused' : 'relay_pending';
     });
     deps.emitQueueUpdated();
@@ -153,7 +157,7 @@ async function handleFailedRun(
     if (allowNextTick && !isPaused) await deps.tickNext();
     return;
   }
-  const finalErr = fresh.autoRelayOnDisconnect && fresh.relayCount >= relayCap ? `${failReason}（已达自动接力上限 ${relayCap} 次）` : failReason;
+  const finalErr = checkpoint && fresh.autoRelayOnDisconnect && fresh.relayCount >= relayCap ? `${failReason}（已达自动接力上限 ${relayCap} 次）` : failReason;
   deps.store.mutateItem(fresh.id, (t) => { t.status = 'failed'; t.lastError = finalErr; t.finishedAt = ts; });
   deps.emitQueueUpdated();
   if (fresh.notifyOnFinish) {
@@ -169,22 +173,18 @@ export async function processRunUpdated(
 ): Promise<void> {
   const idemKey = typeof run.config?._idempotencyKey === 'string' ? run.config._idempotencyKey.trim() : '';
   let item = deps.store.findItemByRunId(run.id) ?? (idemKey ? deps.store.findItemByDispatchKey(idemKey) : null);
-  if (!item) return;
+  if (!item) {
+    if (allowNextTick && extractAutoRelayCheckpoint(run)) await deps.tickNext();
+    return;
+  }
   const wasUnconfirmed =
     (item.status === 'dispatching' || item.status === 'paused') &&
     !item.activeRunId &&
     Boolean(idemKey) &&
     item.pendingDispatchKey === idemKey;
   if (wasUnconfirmed) {
-    item = deps.store.mutateItem(item.id, (t) => {
-      t.activeRunId = run.id;
-      t.activeDispatchKey = t.pendingDispatchKey || idemKey || t.activeDispatchKey || `${t.id}:r${t.relayCount}`;
-      t.pendingDispatchKey = null;
-      t.blockedReason = null;
-      if (!t.runHistoryIds.includes(run.id)) t.runHistoryIds.push(run.id);
-      t.startedAt = t.startedAt ?? run.startedAt ?? deps.now();
-      t.status = t.cancelRequested || t.userCancelled ? 'cancelling' : 'running';
-    }) ?? item;
+    adoptDispatchedRun(deps.store, deps.now, item.id, run);
+    item = deps.store.getItem(item.id) ?? item;
   }
 
   const isTerminal = isTerminalOrCancelledRunStatus(run.status);
@@ -201,7 +201,7 @@ export async function processRunUpdated(
     }
     return;
   }
-  if (!isTerminal && item.activeRunId !== run.id) return;
+  if (item.activeRunId !== run.id) return;
 
   const loss = extractFinalLoss(run, item.metrics.finalLoss);
   const sample = extractSamplePreview(run, item.metrics.samplePreviewUrl);
@@ -233,7 +233,8 @@ export async function processRunUpdated(
     if (t.activeRunId === run.id) { t.activeRunId = null; t.activeDispatchKey = null; }
     t.pendingDispatchKey = null;
     t.blockedReason = null;
-    if (runCkpt) t.latestCheckpointPath = runCkpt;
+    t.latestCheckpointPath = runCkpt;
+    t.relayCheckpoint = null;
     t.metrics = {
       ...t.metrics,
       finalLoss: loss,

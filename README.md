@@ -33,6 +33,7 @@
 | --- | --- |
 | **原生桌面体验** | 磨砂侧栏、一体化标题栏、系统托盘后台运行、原生文件选择器与 `Ctrl+K` 全局命令面板 |
 | **极简 3 步炼丹** | 数据与模型 → 参数（支持实时显存/耗时估算）→ 算力与启动，配合全屏监控台、实时 Loss 曲线与采样图预览 |
+| **免费预检、底模装配与 1 步冒烟（P14）** | `POST /preflight` 与抢卡前免费预检（Token 401/403、数据集健康度、显存与本地磁盘，阻断时 0 CU 浪费）；开卡后实卡显存/磁盘核验、`nova.storage-cloud` 并发直下或秒级缓存复用并自动注入双引擎底模路径（缺存储插件平滑跳过）；可选 1 步云端冒烟探测（0033–0034 物理隔离 `.nova_smoke_<probeId>`、默认引擎 PyTorch 前向/反向/优化器三相钩子与活体回调实证 `executedSteps === 1`、续训首步前确认真实步数再动态 `S + 1` 并硬拦截第 2 步 `SMOKE_EXTRA_STEPS`、真实 CUDA `max_memory` 峰值显存与 `__NOVA_SMOKE_RESULT__` 强校验、自定义脚本受控 1 步/不支持显式阻断 `SMOKE_UNSUPPORTED` + `disable_smoke`/关闭直走训练三态，且任意失败/取消严保正式产物、主密钥与 G4/复用卡零释放） |
 | **安全可靠的训练保护** | 优雅早停保存权重、产物完整性校验、按任务隔离输出目录、断点续训与防误停卡保护 |
 | **云端 ComfyUI 隧道** | 一键部署环境预设、本地端口安全转发、工作流与 LoRA 热同步，只读参考本地模型而不修改本机配置 |
 | **云端模型与缓存管理** | 支持 HuggingFace / 镜像、ModelScope、Civitai 与直链下载，可选持久化缓存复用与多目标原子归档 |
@@ -49,7 +50,7 @@
 | 数据集工作台 | `nova.dataset-studio` | 图片宽高与健康体检、安全标注编辑、去重与撤销 |
 | 通用无头 LoRA 引擎 | `nova.engine-headless-lora` | 内置多套声明式模型画像、显存估算与配置编译 |
 | 自定义脚本引擎 | `nova.engine-custom-script` | 通过标准 JSONL 遥测协议接入任意自定义训练脚本 |
-| 云端炼丹工坊 | `nova.trainer-studio` | 3 步训练向导、监控台、采样预览与历史续训 |
+| 云端炼丹工坊 | `nova.trainer-studio` | 3 步训练向导、免费预检与 1 步冒烟、监控台、采样预览与历史续训 |
 | ComfyUI 云显卡 | `nova.workload-comfyui` | 独立远程 ComfyUI 工作流与 LoRA 热同步 |
 | 模型与云端存储 | `nova.storage-cloud` | 多源模型直下、缓存复用与产物多目标归档 |
 | 工作流自动化 | `nova.workflow-automation` | 队列调度、网格实验、异常熔断与通知 |
@@ -106,8 +107,11 @@ pnpm build:desktop
 
 ## 文档与社区协作
 
-- [插件开发指南](./docs/PLUGIN_DEVELOPMENT.md) — 清单规范、SDK 接口、前端共享组件、独立打包与热安装教程
+- [插件开发指南](./docs/PLUGIN_DEVELOPMENT.md) — 清单规范、SDK 接口、前端共享组件、独立打包与热安装教程，以及 Phase 14（0033–0034）免费预检、底模自动装配与 1 步云端冒烟实步数核验契约
 - [系统架构说明](./ARCHITECTURE.md) — 微内核、桌面壳、数据表与事件总线设计
+- [二十阶段路线图](./docs/roadmap/README.md) — 20 阶段远景开发路线图与全插件工程规格书（8 卷体系）
+- [Stelaxis 3.x 工程交接文档](./docs/stelaxis-3x/README.md) — 3.0 基线之上的下一阶段整体重构方案（9 份工程规格）与矢量图标 SVG 母版原稿（[`docs/stelaxis-3x/assets/`](./docs/stelaxis-3x/assets/)：`stelaxis_icon_master.svg` 1024×1024 透明底主稿、`stelaxis_icon_small.svg` 16/24/32px 光学修正版、`stelaxis_icon_tray.svg` 单色镂空托盘版；当前 2.x 基线仍保持「星枢 · Nova Studio」命名与现有图标，不提前改名或换图标）
+- [AI 编程助手规范](./AGENTS.md) — 协作红线、插件边界、安全守卫与提交前 `pnpm verify` 门禁
 - [贡献与协作指南](./CONTRIBUTING.md) — Fork / PR 流程、插件协作规范与安全检查
 
 欢迎提交 Issue 反馈问题、分享自制插件或发起 Pull Request 共同完善生态！

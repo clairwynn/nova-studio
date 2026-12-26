@@ -8,6 +8,7 @@ import {
 import {
   isTerminalOrCancelledRunStatus, lookupActiveRun, readLocalRun, reconcileActiveInFlightItems, UNKNOWN_ACTIVE_RUN_MSG,
 } from './runLookup.js';
+import { checkQueuedRelay, explicitResumePath, markDispatchSubmitted } from './queueDispatch.js';
 import type {
   EnqueueJobInput, GridExperimentBatch, GridPreviewResult, GridSweepRequest, WorkflowCapabilitiesStatus,
   WorkflowJobExecutor, WorkflowNotifierPort, WorkflowQueueItem, WorkflowSettings, WorkflowStateSnapshot,
@@ -188,7 +189,7 @@ export class WorkflowScheduler {
 
   handleCheckpointSaved(ev: { runId: string; step: number; remotePath: string; syncedLocalPath?: string }): void {
     const item = this.opts.store.findItemByRunId(ev.runId);
-    const ckpt = (ev.syncedLocalPath || ev.remotePath || '').trim();
+    const ckpt = ev.syncedLocalPath?.trim();
     if (!item || item.activeRunId !== ev.runId || !ckpt) return;
     this.opts.store.mutateItem(item.id, (t) => { t.latestCheckpointPath = ckpt; t.metrics.finalStep = ev.step; });
   }
@@ -237,6 +238,9 @@ export class WorkflowScheduler {
 
     const ready = await this.opts.executor.checkTrainingReady(next);
     if (!ready.available) { this.markBlocked(next, ready.reason || '等待炼丹插件启用'); return; }
+    const relay = checkQueuedRelay(this.opts.executor, next);
+    if (relay.state === 'pending') { this.markBlocked(next, relay.reason); return; }
+    if (relay.state === 'invalid') { await handleDispatchError(deps, next, new Error(relay.reason)); return; }
     const gate = await evaluateComputeGate(this.opts.ctx, this.opts.notifier, next, settings);
     if (!gate.ok) {
       const reason = gate.blockReason || '算力余额或状态不明，禁止盲目发车';
@@ -246,17 +250,13 @@ export class WorkflowScheduler {
     }
 
     const dispatchKey = next.pendingDispatchKey || `${next.id}:r${next.relayCount}`;
-    const dispatchingItem = this.opts.store.mutateItem(next.id, (t) => {
-      t.status = 'dispatching'; t.pendingDispatchKey = dispatchKey; t.blockedReason = null;
-    }) ?? next;
+    const dispatchingItem = markDispatchSubmitted(this.opts.store, next.id, dispatchKey) ?? next;
     this.emitQueueUpdated();
 
-    const resumeCkpt = dispatchingItem.latestCheckpointPath ??
-      (typeof dispatchingItem.payload.resumeCheckpointPath === 'string' ? dispatchingItem.payload.resumeCheckpointPath : undefined);
     try {
       const dispatched = await this.opts.executor.dispatchJob({
         item: dispatchingItem, attempt: dispatchingItem.relayCount + 1,
-        idempotencyKey: dispatchKey, resumeCheckpointPath: resumeCkpt, accountId: gate.accountId,
+        idempotencyKey: dispatchKey, resumeCheckpointPath: explicitResumePath(dispatchingItem), accountId: gate.accountId,
       });
       if (dispatched && dispatched.accepted === false) {
         const lookup = await findRunByDispatchKey(this.opts.ctx, this.opts.executor, dispatchKey);
@@ -268,7 +268,8 @@ export class WorkflowScheduler {
       this.lastWarnSignature = null;
       this.opts.store.mutateItem(next.id, (t) => {
         t.status = 'running'; t.activeRunId = dispatched.runId; t.activeDispatchKey = dispatchKey; t.pendingDispatchKey = null;
-        t.blockedReason = null; t.lastError = null;
+        t.blockedReason = null; t.lastError = null; t.relayCheckpoint = null;
+        t.latestCheckpointPath = null;
         if (!t.runHistoryIds.includes(dispatched.runId)) t.runHistoryIds.push(dispatched.runId);
         if (dispatched.estimatedCu !== undefined && Number.isFinite(dispatched.estimatedCu)) t.estimatedCu = dispatched.estimatedCu;
         t.startedAt = t.startedAt ?? this.now();

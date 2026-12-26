@@ -66,6 +66,7 @@ export {
   validateRepoUrl,
   writeJsonAtomic,
 };
+export { buildSmokeTestScriptText, extractResumeStepHint, INTERNAL_SMOKE_PROBE_ID_KEY, isMainSecretsPath, resolveSmokeProbeId, SMOKE_RESULT_PREFIX } from './scriptBuilder.js';
 
 export default defineServerPlugin({
   activate(ctx: PluginContext) {
@@ -79,10 +80,13 @@ export default defineServerPlugin({
       return Number.isFinite(n) && n >= 10 ? Math.round(n) : 300;
     };
 
-    const engine: TrainingEngine = {
+    const engine: TrainingEngine & { readonly supportsOneStepSmoke: true; readonly smokeCapability: 'one_step_train'; readonly supportsOneStepSmokeForSpec: () => true } = {
       id: ctx.pluginId,
       displayName: '通用无头 LoRA 引擎（ModelProfile v2）',
       description: '基于声明式 ModelProfile 的通用无头 LoRA 训练引擎，支持热插拔画像、显存估算与版本回滚',
+      supportsOneStepSmoke: true,
+      smokeCapability: 'one_step_train',
+      supportsOneStepSmokeForSpec: () => true,
       getVersionInfo: async () => versionStore.getVersionInfo(),
       setPinnedRef: async (ref) => {
         versionStore.setPinnedRef(ref);

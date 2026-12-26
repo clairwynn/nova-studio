@@ -4,6 +4,7 @@ import {
   isResumeInputSameBaseName, isUnchangedResumeInput, normalizeArtifactRelPath,
   resolveResumeInputFingerprint, type WeightFingerprint,
 } from './artifactPolicy.js';
+import type { RunManifestArtifactEntry } from './manifestRedaction.js';
 import type { ActiveRunControl } from './monitor.js';
 import { shQuote } from './policy.js';
 
@@ -21,12 +22,13 @@ const OPTIM_PKL_ERE =
   '(exp_avg(_sq)?|momentum_buffer|weight_decay|amsgrad|(square|grad)_avg|(betas|state)($|[^a-zA-Z0-9_]|[qr]))';
 
 export interface BuildDriveSyncScriptOptions {
-  remoteOutputDir: string; driveOutputDir: string; reusedSession: boolean; resumeInputSha256?: string;
+  remoteOutputDir: string; driveOutputDir: string; reusedSession: boolean; resumeInputSha256?: string; expectedWeights?: readonly RunManifestArtifactEntry[];
 }
 export interface DriveSyncOptions {
   ctx: PluginContext; run: RunRecord; ctrl: ActiveRunControl; provider: ComputeProvider; session: ComputeSession;
   remoteOutputDir: string; useDrive: boolean; driveOutputDir?: string;
   resumeInputFingerprint?: WeightFingerprint | null;
+  expectedWeights?: readonly RunManifestArtifactEntry[];
   filterVerifiedWeights?: (candidates: readonly string[]) => string[];
 }
 export interface DriveSyncResult {
@@ -37,7 +39,7 @@ export interface DriveSyncResult {
 interface ParsedDriveStdout {
   hasSyncedMarker: boolean; hasEmptyMarker: boolean; hasVerifyFailedMarker: boolean; hasVerifiedLines: boolean;
   hasFlushFailedMarker: boolean; hasFlushAbortedMarker: boolean; hasFlushSkippedReused: boolean;
-  invalidVerifiedCount: number; verifiedWeights: string[]; flushFailedReasons: string[];
+  invalidVerifiedCount: number; verifiedWeights: string[]; verifiedDetails: Map<string, RunManifestArtifactEntry>; flushFailedReasons: string[];
   skippedCorrupt: string[]; skippedResume: string[]; skippedNonModel: string[]; copyFailed: string[]; contentMismatch: string[];
   resumeFilteredCount: number; nonModelFilteredCount: number;
 }
@@ -46,6 +48,13 @@ export function buildDriveSyncScript(opts: BuildDriveSyncScriptOptions): string 
   const cleanResumeSha =
     typeof opts.resumeInputSha256 === 'string' && SHA256_HEX_RE.test(opts.resumeInputSha256.trim())
       ? opts.resumeInputSha256.trim().toLowerCase() : '';
+  const expectedWeights = opts.expectedWeights;
+  const expectedCheck = expectedWeights
+    ? [
+      'declare -A expected_sha expected_bytes',
+      ...expectedWeights.map(({ file, bytes, sha256 }) => "expected_sha[" + shQuote(file) + "]=" + shQuote(sha256)
+        + ";expected_bytes[" + shQuote(file) + "]=" + shQuote(String(bytes))),
+    ] : [];
   const flushSnippet = opts.reusedSession
     ? 'sync\nm FLUSH_SKIPPED_REUSED\nm SYNCED'
     : [
@@ -67,6 +76,7 @@ export function buildDriveSyncScript(opts: BuildDriveSyncScriptOptions): string 
     'm(){ printf \'NOVA_DRIVE_%s\\n\' "$1";}',
     'q(){ "$@" 2>/dev/null;}',
     '[ -d "$S" ]||{ m EMPTY;exit 0;}',
+    ...expectedCheck,
     buildBashArtifactFilterSnippet(),
     buildBashSafetensorsCheckSnippet(),
     'has(){ command -v "$1" >/dev/null 2>&1;}',
@@ -90,6 +100,7 @@ export function buildDriveSyncScript(opts: BuildDriveSyncScriptOptions): string 
     'declare -a CR=() CS=() VR=();fc=0;mc=0',
     'while IFS= read -r -d \'\' rr;do',
     'rel="${rr#./}";[ -n "$rel" ]||continue;s="$S/$rel";d="$D/$rel";[ ! -L "$s" ]&&[ -f "$s" ]||continue',
+    ...(expectedWeights ? ['[[ -n "${expected_sha[$rel]:-}" ]]||continue'] : []),
     'nova_is_model_rel "$rel"||{ m "SKIPPED_NON_MODEL:$rel";continue;}',
     'case "${rel,,}" in',
     '*.safetensors)nova_check_safetensors "$s"||{ m "SKIPPED_CORRUPT:$rel";continue;};;',
@@ -97,6 +108,10 @@ export function buildDriveSyncScript(opts: BuildDriveSyncScriptOptions): string 
     'esac',
     'sh=$(nsha "$s");[ -n "$sh" ]||{ xf;continue;}',
     '[ -n "$R" ]&&[ "$sh" = "$R" ]&&{ m "SKIPPED_RESUME:$rel";continue;}',
+    ...(expectedWeights ? [
+      'sz=$(wc -c < "$s")||{ xf;continue; };sz="${sz//[^0-9]/}"',
+      'if [[ "$sh" != "${expected_sha[$rel]}" || "$sz" != "${expected_bytes[$rel]}" ]];then m "CONTENT_MISMATCH:$rel";xf;continue;fi',
+    ] : []),
     'if nsymp "$D" "$rel"||{ [ -d "$d" ]&&[ ! -L "$d" ];}||! q mkdir -p -- "${d%/*}"||{ [ -L "$d" ]&&{ ! q rm -f -- "$d"||[ -L "$d" ];};};then xf;continue;fi',
     'tp="$d.nova.tmp.$$";q rm -f -- "$tp"||true',
     'if [ -e "$tp" ]||[ -L "$tp" ]||! q cp -f -- "$s" "$tp"||[ -L "$tp" ]||! q mv -f -- "$tp" "$d";then q rm -f -- "$tp"||true;xf;continue;fi',
@@ -136,6 +151,7 @@ function parseLegacyWeightPayload(payload: string): string[] {
 
 function parseDriveStdout(stdout: string, resumeFp: WeightFingerprint | null): ParsedDriveStdout {
   const [verifiedSet, legacySet] = [new Set<string>(), new Set<string>()];
+  const verifiedDetails = new Map<string, RunManifestArtifactEntry>();
   const [flushFailedReasons, skippedCorrupt, skippedResume, skippedNonModel, copyFailed, contentMismatch] =
     [[] as string[], [] as string[], [] as string[], [] as string[], [] as string[], [] as string[]];
   let [hasSyncedMarker, hasEmptyMarker, hasVerifyFailedMarker, hasVerifiedLines] = [false, false, false, false];
@@ -169,7 +185,9 @@ function parseDriveStdout(stdout: string, resumeFp: WeightFingerprint | null): P
       if (!Number.isSafeInteger(size) || size <= 0 || !isSafeRelativeDrivePath(rawRel)) { invalidVerifiedCount += 1; continue; }
       if (!classifyArtifactPath(rawRel).ok) { nonModelFilteredCount += 1; continue; }
       if (isUnchangedResumeInput({ sha256 }, resumeFp)) { resumeFilteredCount += 1; continue; }
-      verifiedSet.add(normalizeArtifactRelPath(rawRel));
+      const file = normalizeArtifactRelPath(rawRel);
+      verifiedSet.add(file);
+      verifiedDetails.set(file, { file, sha256, bytes: size });
       continue;
     }
     if (line.startsWith(PFX_WEIGHTS)) {
@@ -186,7 +204,7 @@ function parseDriveStdout(stdout: string, resumeFp: WeightFingerprint | null): P
   return {
     hasSyncedMarker, hasEmptyMarker, hasVerifyFailedMarker, hasVerifiedLines,
     hasFlushFailedMarker, hasFlushAbortedMarker, hasFlushSkippedReused, invalidVerifiedCount,
-    verifiedWeights: Array.from(hasVerifiedLines ? verifiedSet : legacySet),
+    verifiedWeights: Array.from(hasVerifiedLines ? verifiedSet : legacySet), verifiedDetails,
     flushFailedReasons, skippedCorrupt, skippedResume, skippedNonModel, copyFailed, contentMismatch,
     resumeFilteredCount, nonModelFilteredCount,
   };
@@ -231,16 +249,20 @@ export async function syncOutputsToDrive(opts: DriveSyncOptions): Promise<DriveS
   const resumeFp = opts.resumeInputFingerprint !== undefined
     ? opts.resumeInputFingerprint : resolveResumeInputFingerprint(run, ctrlWithFp.resumeInputFingerprint);
   const script = buildDriveSyncScript({
-    remoteOutputDir, driveOutputDir, reusedSession: Boolean(session.reused), resumeInputSha256: resumeFp?.sha256,
+    remoteOutputDir, driveOutputDir, reusedSession: Boolean(session.reused), resumeInputSha256: resumeFp?.sha256, expectedWeights: opts.expectedWeights,
   });
   try {
     const syncRes = await provider.exec(session, script, { timeoutMs: 300_000, signal: ctrl.abort.signal });
     const parsed = parseDriveStdout(syncRes.stdout ?? '', resumeFp);
     const filtered = opts.filterVerifiedWeights ? opts.filterVerifiedWeights(parsed.verifiedWeights) : parsed.verifiedWeights;
+    const receiptMatches = !opts.expectedWeights || opts.expectedWeights.every((expected) => {
+      const actual = parsed.verifiedDetails.get(expected.file);
+      return actual?.bytes === expected.bytes && actual.sha256 === expected.sha256;
+    });
     const execClean = syncRes.ok && (syncRes.exitCode === null || syncRes.exitCode === 0);
     const readbackVerified = !parsed.hasEmptyMarker && !parsed.hasVerifyFailedMarker
       && parsed.copyFailed.length === 0 && parsed.contentMismatch.length === 0
-      && parsed.invalidVerifiedCount === 0 && filtered.length > 0;
+      && parsed.invalidVerifiedCount === 0 && filtered.length > 0 && receiptMatches;
     const flushFailed = parsed.hasFlushFailedMarker || parsed.hasFlushAbortedMarker
       || (readbackVerified && (!execClean || !parsed.hasSyncedMarker));
     const skippedCorruptCount = parsed.skippedCorrupt.length;
@@ -252,7 +274,8 @@ export async function syncOutputsToDrive(opts: DriveSyncOptions): Promise<DriveS
       return { syncedDrive: true, driveWeights: filtered, readbackVerified: true, flushFailed: false, skippedCorruptCount };
     }
     const stepFilteredOut = parsed.verifiedWeights.length > 0 && filtered.length === 0;
-    const failureReason = buildDriveFailureReason(parsed, execClean, syncRes.exitCode, syncRes.error, stepFilteredOut, readbackVerified, flushFailed);
+    const failureReason = !receiptMatches && parsed.hasSyncedMarker && !parsed.hasFlushFailedMarker && !parsed.hasFlushAbortedMarker
+      ? 'Drive 读回结果与冻结权重清单不一致，已保留云卡' : buildDriveFailureReason(parsed, execClean, syncRes.exitCode, syncRes.error, stepFilteredOut, readbackVerified, flushFailed);
     ctx.runs.appendLog(run.id, 'warn', `[!] ${failureReason}`);
     return { syncedDrive: false, driveWeights: [], failureReason, readbackVerified, flushFailed, skippedCorruptCount };
   } catch (err) {

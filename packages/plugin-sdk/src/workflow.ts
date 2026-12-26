@@ -1,9 +1,23 @@
+import { z } from 'zod';
 import type { RunRecord } from './plugin.js';
 
 export type AutomationJobKind = 'train_single' | 'train_resume' | 'train_grid_sweep';
 
+export const AutoRelayCheckpointSchema = z.object({
+  runId: z.string().trim().min(1),
+  localPath: z.string().trim().min(1),
+  bytes: z.number().int().positive().safe(),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/i).transform((sha256) => sha256.toLowerCase()),
+});
+
+export type AutoRelayCheckpoint = z.infer<typeof AutoRelayCheckpointSchema>;
+export type RelayCheckpointValidation =
+  | { state: 'ready' }
+  | { state: 'pending' | 'invalid'; reason: string };
+
 export interface AutomationJobEnqueueRequest {
   kind: AutomationJobKind;
+  relayCheckpoint?: AutoRelayCheckpoint;
   title: string;
   payload: Record<string, unknown>;
   scheduleAt?: number | null;
@@ -34,6 +48,7 @@ export interface WorkflowAutomationPort {
 export interface TrainingWorkloadStartOptions {
   idempotencyKey?: string;
   expectedAccountId?: string;
+  relayCheckpoint?: AutoRelayCheckpoint;
 }
 
 export interface TrainingWorkloadStartResult {
@@ -58,6 +73,7 @@ export interface TrainingWorkloadCancelResult {
 export interface TrainingWorkloadPort {
   readonly id: string;
   readonly displayName?: string;
+  verifyRelayCheckpoint?(checkpoint: AutoRelayCheckpoint): RelayCheckpointValidation;
   startTraining(
     payload: Record<string, unknown>,
     opts?: TrainingWorkloadStartOptions,

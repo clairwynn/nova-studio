@@ -131,18 +131,41 @@ export function validateCustomTemplate(input: unknown): TemplateValidationResult
     }
     isSimulation = rec.isSimulation;
   }
+  let supportsOneStepSmoke = false;
+  if (rec.supportsOneStepSmoke !== undefined) {
+    if (typeof rec.supportsOneStepSmoke !== 'boolean') {
+      return { ok: false, error: 'supportsOneStepSmoke 必须为布尔值' };
+    }
+    supportsOneStepSmoke = rec.supportsOneStepSmoke;
+  }
+  let smokeCommand: string | undefined;
+  if (rec.smokeCommand !== undefined) {
+    if (typeof rec.smokeCommand !== 'string' || rec.smokeCommand.length > MAX_LAUNCH_COMMAND_LEN || rec.smokeCommand.includes('\0')) {
+      return { ok: false, error: 'smokeCommand 必须为字符串、不得含空字节且不得超过 32768 字符' };
+    }
+    const trimmedSmoke = rec.smokeCommand.trim();
+    if (trimmedSmoke) smokeCommand = trimmedSmoke;
+  }
+  if (supportsOneStepSmoke && !smokeCommand) {
+    return { ok: false, error: '启用 supportsOneStepSmoke 时必须提供非空受控 smokeCommand' };
+  }
+  if (isSimulation === true && supportsOneStepSmoke) {
+    return { ok: false, error: '模拟调试模板（isSimulation=true）不支持声明受控 1 步训练冒烟' };
+  }
   const data: CustomScriptTemplate = {
     id,
     name,
     framework,
     description,
     isBuiltin: false,
+    supportsOneStepSmoke,
     installScript,
     launchCommand,
     recommendedGpu,
     notes,
   };
   if (isSimulation !== undefined) data.isSimulation = isSimulation;
+  if (smokeCommand !== undefined) data.smokeCommand = smokeCommand;
   if (stepRegex !== undefined) data.stepRegex = stepRegex;
   if (lossRegex !== undefined) data.lossRegex = lossRegex;
   return { ok: true, data };

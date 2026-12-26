@@ -212,6 +212,7 @@ export function createDefaultExecutor(
       if (!resolveEngine(item)) return { available: false, reason: '等待炼丹插件启用（未检测到可用训练引擎）' };
       return validateDatasetAvailability(ctx, item.payload);
     },
+    verifyRelayCheckpoint: (item, checkpoint) => resolveWorkload(item)?.verifyRelayCheckpoint?.(checkpoint),
     dispatchJob: async ({ item, attempt, idempotencyKey, resumeCheckpointPath, accountId }) => {
       const workload = resolveWorkload(item);
       if (!workload) return { accepted: false, runId: '', error: '等待炼丹插件启用（未注册训练工作负载服务）' };
@@ -266,7 +267,9 @@ export function createDefaultExecutor(
         accountId: approvedAccountId,
         expectedAccountId: approvedAccountId,
       };
-      const res = await workload.startTraining(payload, { idempotencyKey, expectedAccountId: approvedAccountId });
+      const res = await workload.startTraining(payload, {
+        idempotencyKey, expectedAccountId: approvedAccountId, ...(item.relayCheckpoint ? { relayCheckpoint: item.relayCheckpoint } : {}),
+      });
       if (res && res.accepted === false) {
         return { accepted: false, runId: '', error: res.error || '训练服务未受理该任务' };
       }

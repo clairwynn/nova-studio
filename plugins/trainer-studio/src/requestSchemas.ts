@@ -81,6 +81,7 @@ export interface StartTrainPayload {
   preferMirror?: boolean;
   expectedAccountId?: string;
   _idempotencyKey?: string;
+  enableSmokeTest?: boolean;
   triggerWord?: string;
   steps?: number;
   learningRate?: number;
@@ -213,6 +214,9 @@ export const StartTrainPayloadSchema = {
     const seed = parsedSeed.status === 'valid' ? parsedSeed.value : undefined;
     const topErr = validateStartTopLevelFields(input);
     if (topErr) return { success: false, error: topErr };
+    if (input.enableSmokeTest !== undefined && typeof input.enableSmokeTest !== 'boolean') {
+      return { success: false, error: '参数 enableSmokeTest 必须为布尔值' };
+    }
     const dtype = typeof input.dtype === 'string' && input.dtype.trim() ? input.dtype.trim() : undefined;
     const str = (k: string): string | undefined => (typeof input[k] === 'string' ? (input[k] as string) : undefined);
     const bool = (k: string): boolean | undefined => (typeof input[k] === 'boolean' ? (input[k] as boolean) : undefined);
@@ -232,7 +236,7 @@ export const StartTrainPayloadSchema = {
         autoStop: bool('autoStop'), autoStopOnFinish: bool('autoStopOnFinish'),
         useCloudCache: bool('useCloudCache'), preferMirror: bool('preferMirror'),
         expectedAccountId: str('expectedAccountId'), _idempotencyKey: str('_idempotencyKey'),
-        triggerWord: str('triggerWord'),
+        enableSmokeTest: bool('enableSmokeTest'), triggerWord: str('triggerWord'),
         steps: steps as number | undefined, learningRate: learningRate as number | undefined,
         loraRank: loraRank as number | undefined, resolution: resolution as number | undefined,
         batchSize: batchSize as number | undefined, gradAccum: gradAccum as number | undefined,

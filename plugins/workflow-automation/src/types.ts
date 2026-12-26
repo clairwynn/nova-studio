@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { AutomationJobKind, AutomationQueueItemStatus, NovaEvent, RunRecord } from '@nova/plugin-sdk';
+import type { AutoRelayCheckpoint, AutomationJobKind, AutomationQueueItemStatus, NovaEvent, RelayCheckpointValidation, RunRecord } from '@nova/plugin-sdk';
 
 export const WORKFLOW_PLUGIN_ID = 'nova.workflow-automation';
 export const MAX_GRID_COMBINATIONS = 12;
@@ -72,7 +72,7 @@ export const EnqueueJobInputSchema = z.object({
   batchId: z.string().trim().min(1).nullable().optional(),
   gridParams: GridParamsSchema.nullable().optional(),
 });
-export type EnqueueJobInput = z.infer<typeof EnqueueJobInputSchema>;
+export type EnqueueJobInput = z.infer<typeof EnqueueJobInputSchema> & { relayCheckpoint?: AutoRelayCheckpoint };
 
 export const PauseQueueInputSchema = z.object({ reason: z.string().trim().max(240).optional() });
 export const ResumeQueueInputSchema = z.object({ resetCircuitBreaker: z.boolean().optional() });
@@ -128,6 +128,7 @@ export interface WorkflowQueueItem {
   relayCount: number;
   maxAutoRelays: number;
   latestCheckpointPath: string | null;
+  relayCheckpoint?: AutoRelayCheckpoint | null;
   activeRunId: string | null;
   activeDispatchKey: string | null;
   pendingDispatchKey: string | null;
@@ -272,6 +273,7 @@ export interface DispatchJobResult {
 export interface CancelJobResult { accepted: boolean; error?: string; }
 
 export interface WorkflowJobExecutor {
+  verifyRelayCheckpoint?(item: WorkflowQueueItem, checkpoint: AutoRelayCheckpoint): RelayCheckpointValidation | undefined;
   checkTrainingReady(item: WorkflowQueueItem): Promise<TrainingReadinessResult> | TrainingReadinessResult;
   dispatchJob(ctx: DispatchJobContext): Promise<DispatchJobResult>;
   cancelJob?(runId: string, opts?: { stopSession?: boolean }): Promise<CancelJobResult>;

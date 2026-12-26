@@ -1,16 +1,13 @@
 import type { GpuTier, ModelProfile, ModelProfileDtype, TrainingRecipe } from '@nova/plugin-sdk';
 import {
-  MANAGED_ADVANCED_FIELD_KEYS,
-  type BuildStartTrainOptions,
-  type EstimateTrainRequest,
-  type StartTrainRequest,
-  type UserTrainingPreset,
-  type WizardFormState,
+  MANAGED_ADVANCED_FIELD_KEYS, resolveDefaultEnableSmokeTest, resolveSmokeSupportInfo,
+  type BuildStartTrainOptions, type EstimateTrainRequest, type StartTrainRequest,
+  type UserTrainingPreset, type WizardFormState,
 } from './wizardModels.js';
 
 export * from './wizardModels.js';
 
-const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype', '__novaSmokeProbeId']);
 const PROTECTED_KEYS: ReadonlySet<string> = new Set([
   'jobName', 'triggerWord', 'datasetId', 'datasetProviderId', 'engineId', 'profileId', 'recipeId', 'providerId', 'reuseSession',
 ]);
@@ -43,26 +40,23 @@ export function createDefaultWizardState(overrides: Partial<WizardFormState> = {
     resumeCheckpointPath: '', modelNameOrPath: '', extraConfig: {},
     providerId: '', hardware: 'L4', highMem: false, minVramGb: 0, reuseSession: '',
     retryIntervalSec: 15, maxAttempts: 20, useCloudCache: true, preferMirror: false,
-    useDrive: false, driveSubdir: 'ai-toolkit', autoStopOnFinish: true,
+    useDrive: false, driveSubdir: 'ai-toolkit', autoStopOnFinish: true, enableSmokeTest: true,
     ...overrides,
   };
 }
 
 export function applyProfileDefaultsRespectingDirty(
   state: WizardFormState,
-  profile: ModelProfile & { engineId?: string },
+  profile: ModelProfile & { engineId?: string; supportsOneStepSmoke?: boolean; smokeUnsupportedReason?: string },
   dirtyFields?: ReadonlySet<string> | readonly string[],
+  opts?: { smokeSeenProfileIds?: readonly string[]; supportsOneStepSmoke?: boolean },
 ): WizardFormState {
   const dirty = dirtyFields instanceof Set ? dirtyFields : new Set(dirtyFields ?? []);
-  const d = profile.defaults;
-  const cap = profile.capabilities;
-  const supportsQuantize = cap.supportsQuantize !== false;
-  const supportsTeCache = cap.supportsTeCache !== false;
-  const supportsGc = cap.supportsGradientCheckpointing !== false;
-  const supportsMidSample = cap.supportsMidSampling !== false;
+  const d = profile.defaults, cap = profile.capabilities;
+  const supportsQuantize = cap.supportsQuantize !== false, supportsTeCache = cap.supportsTeCache !== false;
+  const supportsGc = cap.supportsGradientCheckpointing !== false, supportsMidSample = cap.supportsMidSampling !== false;
   const supportsResume = cap.supportsResume !== false;
-  const keep = <K extends keyof WizardFormState>(k: K, nextVal: WizardFormState[K]): WizardFormState[K] =>
-    dirty.has(k) ? state[k] : nextVal;
+  const keep = <K extends keyof WizardFormState>(k: K, nextVal: WizardFormState[K]): WizardFormState[K] => (dirty.has(k) ? state[k] : nextVal);
   const nextExtra: Record<string, unknown> = {};
   for (const f of profile.advancedFields) {
     if (FORBIDDEN_KEYS.has(f.key) || MANAGED_ADVANCED_FIELD_KEYS.has(f.key)) continue;
@@ -72,13 +66,12 @@ export function applyProfileDefaultsRespectingDirty(
   }
   const nextQuantizeMode = !supportsQuantize
     ? 'none'
-    : dirty.has('quantizeMode') && cap.quantizeModes.includes(state.quantizeMode)
-      ? state.quantizeMode
-      : d.quantizeMode;
+    : dirty.has('quantizeMode') && cap.quantizeModes.includes(state.quantizeMode) ? state.quantizeMode : d.quantizeMode;
   const nextResolution =
     dirty.has('resolution') && (cap.supportedResolutions.length === 0 || cap.supportedResolutions.includes(state.resolution))
-      ? state.resolution
-      : d.resolution;
+      ? state.resolution : d.resolution;
+  const engHint = opts?.supportsOneStepSmoke !== undefined ? { supportsOneStepSmoke: opts.supportsOneStepSmoke } : null;
+  const supSmoke = resolveSmokeSupportInfo({ engine: engHint, profile, extraConfig: nextExtra }).supported;
   return {
     ...state,
     engineId: typeof profile.engineId === 'string' && profile.engineId ? profile.engineId : state.engineId,
@@ -92,7 +85,9 @@ export function applyProfileDefaultsRespectingDirty(
     disableSampling: !supportsMidSample ? true : keep('disableSampling', d.disableSampling),
     sampleEvery: keep('sampleEvery', d.sampleEvery),
     resumeCheckpointPath: !supportsResume ? '' : state.resumeCheckpointPath,
-    modelNameOrPath: keep('modelNameOrPath', ''), extraConfig: nextExtra,
+    modelNameOrPath: keep('modelNameOrPath', ''),
+    enableSmokeTest: keep('enableSmokeTest', resolveDefaultEnableSmokeTest(profile.id, opts?.smokeSeenProfileIds, supSmoke)),
+    extraConfig: nextExtra,
   };
 }
 
@@ -100,6 +95,7 @@ export function applyRecipeDefaultsRespectingDirty(
   state: WizardFormState,
   recipe: TrainingRecipe,
   dirtyFields?: ReadonlySet<string> | readonly string[],
+  opts?: { smokeSeenProfileIds?: readonly string[]; supportsOneStepSmoke?: boolean },
 ): WizardFormState {
   const dirty = dirtyFields instanceof Set ? dirtyFields : new Set(dirtyFields ?? []);
   const c = recipe.defaultConfig;
@@ -111,6 +107,8 @@ export function applyRecipeDefaultsRespectingDirty(
     if ((dirty.has(`extraConfig.${f.key}`) || dirty.has(f.key)) && f.key in state.extraConfig) nextExtra[f.key] = state.extraConfig[f.key];
     else if (f.defaultValue !== undefined && !(f.key in nextExtra)) nextExtra[f.key] = f.defaultValue;
   }
+  const engHint = opts?.supportsOneStepSmoke !== undefined ? { supportsOneStepSmoke: opts.supportsOneStepSmoke } : null;
+  const supSmoke = resolveSmokeSupportInfo({ engine: engHint, extraConfig: nextExtra }).supported;
   return {
     ...state, engineId: recipe.engineId || state.engineId, profileId: '', recipeId: recipe.id,
     steps: dirty.has('steps') ? state.steps : posInt(c.steps, 1000),
@@ -128,7 +126,9 @@ export function applyRecipeDefaultsRespectingDirty(
     gradientCheckpointing: dirty.has('gradientCheckpointing') ? state.gradientCheckpointing : (typeof c.gradientCheckpointing === 'boolean' ? c.gradientCheckpointing : true),
     disableSampling: dirty.has('disableSampling') ? state.disableSampling : c.disableSampling !== false,
     sampleEvery: dirty.has('sampleEvery') ? state.sampleEvery : posInt(c.sampleEvery, 500),
-    modelNameOrPath: dirty.has('modelNameOrPath') ? state.modelNameOrPath : '', extraConfig: nextExtra,
+    modelNameOrPath: dirty.has('modelNameOrPath') ? state.modelNameOrPath : '',
+    enableSmokeTest: dirty.has('enableSmokeTest') ? state.enableSmokeTest : resolveDefaultEnableSmokeTest(recipe.id, opts?.smokeSeenProfileIds, supSmoke),
+    extraConfig: nextExtra,
   };
 }
 
@@ -150,6 +150,7 @@ export function applyAutoFixPatch(state: WizardFormState, patch: Record<string, 
     else if (k === 'cacheTextEmbeddings' && typeof v === 'boolean') next.cacheTextEmbeddings = v;
     else if (k === 'gradientCheckpointing' && typeof v === 'boolean') next.gradientCheckpointing = v;
     else if (k === 'disableSampling' && typeof v === 'boolean') next.disableSampling = v;
+    else if (k === 'enableSmokeTest' && typeof v === 'boolean') next.enableSmokeTest = v;
     else if (k === 'optimizer' && typeof v === 'string' && v.trim()) next.optimizer = v.trim();
     else if (k === 'scheduler' && typeof v === 'string' && v.trim()) next.scheduler = v.trim();
     else if (k === 'dtype') next.dtype = pickDtype(v, next.dtype);
@@ -173,12 +174,9 @@ export function applyPresetToState(state: WizardFormState, preset: UserTrainingP
 }
 
 function buildUnifiedConfig(state: WizardFormState, opts?: { includeResumePath?: boolean }): Record<string, unknown> {
-  const quantizeMode = state.quantizeMode.trim() || 'none';
-  const quantize = quantizeMode.toLowerCase() !== 'none';
-  const cleanModel = state.modelNameOrPath.trim();
-  const cleanResume = state.resumeCheckpointPath.trim();
-  const seed: number | undefined =
-    state.seed !== null && state.seed !== undefined ? (state.seed === 0 ? 0 : state.seed) : undefined;
+  const quantizeMode = state.quantizeMode.trim() || 'none', quantize = quantizeMode.toLowerCase() !== 'none';
+  const cleanModel = state.modelNameOrPath.trim(), cleanResume = state.resumeCheckpointPath.trim();
+  const seed: number | undefined = state.seed !== null && state.seed !== undefined ? (state.seed === 0 ? 0 : state.seed) : undefined;
   return {
     ...cleanExtra(state.extraConfig),
     steps: posInt(state.steps, 2000), loraRank: posInt(state.loraRank, 32), learningRate: posNum(state.learningRate, 0.0001),
@@ -197,8 +195,7 @@ function buildUnifiedConfig(state: WizardFormState, opts?: { includeResumePath?:
 export const extractPresetConfig = (state: WizardFormState): Record<string, unknown> => buildUnifiedConfig(state);
 
 export function buildEstimateRequest(state: WizardFormState): EstimateTrainRequest {
-  const profileId = state.profileId.trim() || undefined;
-  const recipeId = state.recipeId.trim() || profileId;
+  const profileId = state.profileId.trim() || undefined, recipeId = state.recipeId.trim() || profileId;
   return {
     engineId: state.engineId, ...(profileId ? { profileId } : {}), ...(recipeId ? { recipeId } : {}),
     hardware: state.hardware, ...(state.hardware === 'A100' && state.highMem ? { highMem: true } : {}),
@@ -207,16 +204,11 @@ export function buildEstimateRequest(state: WizardFormState): EstimateTrainReque
 }
 
 export function buildStartTrainRequest(state: WizardFormState, opts: BuildStartTrainOptions = {}): StartTrainRequest {
-  const profileId = state.profileId.trim() || undefined;
-  const recipeId = state.recipeId.trim() || profileId || '';
-  const quantizeMode = state.quantizeMode.trim() || 'none';
-  const quantize = quantizeMode.toLowerCase() !== 'none';
-  const cleanModel = state.modelNameOrPath.trim();
-  const cleanResume = state.resumeCheckpointPath.trim();
-  const cleanReuse = state.reuseSession.trim();
+  const profileId = state.profileId.trim() || undefined, recipeId = state.recipeId.trim() || profileId || '';
+  const quantizeMode = state.quantizeMode.trim() || 'none', quantize = quantizeMode.toLowerCase() !== 'none';
+  const cleanModel = state.modelNameOrPath.trim(), cleanResume = state.resumeCheckpointPath.trim(), cleanReuse = state.reuseSession.trim();
   const prompts = toPrompts(state.samplePrompts);
-  const seed: number | undefined =
-    state.seed !== null && state.seed !== undefined ? (state.seed === 0 ? 0 : state.seed) : undefined;
+  const seed: number | undefined = state.seed !== null && state.seed !== undefined ? (state.seed === 0 ? 0 : state.seed) : undefined;
   const extraConfig: Record<string, unknown> = {
     ...cleanExtra(state.extraConfig),
     optimizer: nonEmpty(state.optimizer, 'adamw8bit'), scheduler: nonEmpty(state.scheduler, 'constant'),
@@ -235,6 +227,7 @@ export function buildStartTrainRequest(state: WizardFormState, opts: BuildStartT
     useDrive: opts.supportsStorageMount === false ? false : Boolean(state.useDrive),
     driveSubdir: state.driveSubdir.trim() || 'ai-toolkit',
     autoStopOnFinish: state.hardware === 'G4' || Boolean(cleanReuse) ? false : Boolean(state.autoStopOnFinish),
+    enableSmokeTest: Boolean(state.enableSmokeTest),
     ...(opts.hasStorageCloud === false ? {} : { useCloudCache: Boolean(state.useCloudCache), preferMirror: Boolean(state.preferMirror) }),
     triggerWord: state.triggerWord.trim(), steps: posInt(state.steps, 2000), loraRank: posInt(state.loraRank, 32),
     learningRate: posNum(state.learningRate, 0.0001), resolution: posInt(state.resolution, 1024),

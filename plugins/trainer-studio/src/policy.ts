@@ -3,12 +3,16 @@ import path from 'node:path';
 export interface AutoStopDecisionInput {
   autoStop: boolean;
   reused: boolean;
-  downloadedLocal: boolean;
-  syncedDrive: boolean;
+  downloadedLocal?: boolean;
+  syncedDrive?: boolean;
   cancelledByUser: boolean;
   stopSessionOnCancel: boolean;
   hardware?: string;
   gpuName?: string;
+  /** P15 strict delivery gate: staged download + SHA-256 + valid weight verification passed. */
+  deliveryVerified?: boolean;
+  /** P15 strict archive gate: every required delivery target succeeded without omission. */
+  archivedAllRequiredTargets?: boolean;
 }
 
 export interface PrelaunchReleaseDecisionInput {
@@ -21,7 +25,8 @@ export interface PrelaunchReleaseDecisionInput {
   gpuName?: string;
 }
 
-const PROTECTED_GPU_RE = /\bG4\b|RTX\s*PRO\s*6000/i;
+const PROTECTED_GPU_RE =
+  /(?:^|[^a-z0-9])g4(?:$|[^a-z0-9])|(?:^|[^a-z0-9])rtx[\s_-]*pro[\s_-]*6000(?:$|[^a-z0-9])/i;
 
 /** G4 / RTX PRO 6000 instances are strictly protected from automatic release or auto-stop. */
 export function isProtectedGpu(hardware?: string, gpuName?: string): boolean {
@@ -31,21 +36,32 @@ export function isProtectedGpu(hardware?: string, gpuName?: string): boolean {
 }
 
 /**
- * Zero-data-loss auto-stop guard:
- * - Never auto-stop reused sessions or protected G4 instances on normal finish.
- * - On normal finish, only auto-stop if local download OR Drive sync succeeded.
- * - On user cancel with stopSession=false, never auto-stop the GPU.
+ * Zero-data-loss auto-stop guard (P15 fail-closed):
+ * - Protected G4 / RTX PRO 6000 instances are NEVER auto-stopped or released.
+ * - On user cancel, honors explicit `stopSessionOnCancel` for non-protected GPUs
+ *   (caller-side cancel routes & finishCancelledRun also guard reused sessions).
+ * - On normal/graceful finish, never auto-stop when `!autoStop`, `reused`, or protected GPU.
+ * - When either `deliveryVerified` or `archivedAllRequiredTargets` is present on `input`,
+ *   strictly requires BOTH `deliveryVerified === true && archivedAllRequiredTargets === true`
+ *   (fail-closed when either is false or undefined).
+ * - When neither P15 gate field is present, preserves legacy `downloadedLocal || syncedDrive`.
  */
 export function shouldAutoStopAfterFinish(input: AutoStopDecisionInput): boolean {
-  if (input.cancelledByUser) return input.stopSessionOnCancel;
-  if (!input.autoStop || input.reused || isProtectedGpu(input.hardware, input.gpuName)) return false;
-  return input.downloadedLocal || input.syncedDrive;
+  if (isProtectedGpu(input.hardware, input.gpuName)) return false;
+  if (input.cancelledByUser) return Boolean(input.stopSessionOnCancel);
+  if (!input.autoStop || input.reused) return false;
+  const hasStrictDeliveryGates =
+    'deliveryVerified' in input || 'archivedAllRequiredTargets' in input;
+  if (hasStrictDeliveryGates) {
+    return input.deliveryVerified === true && input.archivedAllRequiredTargets === true;
+  }
+  return Boolean(input.downloadedLocal || input.syncedDrive);
 }
 
 /** Never auto-release protected G4 or reused sessions on pre-launch failure. */
 export function shouldReleaseOnPrelaunchFailure(input: PrelaunchReleaseDecisionInput): boolean {
-  if (input.cancelledByUser) return input.stopSessionOnCancel;
   if (isProtectedGpu(input.hardware, input.gpuName)) return false;
+  if (input.cancelledByUser) return Boolean(input.stopSessionOnCancel);
   return Boolean(!input.reused && !input.trainingLaunched && input.autoStop);
 }
 

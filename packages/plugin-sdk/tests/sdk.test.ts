@@ -10,10 +10,13 @@ import {
   type ArchiveArtifactRequest, type ArchiveArtifactResult, type AutomationJobEnqueueRequest,
   type AutomationQueueItem, type CachedModelEntry, type CloudDownloadProgress, type ComputeSession,
   type EnsureAssetsRequest, type EnsureAssetsResult, type ModelProfile, type ModelProfileInput,
-  type PluginGroup, type PluginManifestInput, type PreflightReport, type RemoteTrainContext,
-  type SampleImageEvent, type SourceAccessCheckOptions, type SourceAccessCheckResult,
-  type StorageCloudProvider, type TrainJobSpec, type TrainTelemetryEvent, type TrainingEngine,
-  type TrainingEngineV2Extensions, type TrainingRecipe, type VramRule, type WorkflowAutomationPort,
+  type PluginGroup, type PluginManifestInput, type PreflightCheckId, type PreflightReport,
+  type RemoteTrainContext, type SampleImageEvent, type SourceAccessCheckOptions,
+  type SourceAccessCheckResult, type StorageCloudProvider, type TrainJobSpec,
+  type TrainTelemetryEvent, type TrainingEngine, type TrainingEngineV2Extensions,
+  type TrainingRecipe, type TrainingWorkloadCancelOptions, type TrainingWorkloadCancelResult,
+  type TrainingWorkloadPort, type TrainingWorkloadStartOptions, type TrainingWorkloadStartResult,
+  type VramRule, type WorkflowAutomationPort,
 } from '../src/index.js';
 
 const SDK_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -199,7 +202,7 @@ describe('PluginManifestSchema v1/v2 compatibility & superRefine invariants', ()
 });
 
 describe('Public @nova/plugin-sdk exports & v2 provider/engine contracts', () => {
-  it('verifies @nova/plugin-sdk package entry and StorageCloudProvider / WorkflowAutomationPort consumption', async () => {
+  it('verifies @nova/plugin-sdk package entry and StorageCloudProvider / WorkflowAutomationPort / TrainingWorkloadPort consumption', async () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(SDK_ROOT, 'package.json'), 'utf8')) as {
       name: string; exports: Record<string, { import: string; types: string }>; scripts: Record<string, string>;
     };
@@ -247,6 +250,22 @@ describe('Public @nova/plugin-sdk exports & v2 provider/engine contracts', () =>
     };
     expect((await workflow.enqueue({ kind: 'train_grid_sweep', title: 'Sweep', payload: { ranks: [16, 32] }, autoRelayOnDisconnect: true })).queueId).toBe('q-1');
     expect((await workflow.listQueue())[0]?.status).toBe('queued');
+
+    const workload: TrainingWorkloadPort = {
+      id: 'nova.trainer-studio',
+      displayName: 'Trainer Studio',
+      async startTraining(payload: Record<string, unknown>, opts?: TrainingWorkloadStartOptions): Promise<TrainingWorkloadStartResult> {
+        const key = opts?.idempotencyKey;
+        return { accepted: Boolean(payload.jobName), runId: key ? `run-${key}` : 'run-1', deduplicated: false, status: 202 };
+      },
+      async cancelTraining(runId: string, opts?: TrainingWorkloadCancelOptions): Promise<TrainingWorkloadCancelResult> {
+        return { accepted: runId.length > 0 && opts?.stopSession !== true, status: 200 };
+      },
+      findRunByIdempotencyKey() { return null; },
+    };
+    expect(await workload.startTraining({ jobName: 'job-1' }, { idempotencyKey: 'idem-1', expectedAccountId: 'acct-1' })).toMatchObject({ accepted: true, runId: 'run-idem-1', deduplicated: false, status: 202 });
+    expect(await workload.cancelTraining('run-idem-1', { stopSession: false })).toEqual({ accepted: true, status: 200 });
+    expect(workload.findRunByIdempotencyKey('idem-1')).toBeNull();
   });
 
   it('supports both v1-only legacy TrainingEngine and full v2 TrainingEngine with all 8 optional methods', async () => {
@@ -284,7 +303,11 @@ describe('Public @nova/plugin-sdk exports & v2 provider/engine contracts', () =>
       buildOnDemandSampleScript: (c, prompt) => `python sample.py --dir ${c.remoteOutputDir} --prompt ${prompt}`,
       parseTelemetryLine: (line): TrainTelemetryEvent | null => (line.includes('OOM') ? { step: 50, vramUsedGb: 23.8, oomDetected: true } : null),
     };
-    const report: PreflightReport = { ok: true, estimatedVramGb: 12.7, availableVramGb: 24, checks: [{ id: 'vram', label: 'VRAM', ok: true, severity: 'ok', detail: '12.7/24 GB' }] };
+    const preflightIds: readonly PreflightCheckId[] = ['vram', 'disk', 'token', 'dataset', 'smoke', 'assets'];
+    const report: PreflightReport = {
+      ok: true, estimatedVramGb: 12.7, availableVramGb: 24,
+      checks: preflightIds.map((id) => ({ id, label: id === 'vram' ? 'VRAM' : id, ok: true, severity: 'ok', detail: id === 'vram' ? '12.7/24 GB' : `${id}:ok` })),
+    };
     const sample: SampleImageEvent = { step: 50, promptIndex: 0, remotePath: '/out/s0.png', createdAt: 1 };
 
     expect((await fullV2.listModelProfiles()).map((p) => p.id)).toEqual([profile.id]);
@@ -296,6 +319,7 @@ describe('Public @nova/plugin-sdk exports & v2 provider/engine contracts', () =>
     expect(fullV2.parseTelemetryLine('CUDA OOM')?.oomDetected).toBe(true);
     expect(await fullV2.deleteModelProfile(profile.id)).toBe(true);
     expect(report.checks[0]?.id).toBe('vram');
+    expect(report.checks.map((c) => c.id)).toEqual(['vram', 'disk', 'token', 'dataset', 'smoke', 'assets']);
     expect(sample.step).toBe(50);
   });
 });

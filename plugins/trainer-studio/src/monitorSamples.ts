@@ -184,6 +184,19 @@ function ensureSafePreviewDir(dataDir: string, runId: string): string | null {
   return isInsideReal(realRoot, realRunDir) ? realRunDir : null;
 }
 
+export async function drainSamplePreviews(tasks: ReadonlySet<Promise<void>>, controller: AbortController): Promise<void> {
+  if (tasks.size === 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(() => { controller.abort(); resolve(); }, 5_000);
+    });
+    await Promise.race([Promise.allSettled(tasks), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function downloadAndRegisterSample(args: DownloadSampleArgs): Promise<DownloadSampleResult> {
   const { ctx, runId, provider, session, signal, dedupeSet } = args;
   const remotePath = typeof args.remotePath === 'string' ? args.remotePath.trim() : '';

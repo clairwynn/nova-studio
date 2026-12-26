@@ -1,21 +1,46 @@
 import {
   MAX_LOSS_HISTORY_POINTS,
+  type CloudDownloadProgress,
   type LossHistoryPoint,
   type RunEventRecord,
   type RunRecord,
   type TrainingEngine,
   type TrainTelemetryEvent,
 } from '@nova/plugin-sdk';
+import type { SyncedCheckpointRecord } from './checkpointSync.js';
+import type { RunDeliveryState } from './delivery.js';
+import type {
+  AssetPrepSummary,
+  DownloadBannerState,
+  PreflightActionHint,
+  SmokeTestResult,
+  TrainerPreflightReport,
+} from './preflightTypes.js';
+import type { RunFailureKind } from './resumeSpec.js';
 
 export const MAX_PENDING_LINE_CHARS = 262_144;
 export const PENDING_TAIL_KEEP_CHARS = 8_192;
+
+export type RunDownloadSummary = DownloadBannerState | AssetPrepSummary;
 
 export type TrainerRunMetrics = RunRecord['metrics'] & {
   lr?: number;
   vramUsedGb?: number;
   gpuVramGb?: number;
   latestCheckpoint?: string;
+  latestCheckpointPath?: string;
+  lastSyncedCheckpoint?: SyncedCheckpointRecord | null;
   oomDetected?: boolean;
+  failureKind?: RunFailureKind;
+  relayEligible?: boolean;
+  recoveryTriggeredKey?: string;
+  deliveryState?: RunDeliveryState | null;
+  observedSamplePaths?: string[];
+  preflightReport?: TrainerPreflightReport | null;
+  downloadProgress?: CloudDownloadProgress | null;
+  downloadSummary?: RunDownloadSummary | null;
+  smokeSummary?: SmokeTestResult | null;
+  preflightAction?: PreflightActionHint | null;
 };
 
 export interface DiscoveredCheckpoint { step: number; remotePath: string; }
@@ -162,9 +187,10 @@ export function createTelemetryTracker(
   let lossHistory = cloneValidLossHistory(initialMetrics.lossHistory);
   let lastKnownStep = isFiniteNum(initialMetrics.step) ? initialMetrics.step : undefined;
   let oomAlreadyReported = initialMetrics.oomDetected === true;
-  const seenCheckpoints = new Set<string>();
-  if (isCleanPathText(initialMetrics.latestCheckpoint)) seenCheckpoints.add(initialMetrics.latestCheckpoint.trim());
   const seenSamples = sharedSampleDedupe ?? new Set<string>();
+  for (const item of Array.isArray(initialMetrics.observedSamplePaths) ? initialMetrics.observedSamplePaths : []) {
+    if (isCleanPathText(item)) seenSamples.add(item.trim());
+  }
   if (Array.isArray(initialMetrics.samples)) {
     for (const s of initialMetrics.samples) {
       if (s && isCleanPathText(s.remotePath)) seenSamples.add(s.remotePath.trim());
@@ -201,7 +227,7 @@ export function createTelemetryTracker(
             vramUsedGb: isFiniteNum(ev.vramUsedGb) ? ev.vramUsedGb : latestMetric.vramUsedGb,
             speedText: ev.speedText ?? latestMetric.speedText,
           };
-          if (isFiniteNum(ev.step)) lastKnownStep = ev.step;
+          if (isFiniteNum(ev.step)) lastKnownStep = Math.max(lastKnownStep ?? ev.step, ev.step);
           if (isFiniteNum(ev.step) && isFiniteNum(ev.loss)) {
             batchLossPoints.push({ step: ev.step, loss: ev.loss, ts: Date.now() });
           }
@@ -211,8 +237,8 @@ export function createTelemetryTracker(
         }
 
         const eventStep = isFiniteNum(ev.step) ? ev.step : (lastKnownStep ?? 0);
-        if (ev.checkpointPath && !seenCheckpoints.has(ev.checkpointPath)) {
-          seenCheckpoints.add(ev.checkpointPath);
+        if (ev.checkpointPath) {
+          // A repeated report may refer to a completed partial write or new bytes at the same path.
           latestCheckpoint = ev.checkpointPath;
           newCheckpoints.push({ step: eventStep, remotePath: ev.checkpointPath });
         }
@@ -247,6 +273,8 @@ export function createTelemetryTracker(
       if (latestCheckpoint) metricsPatch.latestCheckpoint = latestCheckpoint;
       if (oomNewlyDetected) {
         metricsPatch.oomDetected = true;
+        metricsPatch.failureKind = 'oom';
+        metricsPatch.relayEligible = false;
         if (!metricsPatch.message) metricsPatch.message = '检测到显存溢出（CUDA OOM）信号';
       }
       return { metricsPatch, newCheckpoints, newSamples, oomNewlyDetected };

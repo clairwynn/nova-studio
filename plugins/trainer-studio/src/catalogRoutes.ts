@@ -1,42 +1,63 @@
 import {
-  TrainingRecipeSchema,
-  type DatasetRecord,
-  type ModelProfile,
-  type PluginContext,
-  type TrainingEngine,
-  type TrainingRecipe,
+  isActiveRunStatus, TrainingRecipeSchema,
+  type DatasetRecord, type Disposable, type ModelProfile,
+  type PluginContext, type PluginDescriptor, type TrainingEngine, type TrainingRecipe,
 } from '@nova/plugin-sdk';
-import {
-  readDatasetHealth,
-  resolveEngineProfile,
-  type DatasetHealthSummary,
-} from './datasetHealth.js';
-import {
-  isSafeEntityId,
-  parseModelProfileInput,
-  type UserPresetStore,
-} from './profileImport.js';
-import {
-  EstimateRequestSchema,
-  evaluateTrainingEstimate,
-  GPU_TIER_CATALOG,
-  recipeToSyntheticProfile,
-} from './validator.js';
+import { readDatasetHealth, resolveEngineProfile, type DatasetHealthSummary } from './datasetHealth.js';
+import { isSafeEntityId, parseModelProfileInput, type UserPresetStore } from './profileImport.js';
+import { listSmokeSeenProfileIds, resolveEngineSmokeSupport } from './preflight.js';
+import { EstimateRequestSchema, evaluateTrainingEstimate, GPU_TIER_CATALOG, recipeToSyntheticProfile } from './validator.js';
 
 export { readDatasetHealth, resolveEngineProfile, type DatasetHealthSummary } from './datasetHealth.js';
 
+const COMFY_PLUGIN_ID = 'nova.workload-comfyui';
+
+type CatalogProfileWithSmoke = ModelProfile & {
+  supportsOneStepSmoke: boolean;
+  smokeUnsupportedReason?: string;
+};
+
 interface EngineCatalogEntry {
-  id: string;
-  displayName: string;
-  description: string;
+  id: string; displayName: string; description: string;
   versionInfo: Awaited<ReturnType<TrainingEngine['getVersionInfo']>>;
-  profiles: ModelProfile[];
-  recipes: TrainingRecipe[];
-  supportsProfileImport: boolean;
-  supportsUpdateCheck: boolean;
+  profiles: CatalogProfileWithSmoke[]; recipes: TrainingRecipe[];
+  supportsProfileImport: boolean; supportsUpdateCheck: boolean;
+  supportsOneStepSmoke: boolean; smokeUnsupportedReason?: string;
+}
+
+function createComfyUiDetector(ctx: PluginContext): () => boolean {
+  let activeFromEvent: boolean | null = null;
+  let sawReady = false;
+  const track = (d: Disposable | undefined): void => {
+    if (d && Array.isArray(ctx.subscriptions) && !ctx.subscriptions.includes(d)) ctx.subscriptions.push(d);
+  };
+  if (typeof ctx.events?.on === 'function') {
+    track(ctx.events.on('plugin.changed', (ev) => {
+      if (!Array.isArray(ev?.plugins)) return;
+      activeFromEvent = ev.plugins.some(
+        (p: PluginDescriptor) =>
+          p.status === 'active' &&
+          (p.manifest?.id === COMFY_PLUGIN_ID || (p.manifest?.category === 'workload' && p.manifest?.contributes?.group === 'comfyui')),
+      );
+      if (!activeFromEvent) sawReady = false;
+    }));
+    track(ctx.events.on('comfyui.ready', () => { if (activeFromEvent === null) sawReady = true; }));
+  }
+  return () => {
+    if (activeFromEvent !== null) return activeFromEvent;
+    if (sawReady) return true;
+    if (typeof ctx.runs?.listRuns !== 'function') return false;
+    try {
+      return ctx.runs
+        .listRuns({ kind: 'comfyui', pluginId: COMFY_PLUGIN_ID, limit: 5 })
+        .some((r) => (r.kind === 'comfyui' || r.pluginId === COMFY_PLUGIN_ID) && isActiveRunStatus(r.status));
+    } catch { return false; }
+  };
 }
 
 export function registerCatalogRoutes(ctx: PluginContext, presetStore: UserPresetStore): void {
+  const hasComfyUi = createComfyUiDetector(ctx);
+
   ctx.registerRoute({
     method: 'GET',
     path: '/catalog',
@@ -49,16 +70,27 @@ export function registerCatalogRoutes(ctx: PluginContext, presetStore: UserPrese
             e.listRecipes(),
             e.listModelProfiles ? e.listModelProfiles().catch(() => []) : Promise.resolve([]),
           ]);
-          const profiles = rawProfiles.length > 0 ? rawProfiles : recipes.map((r) => recipeToSyntheticProfile(r));
+          const baseProfiles = rawProfiles.length > 0 ? rawProfiles : recipes.map((r) => recipeToSyntheticProfile(r));
+          const profiles: CatalogProfileWithSmoke[] = baseProfiles.map((p) => {
+            const cap = resolveEngineSmokeSupport(e, { profile: p, recipeId: p.id });
+            return {
+              ...p,
+              supportsOneStepSmoke: cap.supportsOneStepSmoke,
+              ...(cap.reason ? { smokeUnsupportedReason: cap.reason } : {}),
+            };
+          });
+          const engCap = profiles.length > 0
+            ? (profiles.some((p) => p.supportsOneStepSmoke)
+              ? { supportsOneStepSmoke: true }
+              : { supportsOneStepSmoke: false, reason: profiles[0]?.smokeUnsupportedReason })
+            : resolveEngineSmokeSupport(e);
           return {
-            id: e.id,
-            displayName: e.displayName,
-            description: e.description,
-            versionInfo,
-            profiles,
-            recipes,
+            id: e.id, displayName: e.displayName, description: e.description,
+            versionInfo, profiles, recipes,
             supportsProfileImport: typeof e.importModelProfile === 'function',
             supportsUpdateCheck: typeof e.checkUpstreamUpdate === 'function',
+            supportsOneStepSmoke: engCap.supportsOneStepSmoke,
+            ...(engCap.reason ? { smokeUnsupportedReason: engCap.reason } : {}),
           };
         }),
       );
@@ -85,22 +117,20 @@ export function registerCatalogRoutes(ctx: PluginContext, presetStore: UserPrese
         .flatMap((r) => r.value);
 
       const providers = ctx.registry.listComputeProviders().map((p) => ({
-        id: p.id,
-        displayName: p.displayName,
+        id: p.id, displayName: p.displayName,
         supportsStorageMount: Boolean(p.mountStorage),
         supportsDirTransfer: Boolean(p.packAndUploadDir && p.downloadAndExtractDir),
       }));
 
       return {
         body: {
-          engines,
-          profiles,
-          datasets,
-          providers,
+          engines, profiles, datasets, providers,
           presets: presetStore.list(),
+          smokeSeenProfileIds: listSmokeSeenProfileIds(ctx.dataDir),
           hasDatasetProvider: dsProviders.length > 0,
           hasStorageCloud: ctx.registry.listStorageProviders().length > 0,
           hasWorkflowAutomation: ctx.registry.listWorkflowPorts().length > 0,
+          hasComfyUi: hasComfyUi(),
           datasetManagePath: dsProviders[0] ? `/p/${dsProviders[0].id}` : null,
           gpuTiers: GPU_TIER_CATALOG,
         },

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { PluginContext, RunRecord } from '@nova/plugin-sdk';
+import { AutoRelayCheckpointSchema, type AutoRelayCheckpoint, type PluginContext, type RunRecord } from '@nova/plugin-sdk';
 import { z } from 'zod';
 import {
   GridParamsSchema,
@@ -38,6 +38,7 @@ export const WorkflowQueueItemSchema = z.object({
   relayCount: z.number().int().min(0),
   maxAutoRelays: z.number().int().min(0).max(MAX_AUTO_RELAYS),
   latestCheckpointPath: z.string().nullable(),
+  relayCheckpoint: AutoRelayCheckpointSchema.nullable().default(null).catch(null),
   activeRunId: z.string().nullable(),
   activeDispatchKey: z.string().nullable().default(null),
   pendingDispatchKey: z.string().nullable().default(null),
@@ -119,6 +120,10 @@ export function buildQueueItem(
     typeof input.payload.resumeCheckpointPath === 'string' && input.payload.resumeCheckpointPath.trim()
       ? input.payload.resumeCheckpointPath.trim()
       : null;
+  const initialRelayCount =
+    input.kind === 'train_resume' && typeof input.payload.relayCount === 'number' && Number.isFinite(input.payload.relayCount) && input.payload.relayCount > 0
+      ? Math.min(MAX_AUTO_RELAYS, Math.floor(input.payload.relayCount))
+      : 0;
   return {
     id: makeQueueId(opts.now),
     kind: input.kind,
@@ -131,9 +136,10 @@ export function buildQueueItem(
     autoRelayOnDisconnect: input.autoRelayOnDisconnect ?? opts.defaultAutoRelay,
     autoSwitchAccountOnLowCu: input.autoSwitchAccountOnLowCu ?? false,
     notifyOnFinish: input.notifyOnFinish ?? true,
-    relayCount: 0,
+    relayCount: initialRelayCount,
     maxAutoRelays: MAX_AUTO_RELAYS,
     latestCheckpointPath: initialCkpt,
+    relayCheckpoint: input.relayCheckpoint ?? null,
     activeRunId: null,
     activeDispatchKey: null,
     pendingDispatchKey: null,
@@ -185,13 +191,29 @@ export function extractSamplePreview(run: RunRecord, prev?: string | null): stri
   return prev ?? null;
 }
 
+const SyncedCheckpointSchema = AutoRelayCheckpointSchema.and(z.object({
+  verified: z.literal(true),
+  remotePath: z.string().trim().min(1),
+  fileName: z.string().trim().min(1),
+  step: z.number().int().nonnegative().safe(),
+  syncedAt: z.number().finite().nonnegative(),
+}));
+
+function extractVerifiedCheckpoint(run: RunRecord): AutoRelayCheckpoint | null {
+  const parsed = SyncedCheckpointSchema.safeParse((run.metrics as Record<string, unknown>).lastSyncedCheckpoint);
+  if (!parsed.success || parsed.data.runId !== run.id) return null;
+  return AutoRelayCheckpointSchema.parse(parsed.data);
+}
+
 export function extractCheckpointFromRun(run: RunRecord): string | null {
-  const rec = run.metrics as Record<string, unknown>;
-  for (const key of ['latestCheckpointPath', 'checkpointPath'] as const) {
-    const val = rec[key];
-    if (typeof val === 'string' && val.trim()) return val.trim();
-  }
-  return null;
+  return extractVerifiedCheckpoint(run)?.localPath ?? null;
+}
+
+export function extractAutoRelayCheckpoint(run: RunRecord): AutoRelayCheckpoint | null {
+  const metrics = run.metrics as Record<string, unknown>;
+  if (run.status !== 'failed' || metrics.failureKind !== 'disconnect'
+    || metrics.relayEligible !== true || metrics.oomDetected === true) return null;
+  return extractVerifiedCheckpoint(run);
 }
 
 export async function listAvailableDatasets(ctx: PluginContext): Promise<{

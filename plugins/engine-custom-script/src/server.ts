@@ -12,54 +12,38 @@ import {
   type TrainTelemetryEvent,
 } from '@nova/plugin-sdk';
 import {
-  buildCustomGracefulStopScript,
-  buildCustomInstallScript,
-  buildCustomSmokeTestScript,
-  buildRedactedEnvPreview,
-  buildStandardEnvVars,
-  renderCommandTemplate,
-  resolveGracefulStopFile,
-  resolveModelsDir,
-  resolveRemoteResumePath,
-  resolveResumeInputRemoteDir,
-  shQuote,
-  STANDARD_ENV_VAR_NAMES,
-  type EnvPreviewRequest,
-  type EnvPreviewResult,
+  buildCustomGracefulStopScript, buildCustomInstallScript, buildCustomSmokeTestScript,
+  buildRedactedEnvPreview, buildStandardEnvVars, CUSTOM_SMOKE_ENGINE_ID,
+  CUSTOM_SMOKE_RESULT_PREFIX, CUSTOM_SMOKE_UNSUPPORTED_REASON, extractCustomResumeStepHint,
+  INTERNAL_SMOKE_PROBE_ID_KEY, renderCommandTemplate, resolveCustomSmokeCapability,
+  resolveCustomSmokeProbeId, resolveGracefulStopFile, resolveModelsDir,
+  resolveRemoteResumePath, resolveResumeInputRemoteDir, shQuote, SMOKE_RESULT_PREFIX,
+  STANDARD_ENV_VAR_NAMES, type BuildCustomSmokeOptions, type CustomSmokeCapability,
+  type EnvPreviewRequest, type EnvPreviewResult,
 } from './envBuilder.js';
 import { assembleLaunchScript, buildOptionalTemplateEnvVars } from './launchWrapper.js';
 import {
-  compileSafeRegex,
-  isTelemetryPrefixedLine,
-  parseTelemetryLine,
-  parseWithCompiledRegex,
-  parseWithCustomRegex,
-  sanitizeForRemoteSpec,
+  compileSafeRegex, isTelemetryPrefixedLine, parseTelemetryLine,
+  parseWithCompiledRegex, parseWithCustomRegex, sanitizeForRemoteSpec,
 } from './protocol.js';
-import {
-  atomicWriteJson,
-  createTemplateStore,
-  TemplateStoreError,
-  type CustomScriptTemplate,
-} from './templates.js';
+import { atomicWriteJson, createTemplateStore, TemplateStoreError, type CustomScriptTemplate } from './templates.js';
 
 export {
-  buildCustomGracefulStopScript,
-  buildCustomInstallScript,
-  buildCustomSmokeTestScript,
-  buildRedactedEnvPreview,
-  buildStandardEnvVars,
-  parseWithCompiledRegex,
-  parseWithCustomRegex,
-  renderCommandTemplate,
-  resolveGracefulStopFile,
-  resolveModelsDir,
-  resolveRemoteResumePath,
-  resolveResumeInputRemoteDir,
-  shQuote,
-  STANDARD_ENV_VAR_NAMES,
-  type EnvPreviewRequest,
-  type EnvPreviewResult,
+  buildCustomGracefulStopScript, buildCustomInstallScript, buildCustomSmokeTestScript,
+  buildRedactedEnvPreview, buildStandardEnvVars, CUSTOM_SMOKE_ENGINE_ID,
+  CUSTOM_SMOKE_RESULT_PREFIX, CUSTOM_SMOKE_UNSUPPORTED_REASON, extractCustomResumeStepHint,
+  INTERNAL_SMOKE_PROBE_ID_KEY, parseWithCompiledRegex, parseWithCustomRegex,
+  renderCommandTemplate, resolveCustomSmokeCapability, resolveCustomSmokeProbeId,
+  resolveGracefulStopFile, resolveModelsDir, resolveRemoteResumePath,
+  resolveResumeInputRemoteDir, shQuote, SMOKE_RESULT_PREFIX, STANDARD_ENV_VAR_NAMES,
+  type BuildCustomSmokeOptions, type CustomSmokeCapability, type EnvPreviewRequest, type EnvPreviewResult,
+};
+
+type CustomScriptTrainingEngine = TrainingEngine & {
+  readonly supportsOneStepSmoke: false;
+  readonly smokeCapability: 'unsupported';
+  readonly smokeUnsupportedReason: string;
+  readonly supportsOneStepSmokeForSpec: (spec?: TrainJobSpec) => boolean;
 };
 
 const DEFAULT_CUSTOM_RECIPE: TrainingRecipe = {
@@ -67,7 +51,7 @@ const DEFAULT_CUSTOM_RECIPE: TrainingRecipe = {
   engineId: 'nova.engine-custom-script',
   name: '自定义脚本通用模板',
   modelArch: 'custom',
-  description: '零代码填写安装脚本与启动命令模板，自动接入标准 __NOVA_TELEMETRY__ 遥测、早停与零丢数据回收',
+  description: '零代码填写安装脚本与启动命令模板，自动接入标准 __NOVA_TELEMETRY__ 遥测、早停与零丢数据回收（通用非受控脚本不支持自动 1 步冒烟）',
   recommendedGpu: 'L4',
   minVramGb: 16,
   estimatedSecPerStepL4: 4.0,
@@ -83,6 +67,7 @@ const DEFAULT_CUSTOM_RECIPE: TrainingRecipe = {
     resolution: 1024,
     disableSampling: true,
     cacheTextEmbeddings: false,
+    supportsOneStepSmoke: false,
   },
   advancedFields: [
     { key: 'customInstallScript', label: '本次任务覆盖安装脚本（选填）', type: 'textarea', placeholder: '留空使用引擎默认安装脚本（支持多行 Bash）' },
@@ -93,7 +78,10 @@ const DEFAULT_CUSTOM_RECIPE: TrainingRecipe = {
       placeholder: '可用变量：{{DATASET_DIR}} {{OUTPUT_DIR}} {{MODELS_DIR}} {{STEPS}} {{LR}} {{RANK}} {{JOB_NAME}} {{TRIGGER_WORD}}',
     },
   ],
-  warnings: ['请确保自定义脚本将权重输出写入 {{OUTPUT_DIR}}，并按需监听 $NOVA_GRACEFUL_STOP_FILE 实现优雅早停。'],
+  warnings: [
+    '请确保自定义脚本将权重输出写入 {{OUTPUT_DIR}}，并按需监听 $NOVA_GRACEFUL_STOP_FILE 实现优雅早停。',
+    '未声明受控 1 步冒烟能力的通用自定义脚本不支持自动 1 步冒烟探测；如需直接启动原训练路径，请保持关闭 1 步冒烟探测。',
+  ],
 };
 
 export default defineServerPlugin({
@@ -132,10 +120,15 @@ export default defineServerPlugin({
     });
     ctx.subscriptions.push(subSettings);
 
-    const engine: TrainingEngine = {
+    const engine: CustomScriptTrainingEngine = {
       id: ctx.pluginId,
       displayName: '万能自定义脚本引擎（零代码扩展）',
-      description: '通过自定义安装脚本 + 启动命令模板 + __NOVA_TELEMETRY__ JSONL 遥测与安全正则，零代码接入任意训练器',
+      description: '通过自定义安装脚本 + 启动命令模板 + __NOVA_TELEMETRY__ JSONL 遥测与安全正则，零代码接入任意训练器（非受控脚本不支持自动 1 步冒烟）',
+      supportsOneStepSmoke: false,
+      smokeCapability: 'unsupported',
+      smokeUnsupportedReason: CUSTOM_SMOKE_UNSUPPORTED_REASON,
+      supportsOneStepSmokeForSpec: (spec) =>
+        Boolean(spec && resolveCustomSmokeCapability(spec, resolveTemplateForSpec(spec)).supportsOneStepSmoke),
       getVersionInfo: async () => ({ pinnedRef: 'custom-script', mode: 'custom' }),
       listRecipes: async () => [DEFAULT_CUSTOM_RECIPE, ...loadExtra()],
       importRecipe: async (recipe) => {
@@ -195,7 +188,10 @@ export default defineServerPlugin({
         return assembleLaunchScript({ runCtx, envVars, renderedCommand: cmd });
       },
       buildSmokeTestScript: (spec, runCtx) =>
-        buildCustomSmokeTestScript(spec, runCtx, { hasStorageProvider: hasStorageProvider() }),
+        buildCustomSmokeTestScript(spec, runCtx, {
+          hasStorageProvider: hasStorageProvider(),
+          template: resolveTemplateForSpec(spec),
+        }),
       buildGracefulStopScript: (runCtx) => buildCustomGracefulStopScript(runCtx),
       parseTelemetryLine: (line): TrainTelemetryEvent | null => {
         const telemetry = parseTelemetryLine(line);

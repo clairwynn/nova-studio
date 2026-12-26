@@ -2,12 +2,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { defineServerPlugin, type PluginContext } from '@nova/plugin-sdk';
 import { registerCatalogRoutes } from './catalogRoutes.js';
+import { registerDeliveryRoutes } from './deliveryRoutes.js';
+import { verifyApprovedRelayCheckpoint } from './resumeSpec.js';
 import type { ActiveRunControl } from './monitor.js';
+import { registerPreflightRoutes } from './preflight.js';
 import { createUserPresetStore } from './profileImport.js';
 import { registerHistoryRoutes } from './runHistory.js';
 import { createCancelTrainingInternal, registerInterventionRoutes } from './runIntervention.js';
 import { registerSampleRoutes } from './sampleRoutes.js';
-import { createReattachHandler, createTrainStartController, registerTrainRoutes } from './trainRunner.js';
+import { createReattachHandler } from './trainReattach.js';
+import { createTrainStartController, registerTrainRoutes } from './trainRunner.js';
 
 export { parseModelProfileInput, createUserPresetStore, type UserTrainingPreset } from './profileImport.js';
 export {
@@ -17,6 +21,7 @@ export {
   type RunHistoryItem,
   type RunWizardPatch,
 } from './runHistory.js';
+export { resolveReattachLocalOutputDir } from './trainReattach.js';
 export {
   EstimateRequestSchema,
   StartTrainPayloadSchema,
@@ -72,6 +77,7 @@ export default defineServerPlugin({
     const workloadDisposable = ctx.registry.registerTrainingWorkload?.({
       id: ctx.pluginId,
       displayName: ctx.manifest?.name || '云端炼丹工坊',
+      verifyRelayCheckpoint: (checkpoint) => verifyApprovedRelayCheckpoint(ctx, checkpoint),
       startTraining: async (payload, opts) => {
         const res = await startController.startTraining(payload, opts);
         if (!res.ok) return { accepted: false, status: res.status, error: res.error };
@@ -96,8 +102,10 @@ export default defineServerPlugin({
     }
 
     registerCatalogRoutes(ctx, presetStore);
+    registerPreflightRoutes(ctx, getLocalOutputRoot);
     registerTrainRoutes(ctx, controls, cleanupControl, getLocalOutputRoot, startController);
     registerHistoryRoutes(ctx, getLocalOutputRoot);
+    registerDeliveryRoutes(ctx, { getLocalOutputRoot });
     registerSampleRoutes(ctx);
     registerInterventionRoutes(ctx, controls, cancelTrainingInternal);
 
@@ -116,11 +124,7 @@ export default defineServerPlugin({
         ctrl.confirmDriveAuth = undefined;
         ctx.runs.updateRun(ctrl.runId, {
           status: 'mounting',
-          metrics: {
-            message: '已确认授权，正在完成 Google Drive 挂载...',
-            authUrl: undefined,
-            authAccountEmail: undefined,
-          },
+          metrics: { message: '已确认授权，正在完成 Google Drive 挂载...', authUrl: undefined, authAccountEmail: undefined },
         });
         return { body: { ok: true } };
       },

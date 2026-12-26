@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -328,6 +329,15 @@ function createFakeHarness(dataDir: string, initialSettings: Partial<WorkflowSet
   };
 }
 
+function makeWorkflowTestWeight(): Buffer {
+  const header = Buffer.from(JSON.stringify({ w: { dtype: 'F32', shape: [1], data_offsets: [0, 4] } }), 'utf8');
+  const length = Buffer.alloc(8);
+  length.writeBigUInt64LE(BigInt(header.length), 0);
+  return Buffer.concat([length, header, Buffer.alloc(4)]);
+}
+
+const sha256 = (bytes: Buffer): string => crypto.createHash('sha256').update(bytes).digest('hex');
+
 function makeRun(id: string, status: RunRecord['status'], extra: Partial<RunRecord> = {}, now = 1_000): RunRecord {
   return {
     id,
@@ -383,6 +393,7 @@ function createSchedulerRig(initialSettings: Partial<WorkflowSettings> = {}, sta
 
   const executor: WorkflowJobExecutor = {
     checkTrainingReady: () => trainingReady,
+    verifyRelayCheckpoint: () => ({ state: 'ready' }),
     dispatchJob: async (dctx) => {
       activeDispatches += 1;
       maxConcurrentDispatches = Math.max(maxConcurrentDispatches, activeDispatches);
@@ -583,15 +594,21 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
   it('caps auto-relay at MAX_AUTO_RELAYS (3) and never relays without checkpoint or on user stop', async () => {
     const rig = createSchedulerRig({ maxTotalCuBudget: 100 });
     const item = await rig.scheduler.enqueue({ kind: 'train_single', title: 'relay-job', payload: {}, autoRelayOnDisconnect: true });
-    rig.scheduler.handleCheckpointSaved({ runId: 'run-1', step: 200, remotePath: '/content/ckpt-200' });
-
+    const disconnect = (id: string) => makeRun(id, 'failed', {
+      metrics: {
+        message: `disconnect-${id}`, failureKind: 'disconnect', relayEligible: true,
+        lastSyncedCheckpoint: {
+          runId: id, step: 200, localPath: `/verified/${id}/step-200.safetensors`, remotePath: '/content/ckpt-200',
+          fileName: 'step-200.safetensors', verified: true, bytes: 256, sha256: 'a'.repeat(64), syncedAt: rig.now(),
+        },
+      } as RunRecord['metrics'],
+    }, rig.now());
     for (let i = 1; i <= MAX_AUTO_RELAYS; i += 1) {
-      await rig.scheduler.handleRunUpdated(makeRun(`run-${i}`, 'failed', { metrics: { message: `disconnect-${i}` } }, rig.now()));
+      await rig.scheduler.handleRunUpdated(disconnect(`run-${i}`));
       expect(rig.dispatched).toHaveLength(i + 1);
-      expect(rig.dispatched[i]!.resumeCheckpointPath).toBe('/content/ckpt-200');
-      rig.scheduler.handleCheckpointSaved({ runId: `run-${i + 1}`, step: 200 + i * 50, remotePath: '/content/ckpt-200' });
+      expect(rig.dispatched[i]!.resumeCheckpointPath).toBe(`/verified/run-${i}/step-200.safetensors`);
     }
-    await rig.scheduler.handleRunUpdated(makeRun('run-4', 'failed', { metrics: { message: 'disconnect-4' } }, rig.now()));
+    await rig.scheduler.handleRunUpdated(disconnect('run-4'));
     const after4 = rig.store.getItem(item.id)!;
     expect(after4.status).toBe('failed');
     expect(after4.relayCount).toBe(MAX_AUTO_RELAYS);
@@ -1593,6 +1610,9 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
       packAndUploadDir?: ComputeProvider['packAndUploadDir'];
       uploadFile?: ComputeProvider['uploadFile'];
       downloadAndExtractDir?: ComputeProvider['downloadAndExtractDir'];
+      downloadFile?: ComputeProvider['downloadFile'];
+      execOverride?: (sessionName: string, command: string) => Awaited<ReturnType<ComputeProvider['exec']>> | undefined;
+      parseTelemetryLine?: TrainingEngine['parseTelemetryLine'];
       installResult?: { ok: boolean; exitCode: number; stdout: string; stderr: string; error?: string };
       launchResult?: { ok: boolean; exitCode: number; stdout: string; stderr: string; error?: string };
       pollResponder?: (sessionName: string, execOpts?: { signal?: AbortSignal }) => Promise<{ alive: boolean; rc: number | null }>;
@@ -1607,6 +1627,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
     const engine: TrainingEngine = {
       ...makeEngine('engine'),
       buildInstallScript: () => 'echo NOVA_INSTALL_STEP',
+      parseTelemetryLine: opts.parseTelemetryLine,
       buildLaunchScript: (spec) => {
         launchCalls.push({ datasetId: spec.datasetId, jobName: spec.jobName });
         return 'echo launch';
@@ -1632,9 +1653,12 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
       release: async (session) => { releaseCalls.push(session.name); },
       packAndUploadDir: opts.packAndUploadDir ?? (async () => ({ archiveBytes: 512, fileCount: 1 })),
       uploadFile: opts.uploadFile ?? (async () => {}),
+      downloadFile: opts.downloadFile ?? (async () => {}),
       downloadAndExtractDir: opts.downloadAndExtractDir ?? (async () => ({ downloadedBytes: 0, fileCount: 0 })),
       exec: async (session, cmd, execOpts) => {
         execCalls.push({ session: session.name, cmd, ignoreCancel: Boolean(execOpts?.ignoreCancel) });
+        const override = opts.execOverride?.(session.name, cmd);
+        if (override) return override;
         if (cmd.includes('NOVA_INSTALL_STEP') && opts.installResult) {
           return opts.installResult;
         }
@@ -2064,6 +2088,69 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
     }
   });
 
+  it('relays exactly once from a real trainer monitor disconnect through the real queue and upload entry', async () => {
+    vi.useFakeTimers();
+    const dsDir = makeTmpDir();
+    fs.writeFileSync(path.join(dsDir, 'img.txt'), 'trigger', 'utf8');
+    const harness = createFakeHarness(makeTmpDir(), { maxTotalCuBudget: 100 });
+    const bytes = makeWorkflowTestWeight(), digest = sha256(bytes);
+    const uploadedCheckpoints: Buffer[] = [];
+    let sourcePolls = 0;
+    const rig = attachRealTrainer0023(harness, {
+      datasets: [{ id: 'ds-1', name: 'ds1', localPath: dsDir }],
+      parseTelemetryLine: (line) => line.startsWith('CKPT ') ? { step: 200, checkpointPath: line.slice(5) } : null,
+      execOverride: (session, cmd) => {
+        if (cmd.includes('NOVA_CKPT_META:')) {
+          return {
+            ok: true, exitCode: 0, stderr: '',
+            stdout: 'NOVA_CKPT_META:' + JSON.stringify({ exists: true, size: bytes.length, mtimeNs: 1000, sha256: digest }),
+          };
+        }
+        if (cmd.startsWith('sha256sum -- ')) return { ok: true, exitCode: 0, stdout: digest, stderr: '' };
+        if (session !== 'gpu-1' || !cmd.includes('NOVA_POLL:')) return undefined;
+        if (sourcePolls++ > 0) throw new Error('runtime disconnected');
+        const source = Array.from(harness.runs.values()).find((run) => run.session?.name === session)!;
+        const chunk = `CKPT ${source.remoteRunDir}/output/step-200.safetensors\n`;
+        return {
+          ok: true, exitCode: 0, stderr: '',
+          stdout: 'NOVA_POLL:' + JSON.stringify({ offset: chunk.length, size: chunk.length, alive: true, rc: null, chunk, partial: false }),
+        };
+      },
+      downloadFile: async (_session, _remote, local) => { fs.writeFileSync(local, bytes); },
+      uploadFile: async (_session, local, remote) => {
+        if (remote.endsWith('/step-200.safetensors')) uploadedCheckpoints.push(fs.readFileSync(local));
+      },
+    });
+    try {
+      await rig.activate();
+      const queued = ((await harness.invoke('POST', '/queue', {
+        title: 'relay-after-confirmed-disconnect', kind: 'train_single', autoRelayOnDisconnect: true,
+        payload: { engineId: 'engine', datasetId: 'ds-1', hardware: 'L4', steps: 500 },
+      })).body as { item: WorkflowQueueItem }).item;
+      const sourceId = queued.activeRunId!;
+      await vi.waitFor(() => expect(harness.runs.get(sourceId)?.metrics).toMatchObject({
+        lastSyncedCheckpoint: { runId: sourceId, sha256: digest, verified: true },
+      }));
+      await vi.advanceTimersByTimeAsync(12_000);
+      await vi.waitFor(() => expect(rig.launchCalls).toHaveLength(2));
+      const failedSource = harness.runs.get(sourceId)!;
+      expect(failedSource).toMatchObject({ status: 'failed', metrics: { failureKind: 'disconnect', relayEligible: true } });
+      harness.emit({ type: 'run.updated', run: failedSource });
+      harness.emit({ type: 'run.updated', run: failedSource });
+      await vi.advanceTimersByTimeAsync(0);
+      const snapshot = (await harness.invoke('GET', '/state')).body as WorkflowStateSnapshot;
+      const item = snapshot.items.find((candidate) => candidate.id === queued.id)!;
+      expect(item.relayCount).toBe(1);
+      expect(item.activeDispatchKey).toBe(`${queued.id}:r1`);
+      expect(rig.acquireCalls).toHaveLength(2);
+      expect(uploadedCheckpoints).toEqual([bytes]);
+      expect(rig.releaseCalls).toEqual([]);
+    } finally {
+      await harness.disposeAll();
+      vi.useRealTimers();
+    }
+  });
+
   it('preserves non-G4 cost protection, normal completion, zero-data-loss guard, early stop ignoreCancel and G4 foreign-account zero-release', async () => {
     const dsDir = makeTmpDir();
     fs.writeFileSync(path.join(dsDir, 'img.txt'), 'trigger', 'utf8');
@@ -2092,24 +2179,27 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
     expect(l4FailRun.metrics.autoStopped).toBe(true);
     await l4FailHarness.disposeAll();
 
-    // 2. Normal completion on L4 releases when artifact download is non-empty, keeps GPU when download is empty
+    // 2. Complete verified delivery on L4 can release; a missing inventory keeps the session.
     const normHarness = createFakeHarness(makeTmpDir(), { maxTotalCuBudget: 100 });
-    let dlCount = 0;
+    const weight = makeWorkflowTestWeight();
+    const log = Buffer.from('training finished\n', 'utf8');
     const normRig = attachRealTrainer0023(normHarness, {
       datasets: [{ id: 'ds-1', name: 'ds1', localPath: dsDir }],
       pollResponder: async () => ({ alive: false, rc: 0 }),
-      downloadAndExtractDir: async (_session, _remoteDir, localDir) => {
-        dlCount += 1;
-        if (dlCount === 1) {
-          fs.mkdirSync(localDir, { recursive: true });
-          const header = Buffer.from(JSON.stringify({ w: { dtype: 'F32', shape: [1], data_offsets: [0, 4] } }), 'utf8');
-          const lenBuf = Buffer.alloc(8);
-          lenBuf.writeBigUInt64LE(BigInt(header.length), 0);
-          const payload = Buffer.concat([lenBuf, header, Buffer.alloc(4)]);
-          fs.writeFileSync(path.join(localDir, 'model.safetensors'), payload);
-          return { downloadedBytes: payload.length, fileCount: 1 };
-        }
-        return { downloadedBytes: 0, fileCount: 0 };
+      execOverride: (session, cmd) => {
+        if (!cmd.includes('NOVA_DELIVERY_INVENTORY:BEGIN')) return undefined;
+        const remoteRunDir = cmd.match(/\bR='([^']+)'/)?.[1];
+        if (session !== 'gpu-1' || !remoteRunDir) return { ok: false, exitCode: 1, stdout: '', stderr: 'inventory unavailable' };
+        const inventory = [
+          'BEGIN',
+          `FILE:weight:${weight.length}:${sha256(weight)}:model.safetensors`,
+          `LOG:${log.length}:${sha256(log)}:${remoteRunDir}/train.log`,
+          'END',
+        ].map((line) => `NOVA_DELIVERY_INVENTORY:${line}`).join('\n');
+        return { ok: true, exitCode: 0, stdout: inventory, stderr: '' };
+      },
+      downloadFile: async (_session, remoteFile, localFile) => {
+        fs.writeFileSync(localFile, remoteFile.endsWith('/train.log') ? log : weight);
       },
     });
     await normRig.activate();
@@ -2126,7 +2216,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
     await vi.waitFor(async () => {
       const snap = (await normHarness.invoke('GET', '/state')).body as WorkflowStateSnapshot;
       expect(snap.items.find((i) => i.id === ok1.id)?.status).toBe('completed');
-      // P09 strict zero-data-loss guard marks empty artifact recovery as 'failed' and keeps GPU alive.
+      // Missing verified remote inventory keeps this job failed and retains its session.
       expect(snap.items.find((i) => i.id === ok2.id)?.status).toBe('failed');
     }, { timeout: 3000 });
     await flushMicrotasks();

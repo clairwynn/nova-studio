@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import {
-  defineServerPlugin,
+  AutoRelayCheckpointSchema, defineServerPlugin,
   type PluginContext,
   type PluginDiagnosticItem,
   type PluginServerModule,
@@ -109,7 +109,8 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
         enqueue: async (req) => {
           const parsed = EnqueueJobInputSchema.safeParse(req);
           if (!parsed.success) throw new Error(formatZodError(parsed.error.issues));
-          const item = await scheduler.enqueue(parsed.data);
+          const checkpoint = req.relayCheckpoint === undefined ? undefined : AutoRelayCheckpointSchema.parse(req.relayCheckpoint);
+          const item = await scheduler.enqueue({ ...parsed.data, relayCheckpoint: checkpoint });
           return { queueId: item.id };
         },
         listQueue: async () => store.listSdkQueue(),
