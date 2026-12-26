@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { AutoRelayCheckpoint, AutomationJobKind, AutomationQueueItemStatus, NovaEvent, RelayCheckpointValidation, RunRecord } from '@nova/plugin-sdk';
+import type { AutoRelayCheckpoint, AutomationJobKind, AutomationQueueItemStatus, NovaEvent, RelayCheckpointValidation, RunRecord, TrainingDiagnosticCode } from '@nova/plugin-sdk';
 
 export const WORKFLOW_PLUGIN_ID = 'nova.workflow-automation';
 export const MAX_GRID_COMBINATIONS = 12;
@@ -111,6 +111,7 @@ export interface QueueItemResultMetrics {
   finalLoss?: number | null; finalStep?: number | null; totalSteps?: number | null;
   durationSec?: number | null; samplePreviewUrl?: string | null; spentCu?: number;
   localOutputPath?: string | null; driveOutputPath?: string | null;
+  diagnosticCode?: TrainingDiagnosticCode;
 }
 
 export interface WorkflowQueueItem {
@@ -181,6 +182,7 @@ export interface GridComparisonRow {
   queueId: string; batchId: string; title: string; status: QueueItemStatus;
   learningRate: number | null; loraRank: number | null; steps: number | null;
   finalLoss: number | null; durationSec: number | null; samplePreviewUrl: string | null;
+  diagnosticCode?: TrainingDiagnosticCode;
   runId: string | null; spentCu: number;
 }
 

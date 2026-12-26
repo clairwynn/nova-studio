@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { AutoRelayCheckpointSchema, type AutoRelayCheckpoint, type PluginContext, type RunRecord } from '@nova/plugin-sdk';
+import { AutoRelayCheckpointSchema, isTrainingDiagnosticCode, type AutoRelayCheckpoint, type TrainingDiagnosticCode, type PluginContext, type RunRecord } from '@nova/plugin-sdk';
 import { z } from 'zod';
 import {
   GridParamsSchema,
@@ -21,6 +21,7 @@ const QueueMetricsSchema = z.object({
   spentCu: z.number().nonnegative().optional(),
   localOutputPath: z.string().nullable().optional(),
   driveOutputPath: z.string().nullable().optional(),
+  diagnosticCode: z.custom<TrainingDiagnosticCode>(isTrainingDiagnosticCode).optional().catch(undefined),
 });
 
 export const WorkflowQueueItemSchema = z.object({

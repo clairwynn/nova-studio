@@ -4,7 +4,7 @@
   "name": "Anima LoRA（Colab L4 预设）",
   "family": "anima",
   "engineAdapter": "ai-toolkit-anima",
-  "tags": ["anime", "dit", "l4-verified"],
+  "tags": ["anime", "dit", "l4-reference"],
   "isBuiltin": true,
   "assets": [
     {
@@ -74,11 +74,40 @@
       "defaultValue": "qfloat8",
       "options": [
         { "label": "qfloat8（推荐）", "value": "qfloat8" },
-        { "label": "fp8", "value": "fp8" }
+        { "label": "fp8", "value": "fp8" },
+        { "label": "不量化", "value": "none" }
+      ]
+    },
+    {
+      "key": "scheduler",
+      "label": "学习率调度器",
+      "type": "select",
+      "defaultValue": "constant",
+      "options": [
+        { "label": "Constant", "value": "constant" },
+        { "label": "Cosine", "value": "cosine" }
+      ]
+    },
+    {
+      "key": "dtype",
+      "label": "计算精度",
+      "type": "select",
+      "defaultValue": "bf16",
+      "options": [
+        { "label": "BF16", "value": "bf16" },
+        { "label": "FP16", "value": "fp16" },
+        { "label": "FP32", "value": "fp32" }
       ]
     }
   ],
   "conflictRules": [
+    {
+      "id": "t4-bf16-unsupported",
+      "when": { "hardware": "T4", "dtype": "bf16" },
+      "severity": "warning",
+      "message": "T4 不支持原生 BF16，请选用 FP16",
+      "autoFixPatch": { "dtype": "fp16" }
+    },
     {
       "id": "anima-no-quant-24g",
       "when": { "quantizeMode": "none", "maxVramGb": 24 },

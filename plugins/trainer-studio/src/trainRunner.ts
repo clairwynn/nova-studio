@@ -110,7 +110,7 @@ export function createTrainStartController(
   cleanupControl: (runId: string) => void, getLocalOutputRoot: () => string,
 ): TrainStartController {
   const idempotencyRunIds = new Map<string, string>();
-  const inflightStarts = new Map<string, Promise<StartTrainInternalResult>>();
+  const inflightStarts = new Map<string, { expectedAccountId: string; promise: Promise<StartTrainInternalResult> }>();
   let startInFlight = false;
 
   const findRunByIdempotencyKey = (rawKey: string): RunRecord | null => {
@@ -136,9 +136,11 @@ export function createTrainStartController(
     const idempotencyKey = normalizeTrimmed(opts?.idempotencyKey) || normalizeTrimmed(rawBody._idempotencyKey);
     if (idempotencyKey) {
       const existing = findRunByIdempotencyKey(idempotencyKey);
-      if (existing) return { ok: true, status: 200, run: existing, deduplicated: true };
       const pending = inflightStarts.get(idempotencyKey);
-      if (pending) { const res = await pending; return res.ok ? { ...res, deduplicated: true } : res; }
+      const boundId = existing ? normalizeTrimmed(existing.config?.expectedAccountId) : pending?.expectedAccountId;
+      if (boundId !== undefined && boundId !== expectedAccountId) return { ok: false, status: 409, error: '相同请求已绑定不同的核准账号，已拒绝启动' };
+      if (existing) return { ok: true, status: 200, run: existing, deduplicated: true };
+      if (pending) { const res = await pending.promise; return res.ok ? { ...res, deduplicated: true } : res; }
     }
 
     const executeStart = async (): Promise<StartTrainInternalResult> => {
@@ -158,6 +160,7 @@ export function createTrainStartController(
       try {
         const provider = ctx.registry.getComputeProvider(body.providerId);
         if (!provider) return { ok: false, status: 400, error: '未启用任何算力插件，请先在插件中心启用云端算力插件' };
+        if (expectedAccountId && provider.supportsAccountBoundAcquire !== true) return { ok: false, status: 409, error: '当前算力插件无法在开卡时核对核准账号，已拒绝启动' };
         if (!provider.packAndUploadDir || !provider.downloadAndExtractDir) return { ok: false, status: 400, error: `算力插件「${provider.displayName}」未实现目录分片上传/下载能力，暂不支持云端训练` };
         const engine = ctx.registry.getTrainingEngine(body.engineId);
         if (!engine) return { ok: false, status: 400, error: `找不到或未启用训练器引擎：${body.engineId}` };
@@ -167,7 +170,6 @@ export function createTrainStartController(
         if (!dsResolved) return { ok: false, status: 400, error: `找不到数据集：${body.datasetId}` };
         const { dataset, provider: dsProvider } = dsResolved;
         const dsHealth = await readDatasetHealth(dsProvider, dataset.id);
-
         const reused = await inspectReusedSession(provider, body.reuseSession, body.hardware, expectedAccountId);
         if (!reused.ok) return { ok: false, status: 400, error: reused.error };
         const effectiveHardware = reused.hardware, reusedGpuName = reused.gpuName;
@@ -198,7 +200,6 @@ export function createTrainStartController(
         const blockingError = estimate.conflicts.find((c) => c.severity === 'error');
         if (blockingError) return { ok: false, status: 400, error: blockingError.message, preflightReport: preReport, conflicts: estimate.conflicts, estimate };
         if (opts?.signal?.aborted) return { ok: false, status: 400, error: '启动请求已取消' };
-
         const rc = estimate.resolvedConfig;
         const resumePath = typeof rc.resumeCheckpointPath === 'string' ? rc.resumeCheckpointPath : '';
         let resumeFingerprint: WeightFingerprint | undefined;
@@ -272,7 +273,7 @@ export function createTrainStartController(
 
     if (!idempotencyKey) return executeStart();
     const promise = executeStart();
-    inflightStarts.set(idempotencyKey, promise);
+    inflightStarts.set(idempotencyKey, { expectedAccountId, promise });
     try { return await promise; } finally { inflightStarts.delete(idempotencyKey); }
   };
 

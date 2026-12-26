@@ -6,8 +6,10 @@ import {
 } from './artifactPolicy.js';
 import { executeDeliveryTransaction, recordBlockedDelivery, type ExecuteDeliveryTransactionOptions } from './delivery.js';
 import { buildGracefulWeightPolicy } from './deliveryRequirements.js';
+import { readTrainingSecrets, redactManifestText } from './manifestRedaction.js';
 import type { ActiveRunControl, GracefulStopOutcome, TrainerRunMetrics } from './monitor.js';
 import { isProtectedGpu, shouldAutoStopAfterFinish } from './policy.js';
+import { deliveryFailureDiagnostic } from './trainingDiagnosis.js';
 
 export { parseWeightStep } from './artifactPolicy.js';
 
@@ -92,6 +94,7 @@ function getGracefulFailureReason(ctrl: ActiveRunControl): string | null {
 
 export async function finishCancelledRun(opts: FinishMonitorOptions, duringRecovery = false): Promise<void> {
   const { ctx, run, ctrl, provider, session } = opts;
+  const secrets = readTrainingSecrets(ctx);
   const protectedSession = isProtectedGpu(session.hardware, session.gpuName) || Boolean(session.reused);
   const rawStopCard = shouldAutoStopAfterFinish({
     autoStop: run.autoStop, reused: Boolean(session.reused), downloadedLocal: false, syncedDrive: false,
@@ -104,7 +107,7 @@ export async function finishCancelledRun(opts: FinishMonitorOptions, duringRecov
   let releasedOk = false;
   if (stopCard) {
     try { await provider.release(session); releasedOk = true; }
-    catch (err) { ctx.runs.appendLog(run.id, 'warn', `[!] 停止训练后释放云卡失败，请前往云端算力页手动确认：${err instanceof Error ? err.message : String(err)}`); }
+    catch (err) { ctx.runs.appendLog(run.id, 'warn', `[!] 停止训练后释放云卡失败，请前往云端算力页手动确认：${redactManifestText(err instanceof Error ? err.message : String(err), secrets)}`); }
   }
   const message = duringRecovery
     ? (stopCard ? (releasedOk ? '回收阶段已中止并释放云卡' : '回收阶段已中止（释放云卡时出现警告，请核查）') : '回收阶段已中止（保留云卡）')
@@ -134,9 +137,12 @@ function buildDeliveryFailureMessage(
 
 export async function finishCompletedOrGracefulRun(opts: FinishMonitorOptions): Promise<void> {
   const { ctx, run, ctrl, provider, session, remoteOutputDir } = opts;
+  const secrets = readTrainingSecrets(ctx);
+  const redact = (text: string) => redactManifestText(text, secrets);
   if (ctrl.pluginDisposing) return;
   const strictRecovery = opts.requireVerifiedRecovery === true || ctrl.gracefulStopRequested === true || opts.checkpointSyncTimedOut === true;
-  const failGraceful = (reason: string): void => {
+  const failGraceful = (rawReason: string): void => {
+    const reason = redact(rawReason);
     ctx.runs.appendLog(run.id, 'error', `[!] 优雅早停失败，已保留云卡未自动停卡：${reason}`);
     ctx.runs.updateRun(run.id, {
       status: 'failed',
@@ -201,19 +207,19 @@ export async function finishCompletedOrGracefulRun(opts: FinishMonitorOptions): 
 
   if (!tx.ok) {
     const failureMsg = buildDeliveryFailureMessage(Boolean(ctrl.gracefulStopRequested), tx.failureReason, Boolean(resumeFp), tx.errorCode);
-    ctx.runs.appendLog(run.id, 'error', `[!] 零丢数据守卫生效：${failureMsg}（已保留云卡 ${session.name}，远端产物位于 ${remoteOutputDir}）`);
+    ctx.runs.appendLog(run.id, 'error', redact(`[!] 零丢数据守卫生效：${failureMsg}（已保留云卡 ${session.name}，远端产物位于 ${remoteOutputDir}）`));
     if (strictRecovery) {
       ctx.runs.updateRun(run.id, {
         status: 'failed',
         metrics: {
           message: failureMsg, autoStopped: false, failureKind: 'delivery_failed', relayEligible: false,
-          deliveryState: tx.deliveryState,
+          deliveryState: tx.deliveryState, trainingDiagnostic: deliveryFailureDiagnostic(),
           localOutputPath: tx.downloadedLocal ? tx.localOutputPath : undefined,
           driveOutputPath: tx.syncedDrive ? tx.driveOutputPath : undefined,
           authUrl: undefined, authAccountEmail: undefined,
         } as TrainerRunMetrics,
       });
-      ctx.events.emit({ type: 'notification', level: 'error', title: `产物回传失败：${run.title}`, body: `${failureMsg}（云卡 ${session.name}）` });
+      ctx.events.emit({ type: 'notification', level: 'error', title: redact(`产物回传失败：${run.title}`), body: redact(`${failureMsg}（云卡 ${session.name}）`) });
     } else {
       ctx.runs.updateRun(run.id, {
         status: 'completed',
@@ -233,7 +239,7 @@ export async function finishCompletedOrGracefulRun(opts: FinishMonitorOptions): 
       autoStopped = true;
       ctx.runs.appendLog(run.id, 'info', '[+] 全部必需目标已核验并落盘，自动停卡释放计费完成');
     } catch (err) {
-      ctx.runs.appendLog(run.id, 'warn', `[!] 产物已落盘，但自动停卡释放失败，请前往云端算力页手动停止：${err instanceof Error ? err.message : String(err)}`);
+      ctx.runs.appendLog(run.id, 'warn', `[!] 产物已落盘，但自动停卡释放失败，请前往云端算力页手动停止：${redact(err instanceof Error ? err.message : String(err))}`);
     }
   } else if (run.autoStop && !session.reused && !isProtectedGpu(session.hardware, session.gpuName)) {
     ctx.runs.appendLog(run.id, 'warn', `[!] 交付校验或必需归档未全绿，已强制保留云卡 ${session.name}`);
@@ -244,7 +250,7 @@ export async function finishCompletedOrGracefulRun(opts: FinishMonitorOptions): 
     status: 'completed',
     metrics: {
       message, localOutputPath: tx.localOutputPath, driveOutputPath: tx.driveOutputPath,
-      deliveryState: tx.deliveryState, autoStopped, authUrl: undefined, authAccountEmail: undefined,
+      deliveryState: tx.deliveryState, trainingDiagnostic: null, autoStopped, authUrl: undefined, authAccountEmail: undefined,
     } as TrainerRunMetrics,
   });
   const notifyBody = tx.syncedDrive
@@ -252,7 +258,7 @@ export async function finishCompletedOrGracefulRun(opts: FinishMonitorOptions): 
     : `产物已核验并保存至 ${tx.localOutputPath ?? opts.localOutputDir}`;
   ctx.events.emit({
     type: 'notification', level: 'success',
-    title: ctrl.gracefulStopRequested ? `优雅早停完成：${run.title}` : `训练完成：${run.title}`,
-    body: notifyBody,
+    title: redact(ctrl.gracefulStopRequested ? `优雅早停完成：${run.title}` : `训练完成：${run.title}`),
+    body: redact(notifyBody),
   });
 }

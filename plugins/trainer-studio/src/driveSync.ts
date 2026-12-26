@@ -4,7 +4,7 @@ import {
   isResumeInputSameBaseName, isUnchangedResumeInput, normalizeArtifactRelPath,
   resolveResumeInputFingerprint, type WeightFingerprint,
 } from './artifactPolicy.js';
-import type { RunManifestArtifactEntry } from './manifestRedaction.js';
+import { readTrainingSecrets, redactManifestText, type RunManifestArtifactEntry, type SecretInputList } from './manifestRedaction.js';
 import type { ActiveRunControl } from './monitor.js';
 import { shQuote } from './policy.js';
 
@@ -25,6 +25,7 @@ export interface BuildDriveSyncScriptOptions {
   remoteOutputDir: string; driveOutputDir: string; reusedSession: boolean; resumeInputSha256?: string; expectedWeights?: readonly RunManifestArtifactEntry[];
 }
 export interface DriveSyncOptions {
+  secrets?: SecretInputList;
   ctx: PluginContext; run: RunRecord; ctrl: ActiveRunControl; provider: ComputeProvider; session: ComputeSession;
   remoteOutputDir: string; useDrive: boolean; driveOutputDir?: string;
   resumeInputFingerprint?: WeightFingerprint | null;
@@ -245,6 +246,7 @@ function buildDriveFailureReason(
 export async function syncOutputsToDrive(opts: DriveSyncOptions): Promise<DriveSyncResult> {
   const { ctx, run, ctrl, provider, session, remoteOutputDir, driveOutputDir } = opts;
   if (!opts.useDrive || !driveOutputDir || ctrl.cancelled) return { syncedDrive: false, driveWeights: [] };
+  const secrets = opts.secrets ?? readTrainingSecrets(ctx);
   const ctrlWithFp = ctrl as ActiveRunControl & { resumeInputFingerprint?: WeightFingerprint };
   const resumeFp = opts.resumeInputFingerprint !== undefined
     ? opts.resumeInputFingerprint : resolveResumeInputFingerprint(run, ctrlWithFp.resumeInputFingerprint);
@@ -274,12 +276,12 @@ export async function syncOutputsToDrive(opts: DriveSyncOptions): Promise<DriveS
       return { syncedDrive: true, driveWeights: filtered, readbackVerified: true, flushFailed: false, skippedCorruptCount };
     }
     const stepFilteredOut = parsed.verifiedWeights.length > 0 && filtered.length === 0;
-    const failureReason = !receiptMatches && parsed.hasSyncedMarker && !parsed.hasFlushFailedMarker && !parsed.hasFlushAbortedMarker
-      ? 'Drive 读回结果与冻结权重清单不一致，已保留云卡' : buildDriveFailureReason(parsed, execClean, syncRes.exitCode, syncRes.error, stepFilteredOut, readbackVerified, flushFailed);
+    const failureReason = redactManifestText(!receiptMatches && parsed.hasSyncedMarker && !parsed.hasFlushFailedMarker && !parsed.hasFlushAbortedMarker
+      ? 'Drive 读回结果与冻结权重清单不一致，已保留云卡' : buildDriveFailureReason(parsed, execClean, syncRes.exitCode, syncRes.error, stepFilteredOut, readbackVerified, flushFailed), secrets);
     ctx.runs.appendLog(run.id, 'warn', `[!] ${failureReason}`);
     return { syncedDrive: false, driveWeights: [], failureReason, readbackVerified, flushFailed, skippedCorruptCount };
   } catch (err) {
-    const failureReason = `Drive 同步异常：${err instanceof Error ? err.message : String(err)}`;
+    const failureReason = redactManifestText(`Drive 同步异常：${err instanceof Error ? err.message : String(err)}`, secrets);
     ctx.runs.appendLog(run.id, 'warn', `[!] ${failureReason}`);
     return { syncedDrive: false, driveWeights: [], failureReason, readbackVerified: false, flushFailed: false, skippedCorruptCount: 0 };
   }

@@ -87,7 +87,7 @@ export interface WizardFormState {
   disableSampling: boolean; sampleEvery: number; samplePrompts: string[];
   resumeCheckpointPath: string; modelNameOrPath: string; extraConfig: Record<string, unknown>;
   providerId: string; hardware: GpuTier; highMem: boolean; minVramGb: number; reuseSession: string;
-  retryIntervalSec: number; maxAttempts: number; useCloudCache: boolean; preferMirror: boolean;
+  retryIntervalSec: number; maxAttempts: number; useCloudCache: boolean; preferMirror: boolean; autoRetry?: boolean; expectedAccountId?: string;
   useDrive: boolean; driveSubdir: string; autoStopOnFinish: boolean; enableSmokeTest: boolean;
 }
 
@@ -104,7 +104,7 @@ export interface StartTrainRequest {
   jobName: string; engineId: string; profileId?: string; recipeId: string;
   datasetId: string; datasetProviderId?: string; providerId?: string;
   hardware: GpuTier; highMem?: boolean; minVramMib: number; reuseSession?: string;
-  autoRetry: boolean; retryIntervalSec: number; maxAttempts: number;
+  autoRetry: boolean; retryIntervalSec: number; maxAttempts: number; expectedAccountId?: string;
   useDrive: boolean; driveSubdir: string; autoStopOnFinish: boolean; enableSmokeTest: boolean;
   useCloudCache?: boolean; preferMirror?: boolean;
   triggerWord: string; steps: number; loraRank: number; learningRate: number;

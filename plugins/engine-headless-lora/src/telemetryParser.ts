@@ -1,9 +1,10 @@
-import type { TrainProgressEvent, TrainTelemetryEvent } from '@nova/plugin-sdk';
+import { readNonFiniteTrainingLoss, type TrainProgressEvent, type TrainTelemetryEvent } from '@nova/plugin-sdk';
 
 export const MAX_TELEMETRY_LINE_LENGTH = 262_144;
 const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 
-const LOSS_RE = /(?:\b(?:avr_|avg_|train_)?loss)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?(?:e[-+]?\d+)?)/i;
+const LOSS_RE = /\b(?:avr_|avg_|train_)?loss\s*[:=]\s*([+-]?(?:nan|inf(?:inity)?|(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?))(?![\w.])/i;
+const VALIDATION_LOSS_RE = /\b(?:validation|val|eval)[ _-]loss\s*[:=]\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?)(?![\w.])/i;
 const LR_RE = /(?:\b(?:lr|learning_rate))\s*[:=]\s*([0-9]+(?:\.[0-9]+)?(?:e[-+]?\d+)?)/i;
 const SPEED_RE = /([0-9]+(?:\.[0-9]+)?\s*(?:s\/it|it\/s))/i;
 const STEP_RATIO_RE = /(?<![\d/])(?:\bstep\s*[:=]?\s*|\|\s*)?(\d+)\s*\/\s*(\d+)(?![\d/])/i;
@@ -75,7 +76,9 @@ export function parseHeadlessTelemetryLine(rawLine: string): TrainTelemetryEvent
   const line = stripped.trim();
   if (!line) return null;
 
-  const lossMatch = line.match(LOSS_RE);
+  const validationMatch = line.match(VALIDATION_LOSS_RE);
+  const validationLoss = parseFinite(validationMatch?.[1]);
+  const lossMatch = (validationMatch ? line.replace(VALIDATION_LOSS_RE, '') : line).match(LOSS_RE);
   const lrMatch = line.match(LR_RE);
   const speedMatch = line.match(SPEED_RE);
   const vramUsedGb = parseVramUsedGb(line);
@@ -111,7 +114,10 @@ export function parseHeadlessTelemetryLine(rawLine: string): TrainTelemetryEvent
     }
   }
 
-  const loss = parseFinite(lossMatch?.[1]);
+  const lossToken = lossMatch?.[1];
+  const loss = parseFinite(lossToken);
+  const lossIssue = lossToken && loss === undefined
+    ? readNonFiniteTrainingLoss(lossToken) ?? readNonFiniteTrainingLoss(Number(lossToken)) : undefined;
   const lr = parseFinite(lrMatch?.[1]);
   const speedText = !isDownloadNoise && speedMatch?.[1] ? speedMatch[1] : undefined;
 
@@ -128,6 +134,14 @@ export function parseHeadlessTelemetryLine(rawLine: string): TrainTelemetryEvent
   }
   if (loss !== undefined) {
     event.loss = loss;
+    hasField = true;
+  }
+  if (lossIssue) {
+    event.lossIssue = lossIssue;
+    hasField = true;
+  }
+  if (validationLoss !== undefined && validationLoss >= 0) {
+    event.validationLoss = validationLoss;
     hasField = true;
   }
   if (lr !== undefined && lr >= 0) {

@@ -37,6 +37,7 @@ function toValidLossPoint(item: unknown): LossHistoryPoint | null {
   if (!isRecord(item) || !isFiniteNum(item.step) || !isFiniteNum(item.loss)) return null;
   const point: LossHistoryPoint = { step: item.step, loss: item.loss };
   if (isFiniteNum(item.ts)) point.ts = item.ts;
+  if (isFiniteNum(item.validationLoss) && item.validationLoss >= 0) point.validationLoss = item.validationLoss;
   return point;
 }
 
@@ -60,6 +61,8 @@ export function appendLossHistoryPoints(
       const last = next[next.length - 1];
       if (!last || last.step !== point.step || last.loss !== point.loss) {
         next.push(point);
+      } else if (point.validationLoss !== undefined) {
+        last.validationLoss = point.validationLoss;
       }
     }
   }

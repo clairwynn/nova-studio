@@ -1,12 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import type { ComputeProvider, ComputeSession, PluginContext, RunRecord, StorageCloudProvider, TrainingEngine } from '@nova/plugin-sdk';
 import { classifyArtifactPath, computeFileSha256, normalizeArtifactRelPath, type WeightFingerprint } from './artifactPolicy.js';
 import { downloadAndVerifyDeliveryStaging, type DeliveryProgressInfo, type DeliveryStagingErrorCode, type ExcludedWeightFingerprint } from './deliveryChunked.js';
 import { commitStagingAtomically, realOrRes, rmSafe, snapshotPreExistingWeights, verifyFrozenDelivery } from './deliveryFiles.js';
 import { buildDeliveryRequirements, isDeliveryRequirements, selectDeliveryWeights, type DeliveryRequirements, type GracefulWeightPolicy } from './deliveryRequirements.js';
 import { resolveExternalTargets, runExternalTargets } from './deliveryTargets.js';
-import { buildAndSerializeRunManifest, type RunManifestArtifactEntry } from './manifestRedaction.js';
+import { buildAndSerializeRunManifest, isSafeArtifactPathForRecord, readTrainingSecrets, redactManifestText, type RunManifestArtifactEntry } from './manifestRedaction.js';
 import type { ActiveRunControl, TrainerRunMetrics } from './monitor.js';
 import { sanitizeJobName } from './policy.js';
 
@@ -81,10 +82,20 @@ function toDeliveredLoraPaths(relWeights: readonly string[], localOutputDir: str
   const inside = Boolean(relDir) && !relDir.startsWith('..') && !path.isAbsolute(relDir);
   return relWeights.map((raw) => { const c = normalizeArtifactRelPath(raw); return !c ? '' : inside ? `${relDir}/${c}` : c; }).filter(Boolean);
 }
-function collectSecrets(ctx: PluginContext, extra?: readonly (string | undefined)[]): string[] {
-  const list: (string | undefined)[] = [...(extra ?? [])];
-  if (typeof ctx.settings?.getCore === 'function') for (const k of ['hfToken', 'civitaiToken', 'modelscopeToken']) { try { list.push(ctx.settings.getCore<string>(k, '')); } catch { /* ignore */ } }
-  return list.filter((s): s is string => typeof s === 'string' && s.trim().length >= 4);
+function safeDeliveryRequirements(requirements: DeliveryRequirements, safePath: (value: string) => boolean): DeliveryRequirements | undefined {
+  const { remoteOutputDir, remoteRunDir, localOutputDir, driveOutputDir, gracefulWeightPolicy } = requirements;
+  if ([remoteOutputDir, remoteRunDir, localOutputDir, driveOutputDir].some((p) => p && !safePath(p))) return undefined;
+  const resume = requirements.resumeInputFingerprint;
+  if (resume && (!safePath(resume.baseName) || (resume.remoteRelPath && !safePath(resume.remoteRelPath)))) return undefined;
+  return {
+    ...requirements,
+    expectedSamplePaths: requirements.expectedSamplePaths.filter(safePath),
+    excludeWeightFingerprints: requirements.excludeWeightFingerprints.filter((entry) => !entry.relPath || safePath(entry.relPath)),
+    ...(gracefulWeightPolicy ? { gracefulWeightPolicy: {
+      ...gracefulWeightPolicy, knownBeforeStop: gracefulWeightPolicy.knownBeforeStop.filter(safePath),
+      expectedCheckpoint: safePath(gracefulWeightPolicy.expectedCheckpoint) ? gracefulWeightPolicy.expectedCheckpoint : '',
+    } } : {}),
+  };
 }
 function persistAndMaybeEmit(ctx: PluginContext, runId: string, jobName: string, state: RunDeliveryState, opts: { status?: RunRecord['status']; localOut?: string; driveOut?: string; message?: string }): void {
   const emitted = scoped(emittedByRuns, ctx, () => new Set<string>());
@@ -92,7 +103,7 @@ function persistAndMaybeEmit(ctx: PluginContext, runId: string, jobName: string,
   if (shouldEmit) { emitted.add(runId); state.deliveredEventEmitted = true; }
   const metrics = { deliveryState: state, ...(opts.localOut ? { localOutputPath: opts.localOut } : {}), ...(opts.driveOut ? { driveOutputPath: opts.driveOut } : {}), ...(opts.message ? { message: opts.message } : {}) } as TrainerRunMetrics;
   ctx.runs.updateRun(runId, opts.status ? { status: opts.status, metrics } : { metrics });
-  if (shouldEmit) ctx.events.emit({ type: 'train.artifact.delivered', runId, jobName, loraFiles: [...state.loraFiles], comfyImported: state.comfyImported });
+  if (shouldEmit) ctx.events.emit({ type: 'train.artifact.delivered', runId, jobName: redactManifestText(jobName, readTrainingSecrets(ctx)), loraFiles: [...state.loraFiles], comfyImported: state.comfyImported });
 }
 
 function prepareDelivery(opts: ExecuteDeliveryTransactionOptions) {
@@ -118,7 +129,7 @@ function prepareDelivery(opts: ExecuteDeliveryTransactionOptions) {
 }
 
 function failLocalDelivery(
-  ctx: PluginContext, runId: string, requiredTargets: DeliveryTargetId[], requirements: DeliveryRequirements,
+  ctx: PluginContext, runId: string, requiredTargets: DeliveryTargetId[], requirements: DeliveryRequirements | undefined,
   reason: string, retryable: boolean, errorCode?: DeliveryStagingErrorCode,
 ): DeliveryTransactionResult {
   const state: RunDeliveryState = { deliveryVerified: false, archivedAllRequiredTargets: false, requiredTargets, completedTargets: [],
@@ -129,23 +140,30 @@ function failLocalDelivery(
 
 export function recordBlockedDelivery(opts: ExecuteDeliveryTransactionOptions, reason: string): DeliveryTransactionResult {
   const { run, requiredTargets, requirements } = prepareDelivery(opts);
-  return failLocalDelivery(opts.ctx, run.id, requiredTargets, requirements, reason, !opts.ctrl.cancelled && !opts.ctrl.abort.signal.aborted);
+  const secrets = [...readTrainingSecrets(opts.ctx), ...(opts.secrets ?? [])];
+  const safe = safeDeliveryRequirements(requirements, (p) => isSafeArtifactPathForRecord(p, secrets));
+  return failLocalDelivery(opts.ctx, run.id, requiredTargets, safe, redactManifestText(reason, secrets), Boolean(safe) && !opts.ctrl.cancelled && !opts.ctrl.abort.signal.aborted);
 }
 
 export async function executeDeliveryTransaction(opts: ExecuteDeliveryTransactionOptions): Promise<DeliveryTransactionResult> {
   const { ctx, ctrl, provider, session } = opts;
-  const { run, cfg, jobName, safeJobName, strictRecovery, requirements, storageProvider, extTargets, requiredTargets } = prepareDelivery(opts);
+  const { run, cfg, jobName, safeJobName, strictRecovery, requirements: rawRequirements, storageProvider, extTargets, requiredTargets } = prepareDelivery(opts);
+  const secrets = [...readTrainingSecrets(ctx), ...(opts.secrets ?? [])];
+  const redact = (text: string) => redactManifestText(text, secrets);
+  const canRecordArtifactPath = (value: string) => isSafeArtifactPathForRecord(value, secrets);
+  const requirements = safeDeliveryRequirements(rawRequirements, canRecordArtifactPath);
+  if (!requirements) return failLocalDelivery(ctx, run.id, requiredTargets, undefined, '交付目录含敏感信息，请核对目录配置', false, 'INVALID_PATH');
   const { remoteOutputDir, remoteRunDir, localOutputDir, driveOutputDir, resumeInputFingerprint, requireCompleteDelivery } = requirements;
   const outputRoot = resolveOutputRoot(ctx, opts.localOutputRoot);
   const filterVerifiedWeights = (candidates: readonly string[]) => selectDeliveryWeights(candidates, requirements);
   const failLocal = (reason: string, retryable: boolean, errorCode?: DeliveryStagingErrorCode): DeliveryTransactionResult =>
-    failLocalDelivery(ctx, run.id, requiredTargets, requirements, reason, retryable, errorCode);
+    failLocalDelivery(ctx, run.id, requiredTargets, requirements, redact(reason), retryable, errorCode);
   const staged = await downloadAndVerifyDeliveryStaging({
     provider, session, remoteOutputDir, remoteRunDir, localOutputDir, runId: run.id, resumeInputFingerprint,
     excludeWeightFingerprints: requirements.excludeWeightFingerprints, signal: ctrl.abort.signal,
     chunkBytes: opts.chunkBytes, minFreeDiskBytes: opts.minFreeDiskBytes, getFreeDiskBytes: opts.getFreeDiskBytes, filterVerifiedWeights,
-    requireCompleteDelivery, expectedSamplePaths: requirements.expectedSamplePaths,
-    requireVerifiedWeights: strictRecovery || requireCompleteDelivery, onProgress: opts.onProgress, onLog: (lvl, msg) => ctx.runs.appendLog(run.id, lvl, msg),
+    canRecordArtifactPath, requireCompleteDelivery, expectedSamplePaths: requirements.expectedSamplePaths,
+    requireVerifiedWeights: strictRecovery || requireCompleteDelivery, onProgress: opts.onProgress, onLog: (lvl, msg) => ctx.runs.appendLog(run.id, lvl, redact(msg)),
   });
   if (!staged.ok || !staged.deliveryVerified || ctrl.cancelled || ctrl.abort.signal.aborted) { if (staged.stagingDir) rmSafe(staged.stagingDir); return failLocal(ctrl.cancelled || ctrl.abort.signal.aborted ? '交付已取消' : (staged.error || '产物分片下载或完整性校验失败'), !ctrl.cancelled && !ctrl.abort.signal.aborted, staged.errorCode); }
   let manifestPath: string | undefined, manifestSha256: string | undefined;
@@ -155,11 +173,20 @@ export async function executeDeliveryTransaction(opts: ExecuteDeliveryTransactio
     try {
       const engine = opts.engine ?? (run.engineId ? ctx.registry?.getTrainingEngine?.(run.engineId) : null);
       const engineRef = opts.engineRef?.trim() || (await engine?.getVersionInfo?.().catch(() => null))?.pinnedRef || (typeof cfg.engineRef === 'string' && cfg.engineRef.trim() ? cfg.engineRef.trim() : 'unknown');
+      for (const file of staged.files) {
+        if (file.kind !== 'log') continue;
+        const stream = fs.createReadStream(file.stagingPath, { encoding: 'utf8' });
+        try {
+          for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
+            if (redact(line) !== line) throw new Error('原始训练日志含敏感信息，已阻止交付并保留远端原件');
+          }
+        } finally { stream.destroy(); }
+      }
       const { json } = buildAndSerializeRunManifest({
         runId: run.id, jobName, engineId: run.engineId || String(cfg.engineId || 'unknown'), engineRef, profileId: String(cfg.profileId || cfg.recipeId || 'unknown'),
         datasetName: String(cfg.datasetName || cfg.datasetId || 'unknown'), completedSteps: requirements.gracefulWeightPolicy?.step ?? requirements.completedStep,
         finalLoss: typeof run.metrics?.loss === 'number' ? run.metrics.loss : null, config: cfg,
-        artifacts: verifiedFiles, deliveredAt, secrets: collectSecrets(ctx, opts.secrets),
+        artifacts: verifiedFiles, deliveredAt, secrets,
       });
       const stagedManifest = path.join(staged.stagingDir, 'run_manifest.json');
       fs.writeFileSync(stagedManifest, json, 'utf8');
@@ -167,20 +194,20 @@ export async function executeDeliveryTransaction(opts: ExecuteDeliveryTransactio
       if (ctrl.cancelled || ctrl.abort.signal.aborted) throw new Error('交付已取消');
       commitStagingAtomically(staged.stagingDir, localOutputDir);
       manifestPath = path.join(path.resolve(localOutputDir), 'run_manifest.json');
-    } catch (err) { rmSafe(staged.stagingDir); const reason = errMsg(err); ctx.runs.appendLog(run.id, 'error', `[!] 本地原子交付或清单审计失败：${reason}`); return failLocal(reason, !ctrl.cancelled && !ctrl.abort.signal.aborted); }
+    } catch (err) { rmSafe(staged.stagingDir); const reason = redact(errMsg(err)); ctx.runs.appendLog(run.id, 'error', `[!] 本地原子交付或清单审计失败：${reason}`); return failLocal(reason, !ctrl.cancelled && !ctrl.abort.signal.aborted); }
   } else if (staged.stagingDir) { rmSafe(staged.stagingDir); }
   const loraFiles = toDeliveredLoraPaths(staged.loraFiles, localOutputDir, outputRoot), completed: DeliveryTargetId[] = ['local'];
   const externalTargets = requiredTargets.filter((target) => target !== 'local');
   const extRes = await runExternalTargets(externalTargets, {
     ctx, run, ctrl, jobName, safeJobName, localOutputDir, remoteOutputDir, driveOutputDir, provider, session, storageProvider,
-    extTargets, resumeFp: resumeInputFingerprint, filterVerifiedWeights, manifestSha256, verifiedFiles,
+    extTargets, resumeFp: resumeInputFingerprint, filterVerifiedWeights, manifestSha256, verifiedFiles, secrets,
     expectedWeights: requireCompleteDelivery ? verifiedFiles.filter((file) => classifyArtifactPath(file.file).ok) : undefined,
   });
   if (ctrl.cancelled || ctrl.abort.signal.aborted) return failLocal('交付已取消', false);
   const localError = externalTargets.length > 0 ? checkCommittedLocal(localOutputDir, run.id, manifestSha256) : undefined;
   if (localError) {
     completed.splice(completed.indexOf('local'), 1);
-    extRes.failed.push({ target: 'local', error: localError });
+    extRes.failed.push({ target: 'local', error: redact(localError) });
   }
   for (const target of extRes.completed) if (!completed.includes(target)) completed.push(target);
   const allOk = requiredTargets.every((target) => completed.includes(target)) && extRes.failed.length === 0;
@@ -206,6 +233,8 @@ function checkCommittedLocal(localOutputDir: string, runId: string, manifestSha2
 
 export async function retryDeliveryArchive(opts: RetryDeliveryArchiveOptions): Promise<RetryDeliveryArchiveResult> {
   const { ctx } = opts, runId = opts.runId.trim();
+  const secrets = [...readTrainingSecrets(ctx), ...(opts.secrets ?? [])];
+  const redact = (text: string) => redactManifestText(text, secrets);
   const failR = (status: number, error: string, retriedTargets: DeliveryTargetId[] = [], deliveryState?: RunDeliveryState): RetryDeliveryArchiveResult => ({ ok: false, status, runId, alreadyDelivered: false, retriedTargets, ...(deliveryState ? { deliveryState } : {}), error });
   if (!runId) return failR(400, '缺少任务 ID');
   const locks = scoped(retryLocksByRuns, ctx, () => new Map<string, Promise<RetryDeliveryArchiveResult>>());
@@ -213,10 +242,20 @@ export async function retryDeliveryArchive(opts: RetryDeliveryArchiveOptions): P
     const run = ctx.runs.getRun(runId);
     if (!run || run.pluginId !== ctx.pluginId) return failR(404, '找不到指定的训练任务');
     if (ACTIVE_STATUSES.has(run.status)) return failR(409, `任务当前处于 ${run.status} 状态，暂不可重试交付`);
-    const prev = readRunDeliveryState(run);
+    const stored = readRunDeliveryState(run);
+    const safePath = (value: string) => isSafeArtifactPathForRecord(value, secrets);
+    if (stored && (stored.loraFiles.some((file) => !safePath(file))
+      || (stored.manifestPath && !safePath(stored.manifestPath))
+      || (stored.primaryWeight && !safePath(stored.primaryWeight.file)))) {
+      return failR(409, '历史交付记录含敏感产物路径，请核对原件');
+    }
+    const requirements = stored?.requirements ? safeDeliveryRequirements(stored.requirements, safePath) : undefined;
+    if (stored?.requirements && !requirements) return failR(409, '交付目录含敏感信息，请核对目录配置');
+    const prev = stored ? {
+      ...stored, requirements, failedTargets: stored.failedTargets.map((item) => ({ ...item, error: redact(item.error) })),
+    } : null;
     if (run.status !== 'completed' && run.status !== 'failed') return failR(409, '该任务的终态不允许重试交付');
-    if (!prev?.requirements?.requireCompleteDelivery) return failR(409, '缺少完整的原始交付校验条件，请保留云卡并核对本机和远端产物', [], prev ?? undefined);
-    const { requirements } = prev;
+    if (!prev || !requirements?.requireCompleteDelivery) return failR(409, '缺少完整的原始交付校验条件，请保留云卡并核对本机和远端产物', [], prev ?? undefined);
     const { remoteOutputDir, remoteRunDir, localOutputDir, driveOutputDir, resumeInputFingerprint } = requirements;
     const provider = opts.provider !== undefined ? opts.provider : ctx.registry?.getComputeProvider?.(run.providerId);
     const session = opts.session !== undefined ? opts.session : run.session;
@@ -237,9 +276,12 @@ export async function retryDeliveryArchive(opts: RetryDeliveryArchiveOptions): P
         : failR(502, res.failureReason || '重试交付失败', retried, res.deliveryState);
     }
     let verifiedFiles: RunManifestArtifactEntry[];
-    try { verifiedFiles = verifyFrozenDelivery(localOutputDir, runId, prev.manifestSha256); }
+    try {
+      verifiedFiles = verifyFrozenDelivery(localOutputDir, runId, prev.manifestSha256);
+      if (verifiedFiles.some((file) => !isSafeArtifactPathForRecord(file.file, secrets))) throw new Error('冻结清单包含敏感产物路径');
+    }
     catch (err) {
-      const message = '本机产物与冻结清单不符，请从原副本恢复后重试并保留云卡：'+errMsg(err);
+      const message = '本机产物与冻结清单不符，请从原副本恢复后重试并保留云卡：'+redact(errMsg(err));
       completedSet.delete('local');
       const nextState: RunDeliveryState = { ...prev, deliveryVerified: false, archivedAllRequiredTargets: false, completedTargets: [...completedSet],
         failedTargets: [{ target: 'local', error: message }, ...prev.failedTargets.filter((item) => item.target !== 'local')], retryable: true };
@@ -256,14 +298,14 @@ export async function retryDeliveryArchive(opts: RetryDeliveryArchiveOptions): P
       ctx, run, ctrl, jobName, safeJobName, localOutputDir, remoteOutputDir, driveOutputDir, provider, session, storageProvider,
       extTargets: resolveExternalTargets(run, localOutputDir, safeJobName, opts.archiveTargets), resumeFp: resumeInputFingerprint,
       filterVerifiedWeights: (candidates) => selectDeliveryWeights(candidates, requirements),
-      manifestSha256: prev.manifestSha256, verifiedFiles,
+      manifestSha256: prev.manifestSha256, verifiedFiles, secrets,
       expectedWeights: requirements.requireCompleteDelivery ? verifiedFiles.filter((f) => classifyArtifactPath(f.file).ok) : undefined,
     });
     for (const target of extRes.completed) completedSet.add(target);
     const localError = pending.length > 0 ? checkCommittedLocal(localOutputDir, run.id, prev.manifestSha256) : undefined;
     if (localError) {
       completedSet.delete('local');
-      extRes.failed.push({ target: 'local', error: localError });
+      extRes.failed.push({ target: 'local', error: redact(localError) });
     }
     const completedTargets = prev.requiredTargets.filter((t) => completedSet.has(t)), allOk = prev.requiredTargets.every((t) => completedSet.has(t)) && extRes.failed.length === 0;
     const nextState: RunDeliveryState = { ...prev, deliveryVerified: !localError, archivedAllRequiredTargets: allOk, completedTargets, failedTargets: extRes.failed, comfyImported: prev.comfyImported || extRes.comfyImported, retryable: !allOk, ...(allOk ? { deliveredAt: prev.deliveredAt ?? new Date().toISOString() } : {}) };

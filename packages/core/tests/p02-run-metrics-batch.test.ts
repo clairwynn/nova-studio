@@ -288,4 +288,50 @@ describe('P02 appendLossHistoryPoints and mergeRunMetrics batch semantics', () =
     expect(loaded?.metrics.lossHistory).toEqual([{ step: 10, loss: 0.31, ts: 1000 }]);
     closeDb(db2);
   });
+
+  it('retains paired validation loss across SQLite reopen, merge, and history truncation', () => {
+    const dbPath = makeDbPath('validation-reopen.db');
+    const db1 = openDb(dbPath);
+    const orch1 = new RunOrchestrator(db1, new EventBus());
+    const id = 'validation-sql-1';
+    const oversized = makePoints(1, MAX_LOSS_HISTORY_POINTS + 3).map((point) => ({
+      ...point,
+      validationLoss: point.step === 4 ? 0 : point.step === 202 ? Number.POSITIVE_INFINITY : point.step === 203 ? -1 : point.step / 1000,
+    }));
+    orch1.createRun({
+      id, pluginId: 'ext.trainer', kind: 'train', title: 'Paired validation history',
+      status: 'running', providerId: 'ext.compute', session: null, config: {}, metrics: {}, autoStop: false,
+    });
+    orch1.updateRun(id, { metrics: { lossHistory: [
+      ...oversized,
+      { step: 204, loss: Number.NaN, validationLoss: 0.4 },
+    ] } });
+    closeDb(db1);
+
+    const db2 = openDb(dbPath);
+    const orch2 = new RunOrchestrator(db2, new EventBus());
+    const history = orch2.getRun(id)?.metrics.lossHistory;
+    expect(history).toHaveLength(MAX_LOSS_HISTORY_POINTS);
+    expect(history?.[0]).toEqual({ ...oversized[3], validationLoss: 0 });
+    expect(history?.at(-3)).toEqual(oversized[200]);
+    expect(history?.at(-2)).toEqual(makePoints(202, 1)[0]);
+    expect(history?.at(-1)).toEqual(makePoints(203, 1)[0]);
+
+    const last = oversized.at(-1)!;
+    const later = { step: 204, loss: 0.01, validationLoss: 0.41, ts: 204_000 };
+    const merged = appendLossHistoryPoints(history, [
+      { step: last.step, loss: last.loss, validationLoss: 0.4 },
+      { step: last.step, loss: last.loss, validationLoss: Number.NaN },
+      later,
+    ]);
+    orch2.updateRun(id, { metrics: { step: later.step, loss: later.loss, lossHistory: merged } });
+    closeDb(db2);
+    const db3 = openDb(dbPath);
+    const resolved = new RunOrchestrator(db3, new EventBus()).getRun(id)?.metrics.lossHistory;
+    expect(resolved).toHaveLength(MAX_LOSS_HISTORY_POINTS);
+    expect(resolved?.[0]?.step).toBe(5);
+    expect(resolved?.slice(-2)).toEqual([{ ...last, validationLoss: 0.4 }, later]);
+    closeDb(db3);
+  });
+
 });

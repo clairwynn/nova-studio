@@ -1,3 +1,4 @@
+import path from 'node:path';
 import type { ComputeSession, PortForwardInfo, ProvisionEvent } from '@nova/plugin-sdk';
 import { selectBestAccount, type AccountCooldownTracker, type AccountRoutingResult } from './accountRouter.js';
 import type { AccountStore, SavedAccountMeta } from './accountStore.js';
@@ -6,14 +7,41 @@ import {
   findPendingAllocation, formatPendingAllocationBlockError, isPendingManagedSentinel, type PendingAllocationRecord,
 } from './pendingAllocStore.js';
 import {
-  buildRoutingInputForAccounts, countAccountActiveSessions, evaluateAccountPreAlloc,
+  buildColabNewArgs, buildRoutingInputForAccounts, countAccountActiveSessions, evaluateAccountPreAlloc,
   findDuplicateSessionConflict, formatActiveTunnelBlockMessage,
   resolveEffectiveMinBalanceCu, validateSessionName,
   type ColabAcquireRequest, type ProvisionRouteSelector, type ProvisionTaskSummary,
 } from './provisionerGuards.js';
 import type { AccountUsageSnapshot, RemoteAssignment } from './usageTracker.js';
-import { isValidAccountId } from './validators.js';
-import { runWslScript } from './wslTransport.js';
+import { isValidAccountId, normalizeExpectedAccountId } from './validators.js';
+import { buildAccountStatePathExpr, buildColabResolveSnippet } from './wslHost.js';
+import { runWslScript, shellQuote, winPathToWsl } from './wslTransport.js';
+
+const BOUND_ASSIGNMENT_REFUSED = '[nova-studio] bound allocation refused';
+const BOUND_ASSIGNMENT_REFUSED_EXIT = 77;
+
+export function buildWslAllocationScript(opts: {
+  req: ColabAcquireRequest; sessionName: string; accountId: string; pluginRootDir: string;
+  colabPath?: string; pythonPath?: string; proxyUrl?: string;
+}): string {
+  const { req, sessionName, accountId } = opts;
+  const args = buildColabNewArgs({ sessionName, hardware: req.hardware, highMem: req.highMem }).map(shellQuote).join(' ');
+  const guard = winPathToWsl(path.join(opts.pluginRootDir, 'scripts', 'nova_bound_alloc.py'));
+  const invoke = req.expectedAccountId
+    ? [
+        '[ -x "$NOVA_PY" ] && [ -r ' + shellQuote(guard) + ' ] || { echo ' + shellQuote(BOUND_ASSIGNMENT_REFUSED) + ' >&2; exit 77; }',
+        '"$NOVA_PY" -B ' + shellQuote(guard) + ' ' + shellQuote(req.expectedAccountId),
+      ].join('\n')
+    : '"$NOVA_COLAB"';
+  return [
+    'set -euo pipefail',
+    buildColabResolveSnippet(opts.colabPath, opts.pythonPath, opts.proxyUrl),
+    'STATE=' + buildAccountStatePathExpr(accountId),
+    'mkdir -p "$(dirname "$STATE")"',
+    'export COLAB_CLI_ASSIGN_RETRIES=0',
+    invoke + ' --config "$STATE" ' + args,
+  ].join('\n');
+}
 
 export {
   fetchAccountAssignments,
@@ -30,6 +58,7 @@ export type WslAllocDispatchResult =
 export async function dispatchWslAllocScript(opts: {
   accounts: AccountStore;
   activeId: string;
+  expectedAccountId?: string;
   distro: string;
   cmd: string;
   signal: AbortSignal;
@@ -37,11 +66,14 @@ export async function dispatchWslAllocScript(opts: {
 }): Promise<WslAllocDispatchResult> {
   return opts.accounts.slotLock.acquireRead<WslAllocDispatchResult>(async () => {
     if (opts.signal.aborted) return { status: 'cancelled_before_dispatch' };
-    if (opts.accounts.getActiveAccountId() !== opts.activeId) {
+    if ((opts.expectedAccountId && opts.activeId !== opts.expectedAccountId) || opts.accounts.getActiveAccountId() !== opts.activeId) {
       return { status: 'account_switched', error: '开卡期间活跃 Google 账号已切换，已安全中止本次申请' };
     }
     try {
       const raw = await (opts.execWsl ?? runWslScript)(opts.distro, opts.cmd, { timeoutMs: 900_000, signal: opts.signal });
+      if (opts.expectedAccountId && raw.exitCode === BOUND_ASSIGNMENT_REFUSED_EXIT && raw.stderr.includes(BOUND_ASSIGNMENT_REFUSED)) {
+        return { status: 'account_switched', error: '无法在云卡分配前确认核准账号，已中止本次申请' };
+      }
       return {
         status: 'dispatched',
         ok: Boolean(raw?.ok),
@@ -141,6 +173,7 @@ export async function tryAutoSwitchAccount(
   },
 ): Promise<SavedAccountMeta | null> {
   if (opts.signal.aborted) throw new Error('开卡已取消');
+  if (opts.req.expectedAccountId) return null;
   const tunnels = deps.listActiveTunnels?.() ?? [];
   if (tunnels.length > 0) throw new Error(formatActiveTunnelBlockMessage(tunnels));
   if (!deps.switchAccount) throw new Error('当前未配置自动切号能力，无法切换账号');
@@ -170,9 +203,14 @@ export async function runValidateStartPreconditions(
   req: ColabAcquireRequest,
   inspectIdempotency: (accountId: string, key?: string) => PreconditionIdempotencyState,
 ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+  let expectedAccountId: string | undefined;
+  try { expectedAccountId = normalizeExpectedAccountId(req.expectedAccountId); }
+  catch { return { ok: false, status: 400, error: '核准算力账号标识无效，已拒绝开卡' }; }
   const resolved = await resolveActiveAccountOrNull(deps.accounts);
   if (!resolved) return { ok: false, status: 400, error: '当前未登录或未激活 Google 账号，请先前往「云端算力 → 账号与额度」登录' };
   const { activeId, activeAcc } = resolved;
+  if (expectedAccountId && activeId !== expectedAccountId) return { ok: false, status: 409, error: '当前活跃账号与核准账号不一致，已拒绝开卡' };
+  const allowSwitch = req.autoSwitchAccount && !expectedAccountId;
   if (req.preferredAccountId && !isValidAccountId(req.preferredAccountId)) return { ok: false, status: 400, error: '无效的 preferredAccountId' };
   if (req.reuseSession?.trim()) {
     const reuseKey = req.reuseSession.trim();
@@ -209,7 +247,7 @@ export async function runValidateStartPreconditions(
     const dupErr = findDuplicateSessionConflict(accId, requestedName, managed, activeTasks);
     return dupErr ? { ok: false, status: 409, error: dupErr } : null;
   };
-  if (!req.autoSwitchAccount) {
+  if (!allowSwitch) {
     const err = checkNameConflict(activeId);
     if (err) return err;
   }
@@ -219,11 +257,11 @@ export async function runValidateStartPreconditions(
     accountId: activeId, usage, effectiveMinBalanceCu: minBalanceCu,
     activeSessionsCount: countAccountActiveSessions(activeId, managed, deps.getRemoteAssignments?.(activeId) ?? [], activeTasks),
     maxConcurrentSessions: defaults.maxConcurrentSessions,
-    cooldownActive: Boolean(req.autoSwitchAccount && deps.cooldowns?.getCooldown(activeId)),
+    cooldownActive: Boolean(allowSwitch && deps.cooldowns?.getCooldown(activeId)),
   });
   let targetAccountId = activeId;
   if (!check.ok) {
-    if (!req.autoSwitchAccount || !check.switchable) return { ok: false, status: check.status, error: check.error || '当前账号暂不满足开卡条件' };
+    if (!allowSwitch || !check.switchable) return { ok: false, status: check.status, error: check.error || '当前账号暂不满足开卡条件' };
     const tunnels = deps.listActiveTunnels?.() ?? [];
     if (tunnels.length > 0) return { ok: false, status: 409, error: formatActiveTunnelBlockMessage(tunnels) };
     const routed = routeCandidateAccount(deps, activeTasks, {

@@ -219,6 +219,19 @@ export function collectCapabilityConflicts(
 ): CapabilityConflictItem[] {
   const out: CapabilityConflictItem[] = [];
   const patch = (p: Record<string, unknown>) => (belowMinVram ? undefined : p);
+  const supported = profile.capabilities.supportedResolutions;
+  const rawResolution = effective.resolution;
+  const resolution = typeof rawResolution === 'number' || typeof rawResolution === 'string' ? Number(rawResolution) : NaN;
+  if (supported.length > 0 && !supported.includes(resolution)) {
+    const wanted = Number.isFinite(resolution) ? resolution : profile.defaults.resolution;
+    const nearest = supported.reduce((best, value) => Math.abs(value - wanted) < Math.abs(best - wanted) ? value : best);
+    out.push({
+      id: 'unsupported-resolution',
+      severity: 'error',
+      message: '当前分辨率不在模型画像的可选范围内',
+      autoFixPatch: patch({ resolution: nearest }),
+    });
+  }
   if (!profile.capabilities.supportsGradientCheckpointing && effective.gradientCheckpointing === true) {
     out.push({
       id: 'unsupported-gradient-checkpointing',

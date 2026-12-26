@@ -6,6 +6,7 @@ import {
   type RemoteFilePayload,
   type TrainingEngine,
 } from '@nova/plugin-sdk';
+import { analyzeTrainingDiagnostic } from './diagnostics.js';
 import {
   buildHeadlessYamlConfig,
   compileProfileConfig,
@@ -157,6 +158,7 @@ export default defineServerPlugin({
       buildOnDemandSampleScript: (runCtx, prompt) => buildOnDemandSampleScriptText(runCtx, prompt),
       parseLogLine: parseHeadlessProgressLine,
       parseTelemetryLine: parseHeadlessTelemetryLine,
+      analyzeTrainingDiagnostic,
     };
 
     ctx.registry.registerTrainingEngine(engine);

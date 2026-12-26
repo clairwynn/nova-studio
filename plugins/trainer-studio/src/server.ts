@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { defineServerPlugin, type PluginContext } from '@nova/plugin-sdk';
 import { registerCatalogRoutes } from './catalogRoutes.js';
+import { registerDiagnosticFixRoute } from './diagnosticFixRoute.js';
 import { registerDeliveryRoutes } from './deliveryRoutes.js';
 import { verifyApprovedRelayCheckpoint } from './resumeSpec.js';
 import type { ActiveRunControl } from './monitor.js';
@@ -105,6 +106,7 @@ export default defineServerPlugin({
     registerPreflightRoutes(ctx, getLocalOutputRoot);
     registerTrainRoutes(ctx, controls, cleanupControl, getLocalOutputRoot, startController);
     registerHistoryRoutes(ctx, getLocalOutputRoot);
+    registerDiagnosticFixRoute(ctx);
     registerDeliveryRoutes(ctx, { getLocalOutputRoot });
     registerSampleRoutes(ctx);
     registerInterventionRoutes(ctx, controls, cancelTrainingInternal);

@@ -3,6 +3,7 @@ import type { DatasetProvider } from './dataset.js';
 import type { PluginCategory, PluginDescriptor, PluginGroup, PluginManifest, PluginNavItem } from './manifest.js';
 import type { CloudDownloadProgress, StorageCloudProvider } from './storage.js';
 import type { SampleImageEvent, TrainingEngine } from './training.js';
+import type { TrainingDiagnostic, TrainingLossState } from './trainingDiagnostics.js';
 import type { TrainingWorkloadPort, WorkflowAutomationPort } from './workflow.js';
 
 export interface Disposable {
@@ -58,6 +59,7 @@ export function isTerminalRunStatus(status: RunStatus): boolean {
 export const MAX_LOSS_HISTORY_POINTS = 200;
 
 export interface LossHistoryPoint {
+  validationLoss?: number;
   step: number;
   loss: number;
   ts?: number;
@@ -89,6 +91,8 @@ export interface RunRecord {
     driveOutputPath?: string;
     autoStopped?: boolean;
     lossHistory?: LossHistoryPoint[];
+    trainingLossState?: TrainingLossState;
+    trainingDiagnostic?: TrainingDiagnostic | null;
     samples?: SampleImageEvent[];
     preflightOk?: boolean;
     downloadProgress?: CloudDownloadProgress | null;

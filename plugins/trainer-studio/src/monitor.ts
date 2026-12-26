@@ -1,12 +1,15 @@
-import type { ComputeProvider, ComputeSession, PluginContext, RunRecord, TrainingEngine } from '@nova/plugin-sdk';
+import type { ComputeProvider, ComputeSession, ModelProfile, PluginContext, RunEventRecord, RunRecord, TrainingEngine } from '@nova/plugin-sdk';
 import type { WeightFingerprint } from './artifactPolicy.js';
+import { isSafeArtifactPathForRecord, readTrainingSecrets } from './manifestRedaction.js';
 import { createCheckpointSyncQueue } from './checkpointSync.js';
 import { finishCancelledRun, finishCompletedOrGracefulRun } from './monitorFinish.js';
 import { downloadAndRegisterSample, drainSamplePreviews } from './monitorSamples.js';
 import {
-  buildPollScript, createTelemetryTracker, MAX_PENDING_LINE_CHARS, PENDING_TAIL_KEEP_CHARS, type TrainerRunMetrics,
+  createTelemetryTracker, type TrainerRunMetrics,
 } from './monitorTelemetry.js';
+import { appendPartialLine, buildPollScript, sleepAbortableOrWake } from './monitorPolling.js';
 import { shQuote } from './policy.js';
+import { createTrainerDiagnosisTracker } from './trainingDiagnosis.js';
 import { classifyRunFailure, triggerDisconnectRecovery } from './resumeSpec.js';
 
 export type { TrainerRunMetrics };
@@ -29,7 +32,7 @@ export interface MonitorOptions {
   ctx: PluginContext; run: RunRecord; ctrl: ActiveRunControl; provider: ComputeProvider; engine: TrainingEngine;
   session: ComputeSession; remoteRunDir: string; remoteOutputDir: string; useDrive: boolean;
   driveOutputDir?: string; localOutputDir: string; localOutputRoot?: string;
-  pollIntervalMs?: number; maxPollErrs?: number; requireVerifiedRecovery?: boolean;
+  pollIntervalMs?: number; maxPollErrs?: number; requireVerifiedRecovery?: boolean; profile?: ModelProfile | null;
 }
 
 function buildForceKillScript(remoteRunDir: string): string {
@@ -42,19 +45,6 @@ function buildForceKillScript(remoteRunDir: string): string {
     if kill -0 "$P" 2>/dev/null; then kill -KILL -- -"$P" 2>/dev/null || kill -KILL "$P" 2>/dev/null || true; fi
   fi
 fi`;
-}
-
-function appendPartialLine(pendingLine: string, chunk: string, appendInfo: (line: string) => void): string {
-  const next = pendingLine + chunk;
-  if (next.length <= MAX_PENDING_LINE_CHARS) return next;
-  let splitAt = next.length - PENDING_TAIL_KEEP_CHARS;
-  if (splitAt > 0) {
-    const prevCode = next.charCodeAt(splitAt - 1);
-    if (prevCode >= 0xd800 && prevCode <= 0xdbff) splitAt -= 1;
-  }
-  const overflowPrefix = next.slice(0, splitAt).trim();
-  if (overflowPrefix) appendInfo(overflowPrefix);
-  return next.slice(splitAt);
 }
 
 export async function monitorRemoteAndFinish(opts: MonitorOptions): Promise<void> {
@@ -92,7 +82,12 @@ export async function monitorRemoteAndFinish(opts: MonitorOptions): Promise<void
   };
 
   const initialRun = (typeof ctx.runs.getRun === 'function' ? ctx.runs.getRun(run.id) : null) ?? run;
-  const tracker = createTelemetryTracker(initialRun, samplePaths);
+  const secrets = readTrainingSecrets(ctx);
+  const tracker = createTelemetryTracker(initialRun, samplePaths, (value) => isSafeArtifactPathForRecord(value, secrets));
+  const diagnosis = await createTrainerDiagnosisTracker({ ctx, run: initialRun, engine, session, profile: opts.profile });
+  let diagnosticMetrics = initialRun.metrics;
+  const appendTrainingLog = (level: RunEventRecord['level'], line: string, metric?: { step?: number; loss?: number }) =>
+    ctx.runs.appendLog(run.id, level, diagnosis.appendLine(line), metric);
   const ckptQueue = createCheckpointSyncQueue({
     ctx, run: initialRun, ctrl, provider, session,
     localOutputDir: opts.localOutputDir, resumeInputFingerprint: ctrl.resumeInputFingerprint,
@@ -136,7 +131,7 @@ export async function monitorRemoteAndFinish(opts: MonitorOptions): Promise<void
         ctx.runs.appendLog(run.id, 'warn', '[*] 正在优雅终止云端训练进程组 (kill -TERM)...');
         // CRITICAL: ignoreCancel=true so cancel flag never kills our own kill -TERM command!
         await provider.exec(session, buildForceKillScript(remoteRunDir), { timeoutMs: 20_000, ignoreCancel: true }).catch((err) => {
-          ctx.runs.appendLog(run.id, 'warn', `[!] 终止远端训练进程组时返回警告：${err instanceof Error ? err.message : String(err)}`);
+          appendTrainingLog('warn', `[!] 终止远端训练进程组时返回警告：${err instanceof Error ? err.message : String(err)}`);
         });
         break;
       }
@@ -160,7 +155,7 @@ export async function monitorRemoteAndFinish(opts: MonitorOptions): Promise<void
         const reason = !pollRes.ok
           ? `远端日志轮询网络抖动（${consecutivePollErrs}/${maxPollErrs}，云端训练进程不受影响）：${pollRes.error || ''}`
           : `远端日志轮询载荷解析异常（${consecutivePollErrs}/${maxPollErrs}），将在重试中恢复`;
-        ctx.runs.appendLog(run.id, 'warn', `[!] ${reason}`);
+        appendTrainingLog('warn', '[!] ' + reason);
         if (consecutivePollErrs >= maxPollErrs) {
           disconnected = !pollRes.ok && classifyRunFailure({ error: pollRes.error || pollRes.stderr }) === 'disconnect';
           throw new Error(!pollRes.ok ? `连续 ${maxPollErrs} 次无法连接云端训练会话` : `连续 ${maxPollErrs} 次远端日志轮询载荷异常`);
@@ -179,7 +174,7 @@ export async function monitorRemoteAndFinish(opts: MonitorOptions): Promise<void
 
       if (parsed.chunk) {
         if (parsed.partial === true) {
-          pendingLine = appendPartialLine(pendingLine, parsed.chunk, (line) => ctx.runs.appendLog(run.id, 'info', line));
+          pendingLine = appendPartialLine(pendingLine, parsed.chunk, (line) => appendTrainingLog('info', line));
         } else {
           const parts = parsed.chunk.split(/\r|\n/);
           if (pendingLine.length > 0) { parts[0] = pendingLine + (parts[0] ?? ''); pendingLine = ''; }
@@ -189,7 +184,7 @@ export async function monitorRemoteAndFinish(opts: MonitorOptions): Promise<void
       if (willFinishLoop && pendingLine.length > 0) { completedLines.push(pendingLine); pendingLine = ''; }
 
       const batch = completedLines.length > 0
-        ? tracker.consumeLines(completedLines, engine, (level, line, metric) => ctx.runs.appendLog(run.id, level, line, metric))
+        ? tracker.consumeLines(completedLines, engine, appendTrainingLog)
         : { metricsPatch: null, newCheckpoints: [], newSamples: [], oomNewlyDetected: false };
       if (batch.oomNewlyDetected) oomDetected = true;
 
@@ -202,6 +197,11 @@ export async function monitorRemoteAndFinish(opts: MonitorOptions): Promise<void
         safePatch.relayEligible = false;
         if (safePatch.failureKind === 'oom') safePatch.oomDetected = true;
       }
+      if (safePatch.speedText) safePatch.speedText = diagnosis.redactLine(safePatch.speedText);
+      if (safePatch.message) safePatch.message = diagnosis.redactLine(safePatch.message);
+      diagnosticMetrics = { ...diagnosticMetrics, ...safePatch };
+      const diagnostic = diagnosis.inspect(diagnosticMetrics, { terminal: abnormalExit, oomDetected: oomDetected || safePatch.oomDetected === true });
+      if (diagnostic !== undefined) safePatch.trainingDiagnostic = diagnostic;
       if (Object.keys(safePatch).length > 0) ctx.runs.updateRun(run.id, { logOffset, metrics: safePatch });
       else if (advancedOffset) ctx.runs.updateRun(run.id, { logOffset });
       terminalMetricsRecorded ||= abnormalExit;
@@ -221,7 +221,7 @@ export async function monitorRemoteAndFinish(opts: MonitorOptions): Promise<void
           step: sample.step, signal: sampleSignal, dedupeSet: samplePaths,
         }).then((res) => {
           if (!res.ok && res.error && !sampleSignal.aborted) {
-            ctx.runs.appendLog(run.id, 'warn', `[!] 采样预览下载跳过（${sample.remotePath}）：${res.error}`);
+            appendTrainingLog('warn', `[!] 采样预览下载跳过（${sample.remotePath}）：${res.error}`);
           }
         }).catch(() => {}).finally(() => { pendingSampleTasks.delete(task); });
         pendingSampleTasks.add(task);
@@ -285,15 +285,4 @@ export async function monitorRemoteAndFinish(opts: MonitorOptions): Promise<void
     ? { ...opts, run: { ...run, metrics: { ...run.metrics, step: lastStep } } }
     : opts;
   await finishCompletedOrGracefulRun({ ...finishOpts, checkpointSyncTimedOut });
-}
-
-function sleepAbortableOrWake(ms: number, signal: AbortSignal, registerWake: (wake: () => void) => void): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal.aborted) { resolve(); return; }
-    let settled = false;
-    const finish = () => { if (settled) return; settled = true; clearTimeout(timer); signal.removeEventListener('abort', finish); resolve(); };
-    const timer = setTimeout(finish, ms);
-    signal.addEventListener('abort', finish, { once: true });
-    registerWake(finish);
-  });
 }

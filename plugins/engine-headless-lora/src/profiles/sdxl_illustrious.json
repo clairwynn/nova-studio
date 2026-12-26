@@ -66,9 +66,37 @@
         { "label": "AdamW8Bit", "value": "adamw8bit" },
         { "label": "Prodigy", "value": "prodigy" }
       ]
+    },
+    {
+      "key": "scheduler",
+      "label": "学习率调度器",
+      "type": "select",
+      "defaultValue": "cosine",
+      "options": [
+        { "label": "Constant", "value": "constant" },
+        { "label": "Cosine", "value": "cosine" }
+      ]
+    },
+    {
+      "key": "dtype",
+      "label": "计算精度",
+      "type": "select",
+      "defaultValue": "fp16",
+      "options": [
+        { "label": "BF16", "value": "bf16" },
+        { "label": "FP16", "value": "fp16" },
+        { "label": "FP32", "value": "fp32" }
+      ]
     }
   ],
   "conflictRules": [
+    {
+      "id": "t4-bf16-unsupported",
+      "when": { "hardware": "T4", "dtype": "bf16" },
+      "severity": "warning",
+      "message": "T4 不支持原生 BF16，请选用 FP16",
+      "autoFixPatch": { "dtype": "fp16" }
+    },
     {
       "id": "sdxl-fp32-oom",
       "when": { "dtype": "fp32", "maxVramGb": 16 },

@@ -66,9 +66,48 @@
         { "label": "AdamW8Bit", "value": "adamw8bit" },
         { "label": "Prodigy", "value": "prodigy" }
       ]
+    },
+    {
+      "key": "quantizeMode",
+      "label": "主干量化",
+      "type": "select",
+      "defaultValue": "qfloat8",
+      "options": [
+        { "label": "qfloat8（参考默认）", "value": "qfloat8" },
+        { "label": "fp8", "value": "fp8" },
+        { "label": "不量化", "value": "none" }
+      ]
+    },
+    {
+      "key": "scheduler",
+      "label": "学习率调度器",
+      "type": "select",
+      "defaultValue": "constant",
+      "options": [
+        { "label": "Constant", "value": "constant" },
+        { "label": "Cosine", "value": "cosine" }
+      ]
+    },
+    {
+      "key": "dtype",
+      "label": "计算精度",
+      "type": "select",
+      "defaultValue": "bf16",
+      "options": [
+        { "label": "BF16", "value": "bf16" },
+        { "label": "FP16", "value": "fp16" },
+        { "label": "FP32", "value": "fp32" }
+      ]
     }
   ],
   "conflictRules": [
+    {
+      "id": "t4-bf16-unsupported",
+      "when": { "hardware": "T4", "dtype": "bf16" },
+      "severity": "warning",
+      "message": "T4 不支持原生 BF16，请选用 FP16",
+      "autoFixPatch": { "dtype": "fp16" }
+    },
     {
       "id": "flux-no-quant-24g",
       "when": { "quantizeMode": "none", "maxVramGb": 24 },

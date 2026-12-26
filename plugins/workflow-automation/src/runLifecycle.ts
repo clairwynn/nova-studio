@@ -1,4 +1,4 @@
-import { isActiveRunStatus, type PluginContext, type RunRecord } from '@nova/plugin-sdk';
+import { isActiveRunStatus, isTrainingDiagnosticCode, type PluginContext, type RunRecord } from '@nova/plugin-sdk';
 import {
   extractCheckpointFromRun, extractFinalLoss, extractSamplePreview,
   findBudgetExceededReason, findRunByDispatchKey, resolveRunSpentCu,
@@ -206,15 +206,19 @@ export async function processRunUpdated(
   const loss = extractFinalLoss(run, item.metrics.finalLoss);
   const sample = extractSamplePreview(run, item.metrics.samplePreviewUrl);
   const runCkpt = extractCheckpointFromRun(run);
+  const code = run.metrics.trainingDiagnostic?.code;
+  const diagnosticCode = item.kind === 'train_grid_sweep' && isTrainingDiagnosticCode(code) ? code : undefined;
   if (!isTerminal) {
     deps.store.mutateItem(item.id, (t) => {
       if (runCkpt) t.latestCheckpointPath = runCkpt;
       if (t.blockedReason === UNKNOWN_ACTIVE_RUN_MSG && isActiveRunStatus(run.status)) t.blockedReason = null;
       t.metrics.finalLoss = loss;
       t.metrics.samplePreviewUrl = sample;
+      if (diagnosticCode) t.metrics.diagnosticCode = diagnosticCode;
       if (run.metrics.step !== undefined) t.metrics.finalStep = run.metrics.step;
       if (run.metrics.totalSteps !== undefined) t.metrics.totalSteps = run.metrics.totalSteps;
     });
+    if (diagnosticCode && diagnosticCode !== item.metrics.diagnosticCode) deps.emitQueueUpdated();
     return;
   }
 
@@ -244,6 +248,7 @@ export async function processRunUpdated(
       samplePreviewUrl: sample,
       localOutputPath: run.metrics.localOutputPath ?? t.metrics.localOutputPath ?? null,
       driveOutputPath: run.metrics.driveOutputPath ?? t.metrics.driveOutputPath ?? null,
+      ...(diagnosticCode ? { diagnosticCode } : {}),
     };
   });
 

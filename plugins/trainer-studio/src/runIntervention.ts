@@ -1,6 +1,7 @@
 import type { PluginContext, PluginHttpRequest, PluginHttpResponse, RemoteTrainContext, RunRecord } from '@nova/plugin-sdk';
 import { resolveEngineProfile } from './datasetHealth.js';
 import { CONTROL_CHAR_RE } from './fieldGuards.js';
+import { readTrainingSecrets, redactManifestText } from './manifestRedaction.js';
 import type { ActiveRunControl, TrainerRunMetrics } from './monitor.js';
 import { downloadAndRegisterSample, extractSamplePathFromText } from './monitorSamples.js';
 import { isProtectedGpu } from './policy.js';
@@ -175,11 +176,15 @@ export function registerInterventionRoutes(
         ctrl.abort.abort();
         return { status: isTimeout ? 504 : 502, body: { ok: false, runId, autoStopped: false, gracefulStopOutcome: outcome, error: finalMsg } };
       };
-      const failByReason = (reason: string, timedOut: boolean): PluginHttpResponse => failGraceful(
-        timedOut ? `${GRACEFUL_TIMEOUT_MSG}（${reason}）` : `优雅早停保存权重失败（已保留云卡未释放）：${reason}`,
-        timedOut,
-        timedOut ? 'forced_kill' : 'failed',
-      );
+      const secrets = readTrainingSecrets(ctx);
+      const failByReason = (rawReason: string, timedOut: boolean): PluginHttpResponse => {
+        const reason = redactManifestText(rawReason, secrets);
+        return failGraceful(
+          timedOut ? `${GRACEFUL_TIMEOUT_MSG}（${reason}）` : `优雅早停保存权重失败（已保留云卡未释放）：${reason}`,
+          timedOut,
+          timedOut ? 'forced_kill' : 'failed',
+        );
+      };
 
       try {
         const script = engine.buildGracefulStopScript(buildRemoteCtx(run, ctrl, remoteRunDir));
@@ -252,6 +257,8 @@ export function registerInterventionRoutes(
       const engine = ctrl.engine ?? (run.engineId ? ctx.registry.getTrainingEngine(run.engineId) : null);
       if (!engine || typeof engine.buildOnDemandSampleScript !== 'function') return fail(400, '当前训练引擎不支持训练中按需采样');
 
+      const secrets = readTrainingSecrets(ctx);
+      const redact = (text: string) => redactManifestText(text, secrets);
       ctrl.sampleInFlight = true;
       try {
         if (run.config?.supportsMidSampling === false) return fail(400, '当前模型画像不支持训练中按需采样');
@@ -272,10 +279,10 @@ export function registerInterventionRoutes(
         );
         if (!execRes.ok || (execRes.exitCode !== null && execRes.exitCode !== 0)) {
           const reason = execRes.error || execRes.stderr || `按需采样脚本退出码 ${execRes.exitCode ?? '未知'}`;
-          return { status: isTimeoutFailure(null, reason, execRes.exitCode) ? 504 : 502, body: { ok: false, error: reason } };
+          return { status: isTimeoutFailure(null, reason, execRes.exitCode) ? 504 : 502, body: { ok: false, error: redact(reason) } };
         }
 
-        ctx.runs.appendLog(runId, 'info', `[+] 已触发按需采样${prompt ? `（${prompt.slice(0, 80)}）` : ''}`);
+        ctx.runs.appendLog(runId, 'info', `[+] 已触发按需采样${prompt ? `（${redact(prompt).slice(0, 80)}）` : ''}`);
         const detectedPath =
           extractSamplePathFromText(execRes.stdout, engine) ?? extractSamplePathFromText(execRes.stderr, engine);
         if (detectedPath) {
@@ -285,14 +292,14 @@ export function registerInterventionRoutes(
             step: latestRun.metrics?.step ?? 0, signal: ctrl.abort.signal, dedupeSet: ctrl.sampleDedupeSet,
           });
           if (dl.ok && dl.sample) {
-            return { status: 200, body: { ok: true, runId, requested: true, prompt, message: '按需采样已完成并加入预览画廊', sample: dl.sample, previewUrl: dl.previewUrl } };
+            return { status: 200, body: { ok: true, runId, requested: true, prompt: redact(prompt), message: '按需采样已完成并加入预览画廊', sample: dl.sample, previewUrl: dl.previewUrl } };
           }
-          ctx.runs.appendLog(runId, 'warn', `[!] 按需采样图回传跳过（${detectedPath}）：${dl.error || '未知原因'}`);
+          ctx.runs.appendLog(runId, 'warn', redact(`[!] 按需采样图回传跳过（${detectedPath}）：${dl.error || '未知原因'}`));
         }
-        return { status: 200, body: { ok: true, runId, requested: true, prompt, message: '已下发按需采样请求，生成后将自动出现在预览画廊' } };
+        return { status: 200, body: { ok: true, runId, requested: true, prompt: redact(prompt), message: '已下发按需采样请求，生成后将自动出现在预览画廊' } };
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
-        return fail(isTimeoutFailure(err, reason) ? 504 : 502, reason);
+        return fail(isTimeoutFailure(err, reason) ? 504 : 502, redact(reason));
       } finally { ctrl.sampleInFlight = false; }
     },
   });

@@ -1,3 +1,24 @@
+import type { PluginContext } from '@nova/plugin-sdk';
+
+export function readTrainingSecrets(ctx: PluginContext): string[] {
+  const values: string[] = [];
+  for (const key of ['hfToken', 'civitaiToken', 'modelscopeToken']) {
+    try {
+      const value = ctx.settings?.getCore?.<string>(key, '');
+      if (typeof value === 'string' && value.trim().length >= 4) values.push(value);
+    } catch { /* settings may be unavailable during recovery */ }
+  }
+  return values;
+}
+
+export function isSafeArtifactPathForRecord(value: string, secrets: SecretInputList): boolean {
+  if (redactManifestText(value, secrets) !== value || value.includes(MANIFEST_REDACTION_PLACEHOLDER)) return false;
+  try {
+    const decoded = decodeURIComponent(value);
+    return redactManifestText(decoded, secrets) === decoded;
+  } catch { return true; }
+}
+
 export const MANIFEST_REDACTION_PLACEHOLDER = '[REDACTED]';
 export type SecretInputList = readonly (string | null | undefined)[];
 

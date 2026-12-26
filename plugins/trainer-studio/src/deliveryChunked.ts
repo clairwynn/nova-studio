@@ -24,6 +24,7 @@ export interface DownloadAndVerifyDeliveryStagingOptions {
   provider: ComputeProvider; session: ComputeSession; remoteOutputDir: string; remoteRunDir?: string; localOutputDir: string; runId: string;
   resumeInputFingerprint?: WeightFingerprint | null; excludeWeightFingerprints?: readonly ExcludedWeightFingerprint[]; signal?: AbortSignal; chunkBytes?: number;
   minFreeDiskBytes?: number; getFreeDiskBytes?: (targetPath: string) => number | Promise<number>; filterVerifiedWeights?: (candidates: readonly string[]) => string[];
+  canRecordArtifactPath?: (value: string) => boolean;
   requireVerifiedWeights?: boolean; requireCompleteDelivery?: boolean; expectedSamplePaths?: readonly string[]; onProgress?: (info: DeliveryProgressInfo) => void; onLog?: (level: 'info' | 'warn' | 'error', message: string) => void;
 }
 export interface DeliveryStagingResult {
@@ -176,7 +177,7 @@ async function downloadEntryIntoStaging(opts: DownloadAndVerifyDeliveryStagingOp
     rmSafe(partsDir); await opts.provider.exec(opts.session, `rm -f ${shQuote(remotePrefix)}*`, { timeoutMs: 30_000, ignoreCancel: true }).catch(() => {});
   }
 }
-function scanAndPruneLegacyStaging(stagingDir: string, resumeFp: WeightFingerprint | null, extras?: readonly ExcludedWeightFingerprint[]): { files: VerifiedStagedFile[]; rawCount: number; corruptCount: number } {
+function scanAndPruneLegacyStaging(stagingDir: string, resumeFp: WeightFingerprint | null, extras?: readonly ExcludedWeightFingerprint[], canRecordPath?: (value: string) => boolean): { files: VerifiedStagedFile[]; rawCount: number; corruptCount: number } {
   const stagingReal = fs.realpathSync(stagingDir), files: VerifiedStagedFile[] = [];
   let [rawCount, corruptCount] = [0, 0];
   const walk = (dir: string, prefix: string, depth: number): void => {
@@ -185,6 +186,7 @@ function scanAndPruneLegacyStaging(stagingDir: string, resumeFp: WeightFingerpri
       const full = path.join(dir, ent.name), rel = prefix ? `${prefix}/${ent.name}` : ent.name;
       let st: fs.Stats; try { st = fs.lstatSync(full); } catch { continue; }
       if (st.isSymbolicLink() || !isInsideReal(stagingReal, fs.realpathSync(full))) { rmSafe(full); continue; }
+      if (canRecordPath && !canRecordPath(rel)) { rawCount += 1; rmSafe(full); continue; }
       if (st.isDirectory()) {
         if (isSmokeArtifactPath(rel) || FORBIDDEN_STAGE_RE.test(ent.name)) { rmSafe(full); continue; }
         walk(full, rel, depth + 1); try { if (fs.readdirSync(full).length === 0) fs.rmdirSync(full); } catch { /* ignore */ } continue;
@@ -216,12 +218,16 @@ export async function downloadAndVerifyDeliveryStaging(opts: DownloadAndVerifyDe
   const inv = typeof opts.provider.exec === 'function' && typeof opts.provider.downloadFile === 'function' ? await collectRemoteDeliveryInventory({ provider: opts.provider, session: opts.session, remoteOutputDir: opts.remoteOutputDir, remoteRunDir: opts.remoteRunDir, resumeInputFingerprint: resumeFp, signal: opts.signal }) : { ok: false, mode: 'legacy_fallback' as const, entries: [], totalBytes: 0, weightCount: 0, skippedCount: 0 };
   if (opts.signal?.aborted) return fail(inv.mode, 'ABORTED', '产物下载已中止');
   if (inv.mode === 'inventory' && !inv.ok) return fail('inventory', 'INVENTORY_FAILED', inv.error || '远端交付清单采集失败');
-  if (inv.mode === 'inventory' && inv.weightCount === 0) return fail('inventory', 'NO_VALID_WEIGHTS', '远端清单未包含有效可交付模型权重（已排除冒烟/状态/未变更续训输入）');
+  const canRecordPath = opts.canRecordArtifactPath;
+  const entries = canRecordPath
+    ? inv.entries.filter((entry) => canRecordPath(entry.relPath) && canRecordPath(entry.remotePath))
+    : inv.entries;
+  if (inv.mode === 'inventory' && !entries.some((entry) => entry.kind === 'weight')) return fail('inventory', 'NO_VALID_WEIGHTS', '远端清单未包含有效可交付模型权重（已排除冒烟/状态/未变更续训输入）');
   if (inv.mode === 'legacy_fallback' && typeof opts.provider.downloadAndExtractDir !== 'function') return fail('legacy_fallback', 'INVENTORY_FAILED', inv.error || '当前算力插件不支持清单分片下载或目录下载');
   if (opts.requireCompleteDelivery) {
     if (inv.mode !== 'inventory') return fail('inventory', 'INVENTORY_FAILED', '未取得完整远端产物清单，无法验证并交付');
-    if (!inv.entries.some((entry) => entry.kind === 'log')) return fail('inventory', 'INCOMPLETE_ARTIFACTS', '未取得完整训练日志 train.log');
-    const samples = new Set(inv.entries.filter((entry) => entry.kind === 'sample').flatMap((entry) => [entry.relPath, entry.remotePath]));
+    if (!entries.some((entry) => entry.kind === 'log')) return fail('inventory', 'INCOMPLETE_ARTIFACTS', '未取得完整训练日志 train.log');
+    const samples = new Set(entries.filter((entry) => entry.kind === 'sample').flatMap((entry) => [entry.relPath, entry.remotePath]));
     const missingSample = opts.expectedSamplePaths?.find((raw) => {
       const normalized = path.posix.normalize(raw.trim());
       return !isSmokeArtifactPath(normalized) && !samples.has(normalized)
@@ -230,9 +236,9 @@ export async function downloadAndVerifyDeliveryStaging(opts: DownloadAndVerifyDe
     if (missingSample) return fail('inventory', 'INCOMPLETE_ARTIFACTS', '已产出的采样图缺少清单校验信息：' + missingSample);
   }
   const allowedWeights = opts.requireCompleteDelivery && opts.filterVerifiedWeights
-    ? new Set(opts.filterVerifiedWeights(inv.entries.filter((file) => file.kind === 'weight').map((file) => file.relPath)))
+    ? new Set(opts.filterVerifiedWeights(entries.filter((file) => file.kind === 'weight').map((file) => file.relPath)))
     : null;
-  const selected = allowedWeights ? inv.entries.filter((file) => file.kind !== 'weight' || allowedWeights.has(file.relPath)) : inv.entries;
+  const selected = allowedWeights ? entries.filter((file) => file.kind !== 'weight' || allowedWeights.has(file.relPath)) : entries;
   if (allowedWeights?.size === 0) return fail('inventory', 'NO_VALID_WEIGHTS', '清单未包含当前步有效权重');
   const downloadBytes = selected.reduce((sum, file) => sum + file.bytes, 0);
   const disk = await checkLocalDiskSpace(stageParent, downloadBytes, opts.minFreeDiskBytes, opts.getFreeDiskBytes);
@@ -277,7 +283,7 @@ export async function downloadAndVerifyDeliveryStaging(opts: DownloadAndVerifyDe
       const dl = await opts.provider.downloadAndExtractDir!(opts.session, opts.remoteOutputDir, stagingDir, { signal: opts.signal, onProgress: (p) => opts.onProgress?.({ fileRelPath: '', transferredBytes: p.transferredBytes, totalBytes: p.totalBytes, chunkIndex: p.chunkIndex ?? 1, totalChunks: p.totalChunks ?? 1, overallTransferredBytes: p.transferredBytes, overallTotalBytes: p.totalBytes }) });
       if (opts.signal?.aborted) throw new StageError('ABORTED', '产物下载已中止');
       if (!isDownloadNonEmpty(dl)) throw new StageError('NO_VALID_WEIGHTS', '远端输出目录为空，未核验到有效模型权重');
-      const scanned = scanAndPruneLegacyStaging(stagingDir, resumeFp, opts.excludeWeightFingerprints);
+      const scanned = scanAndPruneLegacyStaging(stagingDir, resumeFp, opts.excludeWeightFingerprints, opts.canRecordArtifactPath);
       skippedCorruptCount = scanned.corruptCount; stagedFiles = scanned.files;
       if (opts.requireVerifiedWeights === false && scanned.rawCount === 0) return { ok: true, deliveryVerified: true, mode: 'legacy_fallback', stagingDir, files: [], weights: [], loraFiles: [], totalBytes: dl.downloadedBytes, totalWeightBytes: 0 };
     }

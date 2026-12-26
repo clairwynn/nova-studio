@@ -14,7 +14,7 @@ export type IdempotencyLookup =
 
 export type IdempotencyInflightLookup =
   | { status: 'none' }
-  | { status: 'match'; promise: Promise<ComputeSession> }
+  | { status: 'match'; promise: Promise<ComputeSession>; expectedAccountId?: string }
   | { status: 'account_mismatch'; accountId: string };
 
 function findLiveManagedByEndpoint(
@@ -46,7 +46,7 @@ function findLiveManagedByIdempotencyKey(ledger: ColabLedgerStore, key: string):
 }
 
 export class IdempotencyTracker {
-  private readonly inflight = new Map<string, { accountId: string; promise: Promise<ComputeSession> }>();
+  private readonly inflight = new Map<string, { accountId: string; promise: Promise<ComputeSession>; expectedAccountId?: string }>();
   private readonly completed = new Map<string, { accountId: string; endpoint: string }>();
 
   constructor(private readonly maxCompleted = 50) {}
@@ -96,7 +96,7 @@ export class IdempotencyTracker {
     const entry = this.inflight.get(k);
     if (!entry) return { status: 'none' };
     return entry.accountId === accountId
-      ? { status: 'match', promise: entry.promise }
+      ? { status: 'match', promise: entry.promise, expectedAccountId: entry.expectedAccountId }
       : { status: 'account_mismatch', accountId: entry.accountId };
   }
 
@@ -105,10 +105,10 @@ export class IdempotencyTracker {
     return res.status === 'match' ? res.promise : undefined;
   }
 
-  async track(initialAccountId: string, key: string, promise: Promise<ComputeSession>): Promise<ComputeSession> {
+  async track(initialAccountId: string, key: string, promise: Promise<ComputeSession>, expectedAccountId?: string): Promise<ComputeSession> {
     const k = key.trim();
     if (!k) return promise;
-    this.inflight.set(k, { accountId: initialAccountId, promise });
+    this.inflight.set(k, { accountId: initialAccountId, promise, expectedAccountId });
     try {
       const sess = await promise;
       if (sess.endpoint && sess.accountId) this.rememberCompleted(k, sess.accountId, sess.endpoint);

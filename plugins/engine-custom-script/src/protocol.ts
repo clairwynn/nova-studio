@@ -1,5 +1,5 @@
 import { StringDecoder } from 'node:string_decoder';
-import type { TrainTelemetryEvent } from '@nova/plugin-sdk';
+import { readNonFiniteTrainingLoss, type TrainTelemetryEvent } from '@nova/plugin-sdk';
 import {
   compileSafeRegex,
   FORBIDDEN_OWN_KEYS,
@@ -84,7 +84,10 @@ export function parseTelemetryLine(line: string): TrainTelemetryEvent | null {
   if (!payload) return null;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(payload);
+    // Python emitters may write bare NaN/Infinity. Preserve the loss signal without changing quoted strings.
+    const json = payload.replace(/"(?:[^"\\]|\\.)*"|(-?Infinity|\bNaN\b)/g, (token, nonFinite: string | undefined) =>
+      nonFinite ? JSON.stringify(nonFinite) : token);
+    parsed = JSON.parse(json);
   } catch {
     return null;
   }
@@ -109,7 +112,14 @@ export function parseTelemetryLine(line: string): TrainTelemetryEvent | null {
     out.totalSteps = totalSteps;
     hasField = true;
   }
-  for (const key of ['loss', 'lr', 'vramUsedGb'] as const) {
+  const lossIssue = readNonFiniteTrainingLoss(rec.loss ?? rec.lossIssue);
+  if (rec.loss !== undefined || rec.lossIssue !== undefined) {
+    if (lossIssue) out.lossIssue = lossIssue;
+    else if (isNonNegativeFinite(rec.loss)) out.loss = rec.loss;
+    else return null;
+    hasField = true;
+  }
+  for (const key of ['lr', 'vramUsedGb', 'validationLoss'] as const) {
     const val = rec[key];
     if (val !== undefined) {
       if (!isNonNegativeFinite(val)) return null;

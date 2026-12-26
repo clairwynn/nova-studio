@@ -3,6 +3,7 @@ import type { ColabAcquireRequest } from './provisionerGuards.js';
 import {
   assertAccountId,
   isValidAccountId,
+  normalizeExpectedAccountId,
   parseFiniteNumber,
   parseValidGpuTier,
 } from './validators.js';
@@ -115,6 +116,7 @@ export function parseStartSessionPayload(rawInput: unknown): ColabAcquireRequest
     highMem: typeof raw.highMem === 'boolean' ? raw.highMem : undefined,
     autoRetry: typeof raw.autoRetry === 'boolean' ? raw.autoRetry : undefined,
     autoSwitchAccount: optionalBoolean(raw, 'autoSwitchAccount'),
+    expectedAccountId: normalizeExpectedAccountId(raw.expectedAccountId),
     preferredAccountId,
     idempotencyKey,
     minVramMib: optInt('minVramMib', 0, 200_000, '最小显存门槛(MiB)'),

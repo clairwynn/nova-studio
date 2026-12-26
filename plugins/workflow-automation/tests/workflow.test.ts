@@ -23,6 +23,7 @@ import type {
 } from '@nova/plugin-sdk';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import trainerPlugin from '../../trainer-studio/src/server.js';
+import headlessPlugin from '../../engine-headless-lora/src/server.js';
 import { expandGridSweep, GridValidationError, validateGridSweepRequest } from '../src/gridExpander.js';
 import {
   createWorkflowNotifier,
@@ -124,6 +125,7 @@ function makeComputeProvider(
   return {
     id: 'nova.compute-mock',
     displayName: 'Mock Compute',
+    supportsAccountBoundAcquire: true,
     getOverview: overviewFn,
     ...(switchFn ? { switchAccount: switchFn } : {}),
     acquire: async () => {
@@ -589,6 +591,65 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
     expect(snap.items.find((i) => i.title === 'j2')!.status).toBe('paused');
     expect(rig.dispatched).toHaveLength(1);
     expect(rig.sentNotifications.some((n) => n.eventType === 'budget_reached')).toBe(true);
+  });
+
+  it.each([false, true])('stores a grid diagnosis and preserves the budget gate (budget exhausted: %s)', async (exhausted) => {
+    const rig = createSchedulerRig({ maxTotalCuBudget: 20 });
+    const request = {
+      batchName: 'diagnostic-grid', baseJobSpec: { steps: 100 },
+      axes: { learningRates: [1e-3, 1e-4] },
+      maxCombinations: 12, estimatedCuPerJob: 2, maxTotalCuBudget: 6,
+      autoRelayOnDisconnect: true, notifyOnFinish: false,
+    };
+    const { items } = await rig.scheduler.enqueueGrid(request, expandGridSweep(request));
+    expect(rig.dispatched).toHaveLength(1);
+    const firstId = rig.dispatched[0]!.item.id;
+    const nextId = items.find((item) => item.id !== firstId)!.id;
+    const diagnosis = {
+      code: 'NAN_LOSS', title: '损失异常', suggestion: '尝试减少学习率',
+      rawEvidence: 'synthetic-secret-sentinel',
+    } as const;
+
+    if (!exhausted) {
+      const prior = rig.harness.events.filter((event) => event.type === 'workflow.queue.updated').length;
+      for (let i = 0; i < 2; i += 1) {
+        await rig.scheduler.handleRunUpdated(makeRun('run-1', 'running', { metrics: { trainingDiagnostic: diagnosis } }, rig.now()));
+      }
+      expect(rig.harness.events.filter((event) => event.type === 'workflow.queue.updated')).toHaveLength(prior + 1);
+    }
+
+    const failed = makeRun('run-1', 'failed', {
+      session: {
+        id: 'mock-grid', name: 'mock-grid', hardware: 'L4', providerId: 'nova.compute-mock',
+        status: 'stopped', estimatedSpendCu: exhausted ? 6 : 2,
+      },
+      metrics: { message: '训练损失异常', trainingDiagnostic: exhausted ? diagnosis : null },
+    }, rig.now());
+    await rig.scheduler.handleRunUpdated(failed);
+    await rig.scheduler.handleRunUpdated(failed);
+
+    const reopened = new WorkflowQueueStore(rig.dataDir, rig.now);
+    expect(reopened.buildComparisons().find((row) => row.queueId === firstId))
+      .toMatchObject({ status: 'failed', diagnosticCode: 'NAN_LOSS' });
+    expect(reopened.buildComparisons().find((row) => row.queueId === nextId)?.diagnosticCode).toBeUndefined();
+    expect(fs.readFileSync(reopened.filePath, 'utf8')).not.toContain('synthetic-secret-sentinel');
+    expect(reopened.getState().totalSpentCu).toBe(exhausted ? 6 : 2);
+    expect(reopened.getItem(firstId)?.relayCount).toBe(0);
+    expect(reopened.getItem(nextId)?.status).toBe(exhausted ? 'paused' : 'running');
+    expect(rig.dispatched).toHaveLength(exhausted ? 1 : 2);
+  });
+
+  it('reopens an older queue and ignores an invalid stored diagnosis without losing the item', async () => {
+    const rig = createSchedulerRig();
+    const item = await rig.scheduler.enqueue({ kind: 'train_grid_sweep', title: 'legacy-grid', payload: {} });
+    const readOlder = new WorkflowQueueStore(rig.dataDir, rig.now);
+    expect(readOlder.getItem(item.id)?.metrics.diagnosticCode).toBeUndefined();
+    const raw = JSON.parse(fs.readFileSync(rig.store.filePath, 'utf8')) as { items: Array<{ metrics: Record<string, unknown> }> };
+    raw.items[0]!.metrics.diagnosticCode = 'invalid-private-input';
+    fs.writeFileSync(rig.store.filePath, JSON.stringify(raw));
+    const reopened = new WorkflowQueueStore(rig.dataDir, rig.now);
+    expect(reopened.getItem(item.id)).toMatchObject({ title: 'legacy-grid', status: 'running' });
+    expect(reopened.getItem(item.id)?.metrics.diagnosticCode).toBeUndefined();
   });
 
   it('caps auto-relay at MAX_AUTO_RELAYS (3) and never relays without checkpoint or on user stop', async () => {
@@ -1607,12 +1668,14 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
       datasets?: Array<{ id: string; name: string; localPath: string }>;
       sessionAccountId?: string;
       omitAccountId?: boolean;
+      activeAccountAtAllocation?: () => string | undefined;
       packAndUploadDir?: ComputeProvider['packAndUploadDir'];
       uploadFile?: ComputeProvider['uploadFile'];
       downloadAndExtractDir?: ComputeProvider['downloadAndExtractDir'];
       downloadFile?: ComputeProvider['downloadFile'];
       execOverride?: (sessionName: string, command: string) => Awaited<ReturnType<ComputeProvider['exec']>> | undefined;
       parseTelemetryLine?: TrainingEngine['parseTelemetryLine'];
+      analyzeTrainingDiagnostic?: TrainingEngine['analyzeTrainingDiagnostic'];
       installResult?: { ok: boolean; exitCode: number; stdout: string; stderr: string; error?: string };
       launchResult?: { ok: boolean; exitCode: number; stdout: string; stderr: string; error?: string };
       pollResponder?: (sessionName: string, execOpts?: { signal?: AbortSignal }) => Promise<{ alive: boolean; rc: number | null }>;
@@ -1620,6 +1683,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
   ) {
     const execCalls: Array<{ session: string; cmd: string; ignoreCancel: boolean }> = [];
     const acquireCalls: Array<{ name: string; accountId?: string; hardware: string }> = [];
+    const requestedAccounts: Array<string | undefined> = [];
     const launchCalls: Array<{ datasetId: string; jobName: string }> = [];
     const releaseCalls: string[] = [];
     let sessionSeq = 0;
@@ -1628,6 +1692,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
       ...makeEngine('engine'),
       buildInstallScript: () => 'echo NOVA_INSTALL_STEP',
       parseTelemetryLine: opts.parseTelemetryLine,
+      analyzeTrainingDiagnostic: opts.analyzeTrainingDiagnostic,
       buildLaunchScript: (spec) => {
         launchCalls.push({ datasetId: spec.datasetId, jobName: spec.jobName });
         return 'echo launch';
@@ -1636,12 +1701,15 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
     const computeProvider: ComputeProvider = {
       ...makeComputeProvider(async () => makeHealthyOverview(50)),
       acquire: async (req) => {
+        requestedAccounts.push(req.expectedAccountId);
+        const active = opts.activeAccountAtAllocation?.();
+        if (opts.activeAccountAtAllocation && req.expectedAccountId !== active) throw new Error('核准账号与开卡账号不一致或未知');
         sessionSeq += 1;
         const session = {
           id: `s-${sessionSeq}`,
           name: `gpu-${sessionSeq}`,
           providerId: 'nova.compute-mock',
-          ...(opts.omitAccountId ? {} : { accountId: opts.sessionAccountId ?? 'acct-a' }),
+          ...(opts.omitAccountId ? {} : { accountId: active ?? opts.sessionAccountId ?? 'acct-a' }),
           hardware: req.hardware || 'L4',
           status: 'running' as const,
           reused: Boolean(req.reuseSession),
@@ -1725,6 +1793,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
     return {
       execCalls,
       acquireCalls,
+      requestedAccounts,
       launchCalls,
       releaseCalls,
       activate: async () => {
@@ -2084,6 +2153,98 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
       if (tc.failAt === 'pack') {
         expect(rig.launchCalls, tc.name).toEqual([]);
       }
+      await harness.disposeAll();
+    }
+  });
+
+  it.each([
+    ['manual /start', '/start'],
+    ['workflow /queue', '/queue'],
+  ] as const)('P16 preserves the approved account through %s before the allocation callback', async (_label, route) => {
+    const dsDir = makeTmpDir();
+    fs.writeFileSync(path.join(dsDir, 'sample.txt'), 'local sample');
+    for (const actualAccount of ['acct-a', 'acct-b', undefined]) {
+      const harness = createFakeHarness(makeTmpDir(), { maxTotalCuBudget: 50 });
+      const rig = attachRealTrainer0023(harness, {
+        datasets: [{ id: 'ds-1', name: 'dataset', localPath: dsDir }],
+        activeAccountAtAllocation: () => actualAccount,
+      });
+      try {
+        await rig.activate();
+        // The overview always reports ready account A. The callback models the
+        // account switching after approval and at the point where a card would be allocated.
+        const payload = { engineId: 'engine', recipeId: 'default-recipe', datasetId: 'ds-1', hardware: 'L4', expectedAccountId: 'acct-a', _idempotencyKey: 'same-approval' };
+        const res = await harness.invoke('POST', route,
+          route === '/start' ? payload : { title: 'approved job', kind: 'train_single', payload });
+        expect((res.body as { ok: boolean }).ok, JSON.stringify(res.body)).toBe(true);
+        await vi.waitFor(() => {
+          expect(rig.requestedAccounts).toEqual(['acct-a']);
+          if (actualAccount === 'acct-a') {
+            expect(rig.launchCalls).toHaveLength(1);
+          } else {
+            const runs = Array.from(harness.runs.values());
+            expect(runs).toHaveLength(1);
+            expect(runs[0]?.status).toBe('failed');
+          }
+        }, { timeout: 3500 });
+        expect(rig.acquireCalls).toHaveLength(actualAccount === 'acct-a' ? 1 : 0);
+        if (route === '/start') {
+          const duplicate = await harness.invoke('POST', route, payload);
+          expect(duplicate.body).toMatchObject({ ok: true, deduplicated: true });
+          const conflict = await harness.invoke('POST', route, { ...payload, expectedAccountId: 'acct-b' });
+          expect(conflict.status).toBe(409);
+          expect(rig.requestedAccounts).toEqual(['acct-a']);
+        }
+        expect(rig.releaseCalls).toEqual([]);
+      } finally {
+        await harness.disposeAll();
+      }
+    }
+  });
+
+  it('records real headless NaN telemetry on the failed grid row and runs the next experiment offline', async () => {
+    const dsDir = makeTmpDir();
+    fs.writeFileSync(path.join(dsDir, 'sample.txt'), 'trigger', 'utf8');
+    const harness = createFakeHarness(makeTmpDir(), { maxTotalCuBudget: 50 });
+    const headlessId = 'nova.engine-headless-lora';
+    const chunk = 'step 1/100 loss=NaN\nstep 2/100 loss=+Inf\nstep 3/100 loss=NaN\n';
+    try {
+      await headlessPlugin.activate({ ...harness.ctx, pluginId: headlessId, dataDir: makeTmpDir() });
+      const engine = harness.ctx.registry.getTrainingEngine(headlessId)!;
+      expect(typeof engine.parseTelemetryLine).toBe('function');
+      expect(typeof engine.analyzeTrainingDiagnostic).toBe('function');
+      const rig = attachRealTrainer0023(harness, {
+        datasets: [{ id: 'ds-1', name: 'dataset', localPath: dsDir }],
+        parseTelemetryLine: engine.parseTelemetryLine,
+        analyzeTrainingDiagnostic: engine.analyzeTrainingDiagnostic,
+        execOverride(session, cmd) {
+          if (session !== 'gpu-1' || !cmd.includes('NOVA_POLL:')) return undefined;
+          return {
+            ok: true, exitCode: 0, stderr: '',
+            stdout: 'NOVA_POLL:' + JSON.stringify({ offset: chunk.length, size: chunk.length, alive: false, rc: 1, chunk }),
+          };
+        },
+      });
+      await rig.activate();
+
+      const response = await harness.invoke('POST', '/grid-enqueue', {
+        batchName: 'real-loss-grid',
+        baseJobSpec: { engineId: 'engine', datasetId: 'ds-1', hardware: 'L4', steps: 100 },
+        axes: { learningRates: [1e-3, 1e-4] }, maxCombinations: 12,
+        estimatedCuPerJob: 2, autoRelayOnDisconnect: true, notifyOnFinish: false,
+      });
+      expect(response.status ?? 200).toBe(200);
+      await vi.waitFor(async () => {
+        const state = (await harness.invoke('GET', '/state')).body as WorkflowStateSnapshot;
+        expect(state.comparisons).toHaveLength(2);
+        expect(state.comparisons.find((row) => row.status === 'failed')?.diagnosticCode).toBe('NAN_LOSS');
+        expect(state.comparisons.find((row) => row.status === 'running')?.diagnosticCode).toBeUndefined();
+        expect(rig.launchCalls).toHaveLength(2);
+      }, { timeout: 4500 });
+      const failed = Array.from(harness.runs.values()).find((run) => run.session?.name === 'gpu-1');
+      expect(failed).toMatchObject({ status: 'failed', metrics: { trainingDiagnostic: { code: 'NAN_LOSS' }, relayEligible: false } });
+      expect(rig.releaseCalls).toEqual([]);
+    } finally {
       await harness.disposeAll();
     }
   });

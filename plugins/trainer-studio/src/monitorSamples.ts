@@ -8,6 +8,7 @@ import type {
   SampleImageEvent,
   TrainingEngine,
 } from '@nova/plugin-sdk';
+import { isSafeArtifactPathForRecord, readTrainingSecrets, redactManifestText } from './manifestRedaction.js';
 import { parseEngineTelemetryLine } from './monitorTelemetry.js';
 
 export const SAMPLE_IMAGE_MIME: Readonly<Record<string, string>> = Object.freeze({
@@ -201,11 +202,14 @@ export async function downloadAndRegisterSample(args: DownloadSampleArgs): Promi
   const { ctx, runId, provider, session, signal, dedupeSet } = args;
   const remotePath = typeof args.remotePath === 'string' ? args.remotePath.trim() : '';
   if (!ctx.dataDir || !isSafeRunId(runId) || !remotePath) return { ok: false, error: '无效的采样下载参数' };
+  const secrets = readTrainingSecrets(ctx);
+  if (!isSafeArtifactPathForRecord(remotePath, secrets)) return { ok: false, error: '样本路径含敏感信息，已跳过' };
   const promptIndex = Number.isFinite(args.promptIndex) && (args.promptIndex ?? 0) >= 0 ? Math.floor(args.promptIndex!) : 0;
   const fileName = deriveSafeLocalSampleName(remotePath, args.step, promptIndex);
-  if (!fileName) return { ok: false, error: '样本路径不合法或扩展名不受支持' };
+  if (!fileName || !isSafeArtifactPathForRecord(fileName, secrets)) return { ok: false, error: '样本路径不合法或扩展名不受支持' };
 
-  const existing = (ctx.runs.getRun(runId)?.metrics?.samples ?? []).find((s) => s.remotePath === remotePath && s.localPreviewPath);
+  const existing = (ctx.runs.getRun(runId)?.metrics?.samples ?? []).find((s) => s.remotePath === remotePath
+    && s.localPreviewPath && isSafeArtifactPathForRecord(s.localPreviewPath, secrets));
   if (existing) {
     dedupeSet?.add(remotePath);
     return { ok: true, deduped: true, fileName, previewUrl: existing.localPreviewPath, sample: existing };
@@ -242,7 +246,8 @@ export async function downloadAndRegisterSample(args: DownloadSampleArgs): Promi
       const previewUrl = buildSamplePreviewUrl(ctx.pluginId, runId, fileName);
       const latestRun = ctx.runs.getRun(runId);
       if (!latestRun) return { ok: false, error: '对应训练任务已不存在' };
-      const currentSamples = Array.isArray(latestRun.metrics?.samples) ? latestRun.metrics.samples : [];
+      const currentSamples = (latestRun.metrics?.samples ?? []).filter((s) =>
+        isSafeArtifactPathForRecord(s.remotePath, secrets) && (!s.localPreviewPath || isSafeArtifactPathForRecord(s.localPreviewPath, secrets)));
       const dup = currentSamples.find((s) => s.remotePath === remotePath && s.localPreviewPath);
       if (dup) {
         dedupeSet?.add(remotePath);
@@ -256,7 +261,7 @@ export async function downloadAndRegisterSample(args: DownloadSampleArgs): Promi
       ctx.events.emit({ type: 'train.sample.ready', runId, step: safeStep, previewUrl });
       return { ok: true, deduped: false, fileName, previewUrl, sample };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      return { ok: false, error: redactManifestText(err instanceof Error ? err.message : String(err), secrets) };
     } finally {
       if (tmpPath) { try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ } }
       inFlightDownloads.delete(inflightKey);

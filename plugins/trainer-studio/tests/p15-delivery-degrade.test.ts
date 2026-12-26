@@ -214,6 +214,7 @@ function createMockComputeProvider(initial: MockComputeBehavior = {}): MockCompu
   const provider: ComputeProvider = {
     id: 'mock.compute',
     displayName: 'Offline P15 Mock Compute',
+    supportsAccountBoundAcquire: true,
     getOverview: async () => ({
       providerId: 'mock.compute',
       connected: true,
@@ -225,10 +226,14 @@ function createMockComputeProvider(initial: MockComputeBehavior = {}): MockCompu
       forwards: [],
     }),
     acquire: async (req: AcquireGpuRequest) => {
-      acquireCalls += 1;
       const matched = req.reuseSession
         ? (behavior.liveSessions ?? []).find((s) => s.name === req.reuseSession)
         : undefined;
+      const allocationAccount = req.reuseSession ? matched?.accountId : DEFAULT_ACCOUNT_ID;
+      if (req.expectedAccountId && (req.expectedAccountId !== DEFAULT_ACCOUNT_ID || req.expectedAccountId !== allocationAccount)) {
+        throw new Error('模拟分配账号与核准账号不匹配');
+      }
+      acquireCalls += 1;
       const hardware = matched?.hardware ?? req.hardware;
       const gpuName = matched?.gpuName ?? (hardware === 'G4' ? 'NVIDIA RTX PRO 6000' : `NVIDIA ${hardware}`);
       return {

@@ -267,7 +267,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                 <td className="py-2.5 px-2 tabular-nums">{row.loraRank ?? '—'}</td>
                 <td className="py-2.5 px-2 tabular-nums">{row.finalLoss != null ? row.finalLoss.toFixed(4) : '—'}{isBest ? <CheckCircle2 className="w-3.5 h-3.5 inline ml-1" style={{ color: 'var(--nova-green)' }} /> : null}</td>
                 <td className="py-2.5 px-2 tabular-nums">{fmtDuration(row.durationSec)}</td>
-                <td className="py-2.5 px-2"><Badge tone={STATUS_META[row.status].tone}>{STATUS_META[row.status].label}</Badge></td>
+                <td className="py-2.5 px-2"><Badge tone={STATUS_META[row.status].tone}>{STATUS_META[row.status].label}</Badge>{row.diagnosticCode ? <div className="mt-1 text-[11px]" style={{ color: 'var(--nova-text-muted)' }}>诊断 {row.diagnosticCode}</div> : null}</td>
                 <td className="py-2.5 pl-2">{isSafeImgUrl(row.samplePreviewUrl) ? <img src={row.samplePreviewUrl} alt={row.title} className="w-10 h-10 rounded-lg object-cover" /> : '—'}</td>
               </tr>
             );

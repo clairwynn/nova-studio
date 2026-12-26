@@ -6,6 +6,7 @@ import {
   type RunConfigPatchResponse, type RunDeliveryState, type RunHistoryItem, type RunHistoryResponse, type SamplePreviewItem,
 } from './monitorTypes.js';
 import type { CatalogResponse } from './wizardTypes.js';
+import { useDiagnosticFix } from './useDiagnosticFix.js';
 
 export interface UseTrainerMonitorOptions {
   host: PluginClientHost; pluginId: string; catalog: CatalogResponse; hasUrlDataset: boolean;
@@ -39,6 +40,7 @@ export function useTrainerMonitor(opts: UseTrainerMonitorOptions) {
   const selectedRunIdRef = useRef<string | null>(null);
   selectedRunIdRef.current = selectedRun?.id ?? null;
   const selectSeqRef = useRef(0), historySeqRef = useRef(0), initializedRef = useRef(false);
+  const diagnosticFix = useDiagnosticFix({ host, pluginId, selectedRun, selectionEpoch: selectSeqRef, onApplyRunConfig });
   const historyStatusRef = useRef<Map<string, RunStatus>>(new Map()), samplesByRunRef = useRef<Map<string, SamplePreviewItem[]>>(new Map());
   const ckptByRunRef = useRef<Map<string, string>>(new Map()), seenCkptRef = useRef<Set<string>>(new Set());
   const deliveredByRunRef = useRef<Map<string, string[]>>(new Map()), downloadByRunRef = useRef<Map<string, CloudDownloadProgress>>(new Map());
@@ -276,7 +278,7 @@ export function useTrainerMonitor(opts: UseTrainerMonitorOptions) {
   const hasAnyActiveRun = useMemo(() => Boolean((selectedRun && isActiveTrainStatus(selectedRun.status)) || history.some((h) => isActiveTrainStatus(h.run.status))), [history, selectedRun]);
   return {
     selectedRun, logs, samples, history, historyLoading, latestCheckpoint, deliveredLoraFiles, liveDownloadProgress,
-    sampling, gracefulStopping, cancelling, confirmingDrive, resumingRunId, hasAnyActiveRun, ...capabilities,
+    sampling, gracefulStopping, cancelling, confirmingDrive, resumingRunId, hasAnyActiveRun, diagnosticFix, ...capabilities,
     selectRun, loadHistory, onSampleNow, onGracefulStop, onCancel, onConfirmDrive, onReproduceRun, onResumeRun, onDeliveryUpdated,
   };
 }

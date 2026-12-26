@@ -8,6 +8,7 @@ import { monitorRemoteAndFinish, type ActiveRunControl } from './monitor.js';
 import { isProtectedGpu, shQuote } from './policy.js';
 import { markProfileSmokeSeen, runPostAcquirePreflight } from './preflight.js';
 import { redactSecretText } from './preflightAuth.js';
+import { diagnoseTerminalTrainingError, diagnosticSecrets, redactDiagnosticText } from './trainingDiagnosis.js';
 import type { TrainerPreflightReport, TrainerPreflightRunMetrics } from './preflightTypes.js';
 import {
   createG4GuardedProvider, detectProtectedG4Hardware, evaluateCatchSessionRelease,
@@ -56,10 +57,13 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
 
   try {
     checkCancel(ctrl);
+    const expectedAcc = typeof expectedAccountId === 'string' ? expectedAccountId.trim() : '';
+    if (expectedAcc && provider.supportsAccountBoundAcquire !== true) throw new Error('当前算力插件无法在开卡时核对核准账号，已拒绝启动');
     ctx.runs.updateRun(runId, { status: 'grabbing', metrics: { message: '正在抢占/连接云端 GPU...' } });
     session = await provider.acquire(
       {
         hardware: body.hardware, highMem: body.highMem, minVramMib: body.minVramMib ?? 0,
+        ...(expectedAcc ? { expectedAccountId: expectedAcc } : {}),
         reuseSession: body.reuseSession, autoRetry: body.autoRetry !== false,
         retryIntervalSec: body.retryIntervalSec ?? 15, maxAttempts: body.maxAttempts ?? 20, labelPrefix: 'nova-train',
       },
@@ -73,7 +77,6 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
     grabLock.dispose();
     ctrl.session = session;
 
-    const expectedAcc = typeof expectedAccountId === 'string' ? expectedAccountId.trim() : '';
     const liveAcc = typeof session.accountId === 'string' ? session.accountId.trim() : '';
     if (expectedAcc && (!liveAcc || liveAcc !== expectedAcc)) {
       foreignOrUnverifiedSession = true;
@@ -213,12 +216,12 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
     const monitorRun: RunRecord = (isG4Session || isReusedSession) ? { ...latestRun, autoStop: false } : latestRun;
     await monitorRemoteAndFinish({
       ctx, run: monitorRun, ctrl, provider: guardedProvider, engine, session: monitorSession, remoteRunDir, remoteOutputDir,
-      useDrive: effectiveUseDrive, driveOutputDir, localOutputDir, requireVerifiedRecovery: true,
+      useDrive: effectiveUseDrive, driveOutputDir, localOutputDir, profile, requireVerifiedRecovery: true,
     });
   } catch (err) {
     grabLock.dispose();
     if (ctrl.pluginDisposing || ctrl.gracefulStopFailed) return;
-    const baseMsg = redactSecretText(err instanceof Error ? err.message : String(err), secrets) || '任务执行异常';
+    const baseMsg = redactDiagnosticText(err instanceof Error ? err.message : String(err), diagnosticSecrets(ctx)) || '任务执行异常';
     ctx.runs.appendLog(runId, 'error', `[!] 任务中止：${baseMsg}`);
     if (session && (secretsUploaded || smokeSecretsPath) && !trainingLaunched && !foreignOrUnverifiedSession) {
       const rmTargets = [secretsUploaded ? shQuote(remoteSecretsPath) : '', smokeSecretsPath ? shQuote(smokeSecretsPath) : ''].filter(Boolean).join(' ');
@@ -251,8 +254,14 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
       ctx.runs.appendLog(runId, 'warn', `[!] 检测到复用会话（${session.name}），已拦截停卡释放并保留云卡`);
     }
     const blk = err instanceof PipelineBlockError ? err.payload : null;
+    const latest = ctx.runs.getRun(runId) ?? run;
+    const trainingDiagnostic = ctrl.cancelled ? null : await diagnoseTerminalTrainingError({
+      ctx, run: latest, engine, session, profile, message: baseMsg,
+      oomDetected: blk?.smokeSummary?.oomDetected === true || (latest.metrics as TrainerPreflightRunMetrics).oomDetected === true,
+    });
+    if (ctrl.pluginDisposing) return;
     const failMetrics: TrainerPreflightRunMetrics = {
-      message: finalMsg, autoStopped: releasedOk, authUrl: undefined, authAccountEmail: undefined,
+      trainingDiagnostic, message: finalMsg, autoStopped: releasedOk, authUrl: undefined, authAccountEmail: undefined,
       ...(blk ? { preflightOk: false } : {}), ...(blk?.preflightReport ? { preflightReport: blk.preflightReport } : {}),
       ...(blk?.preflightAction ? { preflightAction: blk.preflightAction } : {}), ...(blk?.smokeSummary ? { smokeSummary: blk.smokeSummary } : {}),
     };

@@ -2,12 +2,12 @@ import crypto from 'node:crypto';
 import type { ComputeSession, ProvisionEvent } from '@nova/plugin-sdk';
 import type { SavedAccountMeta } from './accountStore.js';
 import {
-  buildColabNewArgs, countAccountActiveSessions, evaluateAccountPreAlloc, extractStateEndpoint,
+  countAccountActiveSessions, evaluateAccountPreAlloc, extractStateEndpoint,
   findDuplicateSessionConflict, isG4Tier, resolveEffectiveMinBalanceCu, sleepAbortable, validateSessionName,
   verifyAllocatedAssignment, type ActiveProvisionTask, type ColabAcquireRequest, type ProvisionerDeps,
 } from './provisionerGuards.js';
 import {
-  dispatchWslAllocScript, fetchAccountAssignments, formatIdempotencyConflictError, lookupEndpointInAccountStateFile,
+  buildWslAllocationScript, dispatchWslAllocScript, fetchAccountAssignments, formatIdempotencyConflictError, lookupEndpointInAccountStateFile,
   readAccountUsageWithOptionalRefresh, resolveActiveAccountOrNull,
   runValidateStartPreconditions, toReusedComputeSession, tryAutoSwitchAccount, type PreconditionIdempotencyState,
 } from './provisionerOps.js';
@@ -18,9 +18,8 @@ import {
 import { classifyAndReconcileAllocFailure, reconcilePendingAllocations, type PendingReconcileReport } from './pendingReconcile.js';
 import { finalizeAllocatedSession, IdempotencyTracker } from './provisionerPostAlloc.js';
 import type { RemoteAssignment } from './usageTracker.js';
-import { isValidAccountId } from './validators.js';
-import { buildAccountStatePathExpr, buildColabResolveSnippet, runPatchScript } from './wslHost.js';
-import { shellQuote } from './wslTransport.js';
+import { isValidAccountId, normalizeExpectedAccountId } from './validators.js';
+import { runPatchScript } from './wslHost.js';
 
 export {
   buildColabNewArgs, diffNewEndpoints, isCapacityQueueError, isDefiniteAllocationRejection, isHttp412LimitError,
@@ -80,10 +79,13 @@ export class ColabProvisioner {
 
   async acquire(req: ColabAcquireRequest, onEvent: (e: ProvisionEvent) => void, externalSignal?: AbortSignal): Promise<ComputeSession> {
     if (externalSignal?.aborted) throw new Error('开卡已取消');
+    const expectedAccountId = normalizeExpectedAccountId(req.expectedAccountId);
+    req = { ...req, ...(expectedAccountId ? { expectedAccountId, autoSwitchAccount: false } : {}) };
     const resolved = await resolveActiveAccountOrNull(this.deps.accounts);
     if (externalSignal?.aborted) throw new Error('开卡已取消');
     if (!resolved) throw new Error('当前未登录或未激活 Google 账号，请先前往「云端算力 → 账号与额度」登录');
     const { activeId: initialId, activeAcc: initialAcc } = resolved;
+    if (expectedAccountId && initialId !== expectedAccountId) throw new Error('当前活跃账号与核准账号不一致，已拒绝开卡');
     if (req.preferredAccountId && !isValidAccountId(req.preferredAccountId)) throw new Error('无效的 preferredAccountId');
     if (req.reuseSession?.trim()) {
       const reuseKey = req.reuseSession.trim();
@@ -112,10 +114,13 @@ export class ColabProvisioner {
       }
       const inflight = this.idempotency.lookupInflight(initialId, idemKey);
       if (inflight.status === 'account_mismatch') failIdem(inflight.accountId);
-      if (inflight.status === 'match') return inflight.promise;
+      if (inflight.status === 'match') {
+        if (expectedAccountId && inflight.expectedAccountId !== expectedAccountId) throw new Error('原开卡请求未绑定核准账号，请等待原请求结束后重试');
+        return inflight.promise;
+      }
     }
     const promise = this.acquireFresh(req, initialId, initialAcc, onEvent, externalSignal);
-    return idemKey ? this.idempotency.track(initialId, idemKey, promise) : promise;
+    return idemKey ? this.idempotency.track(initialId, idemKey, promise, expectedAccountId) : promise;
   }
 
   private async acquireFresh(
@@ -203,14 +208,13 @@ export class ColabProvisioner {
           if (taskAbort.signal.aborted) throw new Error('开卡已取消');
           const before = await fetchAccountAssignments(this.deps.accounts, activeId).catch(() => ({ ok: false, list: [] as RemoteAssignment[] }));
           if (taskAbort.signal.aborted) throw new Error('开卡已取消');
-          const cmd = `set -euo pipefail
-${buildColabResolveSnippet(this.deps.getColabPath(), this.deps.getPythonPath(), this.deps.getProxyUrl?.())}
-STATE=${buildAccountStatePathExpr(activeId)}
-mkdir -p "$(dirname "$STATE")"
-export COLAB_CLI_ASSIGN_RETRIES=0
-"$NOVA_COLAB" --config "$STATE" ${buildColabNewArgs({ sessionName, hardware: req.hardware, highMem: req.highMem }).map(shellQuote).join(' ')}`;
+          const cmd = buildWslAllocationScript({
+            req, sessionName, accountId: activeId, pluginRootDir: this.deps.pluginRootDir,
+            colabPath: this.deps.getColabPath(), pythonPath: this.deps.getPythonPath(), proxyUrl: this.deps.getProxyUrl?.(),
+          });
           const res = await dispatchWslAllocScript({
-            accounts: this.deps.accounts, activeId, distro: this.deps.getDistro(), cmd, signal: taskAbort.signal, execWsl: this.deps.runWslScript,
+            accounts: this.deps.accounts, activeId, expectedAccountId: req.expectedAccountId,
+            distro: this.deps.getDistro(), cmd, signal: taskAbort.signal, execWsl: this.deps.runWslScript,
           });
           if (res.status === 'cancelled_before_dispatch') throw new Error('开卡已取消');
           if (res.status === 'account_switched') {

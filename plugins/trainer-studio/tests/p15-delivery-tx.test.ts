@@ -142,6 +142,61 @@ describe('P15 delivery transaction & routes (delivery.ts + deliveryRoutes.ts)', 
     expect(shouldAutoStopAfterFinish({ autoStop: true, reused: false, cancelledByUser: false, stopSessionOnCancel: false, hardware: 'L4', deliveryVerified: res.deliveryState.deliveryVerified, archivedAllRequiredTargets: res.deliveryState.archivedAllRequiredTargets })).toBe(true);
   });
 
+  it('P16 drops sensitive inventory paths, verifies ordinary artifacts and redacts transfer failures', async () => {
+    const marker = 'LOCAL_PRIVATE_MARKER';
+    const root = mkTmp('p16-safe-delivery-');
+    const localOut = path.join(root, 'normal');
+    const weight = makeMiniSafetensors('safe-final');
+    const provider = makeInventoryProvider({
+      'train.log': Buffer.from('ordinary training log\n'),
+      'final.safetensors': weight,
+      'samples/safe.png': Buffer.from('safe sample'),
+      ['samples/' + marker + '/sensitive.png']: Buffer.from('excluded sample'),
+      [marker + '/sensitive.safetensors']: makeMiniSafetensors('excluded weight'),
+    });
+    const originalDownload = provider.downloadFile!;
+    const download = vi.fn(originalDownload);
+    provider.downloadFile = download;
+    const run = {
+      id: 'deliver-sensitive', title: 'offline delivery', pluginId: 'nova.trainer-studio', status: 'finishing',
+      kind: 'train', providerId: provider.id, engineId: null, session: null, remoteRunDir: '/remote/run',
+      config: {}, metrics: { step: 1 }, startedAt: 1, updatedAt: 1, finishedAt: null, logOffset: 0, autoStop: false,
+    } satisfies RunRecord;
+    const session: ComputeSession = { id: 'local', name: 'local', providerId: provider.id, hardware: 'L4', status: 'running' };
+    const ctrl: ActiveRunControl = {
+      runId: run.id, abort: new AbortController(), cancelled: false, stopSessionRequested: false,
+      sampleDedupeSet: new Set(['/remote/out/samples/safe.png', '/remote/out/samples/' + marker + '/sensitive.png']),
+    };
+    const h = createHarness({ outputRoot: root, computeProvider: provider, hfToken: marker });
+    const appendLog = vi.spyOn(h.ctx.runs, 'appendLog');
+    h.runs.set(run.id, run);
+    const options = {
+      ctx: h.ctx, run, ctrl, provider, session, remoteOutputDir: '/remote/out', localOutputRoot: root,
+      localOutputDir: localOut, useDrive: false, requireCompleteDelivery: true,
+    };
+    const result = await executeDeliveryTransaction(options);
+    expect(result.deliveryState).toMatchObject({ deliveryVerified: true, archivedAllRequiredTargets: true });
+    const manifest = fs.readFileSync(path.join(localOut, 'run_manifest.json'), 'utf8');
+    expect(JSON.parse(manifest).artifacts.map((file: { file: string }) => file.file).sort()).toEqual([
+      'final.safetensors', 'samples/safe.png', 'train.log',
+    ]);
+    expect(fs.readFileSync(path.join(localOut, 'final.safetensors'))).toEqual(weight);
+    expect(JSON.stringify({ result, manifest, events: h.events, downloads: download.mock.calls })).not.toContain(marker);
+    provider.downloadFile = async () => { throw new Error('simulated provider transfer failure ' + marker); };
+    const failed = await executeDeliveryTransaction({ ...options, localOutputDir: path.join(root, 'failed') });
+    expect(failed).toMatchObject({ ok: false, failureReason: expect.stringContaining('[REDACTED]') });
+    expect(JSON.stringify({ failed, persisted: h.runs.get(run.id)?.metrics, logs: appendLog.mock.calls })).not.toContain(marker);
+    const logDir = path.join(root, 'sensitive-log');
+    const rawLogProvider = makeInventoryProvider({
+      'train.log': Buffer.from('training failure ' + marker + '\n'),
+      'final.safetensors': weight, 'samples/safe.png': Buffer.from('safe sample'),
+    });
+    const logFailure = await executeDeliveryTransaction({ ...options, localOutputDir: logDir, provider: rawLogProvider });
+    expect(logFailure).toMatchObject({ ok: false, failureReason: expect.stringContaining('原始训练日志含敏感信息') });
+    expect(fs.existsSync(logDir)).toBe(false);
+    expect(JSON.stringify({ logFailure, persisted: h.runs.get(run.id)?.metrics, logs: appendLog.mock.calls })).not.toContain(marker);
+  });
+
   it('fails closed on last required target failure, skips completed targets on retry, and emits delivered strictly once', async () => {
     const root = mkTmp('p35-23-retry-');
     const localOut = path.join(root, 'retry_job__run-r1');

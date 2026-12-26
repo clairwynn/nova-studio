@@ -8,6 +8,13 @@ export function isValidAccountId(value: unknown): value is string {
   return typeof value === 'string' && ACCOUNT_ID_RE.test(value);
 }
 
+export function normalizeExpectedAccountId(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!isValidAccountId(value)) throw new Error('核准算力账号标识无效，已拒绝开卡');
+  return value;
+}
+
 export function assertAccountId(value: unknown): string {
   if (!isValidAccountId(value)) {
     throw new Error(`无效的账号 ID：${String(value ?? '')}`);

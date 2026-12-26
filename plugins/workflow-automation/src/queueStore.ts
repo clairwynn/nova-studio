@@ -123,6 +123,7 @@ export class WorkflowQueueStore {
         steps: item.gridParams?.steps ?? null, finalLoss: item.metrics.finalLoss ?? null,
         durationSec: item.metrics.durationSec ?? null, samplePreviewUrl: item.metrics.samplePreviewUrl ?? null,
         runId: item.activeRunId ?? item.runHistoryIds[item.runHistoryIds.length - 1] ?? null, spentCu: item.spentCu,
+        ...(item.metrics.diagnosticCode ? { diagnosticCode: item.metrics.diagnosticCode } : {}),
       }));
   }
 

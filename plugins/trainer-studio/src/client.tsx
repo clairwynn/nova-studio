@@ -149,7 +149,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string; subPath?: strin
             <Button
               type="button" variant="secondary" size="sm" data-testid="btn-toggle-view"
               onClick={() => {
-                if (viewMode === 'run') { setViewMode('wizard'); void w.refreshCatalog(); }
+                if (viewMode === 'run') { m.diagnosticFix.cancel(); setViewMode('wizard'); void w.refreshCatalog(); }
                 else setViewMode('run');
               }}
             >
@@ -163,6 +163,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string; subPath?: strin
         <FocusMonitor
           host={host} pluginId={pluginId} run={m.selectedRun} logs={m.logs} samples={m.samples}
           liveDownloadProgress={m.liveDownloadProgress} hasComfyUi={hasComfyUi}
+          hasComputeProvider={w.catalog.providers.some((provider) => provider.id === m.selectedRun?.providerId)} diagnosticFix={m.diagnosticFix}
           latestCheckpoint={m.latestCheckpoint} deliveredLoraFiles={m.deliveredLoraFiles}
           canSampleNow={m.canSampleNow} sampleDisabledReason={m.sampleDisabledReason}
           canGracefulStop={m.canGracefulStop} gracefulStopDisabledReason={m.gracefulStopDisabledReason}

@@ -1,5 +1,5 @@
 import {
-  MAX_LOSS_HISTORY_POINTS,
+  readNonFiniteTrainingLoss,
   type CloudDownloadProgress,
   type LossHistoryPoint,
   type RunEventRecord,
@@ -17,9 +17,10 @@ import type {
   TrainerPreflightReport,
 } from './preflightTypes.js';
 import type { RunFailureKind } from './resumeSpec.js';
+import { appendLossHistory, cloneValidLossHistory, isFiniteNum, readLossState, recordLossState } from './lossTelemetry.js';
+export { appendLossHistory, cloneValidLossHistory, isFiniteNum } from './lossTelemetry.js';
 
-export const MAX_PENDING_LINE_CHARS = 262_144;
-export const PENDING_TAIL_KEEP_CHARS = 8_192;
+export { buildPollScript, MAX_PENDING_LINE_CHARS, PENDING_TAIL_KEEP_CHARS } from './monitorPolling.js';
 
 export type RunDownloadSummary = DownloadBannerState | AssetPrepSummary;
 
@@ -60,85 +61,6 @@ export interface TelemetryTracker {
   getLastStep(): number | undefined;
 }
 
-export function isFiniteNum(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value);
-}
-
-export function cloneValidLossHistory(raw: readonly LossHistoryPoint[] | undefined): LossHistoryPoint[] {
-  if (!Array.isArray(raw)) return [];
-  const valid: LossHistoryPoint[] = [];
-  for (const point of raw) {
-    if (!point || typeof point !== 'object' || !isFiniteNum(point.step) || !isFiniteNum(point.loss)) continue;
-    valid.push(isFiniteNum(point.ts) ? { step: point.step, loss: point.loss, ts: point.ts } : { step: point.step, loss: point.loss });
-  }
-  return valid.length > MAX_LOSS_HISTORY_POINTS ? valid.slice(-MAX_LOSS_HISTORY_POINTS) : valid;
-}
-
-export function appendLossHistory(history: LossHistoryPoint[], incoming: readonly LossHistoryPoint[]): LossHistoryPoint[] {
-  for (const point of incoming) {
-    if (!isFiniteNum(point.step) || !isFiniteNum(point.loss)) continue;
-    const last = history[history.length - 1];
-    if (!last || last.step !== point.step || last.loss !== point.loss) {
-      history.push(isFiniteNum(point.ts) ? { step: point.step, loss: point.loss, ts: point.ts } : { step: point.step, loss: point.loss });
-    }
-  }
-  return history.length > MAX_LOSS_HISTORY_POINTS ? history.slice(-MAX_LOSS_HISTORY_POINTS) : history;
-}
-
-export function buildPollScript(remoteRunDir: string, logOffset: number): string {
-  return `python3 - <<'PY'
-import json, os
-log_p = ${JSON.stringify(`${remoteRunDir}/train.log`)}
-pid_p = ${JSON.stringify(`${remoteRunDir}/train.pid`)}
-exit_p = ${JSON.stringify(`${remoteRunDir}/train.exit`)}
-off = ${logOffset}
-alive = False
-if os.path.exists(pid_p):
-    try:
-        pid = int(open(pid_p).read().strip())
-        os.kill(pid, 0)
-        alive = True
-    except Exception:
-        alive = False
-rc = None
-if os.path.exists(exit_p):
-    try:
-        rc = int(open(exit_p).read().strip())
-    except Exception:
-        rc = 1
-chunk = ''
-new_off = off
-sz = 0
-partial = False
-if os.path.exists(log_p):
-    sz = os.path.getsize(log_p)
-    if off < sz:
-        with open(log_p, 'rb') as f:
-            f.seek(off)
-            raw = f.read(65536)
-            has_more = (off + len(raw)) < sz
-            if has_more or alive:
-                nl = max(raw.rfind(b'\\n'), raw.rfind(b'\\r'))
-                if nl >= 0:
-                    raw = raw[:nl + 1]
-                elif len(raw) == 65536:
-                    i = len(raw) - 1
-                    while i > 0 and (raw[i] & 0xC0) == 0x80 and (len(raw) - 1 - i) < 3:
-                        i -= 1
-                    b = raw[i]
-                    need = 2 if 0xC0 <= b < 0xE0 else 3 if 0xE0 <= b < 0xF0 else 4 if 0xF0 <= b < 0xF8 else 1
-                    if (len(raw) - i) < need and i > 0:
-                        raw = raw[:i]
-                elif alive:
-                    raw = b''
-                if nl < 0 and len(raw) > 0 and ((off + len(raw)) < sz or alive):
-                    partial = True
-            new_off = off + len(raw)
-            chunk = raw.decode('utf-8', errors='replace')
-print("NOVA_POLL:" + json.dumps({"offset": new_off, "size": sz, "alive": alive, "rc": rc, "chunk": chunk, "partial": partial}))
-PY`;
-}
-
 function isCleanPathText(v: unknown): v is string {
   return typeof v === 'string' && v.trim().length > 0 && v.length <= 1024 && !v.includes('\0') && !/[\r\n]/.test(v);
 }
@@ -150,6 +72,11 @@ function sanitizeTelemetryEvent(raw: TrainTelemetryEvent | null | undefined): Tr
   if (isFiniteNum(raw.step) && raw.step >= 0) { out.step = raw.step; hasAny = true; }
   if (isFiniteNum(raw.totalSteps) && raw.totalSteps > 0) { out.totalSteps = raw.totalSteps; hasAny = true; }
   if (isFiniteNum(raw.loss)) { out.loss = raw.loss; hasAny = true; }
+  else {
+    const issue = readNonFiniteTrainingLoss(raw.lossIssue ?? raw.loss);
+    if (issue) { out.lossIssue = issue; hasAny = true; }
+  }
+  if (isFiniteNum(raw.validationLoss) && raw.validationLoss >= 0) { out.validationLoss = raw.validationLoss; hasAny = true; }
   if (isFiniteNum(raw.lr) && raw.lr >= 0) { out.lr = raw.lr; hasAny = true; }
   if (isFiniteNum(raw.vramUsedGb) && raw.vramUsedGb >= 0) { out.vramUsedGb = raw.vramUsedGb; hasAny = true; }
   if (typeof raw.speedText === 'string' && raw.speedText.trim().length > 0) { out.speedText = raw.speedText.trim(); hasAny = true; }
@@ -182,18 +109,23 @@ export function parseEngineTelemetryLine(engine: TrainingEngine, line: string): 
 export function createTelemetryTracker(
   initialRun?: RunRecord | null,
   sharedSampleDedupe?: Set<string>,
+  canRecordArtifactPath: (value: string) => boolean = () => true,
 ): TelemetryTracker {
   const initialMetrics = (initialRun?.metrics ?? {}) as TrainerRunMetrics;
   let lossHistory = cloneValidLossHistory(initialMetrics.lossHistory);
+  let lossState = readLossState(initialMetrics.trainingLossState);
   let lastKnownStep = isFiniteNum(initialMetrics.step) ? initialMetrics.step : undefined;
   let oomAlreadyReported = initialMetrics.oomDetected === true;
   const seenSamples = sharedSampleDedupe ?? new Set<string>();
+  for (const item of seenSamples) {
+    if (!canRecordArtifactPath(item)) seenSamples.delete(item);
+  }
   for (const item of Array.isArray(initialMetrics.observedSamplePaths) ? initialMetrics.observedSamplePaths : []) {
-    if (isCleanPathText(item)) seenSamples.add(item.trim());
+    if (isCleanPathText(item) && canRecordArtifactPath(item)) seenSamples.add(item.trim());
   }
   if (Array.isArray(initialMetrics.samples)) {
     for (const s of initialMetrics.samples) {
-      if (s && isCleanPathText(s.remotePath)) seenSamples.add(s.remotePath.trim());
+      if (s && isCleanPathText(s.remotePath) && canRecordArtifactPath(s.remotePath)) seenSamples.add(s.remotePath.trim());
     }
   }
 
@@ -204,6 +136,7 @@ export function createTelemetryTracker(
       let hasProgressMetric = false;
       let latestCheckpoint: string | undefined;
       let oomNewlyDetected = false;
+      const startingLossState = lossState;
       const batchLossPoints: LossHistoryPoint[] = [];
       const newCheckpoints: DiscoveredCheckpoint[] = [];
       const newSamples: DiscoveredSample[] = [];
@@ -215,7 +148,8 @@ export function createTelemetryTracker(
         if (!ev) { appendLog('info', line); continue; }
         const lineHasProgress =
           isFiniteNum(ev.step) || isFiniteNum(ev.totalSteps) || isFiniteNum(ev.loss) ||
-          isFiniteNum(ev.lr) || isFiniteNum(ev.vramUsedGb) || ev.speedText !== undefined;
+          isFiniteNum(ev.lr) || isFiniteNum(ev.vramUsedGb) || ev.speedText !== undefined ||
+          ev.lossIssue !== undefined || ev.validationLoss !== undefined;
 
         if (lineHasProgress) {
           hasProgressMetric = true;
@@ -228,8 +162,16 @@ export function createTelemetryTracker(
             speedText: ev.speedText ?? latestMetric.speedText,
           };
           if (isFiniteNum(ev.step)) lastKnownStep = Math.max(lastKnownStep ?? ev.step, ev.step);
-          if (isFiniteNum(ev.step) && isFiniteNum(ev.loss)) {
-            batchLossPoints.push({ step: ev.step, loss: ev.loss, ts: Date.now() });
+          const lossStep = ev.step ?? lastKnownStep;
+          const kind = isFiniteNum(ev.loss) ? 'finite' : ev.lossIssue;
+          if (kind && ev.step !== undefined) lossState = recordLossState(lossState, ev.step, kind);
+          if (ev.step !== undefined && isFiniteNum(ev.loss)) {
+            batchLossPoints.push({ step: ev.step, loss: ev.loss, ts: Date.now(),
+              ...(ev.validationLoss !== undefined ? { validationLoss: ev.validationLoss } : {}) });
+          } else if (ev.validationLoss !== undefined && lossStep !== undefined) {
+            const observed = batchLossPoints.findLast((point) => point.step === lossStep)
+              ?? lossHistory.findLast((point) => point.step === lossStep);
+            if (observed) batchLossPoints.push({ ...observed, validationLoss: ev.validationLoss });
           }
           appendLog('metric', line, { step: ev.step, loss: ev.loss });
         } else {
@@ -237,12 +179,12 @@ export function createTelemetryTracker(
         }
 
         const eventStep = isFiniteNum(ev.step) ? ev.step : (lastKnownStep ?? 0);
-        if (ev.checkpointPath) {
+        if (ev.checkpointPath && canRecordArtifactPath(ev.checkpointPath)) {
           // A repeated report may refer to a completed partial write or new bytes at the same path.
           latestCheckpoint = ev.checkpointPath;
           newCheckpoints.push({ step: eventStep, remotePath: ev.checkpointPath });
         }
-        if (ev.samplePath && !seenSamples.has(ev.samplePath)) {
+        if (ev.samplePath && canRecordArtifactPath(ev.samplePath) && !seenSamples.has(ev.samplePath)) {
           seenSamples.add(ev.samplePath);
           newSamples.push({ step: eventStep, remotePath: ev.samplePath });
         }
@@ -258,6 +200,7 @@ export function createTelemetryTracker(
       }
 
       const metricsPatch: TrainerRunMetrics = {};
+      if (lossState && lossState !== startingLossState) metricsPatch.trainingLossState = lossState;
       if (hasProgressMetric) {
         metricsPatch.message = `训练中：${latestMetric.step ?? '?'}/${latestMetric.totalSteps ?? '?'}${latestMetric.speedText ? ` (${latestMetric.speedText})` : ''}`;
         if (isFiniteNum(latestMetric.step)) metricsPatch.step = latestMetric.step;

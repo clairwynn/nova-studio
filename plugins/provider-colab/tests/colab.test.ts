@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1337,7 +1338,7 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
     const wslTransportTs = fs.readFileSync(path.join(srcDir, 'wslTransport.ts'), 'utf8');
     expect(wslTransportTs).toContain('base64 -d');
     expect(wslTransportTs).toContain("bash', '-ls'");
-    expect(fs.readFileSync(path.join(srcDir, 'provisioner.ts'), 'utf8')).toContain('COLAB_CLI_ASSIGN_RETRIES=0');
+    expect(fs.readFileSync(path.join(srcDir, 'provisionerOps.ts'), 'utf8')).toContain('COLAB_CLI_ASSIGN_RETRIES=0');
   });
 });
 
@@ -4095,3 +4096,151 @@ describe('P04 0025 regressions: post-submit cancel persistence, pre-submit cance
     expect(instMix.ledger.listPendingAllocations()).toHaveLength(1);
   });
 });
+
+describe('P16 verified account-bound Colab allocation', () => {
+  const boundRequest: ColabAcquireRequest = { hardware: 'L4', expectedAccountId: ACCT_ALPHA.id };
+  const accepted = { endpoint: 'm-s-bound-alpha', accelerator: 'L4', variant: 'GPU', shape: 'STD', proxyHost: null };
+  const acceptedResult = { ok: true, exitCode: 0, stdout: 'NOVA_STATE_EP:' + accepted.endpoint + '\n', stderr: '' };
+
+  it('rejects mismatched and invalid explicit accounts before assignment or patching', async () => {
+    const h = createProvisionerHarness({ prefix: 'p16-bound-wrong-', saved: [ACCT_ALPHA, ACCT_BETA], activeAccountId: ACCT_BETA.id });
+    expect(await h.provisioner.validateStartPreconditions(boundRequest)).toMatchObject({ ok: false, status: 409 });
+    await expect(h.provisioner.acquire(boundRequest, () => {})).rejects.toThrow(/核准账号不一致/);
+    await expect(h.provisioner.acquire({ ...boundRequest, expectedAccountId: ' ' }, () => {})).rejects.toThrow(/账号标识无效/);
+    expect(h.wslLog).toEqual([]);
+    expect(h.getPatchCalls()).toBe(0);
+    expect(h.stopped).toEqual([]);
+  });
+
+  it('uses both the approved state file and the assignment credential guard', async () => {
+    const commands: string[] = [];
+    const h = createProvisionerHarness({
+      prefix: 'p16-bound-good-',
+      assignmentsByRound: (id, round) => id === ACCT_ALPHA.id && round >= 2 ? [accepted] : [],
+      extraDeps: {
+        runWslScript: async (_distro, script) => { commands.push(script); return acceptedResult; },
+      },
+    });
+    const session = await h.provisioner.acquire({ ...boundRequest, expectedAccountId: ' ' + ACCT_ALPHA.id + ' ', autoRetry: false }, () => {});
+    expect(session.accountId).toBe(ACCT_ALPHA.id);
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).toContain('/acct-alpha/sessions.json');
+    expect(commands[0]).toMatch(/nova_bound_alloc\.py' 'acct-alpha' --config "\$STATE" 'new'/);
+    expect(h.stopped).toEqual([]);
+  });
+
+  it('checks active identity inside dispatch even after successful preconditions', async () => {
+    const h = createProvisionerHarness({ prefix: 'p16-bound-late-', saved: [ACCT_ALPHA, ACCT_BETA] });
+    expect(await h.provisioner.validateStartPreconditions(boundRequest)).toEqual({ ok: true });
+    await expect(h.provisioner.acquire(boundRequest, (event) => {
+      if (event.stage === 'allocating') h.accounts.state.activeAccountId = ACCT_BETA.id;
+    })).rejects.toThrow(/活跃 Google 账号已切换/);
+    expect(h.wslLog).toEqual([]);
+    expect(h.stopped).toEqual([]);
+  });
+
+  it('does not retry or reconcile a proven Python refusal before assignment', async () => {
+    let dispatches = 0;
+    const h = createProvisionerHarness({
+      prefix: 'p16-bound-refusal-',
+      extraDeps: {
+        runWslScript: async () => {
+          dispatches += 1;
+          return { ok: false, exitCode: 77, stdout: '', stderr: '[nova-studio] bound allocation refused\n' };
+        },
+      },
+    });
+    await expect(h.provisioner.acquire({ ...boundRequest, autoRetry: true, maxAttempts: 3 }, () => {})).rejects.toThrow(/确认核准账号/);
+    expect(dispatches).toBe(1);
+    expect(h.provisioner.listPendingAllocations()).toEqual([]);
+    expect(h.stopped).toEqual([]);
+  });
+
+  it('cannot switch a bound request for low balance or HTTP 412', async () => {
+    const switched = vi.fn(async () => ACCT_BETA);
+    const lowBalance = createProvisionerHarness({
+      prefix: 'p16-bound-balance-', saved: [ACCT_ALPHA, ACCT_BETA],
+      usages: { [ACCT_ALPHA.id]: makeUsage(ACCT_ALPHA.id, 1), [ACCT_BETA.id]: makeUsage(ACCT_BETA.id, 80) },
+      extraDeps: { switchAccount: switched },
+    });
+    await expect(lowBalance.provisioner.acquire({ ...boundRequest, minBalanceCu: 10, autoSwitchAccount: true }, () => {})).rejects.toThrow(/余额/);
+    expect(lowBalance.wslLog).toEqual([]);
+    const attempted: string[] = [];
+    const limit = createProvisionerHarness({
+      prefix: 'p16-bound-limit-', saved: [ACCT_ALPHA, ACCT_BETA],
+      extraDeps: {
+        switchAccount: switched,
+        runWslScript: async (_d, script) => {
+          attempted.push(script);
+          return { ok: false, exitCode: 1, stdout: '', stderr: 'TooManyAssignmentsError: capacity limit' };
+        },
+      },
+    });
+    await expect(limit.provisioner.acquire({ ...boundRequest, autoSwitchAccount: true, autoRetry: false }, () => {})).rejects.toThrow(/TooManyAssignmentsError/);
+    expect(attempted).toHaveLength(1);
+    expect(switched).not.toHaveBeenCalled();
+    expect(limit.stopped).toEqual([]);
+  });
+
+  it('rechecks the same approved account before an ordinary capacity retry', async () => {
+    vi.useFakeTimers();
+    try {
+      const attempted: string[] = [];
+      const h = createProvisionerHarness({
+        prefix: 'p16-bound-retry-', saved: [ACCT_ALPHA, ACCT_BETA],
+        extraDeps: {
+          runWslScript: async (_d, script) => {
+            attempted.push(script);
+            return { ok: false, exitCode: 1, stdout: '', stderr: 'HTTP 503 Service Unavailable' };
+          },
+        },
+      });
+      const result = h.provisioner.acquire({ ...boundRequest, autoRetry: true, autoSwitchAccount: true, retryIntervalSec: 5 }, (event) => {
+        if (event.stage === 'queued') h.accounts.state.activeAccountId = ACCT_BETA.id;
+      });
+      const checked = expect(result).rejects.toThrow(/活跃 Google 账号已切换/);
+      await vi.advanceTimersByTimeAsync(6_000);
+      await checked;
+      expect(attempted).toHaveLength(1);
+      expect(attempted[0]).toContain('/acct-alpha/sessions.json');
+      expect(h.stopped).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('does not attach a bound request to the same key from an unbound pending allocation', async () => {
+    let unblock!: () => void;
+    let markStarted!: () => void;
+    const gate = new Promise<void>((resolve) => { unblock = resolve; });
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
+    const h = createProvisionerHarness({
+      prefix: 'p16-bound-inflight-', assignmentsByRound: (_id, round) => round >= 2 ? [accepted] : [],
+      extraDeps: {
+        runPatchScript: async () => { markStarted(); await gate; return { ok: true, degraded: false, summary: 'mock patch' }; },
+        runWslScript: async () => acceptedResult,
+      },
+    });
+    const pending = h.provisioner.acquire({ hardware: 'L4', idempotencyKey: 'pending-key' }, () => {});
+    try {
+      await started;
+      await expect(h.provisioner.acquire({ ...boundRequest, idempotencyKey: 'pending-key' }, () => {})).rejects.toThrow(/未绑定核准账号/);
+    } finally { unblock(); }
+    await expect(pending).resolves.toMatchObject({ accountId: ACCT_ALPHA.id });
+  });
+
+  it.each([
+    ['matching', 0, 1], ['wrong-slot-before', 77, 0], ['wrong-client', 77, 0],
+    ['wrong-slot-at-assign', 77, 0], ['client-mutated-at-assign', 77, 0],
+    ['wrong-cached-before', 0, 1], ['wrong-cached-at-assign', 0, 1],
+    ['unrecognized-session', 77, 0], ['second-assignment', 78, 1],
+  ] as const)('guarded WSL CLI fixture %s', (mode, exitCode, assignments) => {
+    const fixture = path.resolve(__dirname, 'fixtures', 'bound_allocation_stub.py');
+    const guard = path.resolve(__dirname, '..', 'scripts', 'nova_bound_alloc.py');
+    const python = process.platform === 'win32' ? 'python.exe' : 'python3';
+    const result = spawnSync(python, ['-I', '-B', '-S', fixture, guard, mode], { encoding: 'utf8', timeout: 8_000 });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(exitCode);
+    expect((result.stdout.match(/^FAKE_ASSIGNMENT$/gm) ?? []).length).toBe(assignments);
+    expect(result.stdout + result.stderr).not.toMatch(/FAKE_WRONG_ACCOUNT_ASSIGNMENT|SYNTHETIC_(?:(?:ALPHA|BETA)_CREDENTIAL|FOREIGN_BEARER)/);
+  });
+});
+

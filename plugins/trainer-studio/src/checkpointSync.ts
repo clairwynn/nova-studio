@@ -8,6 +8,8 @@ import {
 } from './artifactPolicy.js';
 import type { ActiveRunControl } from './monitor.js';
 
+import { isSafeArtifactPathForRecord, readTrainingSecrets, redactManifestText } from './manifestRedaction.js';
+
 export const CHECKPOINT_STAGE_DIR_NAME = '.ckpt-stage';
 export const CHECKPOINT_OUTPUT_DIR_NAME = 'checkpoints';
 export const REMOTE_CKPT_META_PREFIX = 'NOVA_CKPT_META:';
@@ -172,15 +174,18 @@ export function createCheckpointSyncQueue(opts: CheckpointSyncQueueOptions): Che
   const initRun = (typeof ctx.runs.getRun === 'function' ? ctx.runs.getRun(run.id) : null) ?? run;
   const resumeFp = opts.resumeInputFingerprint !== undefined
     ? opts.resumeInputFingerprint : (resolveResumeInputFingerprint(initRun, ctrl.resumeInputFingerprint) ?? resolveResumeInputFingerprint(run, ctrl.resumeInputFingerprint));
+  const secrets = readTrainingSecrets(ctx);
+  const safePath = (p: string) => isSafeArtifactPathForRecord(p, secrets);
   const initRaw = ((initRun.metrics ?? {}) as Record<string, unknown>).lastSyncedCheckpoint;
-  let lastSynced: SyncedCheckpointRecord | null = isSyncedCheckpointRecord(initRaw) && (initRaw.runId === undefined || initRaw.runId === run.id)
+  let lastSynced: SyncedCheckpointRecord | null = isSyncedCheckpointRecord(initRaw) && safePath(initRaw.remotePath) && safePath(initRaw.localPath) && safePath(initRaw.fileName)
+    && (initRaw.runId === undefined || initRaw.runId === run.id)
     ? { ...initRaw, sha256: initRaw.sha256.toLowerCase() } : null;
   const syncedByPath = new Map<string, SyncedCheckpointRecord>(lastSynced ? [[lastSynced.remotePath, lastSynced]] : []);
   const [pending, queueAbort] = [[] as CheckpointSyncEnqueueInput[], new AbortController()];
   let [cancelled, workerPromise, syncedCount, failedCount, dedupedCount, skippedStaleCount] = [false, null as Promise<void> | null, 0, 0, 0, 0];
 
   const isAborted = (): boolean => cancelled || Boolean(ctrl.cancelled) || Boolean(ctrl.pluginDisposing) || ctrl.abort.signal.aborted;
-  const log = (level: 'info' | 'warn', msg: string): void => { if (typeof ctx.runs.appendLog === 'function') { try { ctx.runs.appendLog(run.id, level, msg); } catch { /* ignore */ } } };
+  const log = (level: 'info' | 'warn', msg: string): void => { if (typeof ctx.runs.appendLog === 'function') { try { ctx.runs.appendLog(run.id, level, redactManifestText(msg, secrets)); } catch { /* ignore */ } } };
   const fail = (msg: string): void => { failedCount += 1; log('warn', msg); };
   const getStats = (): CheckpointSyncDrainResult => ({
     drained: workerPromise === null && pending.length === 0,
@@ -215,7 +220,7 @@ export function createCheckpointSyncQueue(opts: CheckpointSyncQueueOptions): Che
       if (!dirs) { fail(`[ckpt-sync] 本机检查点暂存或目标目录校验失败：${localOutputDir}`); return; }
       const localPath = path.resolve(dirs.checkpointsDir, fileName);
       const tgt = safeLstat(localPath);
-      if (!isDirectChild(dirs.checkpointsDir, localPath) || (tgt && (tgt.isSymbolicLink() || tgt.isDirectory()))) { fail(`[ckpt-sync] 检查点目标路径非法或越界：${localPath}`); return; }
+      if (!safePath(localPath) || !isDirectChild(dirs.checkpointsDir, localPath) || (tgt && (tgt.isSymbolicLink() || tgt.isDirectory()))) { fail(`[ckpt-sync] 检查点目标路径非法或越界：${localPath}`); return; }
       const safeStem = fileName.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 64) || 'ckpt';
       partPath = path.resolve(dirs.stageDir, `${safeStem}-${crypto.randomBytes(6).toString('hex')}.part`);
       await provider.downloadFile(session, remotePath, partPath, { signal: linked.signal });
@@ -261,6 +266,7 @@ export function createCheckpointSyncQueue(opts: CheckpointSyncQueueOptions): Che
       if (isAborted()) return;
       const remotePath = typeof item?.remotePath === 'string' ? item.remotePath.trim() : '';
       if (!remotePath) { failedCount += 1; return; }
+      if (!safePath(remotePath)) { fail('[ckpt-sync] 检查点路径含敏感信息，已跳过'); return; }
       pending.push({ step: typeof item.step === 'number' && Number.isFinite(item.step) && item.step >= 0 ? Math.floor(item.step) : 0, remotePath });
       if (!workerPromise) workerPromise = runWorker();
     },

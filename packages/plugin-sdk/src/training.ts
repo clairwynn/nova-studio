@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { SettingsFieldSchema } from './manifest.js';
+import type { NonFiniteTrainingLoss, TrainingDiagnostic, TrainingDiagnosticInput } from './trainingDiagnostics.js';
 import type { ModelProfile } from './modelProfile.js';
 
 export const TrainingRecipeSchema = z.object({
@@ -94,6 +95,8 @@ export interface SampleImageEvent {
 }
 
 export interface TrainTelemetryEvent {
+  lossIssue?: NonFiniteTrainingLoss;
+  validationLoss?: number;
   step?: number;
   totalSteps?: number;
   loss?: number;
@@ -114,6 +117,7 @@ export interface TrainingEngineV2Extensions {
   buildGracefulStopScript?(ctx: RemoteTrainContext): string; // 先触发保存当前步 checkpoint 再退出
   buildOnDemandSampleScript?(ctx: RemoteTrainContext, prompt: string): string;
   parseTelemetryLine?(line: string): TrainTelemetryEvent | null;
+  analyzeTrainingDiagnostic?(input: TrainingDiagnosticInput): TrainingDiagnostic | null;
 }
 
 export interface TrainingEngine extends TrainingEngineV2Extensions {

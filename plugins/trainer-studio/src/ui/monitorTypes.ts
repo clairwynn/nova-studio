@@ -1,4 +1,4 @@
-import type { CloudDownloadProgress, CloudDownloadStage, GpuTier, LossHistoryPoint, ModelProfileDtype, RunRecord, RunStatus, SampleImageEvent } from '@nova/plugin-sdk';
+import type { CloudDownloadProgress, CloudDownloadStage, GpuTier, LossHistoryPoint, ModelProfileDtype, RunRecord, RunStatus, SampleImageEvent, TrainingDiagnostic } from '@nova/plugin-sdk';
 import type { AssetPrepSummary, DownloadBannerState, PreflightActionHint, SmokeTestResult, TrainerPreflightReport } from '../preflightTypes.js';
 import { createDefaultWizardState, DEFAULT_GPU_TIERS, MANAGED_ADVANCED_FIELD_KEYS, type WizardFormState } from './wizardTypes.js';
 
@@ -29,7 +29,7 @@ export interface RunMetricsExtended {
   speedText?: string; message?: string; authUrl?: string; authAccountEmail?: string; localOutputPath?: string; driveOutputPath?: string;
   autoStopped?: boolean; lossHistory?: LossHistoryPoint[]; samples?: SampleImageEvent[]; preflightOk?: boolean; oomDetected?: boolean;
   latestCheckpoint?: string; latestCheckpointPath?: string; lastSyncedCheckpoint?: SyncedCheckpointRecord | null;
-  failureKind?: RunFailureKind; relayEligible?: boolean; recoveryTriggeredKey?: string; deliveryState?: RunDeliveryState | null;
+  failureKind?: RunFailureKind; relayEligible?: boolean; recoveryTriggeredKey?: string; deliveryState?: RunDeliveryState | null; trainingDiagnostic?: TrainingDiagnostic | null;
   gracefulStopRequested?: boolean; preflightReport?: TrainerPreflightReport | null;
   downloadProgress?: CloudDownloadProgress | null; downloadSummary?: RunDownloadSummary | null; smokeSummary?: SmokeTestResult | null; preflightAction?: PreflightActionHint | null;
 }
@@ -51,7 +51,7 @@ export interface InterventionActionResponse {
   stopSessionRequested?: boolean; sessionProtected?: boolean; protectedReason?: 'protected_gpu' | 'reused_session' | string;
   sample?: SampleImageEvent & { previewUrl?: string; file?: string }; previewUrl?: string;
 }
-export interface ApplyRunConfigOptions { mode?: 'reproduce' | 'resume'; resumeCheckpointPath?: string; engineId?: string | null; providerId?: string }
+export interface ApplyRunConfigOptions { mode?: 'reproduce' | 'resume' | 'diagnostic'; resumeCheckpointPath?: string; engineId?: string | null; providerId?: string }
 
 const PROTECTED_GPU_RE = /\bG4\b|RTX\s*PRO\s*6000/i;
 const GPU_SET: ReadonlySet<string> = new Set(['T4', 'L4', 'G4', 'A100', 'H100', 'V5E1', 'V6E1', 'CPU']);
@@ -294,5 +294,6 @@ export function applyRunConfigToWizardState(current: WizardFormState, rawConfig:
     useCloudCache: pickBool(cfg.useCloudCache, rawExtra.useCloudCache, base.useCloudCache), preferMirror: pickBool(cfg.preferMirror, rawExtra.preferMirror, base.preferMirror),
     useDrive: pickBool(cfg.useDrive, undefined, base.useDrive), driveSubdir: pickStr(cfg.driveSubdir, base.driveSubdir) || base.driveSubdir,
     autoStopOnFinish: pickBool(cfg.autoStopOnFinish, undefined, base.autoStopOnFinish),
+    ...(opts.mode === 'diagnostic' ? { autoRetry: pickBool(cfg.autoRetry, undefined, true), expectedAccountId: pickStr(cfg.expectedAccountId, '') || undefined } : {}),
   };
 }

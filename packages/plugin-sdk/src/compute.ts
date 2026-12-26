@@ -68,6 +68,8 @@ export interface ComputeOverview {
 
 export interface AcquireGpuRequest {
   hardware: GpuTier;
+  /** Required owner for every allocation attempt; providers must verify it before assigning. */
+  expectedAccountId?: string;
   highMem?: boolean;
   minVramMib?: number;
   reuseSession?: string;
@@ -133,6 +135,8 @@ export interface MountStorageResult {
 
 export interface ComputeProvider {
   readonly id: string;
+  /** This provider enforces AcquireGpuRequest.expectedAccountId at its assignment boundary. */
+  readonly supportsAccountBoundAcquire?: true;
   readonly displayName: string;
   getOverview(opts?: { bypassCache?: boolean }): Promise<ComputeOverview>;
   switchAccount?(accountId: string): Promise<{ ok: boolean; message: string }>;

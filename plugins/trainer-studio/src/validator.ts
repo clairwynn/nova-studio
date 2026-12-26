@@ -53,7 +53,7 @@ export interface EstimateResult {
 
 const PROTECTED_FIX_KEYS: ReadonlySet<string> = new Set([
   '__proto__', 'constructor', 'prototype', 'jobName', 'triggerWord', 'datasetId',
-  'datasetName', 'datasetLocalPath', 'datasetRemotePath', 'runId', 'engineId', 'profileId', 'recipeId',
+  'datasetName', 'datasetLocalPath', 'datasetRemotePath', 'runId', 'engineId', 'profileId', 'recipeId', 'hardware',
 ]);
 const SPEED_MULT: Readonly<Record<string, number>> = {
   T4: 1.8, L4: 1.0, G4: 0.75, A100: 0.45, H100: 0.25, V5E1: 0.8, V6E1: 0.5, CPU: 8.0,
@@ -109,6 +109,7 @@ function evaluateCore(
 
   for (const rule of profile.conflictRules) {
     const matched = Object.entries(rule.when).every(([k, expected]) => {
+      if (k === 'hardware') return hardware === expected;
       if (k === 'maxVramGb') return gpuVramGb <= Number(expected);
       if (k === 'minVramGb') return gpuVramGb >= Number(expected);
       return resolved[k === 'qtype' ? 'quantizeMode' : k] === expected;

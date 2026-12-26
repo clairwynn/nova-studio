@@ -231,7 +231,7 @@ afterAll(() => {
 });
 
 describe('engine-headless-lora invariants (preserved)', () => {
-  it('provides verified Anima & MOSS-Image L4 recipes and parses tqdm progress without false positives', () => {
+  it('provides Anima & MOSS-Image L4 reference recipes and parses tqdm progress without false positives', () => {
     const anima = BUILTIN_RECIPES.find((r) => r.modelArch === 'anima');
     const moss = BUILTIN_RECIPES.find((r) => r.modelArch === 'moss_image');
     expect(anima).toBeDefined();
@@ -2005,11 +2005,31 @@ describe('0027 regressions: gradientCheckpointing, seed (including 0), capabilit
     expect(() => compileProfileConfig(anima, makeSpec({ extraConfig: { sampleEvery: 0 } }), BASE_RUN_CTX)).toThrow(/sampleEvery/);
     expect(() => compileProfileConfig(anima, makeSpec({ extraConfig: { modelNameOrPath: 123 } }), BASE_RUN_CTX)).toThrow(/modelNameOrPath/);
 
-    // All 5 built-in profiles' advancedFields keys are consumed by compileProfileConfig
-    const consumedKeys = new Set(['modelNameOrPath', 'optimizer', 'quantizeMode']);
+    // Every declared built-in field must reach the corresponding YAML value.
+    const yamlFields: Partial<Record<string, readonly ['model' | 'train', string]>> = {
+      modelNameOrPath: ['model', 'name_or_path'],
+      optimizer: ['train', 'optimizer'],
+      quantizeMode: ['model', 'qtype'],
+      scheduler: ['train', 'lr_scheduler'],
+      dtype: ['train', 'dtype'],
+    };
     for (const profile of BUILTIN_PROFILES) {
       for (const field of profile.advancedFields) {
-        expect(consumedKeys.has(field.key), `builtin ${profile.id} advancedField ${field.key}`).toBe(true);
+        const label = `builtin ${profile.id} advancedField ${field.key}`;
+        const target = yamlFields[field.key];
+        if (!target) throw new Error(`${label} has no YAML assertion`);
+        const [section, key] = target;
+        const value = field.key === 'modelNameOrPath'
+          ? 'example-org/override-model'
+          : field.options?.find((option) => option.value !== field.defaultValue)?.value ?? field.defaultValue;
+        expect(value, label).toBeDefined();
+        const spec = makeSpec({
+          recipeId: profile.id,
+          resolution: profile.defaults.resolution,
+          extraConfig: { [field.key]: value },
+        });
+        const doc = YAML.parse(compileProfileConfig(profile, spec, BASE_RUN_CTX).yaml) as CompiledDoc;
+        expect(doc.config.process[0]?.[section][key], label).toBe(value);
       }
     }
   });
@@ -3780,3 +3800,243 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
     }
   }, 180_000);
 });
+
+describe('P16 registered reference profile matrix', () => {
+  const refs = [
+    { id: 'anima', estimate: 14.8, onT4: 'blocked' },
+    { id: 'moss_image', estimate: 13.5, onT4: 'blocked' },
+    { id: 'flux1_dev', estimate: 15.7, onT4: 'blocked' },
+    { id: 'sdxl_illustrious', estimate: 12.4, onT4: 'ready' },
+    { id: 'dit_generic', estimate: 9.075, onT4: 'warning' },
+  ] as const;
+  const cards = [
+    { hardware: 'T4', gpuVramGb: 15 },
+    { hardware: 'L4', gpuVramGb: 22.5 },
+    { hardware: 'A100', gpuVramGb: 40 },
+    { hardware: 'H100', gpuVramGb: 80 },
+  ] as const;
+
+  it.each(refs.flatMap((ref) => cards.map((card) => ({ ...ref, ...card }))))(
+    'estimates and compiles $id / $hardware through the registered engine', async ({ id, estimate, onT4, hardware, gpuVramGb }) => {
+      const h = createFakeContext();
+      try {
+        await plugin.activate(h.ctx);
+        const engine = h.getEngine();
+        const profiles = await engine.listModelProfiles!();
+        const profile = profiles.find((item) => item.id === id)!;
+        expect(profiles).toHaveLength(5);
+        expect(profile).toBeDefined();
+        expect(profile.tags).not.toContain('l4-verified');
+        expect(profile.capabilities.supportedResolutions).toContain(profile.defaults.resolution);
+
+        const config = { ...profile.defaults, hardware };
+        const report = await h.invokeRoute('POST', '/vram-estimate', { profileId: profile.id, gpuVramGb, config });
+        expect(report.status).toBe(200);
+        expect(report.body.estimatedGb).toBeCloseTo(estimate, 4);
+        expect(engine.estimateVramGb!(profile, config)).toBeCloseTo(estimate, 4);
+        const conflicts = report.body.conflicts as { id: string; severity: string; autoFixPatch?: Record<string, unknown> }[];
+        const expected = hardware === 'T4' ? onT4 : 'ready';
+        if (expected === 'blocked') {
+          expect(conflicts).toContainEqual(expect.objectContaining({ id: 'vram-below-min-supported', severity: 'error' }));
+          expect(report.body.autoFixPatch).toBeUndefined();
+        } else if (expected === 'warning') {
+          expect(conflicts).toEqual([expect.objectContaining({
+            id: 't4-bf16-unsupported', severity: 'warning', autoFixPatch: { dtype: 'fp16' },
+          })]);
+        } else {
+          expect(conflicts).toEqual([]);
+        }
+
+        const compiledParams = { ...profile.defaults, ...(expected === 'warning' ? { dtype: 'fp16' as const } : {}) };
+        if (expected === 'warning') {
+          const corrected = await h.invokeRoute('POST', '/vram-estimate', {
+            profileId: id, gpuVramGb, config: { ...compiledParams, hardware },
+          });
+          expect(corrected.body.conflicts).toEqual([]);
+        }
+        const payload = engine.buildJobFiles(makeSpec({
+          recipeId: id, ...compiledParams, extraConfig: { ...compiledParams },
+        }), BASE_RUN_CTX)[0]!;
+        expect(payload.remotePath).toBe(BASE_RUN_CTX.remoteRunDir + '/job_config.yaml');
+        const process = YAML.parse(payload.content).config.process[0];
+        expect(process).toMatchObject({
+          network: { linear: compiledParams.loraRank },
+          save: { dtype: compiledParams.dtype, save_every: compiledParams.saveEvery },
+          datasets: [expect.objectContaining({ resolution: [compiledParams.resolution] })],
+          train: {
+            batch_size: compiledParams.batchSize, gradient_accumulation_steps: compiledParams.gradAccum,
+            lr: compiledParams.learningRate, optimizer: compiledParams.optimizer, lr_scheduler: compiledParams.scheduler,
+            cache_text_embeddings: compiledParams.cacheTextEmbeddings, dtype: compiledParams.dtype, steps: compiledParams.steps,
+          },
+          model: { quantize: compiledParams.quantizeMode !== 'none' },
+          sample: { sample_every: 999999, width: compiledParams.resolution, height: compiledParams.resolution },
+        });
+        const enabled = engine.buildJobFiles(makeSpec({
+          recipeId: id, ...compiledParams, disableSampling: false,
+          extraConfig: { ...compiledParams, samplePrompts: ['synthetic test sample'] },
+        }), BASE_RUN_CTX)[0]!;
+        expect(YAML.parse(enabled.content).config.process[0].sample).toMatchObject({
+          sample_every: compiledParams.sampleEvery, prompts: ['synthetic test sample'],
+        });
+      } finally {
+        h.cleanup();
+      }
+    },
+  );
+
+  it('uses explicit GPU tier for precision and keeps profile-specific cache and resolution gates', async () => {
+    const h = createFakeContext();
+    try {
+      await plugin.activate(h.ctx);
+      const estimate = (profileId: string, gpuVramGb: number, config: Record<string, unknown>) =>
+        h.invokeRoute('POST', '/vram-estimate', { profileId, gpuVramGb, config });
+      const t4 = await estimate('dit_generic', 18, { hardware: 'T4' });
+      expect(t4.body.conflicts).toContainEqual(expect.objectContaining({ id: 't4-bf16-unsupported' }));
+      const l4 = await estimate('dit_generic', 15, { hardware: 'L4' });
+      expect(l4.body.conflicts).not.toContainEqual(expect.objectContaining({ id: 't4-bf16-unsupported' }));
+      const moss = await estimate('moss_image', 22.5, { hardware: 'L4', cacheTextEmbeddings: false });
+      expect(moss.body.conflicts).toContainEqual(expect.objectContaining({
+        id: 'moss-te-cache-required', severity: 'error', autoFixPatch: { cacheTextEmbeddings: true },
+      }));
+      const sdxl = await estimate('sdxl_illustrious', 15, { hardware: 'T4', resolution: 768, batchSize: 8, loraRank: 32 });
+      expect(sdxl.body.conflicts).toContainEqual(expect.objectContaining({
+        id: 'vram-budget-exceeded', autoFixPatch: { batchSize: 1 },
+      }));
+      const unsupported = await estimate('sdxl_illustrious', 22.5, { hardware: 'L4', resolution: 512 });
+      expect(unsupported.body.conflicts).toContainEqual(expect.objectContaining({
+        id: 'unsupported-resolution', severity: 'error', autoFixPatch: { resolution: 768 },
+      }));
+
+      const eng = h.getEngine();
+      const lowResolutionOnly = ModelProfileSchema.parse({
+        ...(await eng.listModelProfiles!()).find((profile) => profile.id === 'sdxl_illustrious'),
+        id: 'reference-resolution-floor',
+        vram: { baseModelGb: 12, quantizedModelGb: 12, perBatch1024Gb: 4, rank32OverheadGb: 2, minSupportedVramGb: 12, recommendedVramGb: 24 },
+      });
+      const atMinimum = evaluateVramAndConflicts(lowResolutionOnly, { resolution: 768, cacheTextEmbeddings: false, batchSize: 1, loraRank: 32 }, 16);
+      expect(atMinimum.conflicts).toContainEqual(expect.objectContaining({
+        id: 'vram-budget-exceeded', autoFixPatch: { loraRank: 16 },
+      }));
+    } finally {
+      h.cleanup();
+    }
+  });
+});
+
+describe('P16 diagnostics through the registered headless analyzer', () => {
+  const cases = [
+    { code: 'CUDA_OOM', text: 'torch.cuda.OutOfMemoryError: CUDA out of memory', profile: 'anima',
+      hardware: 'L4', config: { quantize: false, quantizeMode: 'none' }, patch: { quantize: true, quantizeMode: 'qfloat8' } },
+    { code: 'NAN_LOSS', text: 'step 120/2000 [loss: nan]', profile: 'anima', hardware: 'L4',
+      config: { dtype: 'fp16', learningRate: 0.0001 }, patch: { learningRate: 0.00005, dtype: 'bf16' } },
+    { code: 'BF16_UNSUPPORTED', text: 'ValueError: BFloat16 is not supported on GPUs with compute capability < 8.0',
+      profile: 'dit_generic', hardware: 'T4', config: { dtype: 'bf16' }, patch: { dtype: 'fp16' } },
+    { code: 'HF_UNAUTHORIZED', text: 'GatedRepoError: 403 from huggingface.co', profile: 'flux1_dev', hardware: 'L4', action: 'model_sources' },
+    { code: 'DISK_FULL', text: 'OSError: [Errno 28] No space left on device', profile: 'anima', hardware: 'L4', action: 'storage' },
+    { code: 'NETWORK_DROP', text: 'Connection reset (ECONNRESET)', profile: 'anima', hardware: 'L4', action: 'compute' },
+    { code: 'UNKNOWN', text: 'SyntaxError: invalid syntax', profile: 'anima', hardware: 'L4', action: 'logs' },
+  ] as const;
+
+  it.each(cases)('diagnoses $code and offers supported next steps', async (testCase) => {
+    const h = createFakeContext();
+    try {
+      await plugin.activate(h.ctx);
+      const engine = h.getEngine();
+      const profile = (await engine.listModelProfiles!()).find((item) => item.id === testCase.profile)!;
+      const config = { ...profile.defaults, ...('config' in testCase ? testCase.config : {}) };
+      const report = engine.analyzeTrainingDiagnostic!({
+        profile, config, terminal: true, session: { hardware: testCase.hardware },
+        recentLogs: [testCase.text + ' Authorization: Bearer FAKE_DIAGNOSTIC_TOKEN'],
+      });
+      expect(report).toMatchObject({ code: testCase.code });
+      expect(report!.title.length).toBeLessThanOrEqual(12);
+      expect(report!.suggestion.length).toBeLessThanOrEqual(36);
+      expect(JSON.stringify(report)).not.toContain('FAKE_DIAGNOSTIC_TOKEN');
+      if ('patch' in testCase) {
+        expect(report!.autoFixPatch).toEqual(testCase.patch);
+        const fixed = { ...config, ...report!.autoFixPatch };
+        const estimate = await h.invokeRoute('POST', '/vram-estimate', {
+          profileId: profile.id, gpuVramGb: testCase.hardware === 'T4' ? 15 : 22.5,
+          config: { ...fixed, hardware: testCase.hardware },
+        });
+        expect(estimate.status).toBe(200);
+        expect(estimate.body.conflicts).not.toContainEqual(expect.objectContaining({ severity: 'error' }));
+        const payload = engine.buildJobFiles(makeSpec({
+          recipeId: profile.id, ...fixed, extraConfig: fixed,
+        }), BASE_RUN_CTX)[0]!;
+        expect(YAML.parse(payload.content).config.process[0].train).toMatchObject({
+          dtype: fixed.dtype, lr: fixed.learningRate,
+        });
+      } else {
+        expect(report!.autoFixPatch).toBeUndefined();
+        expect(report!.action).toBe(testCase.action);
+      }
+    } finally {
+      h.cleanup();
+    }
+  });
+});
+
+
+describe('P16 diagnostic evidence priority across log lines', () => {
+  const cases = [
+    {
+      name: 'model permissions followed by connection cleanup',
+      logs: ['GatedRepoError: 403 from huggingface.co', 'Connection reset during cleanup'], code: 'HF_UNAUTHORIZED',
+    },
+    {
+      name: 'full disk followed by a memory wrapper and connection cleanup',
+      logs: ['OSError: [Errno 28] No space left on device', 'OutOfMemoryError in subprocess', 'ECONNRESET closing worker'],
+      code: 'DISK_FULL',
+    },
+    {
+      name: 'unsupported BF16 followed by unqualified memory failure',
+      logs: ['ValueError: BFloat16 is not supported on this GPU', 'OutOfMemoryError in subprocess'],
+      code: 'BF16_UNSUPPORTED',
+    },
+    {
+      name: 'explicit CUDA failure followed by connection cleanup',
+      logs: ['torch.cuda.OutOfMemoryError: CUDA out of memory', 'Connection reset during cleanup'], code: 'CUDA_OOM',
+    },
+    {
+      name: 'network failure beside vague memory text',
+      logs: ['ConnectionResetError: ECONNRESET', 'oom-killer exited'], code: 'NETWORK_DROP',
+    },
+    {
+      name: 'live OOM flag beside earlier explicit access denial',
+      logs: ['GatedRepoError: 403 from huggingface.co', 'OutOfMemoryError in subprocess'],
+      code: 'HF_UNAUTHORIZED', oomDetected: true,
+    },
+    {
+      name: 'monitor connection failure with only an unqualified memory message',
+      logs: ['OutOfMemoryError in subprocess'],
+      failureMessage: '连续 20 次无法连接云端训练会话', code: 'NETWORK_DROP',
+    },
+    {
+      name: 'generic terminal monitor message with explicit disk evidence',
+      logs: ['OSError: [Errno 28] No space left on device'],
+      failureMessage: '连续 20 次无法连接云端训练会话', code: 'DISK_FULL',
+    },
+  ] as const;
+
+  it.each(cases)('selects $code for $name', async (fixture) => {
+    const h = createFakeContext();
+    try {
+      await plugin.activate(h.ctx);
+      const engine = h.getEngine();
+      const profile = (await engine.listModelProfiles!()).find((item) => item.id === 'anima')!;
+      const result = engine.analyzeTrainingDiagnostic!({
+        profile, session: { hardware: 'L4' }, recentLogs: fixture.logs,
+        ...('oomDetected' in fixture ? { oomDetected: fixture.oomDetected } : { terminal: true }),
+        ...('failureMessage' in fixture ? { failureMessage: fixture.failureMessage } : {}),
+      });
+      expect(result?.code).toBe(fixture.code);
+      if (fixture.code === 'HF_UNAUTHORIZED' || fixture.code === 'DISK_FULL' || fixture.code === 'NETWORK_DROP') {
+        expect(result?.autoFixPatch).toBeUndefined();
+      }
+    } finally {
+      h.cleanup();
+    }
+  });
+});
+

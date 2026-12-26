@@ -13,7 +13,7 @@ export const VRAM_SAFETY_MARGIN_GB = 1.0;
 
 const PROTECTED_FIX_KEYS: ReadonlySet<string> = new Set([
   '__proto__', 'constructor', 'prototype', 'jobName', 'triggerWord', 'datasetId',
-  'datasetName', 'datasetLocalPath', 'datasetRemotePath', 'runId', 'engineId', 'recipeId',
+  'datasetName', 'datasetLocalPath', 'datasetRemotePath', 'runId', 'engineId', 'recipeId', 'hardware',
 ]);
 
 export interface EvaluatedParamConflict {
@@ -135,12 +135,10 @@ function buildVramOverflowFix(
   const batchSize = toFiniteNumber(effective.batchSize) ?? profile.defaults.batchSize;
   if (batchSize > 1) return { batchSize: 1 };
   const currentRes = toFiniteNumber(effective.resolution) ?? profile.defaults.resolution;
-  if (currentRes > 512) {
-    const lowerSupported = [...profile.capabilities.supportedResolutions]
-      .filter((r) => r < currentRes && r >= 512)
-      .sort((a, b) => b - a)[0];
-    return { resolution: lowerSupported ?? 512 };
-  }
+  const supportedResolutions = profile.capabilities.supportedResolutions;
+  const lowerSupported = supportedResolutions.filter((r) => r >= 256 && r < currentRes).sort((a, b) => b - a)[0];
+  if (lowerSupported !== undefined) return { resolution: lowerSupported };
+  if (supportedResolutions.length === 0 && currentRes > 512) return { resolution: 512 };
   const loraRank = toFiniteNumber(effective.loraRank) ?? profile.defaults.loraRank;
   return loraRank > 8 ? { loraRank: Math.max(8, Math.floor(loraRank / 2)) } : undefined;
 }

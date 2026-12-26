@@ -71,6 +71,7 @@ export function createColabComputeProvider(
   return {
     id: ctx.pluginId,
     displayName: 'Google Colab（星枢原生引擎）',
+    supportsAccountBoundAcquire: true,
     getOverview: (o) => driver.getOverview(Boolean(o?.bypassCache)),
     switchAccount: async (accountId) => {
       try {

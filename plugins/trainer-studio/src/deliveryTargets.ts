@@ -4,7 +4,7 @@ import type { WeightFingerprint } from './artifactPolicy.js';
 import type { DeliveryArchiveTargetsConfig, DeliveryTargetFailure, DeliveryTargetId } from './delivery.js';
 import { createFrozenArchiveCopy, pathsOverlap, rmSafe } from './deliveryFiles.js';
 import { syncOutputsToDrive } from './driveSync.js';
-import type { RunManifestArtifactEntry } from './manifestRedaction.js';
+import { redactManifestText, type RunManifestArtifactEntry, type SecretInputList } from './manifestRedaction.js';
 import type { ActiveRunControl } from './monitor.js';
 
 const isRec = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
@@ -21,7 +21,7 @@ interface TargetExecEnv {
   ctx: PluginContext; run: RunRecord; ctrl: ActiveRunControl; jobName: string; safeJobName: string;
   localOutputDir: string; remoteOutputDir?: string; driveOutputDir?: string; provider?: ComputeProvider | null;
   session?: ComputeSession | null; storageProvider?: StorageCloudProvider | null; extTargets: DeliveryArchiveTargetsConfig;
-  resumeFp: WeightFingerprint | null; manifestSha256?: string; verifiedFiles: readonly RunManifestArtifactEntry[]; expectedWeights?: readonly RunManifestArtifactEntry[]; filterVerifiedWeights?: (candidates: readonly string[]) => string[];
+  secrets: SecretInputList; resumeFp: WeightFingerprint | null; manifestSha256?: string; verifiedFiles: readonly RunManifestArtifactEntry[]; expectedWeights?: readonly RunManifestArtifactEntry[]; filterVerifiedWeights?: (candidates: readonly string[]) => string[];
 }
 export function resolveExternalTargets(run: RunRecord, localOutputDir: string, safeJobName: string, ov?: DeliveryArchiveTargetsConfig): DeliveryArchiveTargetsConfig {
   const [cfg, tCfg, extra] = [isRec(run.config) ? run.config : {}, isRec(run.config?.archiveTargets) ? run.config.archiveTargets : {}, isRec(run.config?.extraConfig) ? run.config.extraConfig : {}];
@@ -42,7 +42,7 @@ export async function runExternalTargets(targets: readonly DeliveryTargetId[], e
       if (env.ctrl.cancelled || env.ctrl.abort.signal.aborted) { failed.push({ target, error: '任务已取消，归档中止' }); continue; }
       if (target === 'remote_drive') {
         if (!env.provider || !env.session || !env.remoteOutputDir || !env.driveOutputDir) { failed.push({ target, error: '云端会话或 Drive 目录不可用，无法执行远端 Drive 同步' }); continue; }
-        const dRes = await syncOutputsToDrive({ ctx: env.ctx, run: env.run, ctrl: env.ctrl, provider: env.provider, session: env.session, remoteOutputDir: env.remoteOutputDir, useDrive: true, driveOutputDir: env.driveOutputDir, resumeInputFingerprint: env.resumeFp, expectedWeights: env.expectedWeights, filterVerifiedWeights: env.filterVerifiedWeights });
+        const dRes = await syncOutputsToDrive({ ctx: env.ctx, run: env.run, ctrl: env.ctrl, provider: env.provider, session: env.session, remoteOutputDir: env.remoteOutputDir, useDrive: true, driveOutputDir: env.driveOutputDir, resumeInputFingerprint: env.resumeFp, expectedWeights: env.expectedWeights, filterVerifiedWeights: env.filterVerifiedWeights, secrets: env.secrets });
         driveReadbackVerified = dRes.readbackVerified; driveFlushFailed = dRes.flushFailed;
         if (dRes.syncedDrive) completed.push('remote_drive'); else failed.push({ target: 'remote_drive', error: dRes.failureReason || 'Drive 同步或最终刷新失败' });
         continue;
@@ -67,6 +67,6 @@ export async function runExternalTargets(targets: readonly DeliveryTargetId[], e
       } catch (err) { failed.push({ target, error: errMsg(err) }); }
     }
   } finally { if (externalStage) rmSafe(externalStage); }
-  return { completed, failed, comfyImported, driveReadbackVerified, driveFlushFailed };
+  return { completed, failed: failed.map((item) => ({ ...item, error: redactManifestText(item.error, env.secrets) })), comfyImported, driveReadbackVerified, driveFlushFailed };
 }
 

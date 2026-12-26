@@ -7,6 +7,8 @@ import type { CloudDownloadProgress, PluginClientHost, RunEventRecord, RunRecord
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, MetricSparkline, Modal, ProgressBar, StatusDot, TerminalLog } from '@nova/ui';
 import type { PreflightActionHint } from '../preflightTypes.js';
 import { DeliveryCompleteCard } from './DeliveryCompleteCard.js';
+import { getTrainingDiagnostic, hasDeliveryRetry, readDiagnosticPatch } from './diagnosticUi.js';
+import { TrainingDiagnosticCard } from './TrainingDiagnosticCard.js';
 import {
   formatDownloadBannerFromMetrics, formatLossMetric, formatSpeedMetric, formatStepMetric, formatVramMetric,
   getRunMetrics, getRunStatusLabel, getRunStatusTone, isActiveTrainStatus,
@@ -19,7 +21,8 @@ import { SampleGallery } from './SampleGallery.js';
 export interface FocusMonitorProps {
   host: PluginClientHost; pluginId?: string; run: RunRecord; logs: RunEventRecord[]; samples: readonly SamplePreviewItem[];
   latestCheckpoint?: string | null; deliveredLoraFiles?: readonly string[]; liveDownloadProgress?: CloudDownloadProgress | null;
-  hasComfyUi?: boolean;
+  hasComfyUi?: boolean; hasComputeProvider?: boolean;
+  diagnosticFix?: { apply: () => Promise<void>; busy: boolean; error: string | null };
   canSampleNow: boolean; sampleDisabledReason?: string; canGracefulStop: boolean; gracefulStopDisabledReason?: string;
   canResume: boolean; resumeDisabledReason?: string;
   sampling: boolean; gracefulStopping: boolean; cancelling: boolean; confirmingDrive: boolean; resuming: boolean;
@@ -37,7 +40,7 @@ const FAIL_BOX = { background: 'rgba(255,59,48,0.08)', borderColor: 'rgba(255,59
 const CAPSULE = { background: 'var(--nova-surface-elevated)', borderColor: 'var(--nova-border)' };
 
 export const FocusMonitor: React.FC<FocusMonitorProps> = ({
-  host, pluginId, run, logs, samples, latestCheckpoint, deliveredLoraFiles, liveDownloadProgress, hasComfyUi,
+  host, pluginId, run, logs, samples, latestCheckpoint, deliveredLoraFiles, liveDownloadProgress, hasComfyUi, hasComputeProvider, diagnosticFix,
   canSampleNow, sampleDisabledReason, canGracefulStop, gracefulStopDisabledReason,
   canResume, resumeDisabledReason, sampling, gracefulStopping, cancelling, confirmingDrive, resuming,
   onSampleNow, onGracefulStop, onCancel, onConfirmDrive, onReproduceRun, onResumeRun,
@@ -57,6 +60,18 @@ export const FocusMonitor: React.FC<FocusMonitorProps> = ({
   const sparkPoints = useMemo(() => toSparklinePoints(metrics.lossHistory), [metrics.lossHistory]);
   const downloadBanner = useMemo(() => formatDownloadBannerFromMetrics(run, liveDownloadProgress), [run, liveDownloadProgress]);
   const preflightFailed = hasPreflightOrSmokeFailure(run);
+  const retryDelivery = hasDeliveryRetry(run);
+  const diagnostic = getTrainingDiagnostic(run);
+  const canFixDiagnostic = diagnosticFix && run.status === 'failed' && diagnostic?.action !== 'retry_delivery' && Boolean(readDiagnosticPatch(diagnostic?.autoFixPatch));
+  const navigate = onNavigate ?? host.navigate;
+  const diagnosticManualAction = (() => {
+    if (diagnostic?.action === 'model_sources') return { label: '检查模型凭证', invoke: () => navigate('/settings') };
+    if (diagnostic?.action === 'storage') return { label: '检查存储设置', invoke: () => navigate('/settings') };
+    if (diagnostic?.action === 'compute') return hasComputeProvider
+      ? { label: '查看算力', invoke: () => navigate('/p/' + encodeURIComponent(run.providerId)) }
+      : { label: '查看算力插件', invoke: () => navigate('/plugins') };
+    return { label: '查看日志', invoke: () => setLogModalOpen(true) };
+  })();
   const oomActive = Boolean(metrics.oomDetected || (metrics.smokeSummary && !metrics.smokeSummary.ok && metrics.smokeSummary.oomDetected));
   const dupDownloadMsg = run.status !== 'failed' && Boolean(downloadBanner && downloadBanner.stage !== 'idle' && downloadBanner.stage !== 'skipped' && metrics.message?.trim() === downloadBanner.summaryText.trim());
   const stepText = formatStepMetric(metrics.step, metrics.totalSteps), lossText = formatLossMetric(metrics.loss);
@@ -98,7 +113,7 @@ export const FocusMonitor: React.FC<FocusMonitorProps> = ({
             ) : (
               <>
                 <Button type="button" variant="secondary" size="sm" data-testid="btn-monitor-reproduce" onClick={onReproduceRun}><RotateCcw className="w-3.5 h-3.5" />复现参数</Button>
-                <Button type="button" variant="primary" size="sm" data-testid="btn-monitor-resume" disabled={!canResume || resuming}
+                <Button type="button" variant={retryDelivery || diagnostic ? 'secondary' : 'primary'} size="sm" data-testid="btn-monitor-resume" disabled={!canResume || resuming}
                   title={!canResume ? resumeDisabledReason : '从最新有效权重继续训练'} onClick={onResumeRun}><Play className="w-3.5 h-3.5" />{resuming ? '加载中...' : '从最新权重续训'}</Button>
               </>
             )}
@@ -131,7 +146,16 @@ export const FocusMonitor: React.FC<FocusMonitorProps> = ({
 
           <PreflightDownloadBanner host={host} run={run} liveDownloadProgress={liveDownloadProgress} bannerState={downloadBanner} onApplyPreflightFix={onApplyPreflightFix} onNavigate={onNavigate} onFallbackWizard={onReproduceRun} />
 
-          {!preflightFailed && !dupDownloadMsg && metrics.message && (run.status === 'failed' ? (
+          {diagnostic && (
+            <TrainingDiagnosticCard
+              diagnostic={diagnostic} terminal={run.status === 'failed'}
+              sessionPreserved={metrics.autoStopped === false && Boolean(run.session)}
+              busy={Boolean(diagnosticFix?.busy)} error={diagnosticFix?.error}
+              onApply={canFixDiagnostic ? () => void diagnosticFix?.apply() : undefined}
+              manualAction={diagnosticManualAction}
+            />
+          )}
+          {!diagnostic && !preflightFailed && !dupDownloadMsg && metrics.message && (run.status === 'failed' ? (
             <div style={FAIL_BOX} className="rounded-xl border px-3.5 py-2.5 flex items-start gap-2 text-xs min-w-0" data-testid="run-failure-banner">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--nova-red)' }} />
               <div className="space-y-1 min-w-0 flex-1">

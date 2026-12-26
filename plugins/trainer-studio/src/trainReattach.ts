@@ -4,7 +4,7 @@ import type { PluginContext, RunRecord } from '@nova/plugin-sdk';
 import { resolveResumeInputFingerprint } from './artifactPolicy.js';
 import { monitorRemoteAndFinish, type ActiveRunControl } from './monitor.js';
 import { isProtectedGpu, resolveSafeLocalOutputDir, sanitizeJobName, shQuote } from './policy.js';
-import { redactSecretText } from './preflightAuth.js';
+import { diagnoseTerminalTrainingError, diagnosticSecrets, redactDiagnosticText } from './trainingDiagnosis.js';
 import {
   createG4GuardedProvider,
   detectProtectedG4Hardware,
@@ -199,15 +199,16 @@ export function createReattachHandler(
       localOutputDir,
       requireVerifiedRecovery: true,
     })
-      .catch((err) => {
+      .catch(async (err) => {
         if (ctrl.pluginDisposing || ctrl.gracefulStopFailed) return;
-        const secrets = typeof ctx.settings?.getCore === 'function'
-          ? [ctx.settings.getCore<string>('hfToken', ''), ctx.settings.getCore<string>('civitaiToken', '')]
-          : [];
+        const message = redactDiagnosticText(err instanceof Error ? err.message : String(err), diagnosticSecrets(ctx));
+        const latest = ctx.runs.getRun(run.id) ?? run;
+        const trainingDiagnostic = await diagnoseTerminalTrainingError({ ctx, run: latest, engine, session, message });
+        if (ctrl.pluginDisposing) return;
         ctx.runs.updateRun(run.id, {
           status: 'failed',
           metrics: {
-            message: redactSecretText(err instanceof Error ? err.message : String(err), secrets),
+            message, trainingDiagnostic,
             authUrl: undefined,
             authAccountEmail: undefined,
           },
