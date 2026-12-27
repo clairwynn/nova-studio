@@ -17,7 +17,12 @@ import type { EventBus } from '../events/eventBus.js';
 import type { CoreCapabilityRegistry } from '../registry/capabilityRegistry.js';
 import type { RunOrchestrator } from '../runs/runOrchestrator.js';
 import { buildPluginGroupsView, buildSidebarNavigation } from './pluginGrouping.js';
-import { installPluginFromFolder, installPluginFromZipBuffer, validatePluginDir } from './pluginInstaller.js';
+import { stagePluginFromFolder, stagePluginFromZip, validatePluginDir, type StagedUserPlugin } from './pluginInstaller.js';
+import { assertUpgradeAllowed, PluginUpgradeConflictError } from './pluginRelease.js';
+import { enablePendingUpgrade, pluginStateRecord, upgradePlugin, type ActivationFailure, type PluginInstallation, type PluginUpgradeTarget } from './pluginUpgrade.js';
+import type { PluginUpgradeActivation } from './pluginUpgradeActivation.js';
+import { snapshotExternalServerRoot } from './pluginRuntimePath.js';
+import { findPendingDisabledUpgrade, readPluginUpgradeHistory, recoverPendingUpgrades, type PluginUpgradeSummary } from './pluginUpgradeFiles.js';
 import {
   PluginLifecycleKernelError,
   resolvePluginLifecycleError,
@@ -146,7 +151,7 @@ export class PluginManager {
 
   getClientBundlePath(pluginId: string): string | null {
     const entry = this.entries.get(pluginId);
-    if (!entry || entry.descriptor.status !== 'active' || !entry.descriptor.manifest.entry.client) {
+    if (!entry || entry.transitioning || entry.descriptor.status !== 'active' || !entry.descriptor.manifest.entry.client) {
       return null;
     }
     return resolveContainedRealFile(entry.descriptor.sourcePath, entry.descriptor.manifest.entry.client);
@@ -186,7 +191,8 @@ export class PluginManager {
 
   discoverAndLoadAll(): Promise<PluginDescriptor[]> {
     return this.enqueue(async () => {
-      const found = this.scanDirectories();
+      const blocked = recoverPendingUpgrades(this.opts.userPluginsDir, this.opts.appDataRoot, this.storage);
+      const found = this.scanDirectories().filter((item) => !blocked.has(item.manifest.id));
       const foundIds = new Set(found.map((f) => f.manifest.id));
       for (const [id, entry] of this.entries) {
         if (!foundIds.has(id) && entry.descriptor.status === 'active') this.assertNotInUse(id);
@@ -258,6 +264,18 @@ export class PluginManager {
       const entry = this.entries.get(pluginId);
       if (!entry) throw new Error(`找不到插件：${pluginId}`);
       if (entry.descriptor.status === 'active') return entry.descriptor;
+      const pending = this.pendingDisabledUpgrade(entry);
+      if (pending) {
+        const { manifest, sourcePath } = entry.descriptor;
+        return enablePendingUpgrade({
+          candidate: this.makeUserEntry(manifest, sourcePath, true), pending, storage: this.storage, events: this.events,
+          capabilityReferences: () => this.registry.referencesForRunDependency(manifest.id),
+          create: (m, source, enabled) => this.makeUserEntry(m, source, enabled),
+          activate: (candidate, trial) => this.activateEntry(candidate, trial),
+          deactivate: (candidate) => this.deactivateEntry(candidate),
+          publish: (candidate) => this.publishInstallation(candidate),
+        });
+      }
       entry.descriptor.enabled = true;
       await this.activateEntry(entry);
       this.broadcastChange();
@@ -327,24 +345,24 @@ export class PluginManager {
 
   installFromFolder(folderPath: string): Promise<PluginDescriptor> {
     return this.enqueue(async () => {
-      const { manifest, installDir } = installPluginFromFolder(
-        folderPath,
-        this.opts.userPluginsDir,
-        this.getBuiltinIdSet(),
-      );
-      return this.registerAndActivateUserPlugin(manifest, installDir);
+      const staged = stagePluginFromFolder(folderPath, this.opts.userPluginsDir, this.getBuiltinIdSet());
+      return (await this.installStaged(staged)).plugin;
     });
   }
 
   installFromZip(zipBuffer: Buffer): Promise<PluginDescriptor> {
-    return this.enqueue(async () => {
-      const { manifest, installDir } = installPluginFromZipBuffer(
-        zipBuffer,
-        this.opts.userPluginsDir,
-        this.getBuiltinIdSet(),
-      );
-      return this.registerAndActivateUserPlugin(manifest, installDir);
-    });
+    return this.installZipWithUpgrade(zipBuffer).then(({ plugin }) => plugin);
+  }
+
+  installZipWithUpgrade(zipBuffer: Buffer, target: PluginUpgradeTarget = {}): Promise<PluginInstallation> {
+    return this.enqueue(() => this.installStaged(
+      stagePluginFromZip(zipBuffer, this.opts.userPluginsDir, this.getBuiltinIdSet()), target,
+    ));
+  }
+
+  getUpgradeHistory(pluginId: string): PluginUpgradeSummary[] {
+    if (!this.entries.has(pluginId)) return [];
+    return readPluginUpgradeHistory(this.opts.appDataRoot, pluginId);
   }
 
   uninstallPlugin(pluginId: string, opts?: { force?: boolean }): Promise<void> {
@@ -355,6 +373,7 @@ export class PluginManager {
         throw new Error('内置官方插件不能卸载，请使用「停用」功能');
       }
       this.assertNotInUse(pluginId, opts?.force);
+      this.pendingDisabledUpgrade(entry)?.finish('discarded');
       await this.deactivateEntry(entry);
       this.entries.delete(pluginId);
       this.storage.deletePluginState(pluginId);
@@ -378,53 +397,73 @@ export class PluginManager {
     });
   }
 
-  private async registerAndActivateUserPlugin(
-    manifest: PluginManifest,
-    installDir: string,
-  ): Promise<PluginDescriptor> {
-    const existing = this.entries.get(manifest.id);
-    let legacyUserDirToRemove: string | null = null;
-    if (existing) {
-      if (existing.descriptor.sourceType === 'builtin') {
-        throw new Error(`插件 ID「${manifest.id}」与内置官方插件冲突`);
+  private async installStaged(staged: StagedUserPlugin, target: PluginUpgradeTarget = {}): Promise<PluginInstallation> {
+    const { manifest, installDir } = staged;
+    try {
+      if (target.expectedPluginId !== undefined && target.expectedPluginId !== manifest.id) {
+        throw new PluginUpgradeConflictError('PLUGIN_UPGRADE_ID_MISMATCH', '升级压缩包与目标插件标识不一致');
       }
-      await this.deactivateEntry(existing);
-      const oldResolved = path.resolve(existing.descriptor.sourcePath);
-      const newResolved = path.resolve(installDir);
-      const userRoot = path.resolve(this.opts.userPluginsDir);
-      if (
-        oldResolved.toLowerCase() !== newResolved.toLowerCase() &&
-        oldResolved.toLowerCase().startsWith(userRoot.toLowerCase() + path.sep)
-      ) {
-        legacyUserDirToRemove = oldResolved;
+      const existing = this.entries.get(manifest.id);
+      if (target.expectedVersion !== undefined && target.expectedVersion !== existing?.descriptor.manifest.version) {
+        throw new PluginUpgradeConflictError('PLUGIN_UPGRADE_VERSION_CHANGED', '当前插件版本已变动，请刷新后重试');
       }
+      if (existing) {
+        if (existing.descriptor.sourceType !== 'user') throw new PluginUpgradeConflictError('PLUGIN_UPGRADE_BUILTIN', '内置插件不能从此入口升级');
+        if (this.pendingDisabledUpgrade(existing)) {
+          throw new PluginUpgradeConflictError('PLUGIN_UPGRADE_PENDING_ENABLE', '已有待启用的升级，请先完成首次启用');
+        }
+        this.assertNotInUse(manifest.id);
+        assertUpgradeAllowed(existing.descriptor.manifest, manifest, this.storage.getScopeSchemaVersion(manifest.id));
+        return await upgradePlugin({
+          old: existing, incoming: staged, storage: this.storage, events: this.events,
+          capabilityReferences: () => this.registry.referencesForRunDependency(manifest.id),
+          userPluginsDir: this.opts.userPluginsDir, appDataRoot: this.opts.appDataRoot,
+          create: (m, source, enabled) => this.makeUserEntry(m, source, enabled),
+          activate: (entry, trial, restoring) => this.activateEntry(entry, trial, restoring),
+          deactivate: (entry) => this.deactivateEntry(entry),
+          publish: (entry) => this.publishInstallation(entry),
+        });
+      }
+      if (target.expectedPluginId !== undefined) {
+        throw new PluginUpgradeConflictError('PLUGIN_UPGRADE_TARGET_MISSING', '目标插件已不存在，请刷新后重试');
+      }
+      if (fs.lstatSync(installDir, { throwIfNoEntry: false })) throw new Error('插件安装位置已被占用');
+      fs.renameSync(staged.stagedDir, installDir);
+      const entry = this.makeUserEntry(manifest, installDir, true);
+      this.entries.set(manifest.id, entry);
+      await this.activateEntry(entry);
+      this.broadcastChange();
+      return { plugin: entry.descriptor };
+    } finally {
+      try { staged.dispose(); } catch { /* hidden staging cannot participate in plugin discovery */ }
     }
-    const entry: LoadedPluginEntry = {
-      descriptor: {
-        manifest,
-        sourceType: 'user',
-        sourcePath: installDir,
-        enabled: true,
-        status: 'disabled',
-        lastError: null,
-        loadedAt: null,
-      },
-      module: null,
-      subscriptions: [],
-      routes: [],
-    };
-    this.entries.set(manifest.id, entry);
-    await this.activateEntry(entry);
-    if (legacyUserDirToRemove && fs.existsSync(legacyUserDirToRemove)) {
-      fs.rmSync(legacyUserDirToRemove, { recursive: true, force: true });
-    }
+  }
+
+  private pendingDisabledUpgrade(entry: LoadedPluginEntry) {
+    const { enabled, manifest, sourceType } = entry.descriptor;
+    return enabled || sourceType !== 'user' ? null
+      : findPendingDisabledUpgrade(this.opts.userPluginsDir, this.opts.appDataRoot, manifest.id, manifest.version);
+  }
+
+  private publishInstallation(entry: LoadedPluginEntry): void {
+    entry.transitioning = false;
+    this.entries.set(entry.descriptor.manifest.id, entry);
     this.broadcastChange();
-    return entry.descriptor;
+  }
+
+  private makeUserEntry(manifest: PluginManifest, sourcePath: string, enabled: boolean): LoadedPluginEntry {
+    return {
+      descriptor: { manifest, sourceType: 'user', sourcePath, enabled, status: 'disabled', lastError: null, loadedAt: null },
+      module: null, subscriptions: [], routes: [],
+    };
   }
 
   private assertNotInUse(pluginId: string, force?: boolean): void {
     if (force) return;
-    const active = this.runs.listActiveRunsForPlugin(pluginId);
+    const active = this.runs.listActiveRunsForPlugin(pluginId, [
+      ...this.storage.getPluginRunCapabilities(pluginId),
+      ...this.registry.referencesForRunDependency(pluginId),
+    ]);
     if (active.length > 0) {
       throw new PluginInUseError(
         pluginId,
@@ -454,7 +493,9 @@ export class PluginManager {
     }
   }
 
-  private async activateEntry(entry: LoadedPluginEntry): Promise<void> {
+  private async activateEntry(
+    entry: LoadedPluginEntry, trial?: PluginUpgradeActivation, restoring = false,
+  ): Promise<ActivationFailure | null> {
     await this.deactivateEntry(entry);
     entry.transitioning = true;
     const { manifest, sourcePath } = entry.descriptor;
@@ -467,8 +508,9 @@ export class PluginManager {
     let stage: 'load' | 'migrate' | 'activate' = 'load';
     let accessedSensitiveSettings = false;
     const hadSensitiveBefore = this.hasSensitivePluginConfig(manifest, false);
+    let failure: ActivationFailure | null = null;
+    let pluginMod: PluginServerModule | null = null;
     try {
-      let pluginMod: PluginServerModule | null = null;
       if (manifest.entry.server) {
         const serverPath = resolveContainedRealFile(sourcePath, manifest.entry.server);
         if (!serverPath) {
@@ -477,7 +519,15 @@ export class PluginManager {
             `找不到或非法越界的后端入口文件：${manifest.entry.server}`,
           );
         }
-        const modUrl = `${pathToFileURL(serverPath).href}?v=${Date.now()}-${seq}`;
+        let modulePath = serverPath;
+        if (entry.descriptor.sourceType === 'user') {
+          const snapshot = snapshotExternalServerRoot(sourcePath, this.opts.userPluginsDir, manifest.id);
+          entry.subscriptions.push(snapshot);
+          const copied = resolveContainedRealFile(snapshot.root, manifest.entry.server);
+          if (!copied) throw new PluginLifecycleKernelError('INVALID_SERVER_ENTRY', '外部插件运行快照缺少后端入口');
+          modulePath = copied;
+        }
+        const modUrl = `${pathToFileURL(modulePath).href}?v=${Date.now()}-${seq}`;
         const imported = (await import(modUrl)) as { default?: PluginServerModule };
         if (!imported.default || typeof imported.default.activate !== 'function') {
           throw new PluginLifecycleKernelError(
@@ -488,7 +538,9 @@ export class PluginManager {
         pluginMod = imported.default;
       }
       stage = 'migrate';
-      await runSettingsMigrationBeforeActivate({ manifest, pluginMod, storage: this.storage, events: this.events });
+      if (!restoring) await runSettingsMigrationBeforeActivate({
+        manifest, pluginMod, storage: trial?.settings ?? this.storage, events: trial?.migrationEvents ?? this.events,
+      });
       if (pluginMod) {
         stage = 'activate';
         const ctx = this.createScopedContext(
@@ -497,6 +549,7 @@ export class PluginManager {
           () => {
             accessedSensitiveSettings = true;
           },
+          trial,
         );
         await withTimeout(
           Promise.resolve(pluginMod.activate(ctx)),
@@ -509,8 +562,13 @@ export class PluginManager {
       entry.descriptor.lastError = null;
       entry.descriptor.loadedAt = Date.now() * 1000 + (seq % 1000);
     } catch (err) {
+      failure = { stage };
       scopeDisposed = true;
       entry.routeScope.abort();
+      if (trial && stage === 'activate' && pluginMod?.deactivate) {
+        try { await withTimeout(Promise.resolve(pluginMod.deactivate()), 5_000, 'deactivate timeout'); }
+        catch { /* isolate candidate cleanup errors */ }
+      }
       await this.disposeSubscriptions(entry);
       entry.module = null;
       entry.descriptor.status = 'error';
@@ -523,8 +581,9 @@ export class PluginManager {
         hasSensitiveConfig,
       });
     }
-    entry.transitioning = false;
-    this.persistState(entry.descriptor);
+    entry.transitioning = Boolean(trial);
+    if (!trial) this.persistState(entry.descriptor);
+    return failure;
   }
 
   private async deactivateEntry(entry: LoadedPluginEntry): Promise<void> {
@@ -568,6 +627,7 @@ export class PluginManager {
     entry: LoadedPluginEntry,
     isDisposed: () => boolean,
     onSensitiveAccess?: () => void,
+    trial?: PluginUpgradeActivation,
   ): PluginContext {
     const { manifest, sourcePath } = entry.descriptor;
     const pluginDataDir = path.join(this.opts.appDataRoot, 'plugin-data', manifest.id);
@@ -593,19 +653,33 @@ export class PluginManager {
       return wrapped;
     };
 
-    const trackRegister = (fn: () => Disposable): Disposable => (isDisposed() ? { dispose: () => {} } : track(fn()));
+    const trackRegister = (fn: () => Disposable): Disposable =>
+      isDisposed() ? { dispose: () => {} } : track(trial ? trial.register(fn) : fn());
+    const emit = (event: Parameters<EventBus['emit']>[0]) => {
+      if (trial) trial.emit(event);
+      else this.events.emit(event);
+    };
 
-    const secretFieldKeys = collectSecretFieldKeys(manifest);
+    const secretFieldKeys = new Set([...collectSecretFieldKeys(manifest), ...trial?.preservedSecretKeys ?? []]);
 
     const registerCapability = <T extends { id: string }>(
       kind: string,
       item: T,
       lookup: (id: string) => unknown,
       register: () => Disposable,
+      registerLocal: () => Disposable | undefined,
     ): Disposable => {
       if (isDisposed()) return { dispose: () => {} };
       try {
-        return track(register());
+        if (trial?.pending) {
+          if (lookup(item.id)) throw new Error('duplicate capability');
+          const provisional = registerLocal();
+          const deferred = trial.register(register);
+          return track({ dispose: () => { provisional?.dispose(); return deferred.dispose(); } });
+        }
+        const tracked = track(register());
+        if (!entry.transitioning && entry.descriptor.status === 'active') this.rememberCapabilityOwners(manifest.id);
+        return tracked;
       } catch (err) {
         let occupied = false;
         try {
@@ -625,40 +699,45 @@ export class PluginManager {
 
     const scopedRegistry: PluginContext['registry'] = {
       registerComputeProvider: (p) =>
-        registerCapability('算力提供器', p, (id) => this.registry.getComputeProvider(id), () => this.registry.registerComputeProvider(p)),
-      getComputeProvider: (id) => this.registry.getComputeProvider(id),
-      listComputeProviders: () => this.registry.listComputeProviders(),
+        registerCapability('算力提供器', p, (id) => this.registry.getComputeProvider(id), () => this.registry.registerComputeProvider(p, manifest.id), () => trial?.registry.registerComputeProvider(p)),
+      getComputeProvider: (id) => (trial?.pending ? trial.registry.getComputeProvider(id) : undefined) ?? this.registry.getComputeProvider(id),
+      listComputeProviders: () => [...this.registry.listComputeProviders(), ...(trial?.pending ? trial.registry.listComputeProviders() : [])],
       registerTrainingEngine: (e) =>
-        registerCapability('训练器引擎', e, (id) => this.registry.getTrainingEngine(id), () => this.registry.registerTrainingEngine(e)),
-      getTrainingEngine: (id) => this.registry.getTrainingEngine(id),
-      listTrainingEngines: () => this.registry.listTrainingEngines(),
+        registerCapability('训练器引擎', e, (id) => this.registry.getTrainingEngine(id), () => this.registry.registerTrainingEngine(e, manifest.id), () => trial?.registry.registerTrainingEngine(e)),
+      getTrainingEngine: (id) => (trial?.pending ? trial.registry.getTrainingEngine(id) : undefined) ?? this.registry.getTrainingEngine(id),
+      listTrainingEngines: () => [...this.registry.listTrainingEngines(), ...(trial?.pending ? trial.registry.listTrainingEngines() : [])],
       registerDatasetProvider: (dp) =>
-        registerCapability('数据集提供器', dp, (id) => this.registry.getDatasetProvider(id), () => this.registry.registerDatasetProvider(dp)),
-      getDatasetProvider: (id) => this.registry.getDatasetProvider(id),
-      listDatasetProviders: () => this.registry.listDatasetProviders(),
+        registerCapability('数据集提供器', dp, (id) => this.registry.getDatasetProvider(id), () => this.registry.registerDatasetProvider(dp, manifest.id), () => trial?.registry.registerDatasetProvider(dp)),
+      getDatasetProvider: (id) => (trial?.pending ? trial.registry.getDatasetProvider(id) : undefined) ?? this.registry.getDatasetProvider(id),
+      listDatasetProviders: () => [...this.registry.listDatasetProviders(), ...(trial?.pending ? trial.registry.listDatasetProviders() : [])],
       registerStorageProvider: (sp) =>
-        registerCapability('存储提供器', sp, (id) => this.registry.getStorageProvider(id), () => this.registry.registerStorageProvider(sp)),
-      getStorageProvider: (id) => this.registry.getStorageProvider(id),
-      listStorageProviders: () => this.registry.listStorageProviders(),
+        registerCapability('存储提供器', sp, (id) => this.registry.getStorageProvider(id), () => this.registry.registerStorageProvider(sp, manifest.id), () => trial?.registry.registerStorageProvider(sp)),
+      getStorageProvider: (id) => (trial?.pending ? trial.registry.getStorageProvider(id) : undefined) ?? this.registry.getStorageProvider(id),
+      listStorageProviders: () => [...this.registry.listStorageProviders(), ...(trial?.pending ? trial.registry.listStorageProviders() : [])],
       registerWorkflowPort: (wp) =>
-        registerCapability('工作流端口', wp, (id) => this.registry.getWorkflowPort(id), () => this.registry.registerWorkflowPort(wp)),
-      getWorkflowPort: (id) => this.registry.getWorkflowPort(id),
-      listWorkflowPorts: () => this.registry.listWorkflowPorts(),
+        registerCapability('工作流端口', wp, (id) => this.registry.getWorkflowPort(id), () => this.registry.registerWorkflowPort(wp), () => trial?.registry.registerWorkflowPort(wp)),
+      getWorkflowPort: (id) => (trial?.pending ? trial.registry.getWorkflowPort(id) : undefined) ?? this.registry.getWorkflowPort(id),
+      listWorkflowPorts: () => [...this.registry.listWorkflowPorts(), ...(trial?.pending ? trial.registry.listWorkflowPorts() : [])],
       registerTrainingWorkload: (tw) =>
-        registerCapability('训练工作负载', tw, (id) => this.registry.getTrainingWorkload(id), () => this.registry.registerTrainingWorkload(tw)),
-      getTrainingWorkload: (id) => this.registry.getTrainingWorkload(id),
-      listTrainingWorkloads: () => this.registry.listTrainingWorkloads(),
+        registerCapability('训练工作负载', tw, (id) => this.registry.getTrainingWorkload(id), () => this.registry.registerTrainingWorkload(tw), () => trial?.registry.registerTrainingWorkload(tw)),
+      getTrainingWorkload: (id) => (trial?.pending ? trial.registry.getTrainingWorkload(id) : undefined) ?? this.registry.getTrainingWorkload(id),
+      listTrainingWorkloads: () => [...this.registry.listTrainingWorkloads(), ...(trial?.pending ? trial.registry.listTrainingWorkloads() : [])],
+    };
+
+    const guardRunWrite = () => {
+      if (isDisposed()) throw new PluginLifecycleKernelError('PLUGIN_SCOPE_ENDED', '插件已停用，不能继续写入任务数据');
+      trial?.protectRunWrites();
     };
 
     const scopedRuns: PluginContext['runs'] = {
-      createRun: (input) => this.runs.createRun(input),
+      createRun: (input) => { guardRunWrite(); return this.runs.createRun(input); },
       getRun: (id) => this.runs.getRun(id),
       listRuns: (f) => this.runs.listRuns(f),
-      updateRun: (id, p) => this.runs.updateRun(id, p),
-      appendLog: (r, l, m, met) => this.runs.appendLog(r, l, m, met),
+      updateRun: (id, p) => { guardRunWrite(); return this.runs.updateRun(id, p); },
+      appendLog: (r, l, m, met) => { guardRunWrite(); return this.runs.appendLog(r, l, m, met); },
       listLogs: (r, o) => this.runs.listLogs(r, o),
       acquireGlobalGrabLock: (owner) => {
-        if (isDisposed()) return null;
+        if (isDisposed() || trial?.pending) return null;
         const lock = this.runs.acquireGlobalGrabLock(owner);
         return lock ? track(lock) : null;
       },
@@ -667,7 +746,7 @@ export class PluginManager {
 
     const scopedEvents: PluginContext['events'] = {
       emit: (ev) => {
-        if (!isDisposed()) this.events.emit(ev);
+        if (!isDisposed()) emit(ev);
       },
       on: (type, handler) => trackRegister(() => this.events.on(type, handler)),
     };
@@ -693,15 +772,16 @@ export class PluginManager {
               defaults[field.key] = field.defaultValue;
             }
           }
-          return { ...defaults, ...this.storage.getScopeSettings(manifest.id, false) };
+          return { ...defaults, ...(trial?.settings ?? this.storage).getScopeSettings(manifest.id, false) };
         },
         get: <T = unknown>(key: string, fallback?: T): T => {
           if (key === SETTINGS_SCHEMA_VERSION_KEY) return fallback as T;
           const manifestDefault = manifest.contributes.settings.find((f) => f.key === key)?.defaultValue;
           const resolvedFallback = (fallback !== undefined ? fallback : manifestDefault) as T;
-          return this.storage.getSetting<T>(manifest.id, key, resolvedFallback);
+          return (trial?.settings ?? this.storage).getSetting<T>(manifest.id, key, resolvedFallback);
         },
         set: (key, value, opts) => {
+          if (isDisposed()) return;
           let explicitSecret = false;
           try {
             explicitSecret = Boolean(opts?.secret);
@@ -716,8 +796,8 @@ export class PluginManager {
           if (key === SETTINGS_SCHEMA_VERSION_KEY) {
             throw new Error(`禁止直接修改内部保留设置键：${SETTINGS_SCHEMA_VERSION_KEY}`);
           }
-          this.storage.setSetting(manifest.id, key, value, isSecret);
-          this.events.emit({ type: 'settings.changed', scope: manifest.id });
+          (trial?.settings ?? this.storage).setSetting(manifest.id, key, value, isSecret);
+          emit({ type: 'settings.changed', scope: manifest.id });
         },
         getCore: <T = unknown>(key: string, fallback?: T): T => {
           onSensitiveAccess?.();
@@ -736,14 +816,13 @@ export class PluginManager {
           },
         });
       },
-      registerInterval: (fn, intervalMs) => {
-        if (isDisposed()) return { dispose: () => {} };
+      registerInterval: (fn, intervalMs) => trackRegister(() => {
         const timer = setInterval(() => {
           if (isDisposed()) return;
           Promise.resolve(fn()).catch((e) => console.error(`[plugin:${manifest.id}] interval error`, e));
         }, intervalMs);
-        return track({ dispose: () => clearInterval(timer) });
-      },
+        return { dispose: () => clearInterval(timer) };
+      }),
       registerDiagnostic: (fn) => trackRegister(() => this.registry.registerDiagnostic(manifest.id, fn)),
     };
   }
@@ -780,15 +859,12 @@ export class PluginManager {
   }
 
   private persistState(desc: PluginDescriptor): void {
-    this.storage.upsertPluginState({
-      id: desc.manifest.id,
-      enabled: desc.enabled ? 1 : 0,
-      source_type: desc.sourceType,
-      source_path: desc.sourcePath,
-      version: desc.manifest.version,
-      status: desc.status,
-      last_error: desc.lastError,
-    });
+    this.storage.upsertPluginState(pluginStateRecord(desc));
+    if (desc.status === 'active') this.rememberCapabilityOwners(desc.manifest.id);
+  }
+
+  private rememberCapabilityOwners(pluginId: string): void {
+    this.storage.rememberPluginRunCapabilities(pluginId, this.registry.referencesForRunDependency(pluginId));
   }
 
   private broadcastChange(): void {

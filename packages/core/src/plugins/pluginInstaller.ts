@@ -1,8 +1,9 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { crc32, inflateRawSync } from 'node:zlib';
 import AdmZip from 'adm-zip';
 import { PluginManifestSchema, type PluginManifest } from '@nova/plugin-sdk';
+import { assertExternalRelease } from './pluginRelease.js';
 
 const MAX_ZIP_ENTRIES = 2000;
 const MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024; // 100 MiB safety ceiling
@@ -45,6 +46,9 @@ function assertExternalPluginIdAllowed(manifestId: string, builtinIds?: Readonly
   if (builtinIds?.has(manifestId)) {
     throw new Error(`插件 ID「${manifestId}」与内置官方插件冲突，禁止覆盖安装`);
   }
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*(?:\.[a-z0-9]+(?:-[a-z0-9]+)*)+$/.test(manifestId)) {
+    throw new Error('外部插件标识必须采用 vendor.name 格式');
+  }
   if (manifestId.startsWith('nova.')) {
     throw new Error(`外部插件 ID「${manifestId}」禁止使用官方保留前缀「nova.」`);
   }
@@ -64,142 +68,162 @@ function assertNoSymlinks(rootDir: string, currentDir = rootDir, depth = 0): voi
   }
 }
 
-function swapDirAtomically(srcDir: string, installDir: string): void {
-  const backupDir = `${installDir}.bak-${crypto.randomUUID()}`;
-  const hadExisting = fs.existsSync(installDir);
-  if (hadExisting) {
-    fs.renameSync(installDir, backupDir);
-  }
-  try {
-    fs.renameSync(srcDir, installDir);
-  } catch (err) {
-    // Fallback copy if cross-device, else rollback existing plugin
-    try {
-      fs.cpSync(srcDir, installDir, { recursive: true });
-    } catch {
-      if (hadExisting && fs.existsSync(backupDir)) {
-        fs.rmSync(installDir, { recursive: true, force: true });
-        fs.renameSync(backupDir, installDir);
-      }
-      throw err;
-    }
-  }
-  if (hadExisting && fs.existsSync(backupDir)) {
-    fs.rmSync(backupDir, { recursive: true, force: true });
-  }
+export interface StagedUserPlugin {
+  manifest: PluginManifest;
+  stagedDir: string;
+  installDir: string;
+  dispose(): void;
 }
 
-export function installPluginFromFolder(
-  sourceDir: string,
-  userPluginsRoot: string,
-  builtinIds?: ReadonlySet<string>,
-): { manifest: PluginManifest; installDir: string } {
+function makeStaging(root: string, prefix: string): string {
+  fs.mkdirSync(root, { recursive: true });
+  return fs.mkdtempSync(path.join(fs.realpathSync(root), prefix));
+}
+
+export function stagePluginFromFolder(
+  sourceDir: string, userPluginsRoot: string, builtinIds?: ReadonlySet<string>,
+): StagedUserPlugin {
   const resolvedSrc = path.resolve(sourceDir);
-  if (!fs.existsSync(resolvedSrc) || !fs.statSync(resolvedSrc).isDirectory()) {
-    throw new Error(`找不到插件目录：${resolvedSrc}`);
+  if (!fs.existsSync(resolvedSrc) || !fs.lstatSync(resolvedSrc).isDirectory()) {
+    throw new Error('找不到有效的本地插件目录');
   }
   assertNoSymlinks(resolvedSrc);
   const manifest = validatePluginDir(resolvedSrc);
   assertExternalPluginIdAllowed(manifest.id, builtinIds);
-
-  fs.mkdirSync(userPluginsRoot, { recursive: true });
-  const installDir = path.join(userPluginsRoot, manifest.id);
-
-  if (path.resolve(installDir).toLowerCase() === resolvedSrc.toLowerCase()) {
-    return { manifest, installDir };
-  }
-
-  const tmpDir = path.join(userPluginsRoot, `.tmp-${manifest.id}-${crypto.randomUUID()}`);
+  assertExternalRelease(manifest.version);
+  const stagingDir = makeStaging(userPluginsRoot, '.folder-stage-');
   try {
-    fs.cpSync(resolvedSrc, tmpDir, { recursive: true });
-    swapDirAtomically(tmpDir, installDir);
+    fs.cpSync(resolvedSrc, stagingDir, { recursive: true, verbatimSymlinks: true });
+    assertNoSymlinks(stagingDir);
+    const stagedManifest = validatePluginDir(stagingDir);
+    if (JSON.stringify(stagedManifest) !== JSON.stringify(manifest)) throw new Error('插件文件夹在暂存时发生变更');
+    return buildStagedPlugin(stagingDir, stagingDir, stagedManifest);
   } catch (err) {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(stagingDir, { recursive: true, force: true });
     throw err;
   }
-  return { manifest, installDir };
+}
+
+function buildStagedPlugin(stagingDir: string, stagedDir: string, manifest: PluginManifest): StagedUserPlugin {
+  return {
+    manifest,
+    stagedDir,
+    installDir: path.join(path.dirname(stagingDir), manifest.id),
+    dispose: () => fs.rmSync(stagingDir, { recursive: true, force: true }),
+  };
+}
+
+const reservedDeviceName = /^(?:con|conin\$|conout\$|clock\$|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i;
+const forbiddenSegment = /[:*?"<>|\x00-\x1f]|[ .]$/;
+
+function archiveSegments(name: string): string[] {
+  const normal = name.replace(/\\/g, '/');
+  if (normal.startsWith('/') || /^[a-z]:/i.test(normal)) throw new Error('检测到非法压缩包绝对路径');
+  const segments = normal.split('/').filter((part) => part && part !== '.');
+  if (segments.includes('..')) throw new Error('检测到路径穿越攻击条目');
+  if (segments.length > 20 || segments.some((part) => forbiddenSegment.test(part) || reservedDeviceName.test(part))) {
+    throw new Error('压缩包内含非法路径名称');
+  }
+  return segments;
+}
+
+interface ArchivePath { name: string; directory: boolean; explicit: boolean; }
+
+function registerArchivePath(paths: Map<string, ArchivePath>, segments: string[], directory: boolean): void {
+  for (let i = 1; i <= segments.length; i++) {
+    const name = segments.slice(0, i).join('/');
+    const key = name.toLowerCase();
+    const explicit = i === segments.length;
+    const isDirectory = explicit ? directory : true;
+    const previous = paths.get(key);
+    if (previous && (previous.name !== name || previous.directory !== isDirectory || (explicit && previous.explicit))) {
+      throw new Error('压缩包内含重复或冲突的路径');
+    }
+    paths.set(key, { name, directory: isDirectory, explicit: explicit || Boolean(previous?.explicit) });
+  }
+}
+
+function readZipFile(entry: AdmZip.IZipEntry): Buffer {
+  const limit = entry.header.size;
+  const compressed = entry.getCompressedData();
+  const data = entry.header.method === 0 ? compressed : entry.header.method === 8
+    ? inflateRawSync(compressed, { maxOutputLength: Math.max(1, limit) })
+    : null;
+  if (!data || data.length !== limit || crc32(data) !== (entry.header.crc >>> 0)) {
+    throw new Error('压缩包条目大小、压缩方式或校验值无效');
+  }
+  return data;
+}
+
+export function stagePluginFromZip(
+  zipBuffer: Buffer, userPluginsRoot: string, builtinIds?: ReadonlySet<string>,
+): StagedUserPlugin {
+  const stagingDir = makeStaging(userPluginsRoot, '.zip-stage-');
+  try {
+    const entries = new AdmZip(zipBuffer).getEntries();
+    if (entries.length === 0) throw new Error('插件压缩包为空');
+    if (entries.length > MAX_ZIP_ENTRIES) throw new Error(`插件压缩包文件数超出安全上限（${MAX_ZIP_ENTRIES}）`);
+
+    const paths = new Map<string, ArchivePath>();
+    let totalBytes = 0;
+    for (const entry of entries) {
+      if ((entry.header.flags & 1) !== 0) throw new Error('不支持带密码的插件压缩包');
+      const attr = entry.header.attr;
+      const unixMode = (attr >>> 16) & 0o170000;
+      if (unixMode === ZIP_SYMLINK_MODE || (attr & 0x0400) !== 0) throw new Error('安全拒绝：插件压缩包不允许包含符号链接');
+      if (unixMode !== 0 && unixMode !== 0o100000 && unixMode !== 0o040000) throw new Error('安全拒绝：插件压缩包含特殊文件');
+      const segments = archiveSegments(entry.entryName);
+      if (segments.length === 0) continue;
+      registerArchivePath(paths, segments, entry.isDirectory);
+      const target = path.join(stagingDir, ...segments);
+      if (entry.isDirectory) {
+        fs.mkdirSync(target, { recursive: true });
+        continue;
+      }
+      const claimedSize = entry.header.size;
+      if (!Number.isSafeInteger(claimedSize) || claimedSize < 0 || totalBytes + claimedSize > MAX_ZIP_UNCOMPRESSED_BYTES) {
+        throw new Error('插件压缩包声明解压体积超过 100 MiB 安全限制');
+      }
+      const data = readZipFile(entry);
+      totalBytes += data.length;
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, data, { flag: 'wx' });
+    }
+
+    let pluginRoot = stagingDir;
+    if (!fs.existsSync(path.join(stagingDir, 'nova.plugin.json'))) {
+      const children = fs.readdirSync(stagingDir, { withFileTypes: true });
+      if (children.length === 1 && children[0]!.isDirectory()) pluginRoot = path.join(stagingDir, children[0]!.name);
+    }
+    assertNoSymlinks(pluginRoot);
+    const manifest = validatePluginDir(pluginRoot);
+    assertExternalPluginIdAllowed(manifest.id, builtinIds);
+    assertExternalRelease(manifest.version);
+    return buildStagedPlugin(stagingDir, pluginRoot, manifest);
+  } catch (err) {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+function finishFreshInstallation(staged: StagedUserPlugin): { manifest: PluginManifest; installDir: string } {
+  try {
+    if (fs.existsSync(staged.installDir)) throw new Error('插件已安装，请使用插件管理器升级');
+    fs.renameSync(staged.stagedDir, staged.installDir);
+    return { manifest: staged.manifest, installDir: staged.installDir };
+  } finally {
+    staged.dispose();
+  }
+}
+
+export function installPluginFromFolder(
+  sourceDir: string, userPluginsRoot: string, builtinIds?: ReadonlySet<string>,
+): { manifest: PluginManifest; installDir: string } {
+  return finishFreshInstallation(stagePluginFromFolder(sourceDir, userPluginsRoot, builtinIds));
 }
 
 export function installPluginFromZipBuffer(
-  zipBuffer: Buffer,
-  userPluginsRoot: string,
-  builtinIds?: ReadonlySet<string>,
+  zipBuffer: Buffer, userPluginsRoot: string, builtinIds?: ReadonlySet<string>,
 ): { manifest: PluginManifest; installDir: string } {
-  fs.mkdirSync(userPluginsRoot, { recursive: true });
-  const stagingDir = path.join(userPluginsRoot, `.zip-stage-${crypto.randomUUID()}`);
-  fs.mkdirSync(stagingDir, { recursive: true });
-
-  try {
-    const zip = new AdmZip(zipBuffer);
-    const entries = zip.getEntries();
-    if (entries.length === 0) {
-      throw new Error('插件压缩包为空');
-    }
-    if (entries.length > MAX_ZIP_ENTRIES) {
-      throw new Error(`插件压缩包文件数超出安全上限（${MAX_ZIP_ENTRIES}）`);
-    }
-
-    let declaredTotalBytes = 0;
-    for (const entry of entries) {
-      // Reject UNIX symlink entries encoded in external attributes
-      const unixMode = (entry.header.attr >>> 16) & 0o170000;
-      if (unixMode === ZIP_SYMLINK_MODE) {
-        throw new Error(`安全拒绝：插件压缩包不允许包含符号链接（${entry.entryName}）`);
-      }
-      if (!entry.isDirectory) {
-        const declared = Math.max(0, Number(entry.header.size) || 0);
-        declaredTotalBytes += declared;
-        if (declared > MAX_ZIP_UNCOMPRESSED_BYTES || declaredTotalBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
-          throw new Error('插件压缩包声明解压体积超过 100 MiB 安全限制');
-        }
-      }
-    }
-
-    let totalBytes = 0;
-    for (const entry of entries) {
-      const normalized = entry.entryName.replace(/\\/g, '/');
-      if (normalized.includes('\0') || normalized.startsWith('/') || /^[a-zA-Z]:/.test(normalized)) {
-        throw new Error(`检测到非法压缩包路径：${entry.entryName}`);
-      }
-      const segments = normalized.split('/').filter((s) => s && s !== '.');
-      if (segments.includes('..')) {
-        throw new Error(`检测到路径穿越攻击条目：${entry.entryName}`);
-      }
-      if (segments.length === 0) continue;
-
-      const targetPath = path.resolve(stagingDir, ...segments);
-      if (!targetPath.toLowerCase().startsWith(path.resolve(stagingDir).toLowerCase() + path.sep)) {
-        throw new Error(`压缩包条目越出解压目录：${entry.entryName}`);
-      }
-
-      if (entry.isDirectory) {
-        fs.mkdirSync(targetPath, { recursive: true });
-      } else {
-        const data = entry.getData();
-        totalBytes += data.length;
-        if (totalBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
-          throw new Error('插件压缩包解压后体积超过 100 MiB 安全限制');
-        }
-        fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-        fs.writeFileSync(targetPath, data);
-      }
-    }
-
-    // Support either root-level nova.plugin.json or single top-level folder wrapping it
-    let pluginRoot = stagingDir;
-    if (!fs.existsSync(path.join(stagingDir, 'nova.plugin.json'))) {
-      const children = fs.readdirSync(stagingDir, { withFileTypes: true }).filter((d) => d.isDirectory());
-      if (children.length === 1 && fs.existsSync(path.join(stagingDir, children[0]!.name, 'nova.plugin.json'))) {
-        pluginRoot = path.join(stagingDir, children[0]!.name);
-      }
-    }
-
-    const manifest = validatePluginDir(pluginRoot);
-    assertExternalPluginIdAllowed(manifest.id, builtinIds);
-    const installDir = path.join(userPluginsRoot, manifest.id);
-    swapDirAtomically(pluginRoot, installDir);
-    return { manifest, installDir };
-  } finally {
-    fs.rmSync(stagingDir, { recursive: true, force: true });
-  }
+  return finishFreshInstallation(stagePluginFromZip(zipBuffer, userPluginsRoot, builtinIds));
 }

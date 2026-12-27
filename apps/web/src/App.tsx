@@ -39,7 +39,7 @@ export const App: React.FC = () => {
   }, [path]);
   const readVersion = useCallback((id: string) =>
     activePluginVersion(qc.getQueryData<PluginsApiResponse>(pluginsQuery.queryKey)?.plugins, id), [qc]);
-  const { plugins = [], groups, navigation } = q.data ?? {};
+  const { plugins = [], groups, navigation, compatibility } = q.data ?? {};
   const pluginsLoading = q.isPending && !q.data;
   useEffect(() => { if (q.data) retainActivePluginClients(q.data.plugins); }, [q.data]);
   const pluginsError = q.isError ? ((q.error instanceof Error && q.error.message) || '无法读取插件列表') : null;
@@ -86,7 +86,7 @@ export const App: React.FC = () => {
     <AppShell plugins={plugins} groups={groups} navigation={navigation} pluginsLoading={pluginsLoading} pluginsError={pluginsError} host={host} readPluginVersion={readVersion} onScanPlugins={() => runOp()} onReloadPlugin={runOp}>
       <Routes>
         <Route path="/" element={<DashboardPage plugins={plugins} groups={groups} navigation={navigation} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRetryPlugins={retry} />} />
-        <Route path="/plugins" element={<PluginsPage plugins={plugins} groups={groups} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRefresh={retry} />} />
+        <Route path="/plugins" element={<PluginsPage plugins={plugins} groups={groups} compatibility={compatibility} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRefresh={retry} />} />
         <Route path="/settings" element={<SettingsPage />} />
         <Route path="/p/:pluginId/*" element={<PluginRoutePage plugins={plugins} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRetryPlugins={retry} host={host} readPluginVersion={readVersion} handoff={handoff} onReloadPlugin={runOp} />} />
         <Route path="*" element={<Navigate to="/" replace />} />

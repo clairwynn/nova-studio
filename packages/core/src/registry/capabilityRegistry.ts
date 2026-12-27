@@ -9,6 +9,7 @@ import type {
   TrainingWorkloadPort,
   WorkflowAutomationPort,
 } from '@nova/plugin-sdk';
+import { RunCapabilityOwnership, type RunCapabilityKind, type RunCapabilityReference } from './runCapabilityOwnership.js';
 
 type DiagnosticCallback = () => Promise<PluginDiagnosticItem[]> | PluginDiagnosticItem[];
 type DiagnosticSeverity = NonNullable<PluginDiagnosticItem['severity']>;
@@ -254,20 +255,32 @@ export class CoreCapabilityRegistry implements CapabilityRegistry {
   private readonly workflowPorts = new Map<string, WorkflowAutomationPort>();
   private readonly trainingWorkloads = new Map<string, TrainingWorkloadPort>();
   private readonly diagnostics = new Map<string, Set<DiagnosticCallback>>();
+  private readonly runOwners = new RunCapabilityOwnership();
 
-  private registerUnique<T extends { id: string }>(map: Map<string, T>, item: T, label: string): Disposable {
-    if (map.has(item.id)) {
-      throw new Error(`${label} ID「${item.id}」已被其他活跃插件占用`);
+  private registerUnique<T extends { id: string }>(
+    map: Map<string, T>, item: T, label: string, owner?: { pluginId: string; kind: RunCapabilityKind },
+  ): Disposable {
+    const id = item.id;
+    if (map.has(id)) {
+      throw new Error(`${label} ID「${id}」已被其他活跃插件占用`);
     }
-    map.set(item.id, item);
+    map.set(id, item);
+    const releaseOwner = owner && this.runOwners.claim(owner.kind, id, owner.pluginId);
     let disposed = false;
     return {
       dispose: () => {
         if (disposed) return;
         disposed = true;
-        if (map.get(item.id) === item) map.delete(item.id);
+        if (map.get(id) === item) {
+          map.delete(id);
+          releaseOwner?.();
+        }
       },
     };
+  }
+
+  referencesForRunDependency(pluginId: string): RunCapabilityReference[] {
+    return this.runOwners.references(pluginId);
   }
 
   private getOrFirst<T>(map: Map<string, T>, id?: string): T | null {
@@ -276,26 +289,26 @@ export class CoreCapabilityRegistry implements CapabilityRegistry {
     return first.done ? null : first.value;
   }
 
-  registerComputeProvider(provider: ComputeProvider): Disposable {
-    return this.registerUnique(this.computeProviders, provider, '算力提供器');
+  registerComputeProvider(provider: ComputeProvider, pluginId?: string): Disposable {
+    return this.registerUnique(this.computeProviders, provider, '算力提供器', pluginId ? { pluginId, kind: 'compute' } : undefined);
   }
   getComputeProvider(id?: string): ComputeProvider | null { return this.getOrFirst(this.computeProviders, id); }
   listComputeProviders(): ComputeProvider[] { return Array.from(this.computeProviders.values()); }
 
-  registerTrainingEngine(engine: TrainingEngine): Disposable {
-    return this.registerUnique(this.trainingEngines, engine, '训练器引擎');
+  registerTrainingEngine(engine: TrainingEngine, pluginId?: string): Disposable {
+    return this.registerUnique(this.trainingEngines, engine, '训练器引擎', pluginId ? { pluginId, kind: 'engine' } : undefined);
   }
   getTrainingEngine(id: string): TrainingEngine | null { return this.trainingEngines.get(id) ?? null; }
   listTrainingEngines(): TrainingEngine[] { return Array.from(this.trainingEngines.values()); }
 
-  registerDatasetProvider(provider: DatasetProvider): Disposable {
-    return this.registerUnique(this.datasetProviders, provider, '数据集提供器');
+  registerDatasetProvider(provider: DatasetProvider, pluginId?: string): Disposable {
+    return this.registerUnique(this.datasetProviders, provider, '数据集提供器', pluginId ? { pluginId, kind: 'dataset' } : undefined);
   }
   getDatasetProvider(id?: string): DatasetProvider | null { return this.getOrFirst(this.datasetProviders, id); }
   listDatasetProviders(): DatasetProvider[] { return Array.from(this.datasetProviders.values()); }
 
-  registerStorageProvider(provider: StorageCloudProvider): Disposable {
-    return this.registerUnique(this.storageProviders, provider, '存储提供器');
+  registerStorageProvider(provider: StorageCloudProvider, pluginId?: string): Disposable {
+    return this.registerUnique(this.storageProviders, provider, '存储提供器', pluginId ? { pluginId, kind: 'storage' } : undefined);
   }
   getStorageProvider(id?: string): StorageCloudProvider | null { return this.getOrFirst(this.storageProviders, id); }
   listStorageProviders(): StorageCloudProvider[] { return Array.from(this.storageProviders.values()); }

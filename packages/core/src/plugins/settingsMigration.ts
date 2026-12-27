@@ -41,7 +41,7 @@ export interface RunSettingsMigrationParams {
   manifest: PluginManifest;
   pluginMod: PluginServerModule | null;
   storage: NovaDatabase;
-  events: EventBus;
+  events: Pick<EventBus, 'emit'>;
   timeoutMs?: number;
 }
 

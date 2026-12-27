@@ -9,14 +9,17 @@ import {
   NovaDatabase,
   PluginInUseError,
   PluginManager,
+  PluginUpgradeRollbackError,
   RunOrchestrator,
 } from '@nova/core';
 import type { ComputeSession } from '@nova/plugin-sdk';
 import { registerControlApi } from './controlApi.js';
 import { registerCoreDiscoveryRoutes } from './coreDiscoveryRoutes.js';
+import { pluginCompatibilityMap, registerPluginDiagnosticsExport } from './pluginDiagnosticsExport.js';
 import { getDashboardBusiness } from './coreDashboard.js';
 import { registerCoreSettingsRoutes } from './settingsRoutes.js';
 import { registerRunSearchRoute } from './spotlightRunRoute.js';
+import { registerPluginInstallRoutes } from './pluginInstallRoutes.js';
 
 export interface NovaServerOptions {
   rootDir: string;
@@ -206,7 +209,8 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
   });
 
   // --- Core Discovery API (/plugins, /capabilities, /diagnostics) ---
-  registerCoreDiscoveryRoutes({ app, plugins, registry });
+  registerCoreDiscoveryRoutes({ app, plugins, registry, getCompatibility: () => pluginCompatibilityMap(plugins, db) });
+  registerPluginDiagnosticsExport(app, plugins, db);
   app.get('/api/core/dashboard', async () => getDashboardBusiness(registry));
 
   // --- Plugin Management API ---
@@ -215,30 +219,7 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
     return { ok: true, plugins: list };
   });
 
-  app.post('/api/core/plugins/install-folder', async (req, reply) => {
-    const body = (req.body ?? {}) as { folderPath?: string };
-    if (!body.folderPath || typeof body.folderPath !== 'string') {
-      return reply.code(400).send({ ok: false, error: '请提供有效的本地插件文件夹路径' });
-    }
-    try {
-      const desc = await plugins.installFromFolder(body.folderPath);
-      return { ok: true, plugin: desc };
-    } catch (err) {
-      return reply.code(400).send({ ok: false, error: err instanceof Error ? err.message : String(err) });
-    }
-  });
-
-  app.post('/api/core/plugins/install-zip', { bodyLimit: 512 * 1024 * 1024 }, async (req, reply) => {
-    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
-      return reply.code(400).send({ ok: false, error: '请上传有效的 .zip 插件压缩包' });
-    }
-    try {
-      const desc = await plugins.installFromZip(req.body);
-      return { ok: true, plugin: desc };
-    } catch (err) {
-      return reply.code(400).send({ ok: false, error: err instanceof Error ? err.message : String(err) });
-    }
-  });
+  registerPluginInstallRoutes(app, plugins);
 
   app.post('/api/core/plugins/:pluginId/:action', async (req, reply) => {
     const { pluginId, action } = req.params as { pluginId: string; action: string };
@@ -254,6 +235,12 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
       }
       return reply.code(400).send({ ok: false, error: `未知插件操作：${action}` });
     } catch (err) {
+      if (err instanceof PluginUpgradeRollbackError) {
+        return reply.code(err.rolledBack ? 422 : 500).send({
+          ok: false, code: err.code, error: err.message, stage: err.stage,
+          rolledBack: err.rolledBack, restoredVersion: err.restoredVersion,
+        });
+      }
       if (err instanceof PluginInUseError) {
         return reply.code(409).send({
           ok: false,

@@ -162,6 +162,36 @@ export function readScopeSettingsBaseline(db: NodeDatabaseSync, scope: string): 
   return { version, entries };
 }
 
+export function replaceScopeSettingsBaseline(
+  db: NodeDatabaseSync, scope: string, next: ScopeSettingsBaseline,
+  expected?: ScopeSettingsBaseline, persist?: () => void,
+): boolean {
+  assertValidScope(scope);
+  return runImmediateTransaction(db, () => {
+    if (expected) {
+      const current = readScopeSettingsBaseline(db, scope);
+      if (current.version !== expected.version || !areBaselineEntriesEqual(current.entries, expected.entries)) {
+        return { commit: false, value: false };
+      }
+      // Disabled upgrades and unchanged activations need no settings rewrite.
+      if (current.version === next.version && areBaselineEntriesEqual(current.entries, next.entries)) {
+        persist?.();
+        return { commit: true, value: true };
+      }
+    }
+    db.prepare('DELETE FROM settings WHERE scope = ?').run(scope);
+    const insert = db.prepare(UPSERT_SETTING_SQL);
+    const now = Date.now();
+    for (const entry of next.entries) {
+      assertWritableSettingKey(entry.key);
+      insert.run(scope, entry.key, entry.valueJson, entry.isSecret, now);
+    }
+    if (next.version > 0) insert.run(scope, SETTINGS_SCHEMA_VERSION_KEY, JSON.stringify(next.version), 0, now);
+    persist?.();
+    return { commit: true, value: true };
+  });
+}
+
 export function getScopeSecretKeys(db: NodeDatabaseSync, scope: string): Set<string> {
   const rows = db.prepare('SELECT key FROM settings WHERE scope = ? AND is_secret = 1 AND key != ?')
     .all(scope, SETTINGS_SCHEMA_VERSION_KEY) as unknown as { key: string }[];

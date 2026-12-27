@@ -465,8 +465,8 @@ export default { Page };
 - **`react`**：`default` 及常用 Hooks / 组件原语
 - **`react/jsx-runtime`**：`jsx`、`jsxs`、`Fragment`、`jsxDEV`
 - **`react-dom`**：`createPortal`、`flushSync`
-- **`@nova/ui`（共 26 项公开导出）**：
-  `Button`, `Card`, `CardHeader`, `CardTitle`, `CardContent`, `Badge`, `StatusDot`, `Input`, `PathPickerInput`, `Textarea`, `Select`, `Switch`, `SegmentedControl`, `Tabs`, `InspectorDrawer`, `Modal`, `EmptyState`, `TerminalLog`, `MetricCard`, `SchemaForm`, `ProgressBar`, `cn`, `MetricSparkline`, `VramBudgetBar`, `StepWizard`, `InfoTooltip`
+- **`@nova/ui` 常用公开组件与浮层工具**：
+  `Button`, `Card`, `CardHeader`, `CardTitle`, `CardContent`, `Badge`, `StatusDot`, `Input`, `PathPickerInput`, `Textarea`, `Select`, `Switch`, `SegmentedControl`, `Tabs`, `InspectorDrawer`, `Modal`, `EmptyState`, `Skeleton`, `ErrorState`, `useOverlayLayer`, `hasActiveOverlay`, `hasLockedOverlay`, `isTopOverlay`, `renderOverlayPortal`, `TerminalLog`, `MetricCard`, `SchemaForm`, `ProgressBar`, `cn`, `MetricSparkline`, `VramBudgetBar`, `StepWizard`, `InfoTooltip`
 - **`lucide-react`（共 59 个受支持图标）**：
   `Cpu`, `Cloud`, `Play`, `Square`, `RefreshCw`, `Plus`, `Trash2`, `FolderOpen`, `FolderPlus`, `Upload`, `UploadCloud`, `Download`, `Check`, `X`, `AlertTriangle`, `Settings`, `Terminal`, `ExternalLink`, `Sparkles`, `Database`, `Layers`, `Sliders`, `Puzzle`, `Search`, `ChevronLeft`, `ChevronRight`, `ChevronDown`, `Clock`, `HardDrive`, `Shield`, `ShieldCheck`, `Zap`, `Copy`, `RotateCcw`, `RotateCw`, `Eye`, `FileCode`, `Image`, `Images`, `Pause`, `ArrowRight`, `ArrowLeft`, `Info`, `Key`, `Link2`, `CheckCircle2`, `XCircle`, `Loader2`, `Activity`, `Globe`, `Wrench`, `Monitor`, `Flame`, `LayoutGrid`, `Save`, `Sun`, `Moon`, `Server`, `Package`
 
@@ -482,57 +482,56 @@ export default { Page };
 
 ---
 
-## 5. 独立打包与热安装
+## 5. 从脚手架到热安装
 
-独立插件仓库可使用以下 `esbuild.config.mjs` 一键构建 `dist/server.mjs` 与 `dist/client.mjs`：
+先从干净的 Nova 源码根目录准备宿主工具链。使用已预置当前锁定依赖的 pnpm 缓存。若缓存位于独立目录，可在安装命令中指定 `--store-dir <缓存根目录>`。
 
-```js
-import * as esbuild from 'esbuild';
-
-const HOST_MAP = {
-  react: 'const m = globalThis.__NOVA_HOST__.React; export default m; export const { useState, useEffect, useMemo, useCallback, useRef, useContext, createContext, Fragment, memo, forwardRef, useReducer, useLayoutEffect, useId, Suspense, createElement, Component, cloneElement, useTransition, useSyncExternalStore } = m;',
-  'react/jsx-runtime': 'const m = globalThis.__NOVA_HOST__.jsxRuntime; export const jsx = m.jsx; export const jsxs = m.jsxs; export const Fragment = m.Fragment; export const jsxDEV = m.jsxDEV || m.jsx; export default m;',
-  'react-dom': 'const m = globalThis.__NOVA_HOST__.ReactDOM; export default m; export const { createPortal, flushSync } = m;',
-  '@nova/ui': 'const m = globalThis.__NOVA_HOST__.ui; export default m; export const { Button, Card, CardHeader, CardTitle, CardContent, Badge, StatusDot, Input, PathPickerInput, Textarea, Select, Switch, SegmentedControl, Tabs, InspectorDrawer, Modal, EmptyState, TerminalLog, MetricCard, SchemaForm, ProgressBar, cn, MetricSparkline, VramBudgetBar, StepWizard, InfoTooltip } = m;',
-  'lucide-react': 'const m = globalThis.__NOVA_HOST__.icons; export default m; export const { Cpu, Cloud, Play, Square, RefreshCw, Plus, Trash2, FolderOpen, FolderPlus, Upload, UploadCloud, Download, Check, X, AlertTriangle, Settings, Terminal, ExternalLink, Sparkles, Database, Layers, Sliders, Puzzle, Search, ChevronLeft, ChevronRight, ChevronDown, Clock, HardDrive, Shield, ShieldCheck, Zap, Copy, RotateCcw, RotateCw, Eye, FileCode, Image, Images, Pause, ArrowRight, ArrowLeft, Info, Key, Link2, CheckCircle2, XCircle, Loader2, Activity, Globe, Wrench, Monitor, Flame, LayoutGrid, Save, Sun, Moon, Server, Package } = m;',
-};
-
-const novaHostExternals = {
-  name: 'nova-host-externals',
-  setup(build) {
-    const keys = Object.keys(HOST_MAP);
-    const filter = new RegExp(`^(${keys.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})$`);
-    build.onResolve({ filter }, (args) => ({ path: args.path, namespace: 'nova-host' }));
-    build.onLoad({ filter: /.*/, namespace: 'nova-host' }, (args) => ({ contents: HOST_MAP[args.path], loader: 'js' }));
-  },
-};
-
-await esbuild.build({
-  entryPoints: ['src/server.ts'],
-  outfile: 'dist/server.mjs',
-  bundle: true,
-  format: 'esm',
-  platform: 'node',
-  target: 'node24',
-  external: ['node:*'],
-});
-
-await esbuild.build({
-  entryPoints: ['src/client.tsx'],
-  outfile: 'dist/client.mjs',
-  bundle: true,
-  format: 'esm',
-  platform: 'browser',
-  target: 'es2022',
-  jsx: 'automatic',
-  plugins: [novaHostExternals],
-});
+```powershell
+pnpm install --offline --frozen-lockfile
+pnpm build:packages
 ```
 
+`build:packages` 生成 `packages/core/dist`、`packages/plugin-sdk/dist` 与 `packages/ui/dist`，供 `plugin:verify` 和 `plugin:pack` 使用。若要验证八个官方插件共存，再从同一 Nova 根目录运行 `pnpm build:plugins` 并传 `--official all`。默认 `--official none` 不需要官方插件产物。
+
+以下命令仍从 Nova 源码根目录执行。示例在工作区外生成插件，`--out` 指定父目录。脚手架在其下创建名为插件 ID 的子目录，已有目录或文件会被拒绝。
+
+```powershell
+$out = Join-Path (Split-Path -Parent (Get-Location).Path) 'nova-plugin-example'
+pnpm create-plugin --id ext.my-tool --category utility --out $out
+$plugin = Join-Path $out 'ext.my-tool'
+$zip = Join-Path $out 'ext.my-tool.zip'
+node (Join-Path $plugin 'esbuild.config.mjs')
+node (Join-Path $plugin 'test-template.mjs')
+pnpm plugin:verify $plugin
+pnpm plugin:pack --dir $plugin --out $zip
+pnpm plugin:verify $zip
+```
+
+`pnpm plugin:create` 与 `pnpm create-plugin` 使用同一脚手架。省略参数时可在终端交互填写。自动化可传 `--id`、`--category`、`--out` 和 `--yes`，还可指定 `--name` 与 `--group`。默认输出父目录为 `external-plugins`。外部 ID 采用 `<发布者>.<名称>`，`nova.*` 保留给官方插件。
+
+模板含清单、服务端、前端和 Vitest 测试。服务端提供 `GET /status`，模板测试加载构建产物，实际调用路由并检查注册资源可清理。服务端和客户端各构建为单文件 ESM。前端使用与内置插件同一份共享依赖映射，复用宿主的 React、React DOM、lucide-react 和 `@nova/ui`。也可将环境变量 `NOVA_DEV_ROOT` 指向已备好离线依赖的 Nova 源码目录，再从插件目录运行 `pnpm build` 与 `pnpm test`。
+
+### 选择 SDK v2 契约
+
+脚手架默认使用 `apiVersion: "2"`，按 `category` 选择初始分组。扩展服务端时按提供的能力实现对应接口。
+
+| 契约 | 用途 |
+| --- | --- |
+| `ModelProfile` | 使用 `ModelProfileSchema` 校验外部模型画像。训练引擎可用 `listModelProfiles`、`importModelProfile`、`deleteModelProfile` 管理画像。 |
+| `StorageCloudProvider` | 通过 `ctx.registry.registerStorageProvider(provider)` 注册会话资产准备、缓存管理、归档和来源检查。消费者可通过 `getStorageProvider` 查询可用提供者。 |
+| `WorkflowAutomationPort` | 通过 `ctx.registry.registerWorkflowPort(port)` 注册，提供 `enqueue` 和 `listQueue`。消费者用 `getWorkflowPort` 查询，缺少该能力时保留单次运行。 |
+| `contributes.group` | 显式归入 `compute`、`storage`、`training`、`comfyui`、`automation` 或 `system`。导航路径属于本插件的 `/p/<id>`。 |
+
+插件间依赖通过注册表和事件总线发现。能力缺失时按调用场景降级，避免直接导入其他插件的代码。[完整 SDK 契约](./roadmap/01-CONTRACTS-AND-UX-SPEC.md) · [能力注册示例](#33-能力注册接口ctxregistry)
+
 ### 安装与调试
-- **从文件夹安装**：在客户端「插件中心 → 从文件夹安装」选择包含 `nova.plugin.json` 与 `dist/` 的目录即可立即加载。
-- **从 `.zip` 安装**：将 `nova.plugin.json` 与 `dist/` 打入压缩包（禁止符号链接与 `..`，上限 100 MiB / 2000 文件），通过「导入 .zip 插件」安装或升级。
-- **热重载**：修改并重新构建后点击插件卡片上的「热重载」，无需重启客户端。
+
+- 在插件中心选择「导入 .zip 插件」，再按卡片状态启用并验证页面和服务端路由。外部插件运行在宿主进程内，权限列表用于披露。自检通过后仍需确认来源可信。
+- 自检会校验清单、构建产物、共享依赖和热启停清理，并在隔离的离线 Node 进程执行前后端入口，适用于自制或可信插件。构建八个官方插件后，可使用 `--official all` 按共存模式验证。默认只启用待检插件。
+- 打包执行静态验证和归档。包内保留清单和单文件运行入口。`.js` 入口还会携带声明 `type: module` 的最小元数据。源码、源码地图、`node_modules` 和调试产物均不入包。
+- 通过集合分发时用 `pnpm plugin:pack --group system --root $out --out '<集合包>.zip'`。可用 `pnpm plugin:verify -- '<集合包>.zip'` 检查各子包。集合包内各插件独立安装，先解出所需的插件 ZIP。
+- 更新时导入同一 ID 的较新 ZIP。使用 `settingsSchemaVersion` 和 `onMigrateSettings` 保存设置语义。迁移应返回完整的新配置对象，省略需要删除的旧键。需要移除所有设置时应避开会触发空对象安全检查的设计。
+- 本机调试也可从插件中心选择「从文件夹安装」，指向包含清单和构建产物的目录。修改已安装的副本后可用卡片的「重载」。关闭的插件重载后仍保持关闭。
 
 ---
 

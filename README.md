@@ -107,6 +107,8 @@ pnpm build:desktop
 
 ## 文档与社区协作
 
+从干净的 Nova 源码根目录开始，先用已准备的 pnpm 缓存运行 `pnpm install --offline --frozen-lockfile`，再执行 `pnpm build:packages`，为 `plugin:verify` 和 `plugin:pack` 生成 Core、SDK 与 UI 产物。运行 `pnpm create-plugin --id ext.my-tool --category utility` 生成外部插件。使用 `plugin:verify --official all` 前，还需在 Nova 根目录运行 `pnpm build:plugins`，构建八个官方插件。[脚手架与 SDK v2 契约](./docs/PLUGIN_DEVELOPMENT.md#5-从脚手架到热安装)
+
 - [插件开发指南](./docs/PLUGIN_DEVELOPMENT.md) — 清单规范、SDK 接口、前端共享组件、独立打包与热安装教程，以及 Phase 14（0033–0034）免费预检、底模自动装配与 1 步云端冒烟实步数核验契约
 - [系统架构说明](./ARCHITECTURE.md) — 微内核、桌面壳、数据表与事件总线设计
 - [二十阶段路线图](./docs/roadmap/README.md) — 20 阶段远景开发路线图与全插件工程规格书（8 卷体系）

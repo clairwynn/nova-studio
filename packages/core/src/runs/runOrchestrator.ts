@@ -17,6 +17,7 @@ import {
   type ReconcileActiveRunsSummary,
 } from './activeRunQueries.js';
 import { mergeRunMetrics, normalizeRunMetrics } from './runMetrics.js';
+import type { RunCapabilityReference } from '../registry/runCapabilityOwnership.js';
 
 const MAX_EVENTS_PER_RUN = 5000;
 
@@ -264,8 +265,8 @@ export class RunOrchestrator implements RunOrchestratorPort {
     return countActiveRunsInDb(this.storage);
   }
 
-  listActiveRunsForPlugin(pluginId: string): RunRecord[] {
-    return listActiveRunsForPluginInDb(this.storage, pluginId);
+  listActiveRunsForPlugin(pluginId: string, references?: readonly RunCapabilityReference[]): RunRecord[] {
+    return listActiveRunsForPluginInDb(this.storage, pluginId, references);
   }
 
   reconcileActiveRuns(opts?: ReconcileActiveRunsOptions): Promise<ReconcileActiveRunsSummary> {

@@ -6,6 +6,7 @@ export interface CoreDiscoveryRouteDeps {
   app: FastifyInstance;
   plugins: PluginManager;
   registry: CoreCapabilityRegistry;
+  getCompatibility?: () => Readonly<Record<string, unknown>>;
 }
 
 interface TrainingEngineCapability {
@@ -241,8 +242,8 @@ async function appendProviderSummary<T extends { id: string }, R>(cfg: ProviderS
 }
 
 /** Registers core read-only discovery endpoints: /plugins, /capabilities, /diagnostics. */
-export function registerCoreDiscoveryRoutes({ app, plugins, registry }: CoreDiscoveryRouteDeps): void {
-  app.get('/api/core/plugins', async () => ({ plugins: plugins.listPlugins(), groups: plugins.listPluginGroups(), navigation: plugins.listSidebarNavigation() }));
+export function registerCoreDiscoveryRoutes({ app, plugins, registry, getCompatibility }: CoreDiscoveryRouteDeps): void {
+  app.get('/api/core/plugins', async () => ({ plugins: plugins.listPlugins(), groups: plugins.listPluginGroups(), navigation: plugins.listSidebarNavigation(), compatibility: getCompatibility?.() }));
 
   app.get('/api/core/capabilities', async () => {
     const engines = registry.listTrainingEngines();

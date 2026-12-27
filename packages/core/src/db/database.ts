@@ -10,11 +10,14 @@ import {
   getScopeSecretKeys as readScopeSecretKeys,
   getScopeSettingsSnapshot,
   readScopeSettingsBaseline,
+  replaceScopeSettingsBaseline,
   writeScopeSetting,
   type CommitMigratedSettingsParams,
   type CommitMigratedSettingsResult,
   type ScopeSettingsBaseline,
 } from './settingsStore.js';
+
+import type { RunCapabilityReference } from '../registry/runCapabilityOwnership.js';
 
 const _require = createRequire(import.meta.url);
 const { DatabaseSync } = _require('node:sqlite') as typeof import('node:sqlite');
@@ -91,6 +94,14 @@ CREATE TABLE IF NOT EXISTS plugins (
   status TEXT NOT NULL DEFAULT 'disabled',
   last_error TEXT,
   updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plugin_run_capabilities (
+  plugin_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  capability_id TEXT NOT NULL,
+  PRIMARY KEY (plugin_id, kind, capability_id),
+  CONSTRAINT plugin_run_capabilities_owner FOREIGN KEY (plugin_id) REFERENCES plugins(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -182,6 +193,21 @@ export class NovaDatabase {
     return readScopeSettingsBaseline(this.db, scope);
   }
 
+  seedUpgradeSettings(scope: string, baseline: ScopeSettingsBaseline): void {
+    if (this.dbPath !== ':memory:') throw new Error('升级配置预演仅支持内存数据库');
+    replaceScopeSettingsBaseline(this.db, scope, baseline);
+  }
+
+  commitPluginUpgrade(
+    row: Omit<PluginStateRow, 'updated_at'>, expected: ScopeSettingsBaseline, next: ScopeSettingsBaseline,
+    references: readonly RunCapabilityReference[],
+  ): boolean {
+    return replaceScopeSettingsBaseline(this.db, row.id, next, expected, () => {
+      this.upsertPluginState(row);
+      this.rememberPluginRunCapabilities(row.id, references);
+    });
+  }
+
   getScopeSecretKeys(scope: string): Set<string> {
     return readScopeSecretKeys(this.db, scope);
   }
@@ -241,6 +267,17 @@ export class NovaDatabase {
            updated_at = excluded.updated_at`,
       )
       .run(row.id, row.enabled, row.source_type, row.source_path, row.version, row.status, row.last_error, Date.now());
+  }
+
+  getPluginRunCapabilities(pluginId: string): RunCapabilityReference[] {
+    return this.db.prepare('SELECT kind, capability_id AS id FROM plugin_run_capabilities WHERE plugin_id = ?')
+      .all(pluginId) as unknown as RunCapabilityReference[];
+  }
+
+  rememberPluginRunCapabilities(pluginId: string, references: readonly RunCapabilityReference[]): void {
+    if (!references.length) return;
+    const insert = this.db.prepare('INSERT OR IGNORE INTO plugin_run_capabilities (plugin_id, kind, capability_id) VALUES (?, ?, ?)');
+    for (const { kind, id } of references) insert.run(pluginId, kind, id);
   }
 
   deletePluginState(id: string): void {

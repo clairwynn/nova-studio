@@ -1,22 +1,25 @@
 import React, { useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { AlertTriangle, FolderPlus, Link2, RefreshCw, Trash2, Upload } from 'lucide-react';
+import { AlertTriangle, Download, FolderPlus, Link2, RefreshCw, Trash2, Upload } from 'lucide-react';
 import type { PluginDescriptor, PluginGroupSummary } from '@nova/plugin-sdk';
 import { Badge, Button, Card, EmptyState, InfoTooltip, Modal, SegmentedControl, StatusDot, Switch } from '@nova/ui';
-import { ApiError, apiFetch } from '../lib/api.js';
+import { ApiError, apiFetch, downloadPluginDiagnostics } from '../lib/api.js';
 import { pickDirectory } from '../lib/desktopBridge.js';
 import {
   PLUGIN_FILTER_GROUP_ORDER, PLUGIN_GROUP_LABELS, resolvePluginGroupFallback,
   resolvePluginGroupsWithFallback, summarizeDescription,
+  type PluginCompatibility,
 } from '../lib/hostDiscovery.js';
 import { useToast } from '../lib/toast.js';
 
 type PluginAction = 'enable' | 'disable' | 'reload' | 'uninstall';
 interface ActiveRunSummary { id: string; title: string; status: string; }
 type ForceState = [string, 'disable' | 'uninstall', ActiveRunSummary[], HTMLElement | null];
+type PackageTarget = Pick<PluginDescriptor['manifest'], 'id' | 'name' | 'version'>;
 export interface PluginsPageProps {
   plugins: PluginDescriptor[];
   groups?: PluginGroupSummary[];
+  compatibility?: Readonly<Record<string, PluginCompatibility>>;
   pluginsLoading?: boolean;
   pluginsError?: string | null;
   onRefresh: () => void;
@@ -26,7 +29,7 @@ const VERBS: Readonly<Record<PluginAction, string>> = { enable: '启用', disabl
 const S_SEC: React.CSSProperties = { color: 'var(--nova-text-secondary)' };
 const IC = 'w-3.5 h-3.5';
 
-export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, pluginsLoading, pluginsError, onRefresh }) => {
+export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, compatibility, pluginsLoading, pluginsError, onRefresh }) => {
   const { toast } = useToast();
   const [sp, setSp] = useSearchParams();
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -34,6 +37,8 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, plugi
   const [force, setForce] = useState<ForceState | null>(null);
   const busyRef = useRef(false);
   const zipRef = useRef<HTMLInputElement>(null);
+  const packageTarget = useRef<PackageTarget | undefined>(undefined);
+  const [upload, setUpload] = useState<{ file: File; target?: PackageTarget } | null>(null);
 
   const resolved = resolvePluginGroupsWithFallback(plugins, groups);
   const grpBy = (id: string | null) => resolved.find((g) => g.id === id);
@@ -73,20 +78,37 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, plugi
     onRefresh();
   };
 
-  const doInstall = (file?: File) => {
-    const verb = file ? '导入' : '安装';
+  const doInstall = (file?: File, target?: PackageTarget) => {
+    const verb = target ? '更新' : file ? '导入' : '安装';
     return run(file ? 'i' : '', verb, async () => {
       const dir = file ? '' : await pickDirectory();
       if (!file && !dir) return;
       setBusyId('i');
-      const { plugin } = await post<{ plugin: PluginDescriptor }>(
-        file ? 'install-zip' : 'install-folder',
-        file ? await file.arrayBuffer() : JSON.stringify({ folderPath: dir }),
-        file ? { 'Content-Type': 'application/zip' } : undefined,
-      );
-      done(verb, `${plugin.manifest.name} v${plugin.manifest.version}`, plugin);
+      const query = target ? '?' + new URLSearchParams({ expectedPluginId: target.id, expectedVersion: target.version }) : '';
+      try {
+        const { plugin, upgrade } = await post<{ plugin: PluginDescriptor; upgrade?: object }>(
+          file ? 'install-zip' + query : 'install-folder',
+          file ? await file.arrayBuffer() : JSON.stringify({ folderPath: dir }),
+          file ? { 'Content-Type': 'application/zip' } : undefined,
+        );
+        done(upgrade ? '更新' : verb, `${plugin.manifest.name} v${plugin.manifest.version}`, plugin);
+        setUpload(null);
+      } catch (error) {
+        if (error instanceof ApiError && error.code === 'PLUGIN_UPGRADE_ROLLED_BACK') {
+          toast('error', '更新失败，已恢复旧版', error.message);
+          setUpload(null);
+          onRefresh();
+        } else throw error;
+      }
     });
   };
+
+  const pickZip = (target?: PackageTarget) => {
+    packageTarget.current = target;
+    zipRef.current?.click();
+  };
+
+  const exportDiagnostics = (id: string) => run(id, '导出', () => downloadPluginDiagnostics(id));
 
   const act = (id: string, action: PluginAction, forced?: boolean) => {
     const doc = globalThis.document;
@@ -135,7 +157,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, plugi
     <div className="flex flex-wrap items-center gap-2">
       {btn('扫描', RefreshCw, () => run('s', '扫描', async () => done('扫描', `共 ${(await post<{ plugins: PluginDescriptor[] }>('scan')).plugins.length} 个插件`)))}
       {btn('从目录安装', FolderPlus, () => doInstall())}
-      {btn('导入 .zip', Upload, () => { if (zipRef.current) zipRef.current.click(); }, 'primary')}
+      {btn('导入 .zip', Upload, () => pickZip(), 'primary')}
     </div>
   );
 
@@ -156,10 +178,13 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, plugi
         <input ref={zipRef} type="file" accept=".zip" className="hidden" onChange={(e) => {
           const f = e.target.files && e.target.files[0];
           e.target.value = '';
-          if (f) void doInstall(f);
+          const target = packageTarget.current;
+          packageTarget.current = undefined;
+          if (f) setUpload({ file: f, target });
         }} />
         {actions}
       </div>
+      <p className="text-xs" style={S_SEC}>本地插件会运行代码，请只安装你信任的来源。</p>
       <SegmentedControl value={filter} onChange={setFilter} options={filterOptions} className="flex-wrap max-w-full" />
       {!err && !loading && selectedDeps.length > 0 && (
         <Card className="p-3 text-xs flex flex-wrap items-center gap-2 min-w-0">
@@ -195,6 +220,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, plugi
             const gDeps = grp.dependencies;
             const desc = summarizeDescription(description, 18);
             const isUser = p.sourceType === 'user';
+            const support = compatibility?.[id];
             const meta = perms.length ? `· ${perms.length} 权限` : gDeps.length ? '· 依赖' : '';
             return (
               <Card key={id} data-testid={`plugin-manager-${id}`} elevated className="p-4 space-y-3 min-w-0">
@@ -204,6 +230,11 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, plugi
                     <span className="text-[15px] font-semibold min-w-0 [overflow-wrap:anywhere]">{name}</span>
                     <Badge className="tabular-nums">v{version}</Badge>
                     <Badge tone={isUser ? 'accent' : 'neutral'}>{isUser ? '外部' : '内置'}</Badge>
+                    {isUser && <Badge tone={p.manifest.apiVersion === '2' ? 'success' : 'neutral'}>
+                      {p.manifest.apiVersion === '2' ? '接口 v2' : '兼容 v1'}
+                    </Badge>}
+                    {support?.settings === 'migration-pending' && <Badge tone="warning">设置待迁移</Badge>}
+                    {support?.settings === 'newer-settings' && <Badge tone="warning">设置版本较新</Badge>}
                   </div>
                   <Switch ariaLabel={`启停 ${name}`} checked={p.enabled} disabled={busy} onChange={(next) => act(id, next ? 'enable' : 'disable')} />
                 </div>
@@ -212,7 +243,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, plugi
                   {desc.truncated && <InfoTooltip content={desc.full} label={`${name}说明`} />}
                 </div>
                 {p.lastError && notice('var(--nova-red)', p.lastError)}
-                <div className="flex items-center justify-between gap-2 pt-2 min-w-0" style={{ borderTop: '1px solid var(--nova-border)' }}>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 min-w-0" style={{ borderTop: '1px solid var(--nova-border)' }}>
                   <div className="flex items-center gap-1.5 min-w-0 text-xs" style={S_SEC}>
                     <span className="truncate">{PLUGIN_GROUP_LABELS[grp.id]}</span>
                     {meta && <span className="tabular-nums shrink-0">{meta}</span>}
@@ -222,7 +253,9 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, plugi
                       + (gDeps.length ? ` · 依赖：${gDeps.map((d) => `${PLUGIN_GROUP_LABELS[d.group]}(${d.satisfied ? '就绪' : '未启用'})`).join(', ')}` : '')
                     } />}
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {isUser && btn('导出诊断', Download, () => exportDiagnostics(id), 'ghost')}
+                    {isUser && btn('更新插件', Upload, () => pickZip({ id, name, version }), 'ghost')}
                     {btn('热重载', RefreshCw, () => act(id, 'reload'), 'ghost', busy || !p.enabled)}
                     {isUser && btn('卸载', Trash2, () => setUninstall([id, name]), 'ghost')}
                   </div>
@@ -232,6 +265,18 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, plugi
           })}
         </div>
       )}
+      <Modal dangerous open={!!upload} closeDisabled={busyId !== null} title={upload?.target ? '确认更新' : '确认导入'} onClose={() => setUpload(null)}>
+        {upload && <div className="space-y-3">
+          {upload.target && <p className="text-sm [overflow-wrap:anywhere]">更新 {upload.target.name} v{upload.target.version}</p>}
+          <p className="text-xs [overflow-wrap:anywhere]" style={S_SEC}>{upload.file.name}。确认来源可信后再继续。</p>
+          <div className="flex justify-end gap-2">
+            <Button data-nova-cancel disabled={busy} onClick={() => setUpload(null)}>取消</Button>
+            <Button variant="primary" disabled={busy} onClick={() => doInstall(upload.file, upload.target)}>
+              {upload.target ? '确认更新' : '确认导入'}
+            </Button>
+          </div>
+        </div>}
+      </Modal>
       <Modal dangerous open={!!force} closeDisabled={busyId !== null} onClose={closeForce} title={`确认${forceLabel}？`}>
         {force && confirmBox(
           closeForce, force[0], force[1], `仍要${forceLabel}`, true,

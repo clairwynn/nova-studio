@@ -12,6 +12,10 @@
   "scripts": {
     "build:packages": "pnpm --filter @nova/plugin-sdk --filter @nova/ui --filter @nova/core build",
     "build:plugins": "node scripts/build-plugins.mjs",
+    "create-plugin": "node scripts/create-plugin.mjs",
+    "plugin:create": "node scripts/create-plugin.mjs",
+    "plugin:verify": "node scripts/verify-plugin-contract.mjs",
+    "plugin:pack": "node scripts/pack-plugin-zip.mjs",
     "build:server": "pnpm --filter @nova/server build",
     "build:web": "pnpm --filter @nova/web build",
     "stage:desktop": "node scripts/stage-desktop-resources.mjs",

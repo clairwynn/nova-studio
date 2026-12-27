@@ -1,0 +1,102 @@
+import type { Disposable, NovaEvent } from '@nova/plugin-sdk';
+import { NovaDatabase, type PluginStateRow } from '../db/database.js';
+import type { EventBus } from '../events/eventBus.js';
+import { CoreCapabilityRegistry } from '../registry/capabilityRegistry.js';
+import type { RunCapabilityReference } from '../registry/runCapabilityOwnership.js';
+import { PluginLifecycleKernelError } from './lifecycleError.js';
+import { SettingsMigrationConflictError } from './settingsMigration.js';
+
+/**
+ * Migration and activation run against a private SQLite settings snapshot until
+ * both the process and the on-disk plugin can be committed. Live writes remain
+ * permitted and a CAS observes them before replacing the scope.
+ */
+export class PluginUpgradeActivation {
+  private shadow: NovaDatabase | null;
+  private registrations: Array<() => void> = [];
+  private buffered: NovaEvent[] = [];
+  private settingsChanged = false;
+  private publishing = false;
+  readonly registry = new CoreCapabilityRegistry();
+  readonly preservedSecretKeys: ReadonlySet<string>;
+  readonly migrationEvents = { emit: (event: NovaEvent) => this.emit(event) };
+
+  constructor(private readonly live: NovaDatabase, private readonly scope: string, private readonly bus: EventBus) {
+    const baseline = live.getScopeSettingsBaseline(scope);
+    this.baseline = baseline;
+    this.preservedSecretKeys = new Set(baseline.entries.filter((row) => row.isSecret === 1).map((row) => row.key));
+    const shadow = new NovaDatabase(':memory:');
+    try {
+      shadow.seedUpgradeSettings(scope, baseline);
+    } catch (err) {
+      shadow.close();
+      throw err;
+    }
+    this.shadow = shadow;
+  }
+
+  private readonly baseline: ReturnType<NovaDatabase['getScopeSettingsBaseline']>;
+
+  get pending(): boolean {
+    return this.shadow !== null;
+  }
+
+  get settings(): NovaDatabase {
+    return this.shadow ?? this.live;
+  }
+
+  emit(event: NovaEvent): void {
+    if (!this.pending && !this.publishing) this.bus.emit(event);
+    else if (event.type === 'settings.changed' && event.scope === this.scope) this.settingsChanged = true;
+    else this.buffered.push(event);
+  }
+
+  register(start: () => Disposable): Disposable {
+    if (!this.pending) return start();
+    let cancelled = false;
+    let live: Disposable | undefined;
+    this.registrations.push(() => {
+      if (!cancelled) live = start();
+    });
+    return {
+      dispose: () => {
+        cancelled = true;
+        return live?.dispose();
+      },
+    };
+  }
+
+  startRegistrations(): void {
+    for (const start of this.registrations.splice(0)) start();
+  }
+
+  protectRunWrites(): void {
+    if (this.pending) {
+      throw new PluginLifecycleKernelError('UPGRADE_ACTIVATION_RUN_WRITE', '插件升级提交前不能改写任务数据');
+    }
+  }
+
+  commit(row: Omit<PluginStateRow, 'updated_at'>, references: readonly RunCapabilityReference[]): void {
+    const next = this.settings.getScopeSettingsBaseline(this.scope);
+    if (!this.live.commitPluginUpgrade(row, this.baseline, next, references)) {
+      const reason = this.live.getScopeSchemaVersion(this.scope) === this.baseline.version ? 'settings_changed' : 'version_changed';
+      throw new SettingsMigrationConflictError(this.scope, reason);
+    }
+  }
+
+  release(publish: boolean, publishRuntime?: () => void): void {
+    this.shadow?.close();
+    this.shadow = null;
+    this.registrations.length = 0;
+    if (publish) {
+      this.publishing = true;
+      try { publishRuntime?.(); } finally { this.publishing = false; }
+    }
+    const buffered = this.buffered.splice(0);
+    const settingsChanged = this.settingsChanged;
+    this.settingsChanged = false;
+    if (!publish) return;
+    if (settingsChanged) this.bus.emit({ type: 'settings.changed', scope: this.scope });
+    for (const event of buffered) this.bus.emit(event);
+  }
+}

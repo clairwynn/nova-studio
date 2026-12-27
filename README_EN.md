@@ -99,6 +99,10 @@ pnpm build:desktop
 
 ## Documentation
 
+From the root of a clean Nova checkout, use a populated pnpm store and run `pnpm install --offline --frozen-lockfile`, followed by `pnpm build:packages`. This builds the Core, SDK, and UI outputs used by `plugin:verify` and `plugin:pack`. Run `pnpm create-plugin --id ext.my-tool --category utility` for a server and client scaffold with a host-backed build and lifecycle test. Use `pnpm plugin:verify <dir-or-zip>` to check a trusted plugin in an isolated offline Node process. Use `pnpm plugin:pack --dir <dir> --out <file.zip>` to build an installable archive through static validation. Run `pnpm build:plugins` from the Nova root before `plugin:verify --official all` to build all eight official plugins.
+
+The SDK v2 guide covers model profiles (`ModelProfile`), cloud storage providers (`StorageCloudProvider`), workflow ports (`WorkflowAutomationPort`), and navigation grouping (`contributes.group`). [Scaffold and SDK v2 guide](./docs/PLUGIN_DEVELOPMENT.md#5-从脚手架到热安装)
+
 - [Plugin Development Guide](./docs/PLUGIN_DEVELOPMENT.md) *(Chinese)* — Manifest schema, SDK contracts, shared UI exports, packaging, and hot-install workflow
 - [Architecture Overview](./ARCHITECTURE.md) *(Chinese)* — Microkernel, Tauri shell, database schema, and SSE event bus
 - [Contributing Guide](./CONTRIBUTING.md) *(Chinese)* — PR workflow, plugin collaboration guidelines, and security rules

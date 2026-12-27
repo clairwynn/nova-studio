@@ -7,6 +7,7 @@ import {
 } from '@nova/plugin-sdk';
 import type { NovaDatabase, RunRow } from '../db/database.js';
 import { normalizeRunMetrics } from './runMetrics.js';
+import type { RunCapabilityKind, RunCapabilityReference } from '../registry/runCapabilityOwnership.js';
 
 const ACTIVE_STATUS_SQL_PLACEHOLDERS = ACTIVE_RUN_STATUSES.map(() => '?').join(',');
 const REATTACH_TIMEOUT_MS = 15_000;
@@ -65,16 +66,26 @@ export function countActiveRunsInDb(storage: NovaDatabase): number {
   return Number(row?.count ?? 0);
 }
 
-export function listActiveRunsForPluginInDb(storage: NovaDatabase, pluginId: string): RunRecord[] {
+export function listActiveRunsForPluginInDb(
+  storage: NovaDatabase, pluginId: string, references: readonly RunCapabilityReference[] = [],
+): RunRecord[] {
+  const ids = (kind: RunCapabilityKind) => JSON.stringify([
+    pluginId, ...references.filter((ref) => ref.kind === kind).map((ref) => ref.id),
+  ]);
+  const compute = ids('compute');
   const rows = storage.db
     .prepare(
       `SELECT * FROM runs
        WHERE status IN (${ACTIVE_STATUS_SQL_PLACEHOLDERS})
-         AND (plugin_id = ? OR provider_id = ? OR engine_id = ?
-           OR CASE WHEN json_valid(config_json) THEN json_extract(config_json, '$.__novaStorageProviderId') END = ?)
+         AND (plugin_id = ?
+           OR provider_id IN (SELECT value FROM json_each(?))
+           OR engine_id IN (SELECT value FROM json_each(?))
+           OR CASE WHEN json_valid(session_json) THEN json_extract(session_json, '$.providerId') END IN (SELECT value FROM json_each(?))
+           OR CASE WHEN json_valid(config_json) THEN json_extract(config_json, '$.__novaStorageProviderId') END IN (SELECT value FROM json_each(?))
+           OR CASE WHEN json_valid(config_json) THEN json_extract(config_json, '$.datasetProviderId') END IN (SELECT value FROM json_each(?)))
        ORDER BY started_at DESC`,
     )
-    .all(...ACTIVE_RUN_STATUSES, pluginId, pluginId, pluginId, pluginId) as unknown as RunRow[];
+    .all(...ACTIVE_RUN_STATUSES, pluginId, compute, ids('engine'), compute, ids('storage'), ids('dataset')) as unknown as RunRow[];
   return rows.map((row) => mapRunRow(row));
 }
 

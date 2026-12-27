@@ -3,10 +3,16 @@ import type {
   PluginGroupSummary, PluginManifest, RunStatus, SidebarNavItem,
 } from '@nova/plugin-sdk';
 
+export interface PluginCompatibility {
+  api: 'native-v2' | 'compat-v1';
+  settings: 'unknown' | 'current' | 'migration-pending' | 'newer-settings';
+}
+
 export interface PluginsApiResponse {
   plugins: PluginDescriptor[];
   groups?: PluginGroupSummary[];
   navigation?: SidebarNavItem[];
+  compatibility?: Readonly<Record<string, PluginCompatibility>>;
 }
 
 export interface CoreCapabilitiesSummary {

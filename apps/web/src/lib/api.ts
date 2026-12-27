@@ -58,3 +58,12 @@ export async function apiFetch<T = unknown>(path: string, init?: RequestInit): P
   }
   return data as T;
 }
+
+export async function downloadPluginDiagnostics(id: string): Promise<void> {
+  const report = await apiFetch<unknown>(`/api/core/plugins/${encodeURIComponent(id)}/diagnostics-export`);
+  const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2) + '\n'], { type: 'application/json' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `nova-${id}-diagnostics.json`;
+  try { link.click(); } finally { setTimeout(() => URL.revokeObjectURL(url), 0); }
+}

@@ -1,0 +1,25 @@
+# Nova Studio 外部插件
+
+清单在 `nova.plugin.json`。服务端提供 `GET /status`，网页通过 Nova 宿主读取状态。运行时依赖由宿主提供。
+
+在干净的 Nova 源码根目录使用已预置锁定依赖的 pnpm 缓存，执行以下命令。
+
+```powershell
+pnpm install --offline --frozen-lockfile
+pnpm build:packages
+```
+
+自检和打包依赖 Core、SDK 与 UI 的主机产物。自检在隔离的离线 Node 进程执行可信插件，打包用静态验证归档安装文件。要用 `plugin:verify --official all` 验证八个官方插件共存，先在同一根目录运行 `pnpm build:plugins`。
+
+以下命令仍从 Nova 源码根目录运行。将路径替换成当前插件目录。
+
+```powershell
+node '<插件目录>/esbuild.config.mjs'
+node '<插件目录>/test-template.mjs'
+pnpm plugin:verify '<插件目录>'
+pnpm plugin:pack --dir '<插件目录>' --out '<插件包>.zip'
+```
+
+也可将 `NOVA_DEV_ROOT` 指向同一个 Nova 目录，再从插件目录运行 `pnpm build` 和 `pnpm test`。不需要另行安装本插件的依赖。
+
+显式导入 `@nova/plugin-sdk` 的运行时值时，编译从上述 Nova 根取已构建的 SDK，例如在服务端使用 `ModelProfileSchema` 校验输入。前端优先使用 `import type`，只在需要浏览器端校验时引入运行时 schema。

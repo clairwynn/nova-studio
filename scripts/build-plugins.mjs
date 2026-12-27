@@ -22,7 +22,7 @@ const HOST_EXTERNALS = {
   'lucide-react': 'icons',
 };
 
-const hostExternalsPlugin = {
+export const hostExternalsPlugin = {
   name: 'nova-host-externals',
   setup(build) {
     const filter = new RegExp(
@@ -153,7 +153,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
+  main().catch((err) => {
+    console.error(err);
+    process.exitCode = 1;
+  });
+}
