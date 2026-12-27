@@ -394,6 +394,7 @@ function createModuleHost() {
     cache.set(norm, mod);
     const req = (id: string): unknown => {
       if (id === 'react') return { __esModule: true, default: react, ...react };
+      if (id === 'react-dom') return { createPortal: (node: unknown) => node };
       if (id === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'Fragment' };
       if (id === 'lucide-react') return { X: 'X', FolderOpen: 'FolderOpen' };
       if (id.startsWith('./') || id.startsWith('../')) return load(resolveLocal(norm, id));

@@ -155,7 +155,7 @@ export const ComfyCustomNodesEditor: React.FC<ComfyCustomNodesEditorProps> = ({
             }}
           >
             <FileCode className="w-3.5 h-3.5" />
-            {jsonMode ? '返回列表' : '编辑 / 导入 JSON'}
+            {jsonMode ? '返回列表' : '编辑 JSON'}
           </Button>
           <Button type="button" variant="secondary" size="sm" onClick={() => setSaveOpen((v) => !v)}>
             <Save className="w-3.5 h-3.5" />

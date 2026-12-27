@@ -1,0 +1,41 @@
+import type { FastifyInstance } from 'fastify';
+import type { NovaDatabase, PluginManager } from '@nova/core';
+
+interface RunSearchDependencies {
+  app: FastifyInstance;
+  db: NovaDatabase;
+  plugins: Pick<PluginManager, 'getPlugin'>;
+}
+
+interface RunSearchHit {
+  id: string;
+  title: string;
+  startedAt: number;
+}
+
+function searchRuns(db: NovaDatabase, pluginId: string, query: string, limit: number): RunSearchHit[] {
+  const words = query.split(/\s+/u).filter(Boolean);
+  const matches = words.map(() => ' AND (instr(lower(title), lower(?)) > 0 OR instr(lower(id), lower(?)) > 0)').join('');
+  const sql = 'SELECT id, title, started_at AS startedAt FROM runs'
+    + " WHERE kind = 'train' AND plugin_id = ?" + matches
+    + ' ORDER BY CASE WHEN id = ? THEN 0 WHEN title = ? COLLATE NOCASE THEN 1 ELSE 2 END, started_at DESC, id DESC LIMIT ?';
+  return db.db.prepare(sql).all(pluginId, ...words.flatMap((word) => [word, word]), query, query, limit) as unknown as RunSearchHit[];
+}
+
+export function registerRunSearchRoute({ app, db, plugins }: RunSearchDependencies): void {
+  app.get('/api/ui/run-search', async (request, reply) => {
+    const { pluginId, q, limit } = request.query as { pluginId?: unknown; q?: unknown; limit?: unknown };
+    if (typeof pluginId !== 'string' || pluginId.length > 64 || (q !== undefined && typeof q !== 'string')) {
+      return reply.code(400).send({ error: '无法识别搜索范围或关键词' });
+    }
+    const plugin = plugins.getPlugin(pluginId);
+    if (!plugin?.enabled || plugin.status !== 'active' || plugin.manifest.category !== 'workload'
+        || !plugin.manifest.contributes.spotlight?.trainingCatalog) {
+      return { runs: [] };
+    }
+
+    const text = (q ?? '').trim().slice(0, 160);
+    const max = typeof limit === 'string' && /^\d{1,3}$/u.test(limit) ? Number(limit) : 30;
+    return { runs: searchRuns(db, pluginId, text, Math.min(50, Math.max(1, max))) };
+  });
+}

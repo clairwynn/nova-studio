@@ -9,6 +9,7 @@ import {
   isTerminalOrCancelledRunStatus, lookupActiveRun, readLocalRun, reconcileActiveInFlightItems, UNKNOWN_ACTIVE_RUN_MSG,
 } from './runLookup.js';
 import { checkQueuedRelay, explicitResumePath, markDispatchSubmitted } from './queueDispatch.js';
+import { forwardQueueCancel } from './queueCancellation.js';
 import type {
   EnqueueJobInput, GridExperimentBatch, GridPreviewResult, GridSweepRequest, WorkflowCapabilitiesStatus,
   WorkflowJobExecutor, WorkflowNotifierPort, WorkflowQueueItem, WorkflowSettings, WorkflowStateSnapshot,
@@ -23,6 +24,7 @@ export class WorkflowScheduler {
   private readonly now: () => number;
   private disposed = false;
   private gateChain: Promise<void> = Promise.resolve();
+  private readonly pendingCancels = new Map<string, Promise<WorkflowQueueItem | null>>();
   private lastWarnSignature: string | null = null;
 
   constructor(private readonly opts: WorkflowSchedulerOptions) { this.now = opts.now ?? (() => Date.now()); }
@@ -47,18 +49,8 @@ export class WorkflowScheduler {
     };
   }
 
-  private recordCancelNote(id: string, cancelReason: string, note: string | null): void {
-    if (!note) return;
-    const safeErr = this.opts.notifier.redactSensitiveText(note);
-    this.opts.store.mutateItem(id, (item) => { if (item.status === 'cancelling') item.lastError = `${cancelReason}（${safeErr}）`; });
-  }
-
-  private async forwardCancelToRun(id: string, runId: string, cancelReason: string, stopSession?: boolean): Promise<void> {
-    if (typeof this.opts.executor.cancelJob !== 'function') return;
-    try {
-      const res = await this.opts.executor.cancelJob(runId, { stopSession: Boolean(stopSession) });
-      this.recordCancelNote(id, cancelReason, !res.accepted && res.error ? res.error : null);
-    } catch (err) { this.recordCancelNote(id, cancelReason, err instanceof Error ? err.message : String(err)); }
+  private forwardCancelToRun(itemId: string, runId: string, reason: string): Promise<void> {
+    return forwardQueueCancel(this.opts, { itemId, runId, reason });
   }
 
   private async markBlockedIfNotReady(id: string): Promise<void> {
@@ -111,10 +103,12 @@ export class WorkflowScheduler {
   }
 
   cancelItem(id: string, reason?: string, opts?: { stopSession?: boolean; confirmNotAccepted?: boolean }): Promise<WorkflowQueueItem | null> {
-    return this.runSerialized(async () => {
+    const pending = this.pendingCancels.get(id);
+    if (pending) return pending;
+    const operation = this.runSerialized(async () => {
       const existing = this.opts.store.getItem(id);
       if (!existing) return null;
-      if (['completed', 'failed', 'cancelled'].includes(existing.status)) return existing;
+      if (['completed', 'failed', 'cancelled'].includes(existing.status) || (existing.status === 'cancelling' && existing.cancelRequestStatus !== 'failed')) return existing;
       const cancelReason = reason?.trim() || '已人工取消';
       let runId = existing.activeRunId;
       let adoptedRun: RunRecord | null = null;
@@ -143,6 +137,7 @@ export class WorkflowScheduler {
       const updated = this.opts.store.mutateItem(id, (item) => {
         item.userCancelled = true; item.cancelRequested = true;
         item.status = 'cancelling'; item.blockedReason = null; item.lastError = cancelReason;
+        delete item.cancelRequestStatus;
       });
       const currentItem = updated ?? existing;
       let beforeRun = readLocalRun(this.opts.ctx, runId) ?? adoptedRun;
@@ -154,12 +149,7 @@ export class WorkflowScheduler {
         await processRunUpdated(this.lifecycleDeps(), beforeRun, true);
         return this.opts.store.getItem(id) ?? updated;
       }
-      if (typeof this.opts.executor.cancelJob === 'function') {
-        try {
-          const res = await this.opts.executor.cancelJob(runId, { stopSession: Boolean(opts?.stopSession) });
-          this.recordCancelNote(id, cancelReason, !res.accepted && res.error ? res.error : null);
-        } catch (err) { this.recordCancelNote(id, cancelReason, err instanceof Error ? err.message : String(err)); }
-      }
+      await forwardQueueCancel(this.opts, { itemId: id, runId, reason: cancelReason, stopSession: opts?.stopSession, observedRun: beforeRun });
       let afterRun = readLocalRun(this.opts.ctx, runId);
       if (!afterRun) {
         const res = await lookupActiveRun(this.opts.ctx, this.opts.executor, this.opts.store.getItem(id) ?? currentItem);
@@ -173,6 +163,8 @@ export class WorkflowScheduler {
       this.emitQueueUpdated();
       return this.opts.store.getItem(id) ?? updated;
     });
+    this.pendingCancels.set(id, operation);
+    return operation.finally(() => { this.pendingCancels.delete(id); });
   }
 
   prioritizeItem(id: string): Promise<{ ok: boolean; item?: WorkflowQueueItem; error?: string; status?: number }> {

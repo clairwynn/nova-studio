@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { ComputeSession } from '@nova/plugin-sdk';
 import { createQuitGuardController } from '../src/components/quitGuardCheck.js';
 
@@ -58,7 +58,7 @@ interface MockElement {
   children: MockElement[];
   parentElement: MockElement | null;
   focusCalls: number;
-  onFocusHandler?: () => void;
+  onFocusHandler?: (event: { relatedTarget: MockElement | null }) => void;
   getAttribute: (name: string) => string | null;
   hasAttribute: (name: string) => boolean;
   contains: (node: unknown) => boolean;
@@ -320,8 +320,9 @@ function createMockElement(tag: string, doc: MockDoc, attrs: Record<string, stri
     },
     focus() {
       el.focusCalls += 1;
+      const relatedTarget = doc.activeElement;
       doc.activeElement = el;
-      el.onFocusHandler?.();
+      if (relatedTarget !== el) el.onFocusHandler?.({ relatedTarget });
     },
     getBoundingClientRect() {
       return { width: 120, height: 36, top: 0, left: 0, right: 120, bottom: 36 };
@@ -361,7 +362,7 @@ function updateElementFromProps(el: MockElement, props: Record<string, unknown>)
   const lower = el.tagName.toLowerCase();
   const isNativeFocus = lower === 'button' || lower === 'input' || lower === 'select' || lower === 'textarea' || lower === 'a';
   el.tabIndex = typeof props.tabIndex === 'number' ? props.tabIndex : isNativeFocus ? 0 : -1;
-  el.onFocusHandler = typeof props.onFocus === 'function' ? (props.onFocus as () => void) : undefined;
+  el.onFocusHandler = typeof props.onFocus === 'function' ? (props.onFocus as MockElement['onFocusHandler']) : undefined;
 }
 
 function syncDomTree(root: unknown, doc: MockDoc, cache: Map<string, MockElement>): { elements: Map<string, MockElement> } {
@@ -560,6 +561,7 @@ function createSharedRuntime(options?: {
       const overridden = options?.overrideModule?.(id, resolved);
       if (overridden !== undefined) return overridden;
       if (id === 'react') return { __esModule: true, default: react, ...react };
+      if (id === 'react-dom') return { createPortal: (content: unknown) => content };
       if (id === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'Fragment' };
       if (id === 'lucide-react') return iconProxy;
       if (id === '@nova/ui') return loadFile(UI_CMP_PATH);
@@ -571,7 +573,8 @@ function createSharedRuntime(options?: {
           useNavigate: () => (to: string) => options?.onNavigate?.(to),
         };
       }
-      if (id === '../lib/hostDiscovery.js') return loadFile(DISCOVERY_PATH);
+      if (id === '../lib/hostDiscovery.js' || id === './hostDiscovery.js') return loadFile(DISCOVERY_PATH);
+      if (id === '../lib/spotlightSearch.js') return loadFile(path.join(WEB_SRC, 'lib/spotlightSearch.ts'));
       if (id === '../lib/theme.js') {
         return {
           useTheme: () => ({
@@ -599,6 +602,7 @@ function createSharedRuntime(options?: {
       if (id === './SpotlightModal.js') return loadFile(SPOT_PATH);
       if (id === './QuitGuardModal.js') return loadFile(QUIT_PATH);
       if (id === './components.js') return loadFile(UI_CMP_PATH);
+      if (id === './overlays.js') return loadFile(path.join(UI_SRC, 'overlays.tsx'));
       throw new Error(`unexpected require(${id}) from ${resolved}`);
     };
     (new Function('exports', 'require', code) as (e: Record<string, unknown>, r: (id: string) => unknown) => void)(mod, req);
@@ -683,6 +687,110 @@ function findInputElement(domCache: Map<string, MockElement>): MockElement | und
 }
 
 describe('Defect 5: SpotlightModal Tab-focus vs Enter mismatch, IME & empty filter', () => {
+  it('keeps Enter tied to its selected command when a plugin is disabled', async () => {
+    await withMockDom(({ win, doc, flushRaf }) => {
+      const navs: string[] = [];
+      const rt = createSharedRuntime();
+      const { SpotlightModal } = rt.loadFile(SPOT_PATH) as unknown as SpotlightExports;
+      const domCache = new Map<string, MockElement>();
+      const plugin = {
+        manifest: { id: 'ext.example', name: '示例', description: '', contributes: { navItems: [{ id: 'demo', label: '示例页面', path: '/p/ext.example', order: 10 }] } },
+        enabled: true, status: 'active', loadedAt: 1,
+      };
+      const neighbor = { ...plugin, manifest: { ...plugin.manifest, id: 'ext.neighbor', contributes: {
+        navItems: [{ id: 'neighbor', label: '示例页面二', path: '/p/ext.neighbor', order: 20 }],
+      } } };
+      const props = { open: true, onClose: () => {}, plugins: [plugin, neighbor], onNavigate: (p: string) => navs.push(p), onScanPlugins: () => {} };
+      let rendered = new Map<string, MockElement>();
+      const render = () => rt.flush(() => {
+        rendered = syncDomTree(rt.renderComponent('spot', () => SpotlightModal(props)), doc, domCache).elements;
+      }, flushRaf);
+      render();
+      const pluginOption = findOptionElements(rendered).find((row) => row.getAttribute('data-spot-id') === 'nav:ext.example:demo');
+      expect(pluginOption).toBeDefined();
+      const input = findNodes(rt.renderComponent('spot', () => SpotlightModal(props)), (node) => node.type === 'input')[0]!;
+      (input.props?.onChange as (event: { target: { value: string } }) => void)({ target: { value: '示例页面' } });
+      render();
+      props.plugins = [{ ...plugin, enabled: false, status: 'disabled' }, neighbor];
+      render();
+      doc.activeElement = findInputElement(rendered) ?? null;
+      dispatchKeyDown(win, doc, { key: 'Enter' });
+      expect(navs).toEqual([]);
+      expect(findOptionElements(rendered).some((row) => row.getAttribute('data-spot-id') === 'nav:ext.example:demo')).toBe(false);
+      dispatchKeyDown(win, doc, { key: 'ArrowDown' });
+      dispatchKeyDown(win, doc, { key: 'Enter' });
+      expect(navs).toEqual(['/p/ext.neighbor']);
+      rt.unmountAll();
+    });
+  });
+
+  it('uses the declared training route and discards a late history response across reload', async () => {
+    vi.useFakeTimers();
+    try {
+      await withMockDom(async ({ win, doc, flushRaf }) => {
+        const paths: string[] = [];
+        const deferred: Array<{ signal?: AbortSignal | null; resolve: (data: unknown) => void }> = [];
+        const chosen: unknown[][] = [];
+        const rt = createSharedRuntime();
+        const { SpotlightModal } = rt.loadFile(SPOT_PATH) as unknown as SpotlightExports;
+        const cache = new Map<string, MockElement>();
+        const trainer = {
+          enabled: true, status: 'active', loadedAt: 1, sourceType: 'user',
+          manifest: { id: 'ext.trainer', name: '扩展训练', category: 'workload', entry: { client: 'client.mjs' }, contributes: {
+            group: 'training', spotlight: { trainingCatalog: '/train-catalog' },
+            navItems: [{ id: 'runs', label: '训练', order: 10, path: '/p/ext.trainer/workspace' }],
+          } },
+        };
+        const props = {
+          open: true, plugins: [trainer], onClose: () => {}, onScanPlugins: () => {},
+          onNavigate: (...args: unknown[]) => chosen.push(args),
+          host: {
+            fetchJson: (path: string, init?: RequestInit) => {
+              paths.push(path);
+              if (path === '/api/plugins/ext.trainer/train-catalog') return Promise.resolve({ profiles: [], engines: [], datasets: [] });
+              return new Promise<unknown>((resolve) => deferred.push({ resolve, signal: init?.signal }));
+            },
+            subscribe: () => () => {},
+          },
+        };
+        let tree: VNode | null = null;
+        let rendered = new Map<string, MockElement>();
+        const render = () => rt.flush(() => {
+          tree = rt.renderComponent('spot', () => SpotlightModal(props));
+          rendered = syncDomTree(tree, doc, cache).elements;
+        }, flushRaf);
+        render();
+        const field = findNodes(tree, (node) => node.type === 'input')[0]!;
+        (field.props?.onChange as (event: { target: { value: string } }) => void)({ target: { value: '同名任务' } });
+        render();
+        await vi.advanceTimersByTimeAsync(120);
+        expect(deferred).toHaveLength(1);
+        expect(paths).toContain('/api/plugins/ext.trainer/train-catalog');
+        expect(paths).toContain(`/api/ui/run-search?${new URLSearchParams({ pluginId: 'ext.trainer', q: '同名任务', limit: '30' })}`);
+        props.plugins = [{ ...trainer, loadedAt: 2 }];
+        render();
+        expect(deferred[0]?.signal?.aborted).toBe(true);
+        await vi.advanceTimersByTimeAsync(120);
+        expect(deferred).toHaveLength(2);
+        deferred[1]!.resolve({ runs: [{ id: 'run-002', title: '同名任务' }, { id: 'run-251', title: '同名任务' }] });
+        await vi.advanceTimersByTimeAsync(0);
+        deferred[0]!.resolve({ runs: [{ id: 'retired-id', title: '同名任务' }] });
+        await vi.advanceTimersByTimeAsync(0);
+        render();
+        const options = findOptionElements(rendered);
+        expect(options).toHaveLength(2);
+        const older = options.find((option) => option.getAttribute('data-spot-id')?.includes('run-251'));
+        expect(older).toBeDefined();
+        older!.focus();
+        dispatchKeyDown(win, doc, { key: 'Enter', target: older });
+        expect(chosen).toEqual([['/p/ext.trainer/workspace', { kind: 'spotlight.run', payload: { runId: 'run-251' } }]]);
+        rt.unmountAll();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('executes the focused option (插件中心 / 系统设置 / 扫描外部插件 / 深色主题) instead of index 0', async () => {
     await withMockDom(({ win, doc, flushRaf }) => {
       const navs: string[] = [];
@@ -939,6 +1047,45 @@ describe('Defect 4/5: SpotlightModal over Modal unified overlay stack', () => {
 });
 
 describe('AppShell & QuitGuardModal Ctrl+K / Cmd+K blocking', () => {
+  it('uses fixed module shortcuts and ignores IME and inactive destinations', async () => {
+    await withMockDom(({ win, doc, flushRaf }) => {
+      const destinations: string[] = [];
+      const navigate = (path: string) => destinations.push(path);
+      const rt = createSharedRuntime({
+        onNavigate: navigate,
+        overrideModule(id) {
+          if (id === './QuitGuardModal.js') return { QuitGuardModal: () => null };
+          if (id === './SpotlightModal.js') return { SpotlightModal: () => null };
+          return undefined;
+        },
+      });
+      const { AppShell } = rt.loadFile(SHELL_PATH) as unknown as AppShellExports;
+      const slot = (id: string, category: string, group: string, order: number, enabled = true) => ({
+        enabled, status: enabled ? 'active' : 'disabled', sourceType: 'user', loadedAt: 1,
+        manifest: { id, name: id, category, entry: { client: 'client.mjs' }, contributes: {
+          group, navItems: [{ id: 'entry', label: id, path: `/p/${id}/desk`, order }],
+        } },
+      });
+      let plugins = [
+        slot('ext.trainer-backup', 'workload', 'training', 20), slot('ext.data', 'dataset', 'training', 10, false),
+        slot('ext.studio', 'workload', 'comfyui', 10), slot('ext.store', 'storage', 'storage', 10),
+        slot('ext.pool', 'compute-provider', 'compute', 10), slot('ext.trainer', 'workload', 'training', 10),
+      ];
+      const render = () => rt.flush(() => rt.renderComponent('shell', () => AppShell({
+        plugins, host: { navigate }, onScanPlugins: () => {}, children: 'body',
+      })), flushRaf);
+      render();
+      for (const key of ['1', '2', '3', '4', '5', '6', ',']) dispatchKeyDown(win, doc, { key, ctrlKey: true });
+      dispatchKeyDown(win, doc, { key: '6', ctrlKey: true, isComposing: true });
+      expect(destinations).toEqual(['/', '/p/ext.trainer/desk', '/p/ext.studio/desk', '/p/ext.store/desk', '/p/ext.pool/desk', '/settings']);
+      plugins = plugins.map((entry) => entry.manifest.id === 'ext.trainer' ? { ...entry, enabled: false, status: 'disabled' } : entry);
+      render();
+      dispatchKeyDown(win, doc, { key: '2', ctrlKey: true });
+      expect(destinations.at(-1)).toBe('/p/ext.trainer-backup/desk');
+      rt.unmountAll();
+    });
+  });
+
   it('blocks Ctrl+K, Cmd+K, and topbar search button while QuitGuardModal is active, and closes open Spotlight immediately', async () => {
     await withMockDom(({ win, doc, flushRaf }) => {
       const QuitStub = () => null;

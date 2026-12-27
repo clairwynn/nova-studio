@@ -15,16 +15,32 @@
   --nova-border: rgba(0, 0, 0, 0.08);
   --nova-border-strong: rgba(0, 0, 0, 0.15);
   --nova-text: #1d1d1f;
-  --nova-text-secondary: #6e6e73;
-  --nova-text-muted: #98989d;
-  --nova-accent: #007aff;
-  --nova-accent-hover: #0066d6;
-  --nova-accent-soft: rgba(0, 122, 255, 0.1);
+  --nova-text-secondary: #50525b;
+  --nova-text-muted: #62656d;
+  --nova-accent: #005dbb;
+  --nova-accent-hover: #004c99;
+  --nova-accent-soft: #e7f1fe;
+  --nova-primary-bg: #075fc1;
+  --nova-primary-fg: #ffffff;
+  --nova-focus: #1d61c0;
+  --nova-control-track: #7b808c;
+  --nova-control-knob: #ffffff;
+  --nova-overlay-scrim: rgba(16, 20, 30, 0.42);
+  --nova-motion-duration: 150ms;
+  --nova-motion-ease: cubic-bezier(0.2, 0, 0, 1);
   --nova-ink: #1d1d1f;
   --nova-ink-fg: #ffffff;
-  --nova-green: #34c759;
-  --nova-amber: #ff9500;
-  --nova-red: #ff3b30;
+  --nova-green: #116434;
+  --nova-green-soft: #e3f4e9;
+  --nova-green-signal: #168346;
+  --nova-amber: #8a5100;
+  --nova-amber-soft: #fff1d9;
+  --nova-amber-signal: #a86100;
+  --nova-red: #ac2a2b;
+  --nova-red-soft: #fce9e9;
+  --nova-red-signal: #c7323d;
+  --nova-danger-bg: #ad2932;
+  --nova-danger-fg: #ffffff;
   --nova-terminal-bg: #141518;
   --nova-terminal-fg: #e5e7eb;
   --nova-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
@@ -42,16 +58,30 @@
   --nova-border: rgba(255, 255, 255, 0.085);
   --nova-border-strong: rgba(255, 255, 255, 0.16);
   --nova-text: #f5f5f7;
-  --nova-text-secondary: #98989f;
-  --nova-text-muted: #63636a;
-  --nova-accent: #0a84ff;
-  --nova-accent-hover: #2c95ff;
-  --nova-accent-soft: rgba(10, 132, 255, 0.16);
+  --nova-text-secondary: #c0c3cd;
+  --nova-text-muted: #a9adbb;
+  --nova-accent: #77baff;
+  --nova-accent-hover: #a5d0ff;
+  --nova-accent-soft: #233b59;
+  --nova-primary-bg: #78bbff;
+  --nova-primary-fg: #101a2b;
+  --nova-focus: #8dd0ff;
+  --nova-control-track: #697384;
+  --nova-control-knob: #fcfcff;
+  --nova-overlay-scrim: rgba(0, 0, 0, 0.66);
   --nova-ink: #f5f5f7;
   --nova-ink-fg: #0d0e11;
-  --nova-green: #30d158;
-  --nova-amber: #ff9f0a;
-  --nova-red: #ff453a;
+  --nova-green: #78dda1;
+  --nova-green-soft: #173328;
+  --nova-green-signal: #55d487;
+  --nova-amber: #ffcc85;
+  --nova-amber-soft: #392a1a;
+  --nova-amber-signal: #ffb95e;
+  --nova-red: #ff9fa8;
+  --nova-red-soft: #41242c;
+  --nova-red-signal: #ff818d;
+  --nova-danger-bg: #ff8c99;
+  --nova-danger-fg: #25090f;
   --nova-terminal-bg: #090a0d;
   --nova-terminal-fg: #d8dce3;
   --nova-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
@@ -91,4 +121,56 @@ body {
 ::-webkit-scrollbar-thumb {
   background: var(--nova-border-strong);
   border-radius: 999px;
+}
+
+:is(button, a[href], input, textarea, select, [tabindex]:not([tabindex="-1"]), [contenteditable="true"]):focus-visible {
+  outline: 2px solid var(--nova-focus);
+  outline-offset: 2px;
+}
+
+:root :is(.transition, .transition-colors, .transition-opacity, .transition-transform) {
+  transition-duration: var(--nova-motion-duration);
+  transition-timing-function: var(--nova-motion-ease);
+}
+
+.nova-overlay {
+  z-index: 100;
+  background: var(--nova-overlay-scrim);
+  backdrop-filter: blur(3px);
+}
+
+.nova-modal-panel {
+  max-height: calc(100vh - 2rem);
+  max-height: calc(100dvh - 2rem);
+}
+
+.nova-overlay-close {
+  color: var(--nova-text-secondary);
+}
+
+.nova-overlay-close:hover {
+  background: var(--nova-surface-hover);
+}
+
+.nova-overlay-close:disabled {
+  cursor: not-allowed;
+  color: var(--nova-text-muted);
+}
+
+.nova-skeleton {
+  background: var(--nova-surface-active);
+  animation: nova-skeleton-pulse 1.4s var(--nova-motion-ease) infinite alternate;
+}
+
+@keyframes nova-skeleton-pulse {
+  to { opacity: 0.68; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
 }

@@ -6,7 +6,7 @@ import type {
   PluginDescriptor, PluginGroup, PluginGroupSummary, RunEventRecord, RunRecord, SidebarNavItem,
 } from '@nova/plugin-sdk';
 import {
-  Badge, Button, Card, EmptyState, InspectorDrawer, MetricCard, MetricSparkline, StatusDot, TerminalLog,
+  Badge, Button, Card, EmptyState, InspectorDrawer, MetricCard, MetricSparkline, Skeleton, StatusDot, TerminalLog,
 } from '@nova/ui';
 import { apiFetch } from '../lib/api.js';
 import {
@@ -51,8 +51,23 @@ const stDot = (st: number, ok: unknown, err?: unknown): DotTone => (st > 1 ? 'er
 const qSt = (q: { isError: boolean; data: unknown }) => (q.isError ? 2 : q.data === undefined ? 1 : 0);
 const runTones = (s: RunRecord['status']) =>
   TRACK_UI[s === 'completed' ? 'active' : s === 'failed' ? 'error' : isActiveRunStatus(s) ? 'no-nav' : 'hidden'];
+const RUN_STATUS: Record<RunRecord['status'], string> = {
+  idle: '待运行', preflight: '检查中', downloading: '下载中', grabbing: '分配算力',
+  mounting: '挂载中', awaiting_auth: '等待授权', uploading: '上传中', installing: '安装中',
+  running: '运行中', finishing: '收尾中', cancelling: '停止中', completed: '已完成', stopped: '已停止', failed: '失败',
+};
+const runStatusLabel = (status: RunRecord['status']) => Object.hasOwn(RUN_STATUS, status) ? RUN_STATUS[status] : '状态未知';
+const runKindLabel = (kind: RunRecord['kind']) => kind === 'train' ? '训练' : kind === 'comfyui' ? 'ComfyUI' : '插件任务';
+const runSummary = ({ metrics, status }: RunRecord) => {
+  const message = metrics.message?.trim();
+  return message && !Object.hasOwn(RUN_STATUS, message.toLowerCase()) && message !== runStatusLabel(status) ? message : undefined;
+};
 const short18 = (s: string) => summarizeDescription(s, 18).short;
-const stateBox = (err: boolean) => <div role={err ? 'alert' : undefined} className="py-8 text-center text-xs" style={err ? ERR : SUB}>{err ? FAIL : LOAD}</div>;
+const stateBox = (err: boolean, retry: () => void) => (
+  <div className="p-4">{err ? <div role="alert" className="flex flex-wrap items-center justify-between gap-3 text-sm" style={ERR}>
+    {FAIL}<Button type="button" size="sm" onClick={retry}>重试</Button>
+  </div> : <Skeleton lines={3} label="正在加载任务" />}</div>
+);
 const useApi = <T,>(queryKey: readonly unknown[], path: string, enabled = true) =>
   useQuery({ queryKey, enabled, queryFn: ({ signal }: { signal?: AbortSignal } = {}) => apiFetch<T>(`/api/core/${path}`, { signal }) });
 
@@ -125,13 +140,11 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const card = (label: string, st: number, value: string | number, hint: string, ok: unknown, err?: unknown) => (
     <MetricCard key={label} label={label} value={st ? '—' : value} hint={stText(st, hint)} dot={stDot(st, ok, err)} />
   );
-  const capCard = (label: string, items: readonly { displayName: string }[], err?: boolean) =>
-    card(label, cSt, items.length, short18(items.map((x) => x.displayName).join(' · ')) || (err ? '激活异常' : '未启用'), items.length, err);
   const pill = (group: PluginGroup, label: string, present: boolean, value: string | null) => {
     const err = groupErr(group);
     if (!cSt && !present && !err) return null;
     return (
-      <button key={group} type="button" onClick={() => navigate(`/plugins?group=${group}`)} style={BOX} className="flex items-center gap-1.5 h-6 px-2 rounded-full text-[11px] cursor-pointer">
+      <button key={group} type="button" onClick={() => navigate(`/plugins?group=${group}`)} style={BOX} className="flex items-center gap-1.5 min-h-7 px-2.5 rounded-full text-xs cursor-pointer">
         <StatusDot tone={stDot(cSt, value !== null, err)} />
         <span style={SUB}>{label}</span>
         <span className="font-medium tabular-nums">{stText(cSt, value ?? (err ? '异常' : '未知'))}</span>
@@ -178,8 +191,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                   <Badge tone={badge} className={FIX}><StatusDot tone={dot} />{label}</Badge>
                 </div>
                 <div className={ROW}>
-                  <p title={rawSub} className="text-xs truncate min-w-0 flex-1" style={dot === 'error' || (ready && cSt > 1) ? ERR : SUB}>
-                    {short18(rawSub) || (pSt > 1 ? FAIL : '')}
+                  <p className="text-xs [overflow-wrap:anywhere] min-w-0 flex-1" style={dot === 'error' || (ready && cSt > 1) ? ERR : SUB}>
+                    {rawSub || (pSt > 1 ? FAIL : '')}
                   </p>
                   <Button
                     variant={ready ? 'primary' : undefined}
@@ -195,7 +208,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           })}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {pill('compute', '算力', hasCompute, balance === null ? null : `${balance} CU`)}
+          {pill('compute', '算力', hasCompute, balance === null ? null : '可用')}
           {pill('storage', '存储', hasStorage, cache === null ? null : formatBytes(cache))}
           {pill('automation', '自动化', hasWorkflow, queue === null ? null : `${queue} 排队`)}
         </div>
@@ -206,7 +219,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         {(cSt > 0 || hasCompute || groupErr('compute')) && card(
           '算力池', cSt, balance === null ? '未知' : `${balance} CU`, groupErr('compute') ? '激活异常' : '可用额度', balance !== null, groupErr('compute'),
         )}
-        {(cSt > 0 || te.length > 0) && capCard('训练引擎', te)}
+        {(cSt > 0 || te.length > 0) && card('训练引擎', cSt, te.length, te.map((engine) => engine.displayName).join(' · '), te.length)}
         {card('已启用插件', pSt, `${activeCount} / ${plugins.length}`, errorCount ? `${errorCount} 异常` : activeCount ? '已就绪' : '未启用', !errorCount && activeCount, errorCount)}
       </div>
 
@@ -217,8 +230,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             {stText(rSt, `${runPrefix ? `${runPrefix} 运行中 · ` : ''}最近 ${runs.length} 条`)}
           </span>
         </div>
-        {rSt ? stateBox(rSt > 1) : !runs.length ? <EmptyState title="暂无运行记录" /> : runs.map((run, i) => {
+        {rSt ? stateBox(rSt > 1, () => { void runsQuery.refetch(); }) : !runs.length ? <EmptyState title="暂无运行记录" /> : runs.map((run, i) => {
           const m = run.metrics;
+          const summary = runSummary(run);
           return (
             <button
               key={run.id}
@@ -228,14 +242,14 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               className={`${ROW} w-full text-left px-4 py-3 hover:bg-[var(--nova-surface-hover)] cursor-pointer`}
             >
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2 min-w-0">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
                   <StatusDot tone={runTones(run.status)[0]} pulse={isActiveRunStatus(run.status)} />
-                  <span className="text-xs font-medium truncate">{run.title}</span>
-                  <Badge className={FIX}>{run.kind}</Badge>
+                  <span className="text-xs font-medium min-w-0 [overflow-wrap:anywhere]">{run.title}</span>
+                  <Badge className={FIX}>{runKindLabel(run.kind)}</Badge>
                   {run.session && run.session.hardware && <Badge tone="accent" className={FIX}>{run.session.hardware}</Badge>}
                 </div>
-                <div className="text-[11px] truncate tabular-nums" style={SUB}>
-                  {m.message || run.status}{m.totalSteps ? ` · ${m.step || 0}/${m.totalSteps}` : ''}
+                <div className="text-xs [overflow-wrap:anywhere] tabular-nums" style={SUB}>
+                  {runStatusLabel(run.status)}{summary ? ` · ${summary}` : ''}{m.totalSteps ? ` · ${m.step || 0}/${m.totalSteps}` : ''}
                 </div>
               </div>
               <div className="shrink-0 text-xs tabular-nums" style={SUB}>
@@ -247,14 +261,14 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
       </Card>
 
       <InspectorDrawer open={Boolean(inspectRunId)} title={(dr && dr.title) || '任务详情'} subtitle={dr && dr.id} onClose={() => setInspectRunId(null)}>
-        {detailQuery.isLoading ? stateBox(false) : detailQuery.isError ? stateBox(true) : dr && dm && [
+        {detailQuery.isLoading ? stateBox(false, () => {}) : detailQuery.isError ? stateBox(true, () => { void detailQuery.refetch(); }) : dr && dm && [
           <div key="b" className="flex flex-wrap items-center gap-2">
-            <Badge tone={runTones(dr.status)[1]}>{dr.status}</Badge>
-            <Badge tone="accent">{dr.kind}</Badge>
+            <Badge tone={runTones(dr.status)[1]}>{runStatusLabel(dr.status)}</Badge>
+            <Badge tone="accent">{runKindLabel(dr.kind)}</Badge>
             {dr.session && dr.session.name && <Badge>{dr.session.name}</Badge>}
           </div>,
           <div key="m" style={BOX} className="rounded-xl p-3 text-xs space-y-1">
-            <div>{dm.message || '无摘要'}</div>
+            <div>{runSummary(dr) || '无摘要'}</div>
             {[dm.localOutputPath, dm.driveOutputPath].map((v, i) =>
               v && <div key={i} className="text-[11px] break-all" style={SUB}>{i ? '云端' : '本机'}产物：{v}</div>,
             )}

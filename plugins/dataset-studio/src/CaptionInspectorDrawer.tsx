@@ -1,6 +1,6 @@
 import React, { useEffect } from 'react';
 import { AlertTriangle, Check, ChevronLeft, ChevronRight, Image as ImageIcon } from 'lucide-react';
-import { Badge, Button, InspectorDrawer, Textarea } from '@nova/ui';
+import { Badge, Button, InspectorDrawer, isTopOverlay, Textarea } from '@nova/ui';
 
 export type CaptionStatus = 'ok' | 'empty' | 'missing' | 'read_error';
 
@@ -102,12 +102,13 @@ export const CaptionInspectorDrawer: React.FC<CaptionInspectorDrawerProps> = ({
   onSave,
   onClose,
 }) => {
+  const shortcutContent = React.useRef<HTMLDivElement>(null);
   const readError = item !== null && status !== null && !isCaptionEditable(item, status);
 
   useEffect(() => {
     if (!item) return;
     const onShortcutKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.repeat) return;
+      if (e.isComposing || e.repeat || e.defaultPrevented || !isTopOverlay(shortcutContent.current?.closest<HTMLElement>('[role="dialog"]') ?? null)) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
         e.stopPropagation();
@@ -137,7 +138,7 @@ export const CaptionInspectorDrawer: React.FC<CaptionInspectorDrawerProps> = ({
   return (
     <InspectorDrawer open={item !== null} title="标注编辑" subtitle={subtitle} onClose={onClose}>
       {item && status ? (
-        <div className="space-y-4">
+        <div ref={shortcutContent} className="space-y-4">
           <div className="rounded-xl bg-black/5 overflow-hidden flex items-center justify-center min-h-[140px]">
             {isImageCorrupted ? (
               <div className="py-10 flex flex-col items-center gap-1.5 text-xs px-3 text-center" style={{ color: 'var(--nova-red)' }}>

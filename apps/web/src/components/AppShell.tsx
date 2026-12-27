@@ -3,12 +3,13 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { LayoutGrid, Minus, Moon, PanelLeft, PanelLeftClose, Puzzle, Search, Settings, Square, Sun, X } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import type { PluginClientHost, PluginDescriptor, PluginGroupSummary, SidebarNavItem } from '@nova/plugin-sdk';
-import { StatusDot, cn, hasLockedOverlay } from '@nova/ui';
+import { StatusDot, cn, hasActiveOverlay, hasLockedOverlay } from '@nova/ui';
 import { apiFetch } from '../lib/api.js';
 import { closeOrHideWindow, isTauriDesktop, minimizeWindow, toggleMaximizeWindow } from '../lib/desktopBridge.js';
 import { useEventStream } from '../lib/eventStream.js';
 import { resolveSidebarGroups } from '../lib/hostDiscovery.js';
 import { HOST_ICONS, PluginTopbarSlot } from '../lib/pluginHost.js';
+import { shortcutDestination, spotlightDestinations } from '../lib/spotlightSearch.js';
 import { useTheme } from '../lib/theme.js';
 import { QuitGuardModal } from './QuitGuardModal.js';
 import { SpotlightModal } from './SpotlightModal.js';
@@ -23,13 +24,14 @@ export interface AppShellProps {
   groups?: PluginGroupSummary[];
   navigation?: SidebarNavItem[];
   host: PluginClientHost;
+  readPluginVersion?: (id: string) => number | null | undefined;
   onScanPlugins: () => void;
   onReloadPlugin?: (pluginId: string) => void;
   children: React.ReactNode;
 }
 
 export const AppShell: React.FC<AppShellProps> = ({
-  plugins, pluginsLoading, pluginsError, navigation, host, onScanPlugins, onReloadPlugin, children,
+  plugins, pluginsLoading, pluginsError, navigation, host, readPluginVersion, onScanPlugins, onReloadPlugin, children,
 }) => {
   const { pathname } = useLocation();
   const navigate = useNavigate();
@@ -40,6 +42,27 @@ export const AppShell: React.FC<AppShellProps> = ({
   const [quit, setQuit] = useState(false);
   const qRef = useRef(false);
   const canOpen = () => !qRef.current && !hasLockedOverlay();
+  const keyHandler = useRef<(event: KeyboardEvent) => void>(() => {});
+  keyHandler.current = (event) => {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat
+        || (!event.ctrlKey && !event.metaKey) || event.altKey || event.shiftKey) return;
+    const key = event.key.toLowerCase();
+    if (key === 'k') {
+      event.preventDefault();
+      if (canOpen()) setSpot((current) => !current);
+      return;
+    }
+    if (key === 's' && hasActiveOverlay()) { event.preventDefault(); return; }
+    if (key !== ',' && !/^[1-6]$/.test(key)) return;
+    event.preventDefault();
+    if (qRef.current || hasActiveOverlay()) return;
+    if (key === ',') { navigate('/settings'); return; }
+    if (key === '1') { navigate('/'); return; }
+    const targets = spotlightDestinations(plugins, navigation).filter(({ nav, plugin }) =>
+      host.isPluginActive?.(nav.pluginId) !== false && (!readPluginVersion || readPluginVersion(nav.pluginId) === plugin.loadedAt));
+    const destination = shortcutDestination(targets, key);
+    if (destination) host.navigate(destination.nav.path);
+  };
   const isDesk = isTauriDesktop();
   const closeToTray = useQuery({
     queryKey: ['settings'],
@@ -48,12 +71,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   }).data?.scopes.find((s) => s.scope === 'core')?.values?.closeToTray !== false;
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (!e.isComposing && e.keyCode !== 229 && (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        if (canOpen()) setSpot((v) => !v);
-      }
-    };
+    const onKey = (event: KeyboardEvent) => keyHandler.current(event);
     const mq = window.matchMedia?.('(max-width: 899px)');
     const onMq = (e: MediaQueryListEvent) => setCollapsed(e.matches);
     mq?.addEventListener('change', onMq);
@@ -82,15 +100,15 @@ export const AppShell: React.FC<AppShellProps> = ({
     <li key={k || to}>
       <Link to={to} title={collapsed ? l : undefined} aria-label={l} aria-current={on ? 'page' : undefined}
         style={{ background: on ? 'var(--nova-surface-active)' : undefined, color: on ? 'var(--nova-text)' : 'var(--nova-text-secondary)' }}
-        className={cn('flex items-center gap-2.5 rounded-[10px] transition-colors min-w-0', collapsed ? 'justify-center h-9 w-9 mx-auto' : 'px-2.5 h-8', !on && 'hover:bg-[var(--nova-surface-hover)] hover:text-[var(--nova-text)]')}>
+        className={cn('flex items-center gap-2.5 rounded-[10px] transition-colors min-w-0 [scroll-margin-block:6px]', collapsed ? 'justify-center h-9 w-full max-w-[36px] mx-auto' : 'px-2.5 py-1.5 min-h-8', !on && 'hover:bg-[var(--nova-surface-hover)] hover:text-[var(--nova-text)]')}>
         <I className={cn('w-4 h-4 shrink-0', on && 'text-[var(--nova-accent)]')} />
-        {!collapsed && <span className={cn('text-[13px] truncate', on ? 'font-semibold' : 'font-medium')}>{l}</span>}
+        {!collapsed && <span className={cn('text-[13px] min-w-0 [overflow-wrap:anywhere]', on ? 'font-semibold' : 'font-medium')}>{l}</span>}
       </Link>
     </li>
   );
 
   return (
-    <div className="h-screen w-full flex flex-col overflow-hidden select-none">
+    <div className="h-full w-full flex flex-col overflow-hidden select-none">
       <header data-tauri-drag-region style={{ background: SIDE, borderBottom: BDR }} className="h-10 px-2.5 sm:px-3 flex items-center justify-between gap-2 shrink-0 min-w-0">
         <div className="flex items-center gap-2 min-w-0 shrink-0">
           {icb(collapsed ? '展开侧边栏' : '收起侧边栏', () => setCollapsed((c) => !c), collapsed ? PanelLeft : PanelLeftClose, 'w-4 h-4', !collapsed)}
@@ -101,23 +119,25 @@ export const AppShell: React.FC<AppShellProps> = ({
           </div>
         </div>
         {DRAG}
-        <button type="button" disabled={quit} onClick={() => canOpen() && setSpot(true)} title="搜索" aria-label="搜索"
+        <button type="button" data-open-spotlight disabled={quit} onClick={() => canOpen() && setSpot(true)} title="搜索" aria-label="搜索"
           style={{ background: 'var(--nova-surface-elevated)', border: BDR, color: 'var(--nova-text-secondary)' }}
           className="flex items-center justify-center sm:justify-start gap-2 h-7 w-7 sm:w-40 md:w-48 lg:w-60 sm:px-2.5 rounded-lg text-xs min-w-0 shrink hover:border-[var(--nova-border-strong)] transition-colors cursor-pointer disabled:opacity-40 disabled:pointer-events-none">
           <Search className={`${I35} opacity-60 shrink-0`} />
           <span className="hidden sm:inline flex-1 text-left truncate">搜索...</span>
-          <kbd className="hidden md:inline text-[10px] opacity-60 font-mono shrink-0">Ctrl K</kbd>
+          <kbd className="hidden md:inline text-xs font-mono shrink-0">Ctrl K</kbd>
         </button>
         {DRAG}
         <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 shrink">
           {top.length > 0 && <div className="flex items-center gap-1.5 min-w-0 shrink">{top.map((p) => <PluginTopbarSlot key={p.manifest.id + '@' + p.loadedAt} pluginId={p.manifest.id} loadedAt={p.loadedAt} host={host} onReload={onReloadPlugin ? () => onReloadPlugin(p.manifest.id) : undefined} />)}</div>}
-          <span className="shrink-0 whitespace-nowrap"><StatusDot tone={connected ? 'active' : 'warning'} label={connected ? '在线' : '重连中'} /></span>
+          <span className="shrink-0 whitespace-nowrap" title={connected ? '本机服务在线' : '正在重连本机服务'}>
+            <StatusDot tone={connected ? 'active' : 'warning'} label={connected ? '本机在线' : '本机重连中'} />
+          </span>
           {icb(lt ? '切换深色模式' : '切换浅色模式', () => setMode(lt ? 'dark' : 'light'), lt ? Moon : Sun, I35)}
           {isDesk && (
             <div style={{ borderLeft: BDR }} className="flex items-center pl-1.5 ml-0.5 gap-0.5 shrink-0">
               {([['最小化', minimizeWindow, Minus, I35, 0], ['最大化 / 还原', toggleMaximizeWindow, Square, 'w-3 h-3', 0], [closeToTray ? '最小化到托盘' : '退出', closeOrHideWindow, X, I35, 1]] as const).map(([l, fn, I, c, d]) => (
                 <button key={l} type="button" onClick={() => void fn().catch(() => {})}
-                  className={cn('w-7 h-7 rounded-md inline-flex items-center justify-center cursor-pointer', d ? 'hover:bg-[var(--nova-red)] hover:text-white' : 'hover:bg-[var(--nova-surface-hover)]')}
+                  className={cn('w-7 h-7 rounded-md inline-flex items-center justify-center cursor-pointer', d ? 'hover:bg-[var(--nova-danger-bg)] hover:text-[var(--nova-danger-fg)]' : 'hover:bg-[var(--nova-surface-hover)]')}
                   title={l} aria-label={l}><I className={c} /></button>
               ))}
             </div>
@@ -125,12 +145,12 @@ export const AppShell: React.FC<AppShellProps> = ({
         </div>
       </header>
       <div className="flex-1 flex min-h-0 min-w-0">
-        <aside aria-label="主导航" style={{ background: SIDE, borderRight: BDR }} className={cn('flex flex-col py-3 transition-all shrink-0 overflow-hidden', collapsed ? 'w-[56px] px-1.5' : 'w-[196px] lg:w-[216px] px-2.5')}>
-          <nav className="flex-1 space-y-4 overflow-y-auto overflow-x-hidden">
+        <aside aria-label="主导航" style={{ background: SIDE, borderRight: BDR }} className={cn('flex flex-col py-3 transition-all shrink-0 overflow-hidden', collapsed ? 'w-[56px] px-1' : 'w-[196px] lg:w-[216px] px-2.5')}>
+          <nav className="min-h-0 flex-1 space-y-4 overflow-y-auto px-1.5 py-1.5 [scroll-padding-block:6px]">
             <ul className="space-y-0.5">{ni('/', '总控台', LayoutGrid, pathname === '/')}</ul>
             {secs.map((g) => (
               <div key={g.id}>
-                {collapsed ? <div aria-hidden="true" style={{ borderTop: BDR }} className="mx-2 my-2" /> : <div className="px-2.5 mb-1.5 text-[11px] font-medium truncate" style={MUTED}>{g.label}</div>}
+                {collapsed ? <div aria-hidden="true" style={{ borderTop: BDR }} className="mx-2 my-2" /> : <div className="px-1 mb-1.5 text-xs font-medium [overflow-wrap:anywhere]" style={MUTED}>{g.label}</div>}
                 <ul className="space-y-0.5">
                   {g.items.map((n) => ni(n.path, n.label, (HOST_ICONS as Record<string, IconCmp>)[n.icon] ?? Puzzle, activeNav === n.path, n.pluginId + '-' + n.id))}
                   {g.id === 'system' && [ni('/plugins', '插件', Puzzle, hit('/plugins')), ni('/settings', '设置', Settings, hit('/settings'))]}
@@ -141,13 +161,14 @@ export const AppShell: React.FC<AppShellProps> = ({
           {!collapsed && (
             <div style={{ borderTop: BDR, ...MUTED }} className="pt-2.5 px-2.5 flex items-center justify-between gap-2 text-[11px]">
               <span className="tabular-nums shrink-0">v2.0.0</span>
-              <Link to="/plugins" className="hover:underline tabular-nums truncate">{pluginsError ? '加载失败' : pluginsLoading ? '加载中' : act.length + ' 活跃'}</Link>
+              <Link to="/plugins" className="hover:underline tabular-nums [overflow-wrap:anywhere]">{pluginsError ? '加载失败' : pluginsLoading ? '加载中' : act.length + ' 活跃'}</Link>
             </div>
           )}
         </aside>
         <main style={{ background: 'var(--nova-bg)' }} className="flex-1 min-w-0 overflow-y-auto select-text">{children}</main>
       </div>
-      <SpotlightModal open={spot} onClose={() => setSpot(false)} plugins={plugins} onNavigate={navigate} onScanPlugins={onScanPlugins} />
+      <SpotlightModal open={spot} onClose={() => setSpot(false)} plugins={plugins} navigation={navigation}
+        host={host} readPluginVersion={readPluginVersion} onNavigate={host.navigate} onScanPlugins={onScanPlugins} />
       <QuitGuardModal onActiveChange={(n) => { qRef.current = n; setQuit(n); if (n) setSpot(false); }} />
     </div>
   );

@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Clock, Copy, ExternalLink, Link2, Plus, Shield, ShieldCheck, Square, Terminal, X } from 'lucide-react';
 import type { ComputeAccount, ComputeSession, PluginClientHost, PortForwardInfo } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, Modal, StatusDot } from '@nova/ui';
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, StatusDot } from '@nova/ui';
 import type { ActiveProvisionView, StoppedSessionView } from './types.js';
+import { ProviderActionDialog } from './ProviderActionDialog.js';
 
 interface SessionsTabProps {
   host: PluginClientHost;
@@ -36,6 +37,9 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [stopTarget, setStopTarget] = useState<ComputeSession | null>(null);
   const [cancelWatchTarget, setCancelWatchTarget] = useState<ComputeSession | null>(null);
+  const [provisionTarget, setProvisionTarget] = useState<ActiveProvisionView | null>(null);
+  const [forwardTarget, setForwardTarget] = useState<PortForwardInfo | null>(null);
+  const actPending = useRef(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Local display clock via recursive setTimeout (zero network polling)
@@ -49,7 +53,8 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
   }, [sessions.length]);
 
   const act = async (key: string, endpoint: string, body: Record<string, unknown>, okTitle: string) => {
-    if (busyKey !== null) return;
+    if (actPending.current) return false;
+    actPending.current = true;
     setBusyKey(key);
     try {
       const res = await host.fetchJson<{ watchdogArmed?: boolean }>(`/api/plugins/${pluginId}${endpoint}`, {
@@ -61,9 +66,12 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
         host.toast('success', okTitle);
       }
       onRefresh();
+      return true;
     } catch (err) {
       host.toast('error', '操作失败', err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
+      actPending.current = false;
       setBusyKey(null);
     }
   };
@@ -87,7 +95,7 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
                 <div className="text-[11px] truncate" style={{ color: 'var(--nova-text-secondary)' }}>{p.message}</div>
               </div>
             </div>
-            <Button variant="danger" size="sm" disabled={busyKey !== null} onClick={() => void act(`cp-${p.id}`, '/sessions/cancel-provision', { taskId: p.id }, '已取消开卡')}>取消</Button>
+            <Button variant="danger" size="sm" disabled={busyKey !== null} onClick={() => setProvisionTarget(p)}>取消开卡</Button>
           </CardContent>
         </Card>
       ))}
@@ -123,7 +131,7 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
                   <CardHeader className="flex-wrap">
                     <div className="flex items-center gap-2 flex-wrap min-w-0">
                       <StatusDot tone="active" pulse />
-                      <span className="text-[14px] font-semibold font-mono truncate max-w-full">{s.name}</span>
+                      <span className="text-sm font-semibold font-mono min-w-0 [overflow-wrap:anywhere]">{s.name}</span>
                       <Badge tone="accent">{s.gpuName || s.hardware}</Badge>
                       {s.vramMib ? <Badge tone="neutral" className="tabular-nums">{(s.vramMib / 1024).toFixed(1)} GB</Badge> : null}
                       {s.highMem ? <Badge tone="neutral">高内存</Badge> : null}
@@ -149,7 +157,7 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
                           )}
                         </>
                       ) : null}
-                      <Button variant="danger" size="sm" disabled={busyKey !== null} onClick={() => setStopTarget(s)}><Square className="w-3 h-3" />停卡</Button>
+                      <Button variant="danger" size="sm" data-testid={`session-stop-${s.name}`} disabled={busyKey !== null || /(?:^|[^a-z0-9])(?:g4|rtx[\s_-]*pro[\s_-]*6000)(?:$|[^a-z0-9])/i.test(`${s.hardware} ${s.gpuName ?? ''}`)} onClick={() => setStopTarget(s)}><Square className="w-3 h-3" />停卡</Button>
                     </div>
                   </CardHeader>
                   <CardContent className="space-y-3">
@@ -175,16 +183,16 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
                       <div className="space-y-1.5">
                         {sForwards.map((f) => (
                           <div key={f.localPort} style={{ background: 'var(--nova-surface)', border: '1px solid var(--nova-border)' }} className="rounded-lg px-3 py-2 flex items-center justify-between gap-2 text-xs">
-                            <div className="flex items-center gap-2 font-mono min-w-0 truncate">
+                            <div className="flex flex-wrap items-center gap-2 font-mono min-w-0">
                               <StatusDot tone={f.state === 'up' ? 'active' : f.state === 'error' ? 'error' : 'warning'} />
-                              <span className="truncate">{f.url}</span>
+                              <span className="[overflow-wrap:anywhere]">{f.url}</span>
                               <span style={{ color: 'var(--nova-text-muted)' }}>→ :{f.remotePort}</span>
                               {f.health && f.health !== 'unknown' ? <Badge tone={f.health === 'healthy' ? 'success' : 'danger'}>{f.health}</Badge> : null}
                             </div>
                             <div className="flex items-center gap-1 shrink-0">
                               <Button variant="ghost" size="sm" aria-label="复制地址" onClick={() => { void navigator.clipboard?.writeText(f.url); host.toast('info', '已复制地址', f.url); }}><Copy className="w-3 h-3" /></Button>
                               <Button variant="ghost" size="sm" aria-label="打开地址" onClick={() => host.openExternal(f.url)}><ExternalLink className="w-3 h-3" /></Button>
-                              <Button variant="ghost" size="sm" aria-label="关闭隧道" disabled={busyKey !== null} onClick={() => void act(`cf-${f.localPort}`, '/close-forward', { localPort: f.localPort }, `已关闭 ${f.localPort}`)}><X className="w-3 h-3" /></Button>
+                              <Button variant="ghost" size="sm" aria-label="关闭隧道" disabled={busyKey !== null} onClick={() => setForwardTarget(f)}><X className="w-3 h-3" /></Button>
                             </div>
                           </div>
                         ))}
@@ -218,35 +226,32 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
         </Card>
       ) : null}
 
-      <Modal open={stopTarget !== null} title="确认停卡？" onClose={() => setStopTarget(null)} closeDisabled={busyKey !== null}>
-        {stopTarget ? (
-          <div className="space-y-4">
-            <p className="text-xs leading-relaxed" style={{ color: 'var(--nova-text-secondary)' }}>释放 <code className="font-mono font-semibold">{stopTarget.name}</code> 后停止计费，临时目录未保存文件将被清空。</p>
-            <div className="flex justify-end gap-2">
-              <Button variant="secondary" disabled={busyKey !== null} onClick={() => setStopTarget(null)}>取消</Button>
-              <Button variant="danger" disabled={busyKey !== null} onClick={async () => {
-                const target = stopTarget; setStopTarget(null);
-                await act(`stop-${target.name}`, '/stop', { sessionName: target.name, endpoint: target.endpoint, accountId: target.accountId }, `已停卡 ${target.name}`);
-              }}>确认停卡</Button>
-            </div>
-          </div>
-        ) : null}
-      </Modal>
-
-      <Modal open={cancelWatchTarget !== null} title="取消自动停卡？" onClose={() => setCancelWatchTarget(null)} closeDisabled={busyKey !== null}>
-        {cancelWatchTarget ? (
-          <div className="space-y-4">
-            <p className="text-xs leading-relaxed" style={{ color: 'var(--nova-text-secondary)' }}>取消后 <code className="font-mono font-semibold">{cancelWatchTarget.name}</code> 将持续计费直至手动停卡。</p>
-            <div className="flex justify-end gap-2">
-              <Button variant="secondary" disabled={busyKey !== null} onClick={() => setCancelWatchTarget(null)}>保留守卫</Button>
-              <Button variant="danger" disabled={busyKey !== null} onClick={async () => {
-                const target = cancelWatchTarget; setCancelWatchTarget(null);
-                await act(`cws-${target.name}`, '/sessions/cancel-auto-stop', { sessionName: target.name, endpoint: target.endpoint, accountId: target.accountId }, `已取消 ${target.name} 自停`);
-              }}>确认取消</Button>
-            </div>
-          </div>
-        ) : null}
-      </Modal>
+      <ProviderActionDialog open={stopTarget !== null} title="确认停卡" confirmLabel="确认停卡" testId="provider-confirm-stop" busy={busyKey !== null}
+        onClose={() => setStopTarget(null)} onConfirm={async () => {
+          if (!stopTarget) return;
+          if (await act(`stop-${stopTarget.name}`, '/stop', { sessionName: stopTarget.name, endpoint: stopTarget.endpoint, accountId: stopTarget.accountId }, `已停卡 ${stopTarget.name}`)) setStopTarget(null);
+        }}>
+        释放「{stopTarget?.name}」后停止计费。临时目录中未保存的文件将丢失。
+      </ProviderActionDialog>
+      <ProviderActionDialog open={cancelWatchTarget !== null} title="取消自动停卡" confirmLabel="取消自停" busy={busyKey !== null}
+        onClose={() => setCancelWatchTarget(null)} onConfirm={async () => {
+          if (!cancelWatchTarget) return;
+          if (await act(`cws-${cancelWatchTarget.name}`, '/sessions/cancel-auto-stop', { sessionName: cancelWatchTarget.name, endpoint: cancelWatchTarget.endpoint, accountId: cancelWatchTarget.accountId }, '已取消自停')) setCancelWatchTarget(null);
+        }}>
+        「{cancelWatchTarget?.name}」会继续运行和计费，直至手动停卡。
+      </ProviderActionDialog>
+      <ProviderActionDialog open={provisionTarget !== null} title="取消开卡" confirmLabel="确认取消开卡" busy={busyKey !== null}
+        onClose={() => setProvisionTarget(null)} onConfirm={async () => {
+          if (provisionTarget && await act(`cp-${provisionTarget.id}`, '/sessions/cancel-provision', { taskId: provisionTarget.id }, '已取消开卡')) setProvisionTarget(null);
+        }}>
+        将停止申请「{provisionTarget?.sessionName}」的云端会话。
+      </ProviderActionDialog>
+      <ProviderActionDialog open={forwardTarget !== null} title="关闭转发" confirmLabel="确认关闭" busy={busyKey !== null}
+        onClose={() => setForwardTarget(null)} onConfirm={async () => {
+          if (forwardTarget && await act(`cf-${forwardTarget.localPort}`, '/close-forward', { localPort: forwardTarget.localPort }, '已关闭本地转发')) setForwardTarget(null);
+        }}>
+        本机端口 {forwardTarget?.localPort} 的连接会关闭，云端会话继续运行。
+      </ProviderActionDialog>
     </div>
   );
 };

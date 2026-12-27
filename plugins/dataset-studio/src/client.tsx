@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Flame, FolderOpen, Layers, Link2, RefreshCw, Sparkles, Trash2 } from 'lucide-react';
+import { Copy, Flame, FolderOpen, Layers, Link2, RefreshCw, Sparkles, Trash2 } from 'lucide-react';
 import type { PluginClientHost } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, EmptyState } from '@nova/ui';
+import { Badge, Button, Card, CardContent, EmptyState, ErrorState, Skeleton } from '@nova/ui';
 import { CaptionBatchModal } from './CaptionBatchModal.js';
 import { DatasetGallery, type GalleryItem } from './DatasetGallery.js';
 import { DatasetHealthBar, type DatasetHealthReport } from './DatasetHealthBar.js';
 import { DatasetDeleteModal, DatasetImportModal, type DatasetWithImages } from './DatasetImportModal.js';
+import { useDatasetDeletion, type DatasetListEntry } from './useDatasetDeletion.js';
 
 interface PluginsPayload {
   plugins?: { manifest?: { id?: string }; enabled?: boolean; status?: string }[];
@@ -25,20 +26,38 @@ interface DedupeResult {
 }
 
 const TRAINER_PLUGIN_ID = 'nova.trainer-studio';
+type CaptionBatchTarget = { dataset: DatasetListEntry; generation: number };
+const sameCaptionDataset = (a: DatasetListEntry, b: DatasetListEntry) =>
+  !a.broken && a.id === b.id && a.name === b.name && a.localPath === b.localPath && a.deleteTag === b.deleteTag;
 
 const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pluginId }) => {
-  const [datasets, setDatasets] = useState<DatasetWithImages[]>([]);
+  const [datasets, setDatasets] = useState<DatasetListEntry[]>([]);
   const [trainerAvailable, setTrainerAvailable] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
   const [items, setItems] = useState<GalleryItem[]>([]);
   const [health, setHealth] = useState<DatasetHealthReport | null>(null);
   const [healthLoading, setHealthLoading] = useState(false);
   const [dedupeResult, setDedupeResult] = useState<DedupeResult | null>(null);
-  const [batchOpen, setBatchOpen] = useState(false);
+  const [batchTarget, setBatchTarget] = useState<CaptionBatchTarget | null>(null);
   const [importOpen, setImportOpen] = useState(false);
-  const [deletingTarget, setDeletingTarget] = useState<DatasetWithImages | null>(null);
   const [busy, setBusy] = useState(false);
   const gallerySeqRef = useRef(0);
+  const selectedRef = useRef<string | null>(null);
+  const batchTargetRef = useRef<CaptionBatchTarget | null>(null);
+  const batchGenerationRef = useRef(0);
+  const spotlightDatasetRef = useRef<number | null>(null);
+  const [listLoaded, setListLoaded] = useState(false);
+  const [listError, setListError] = useState(false);
+  const saveCaptionPendingRef = useRef(false);
+  const listSeqRef = useRef(0);
+  const listRefreshingRef = useRef(false);
+  const { target: deletingTarget, close: closeDelete, open: openDelete, reconcile: reconcileDelete, confirm: confirmDelete } =
+    useDatasetDeletion(host, pluginId, listRefreshingRef);
+  const closeBatch = useCallback(() => {
+    if (!batchTargetRef.current) return;
+    batchTargetRef.current = null;
+    setBatchTarget(null);
+  }, []);
 
   const checkTrainer = useCallback(async () => {
     try {
@@ -52,17 +71,34 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   }, [host]);
 
   const loadList = useCallback(async () => {
+    const seq = ++listSeqRef.current;
+    listRefreshingRef.current = true;
     try {
-      const res = await host.fetchJson<{ datasets: DatasetWithImages[] }>(`/api/plugins/${pluginId}/list`);
+      const res = await host.fetchJson<{ datasets: DatasetListEntry[] }>(`/api/plugins/${pluginId}/list`);
+      if (seq !== listSeqRef.current) return;
+      reconcileDelete(res.datasets);
+      const batch = batchTargetRef.current;
+      if (batch && !res.datasets.some((row) => sameCaptionDataset(row, batch.dataset))) closeBatch();
       setDatasets(res.datasets);
-    } catch (err) {
-      host.toast('error', '读取数据集失败', err instanceof Error ? err.message : String(err));
+      setListLoaded(true);
+      setListError(false);
+    } catch {
+      if (seq === listSeqRef.current) setListError(true);
+    } finally {
+      if (seq === listSeqRef.current) listRefreshingRef.current = false;
     }
-  }, [host, pluginId]);
+  }, [host, pluginId, reconcileDelete, closeBatch]);
 
-  const loadDatasetDetail = useCallback(async (name: string) => {
+  const loadDatasetDetail = useCallback(async (name: string, refreshOnly = false) => {
+    if (selectedRef.current !== name) {
+      if (refreshOnly) return;
+      closeBatch();
+      selectedRef.current = name;
+      setSelected(name);
+      setItems([]);
+      setHealth(null);
+    }
     const seq = ++gallerySeqRef.current;
-    setSelected(name);
     setDedupeResult(null);
     setHealthLoading(true);
     try {
@@ -81,16 +117,19 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     } finally {
       if (gallerySeqRef.current === seq) setHealthLoading(false);
     }
-  }, [host, pluginId]);
+  }, [host, pluginId, closeBatch]);
 
   useEffect(() => {
     void loadList();
     void checkTrainer();
     return host.subscribe((ev) => {
-      if (ev.type === 'dataset.changed' || (ev.type === 'settings.changed' && ev.scope === pluginId)) void loadList();
-      else if (ev.type === 'plugin.changed') void checkTrainer();
+      if (ev.type === 'dataset.changed' || (ev.type === 'settings.changed' && ev.scope === pluginId)) {
+        closeDelete();
+        if (ev.type === 'settings.changed') closeBatch();
+        void loadList();
+      } else if (ev.type === 'plugin.changed') void checkTrainer();
     });
-  }, [host, loadList, checkTrainer, pluginId]);
+  }, [host, loadList, checkTrainer, pluginId, closeDelete, closeBatch]);
 
   const imageUrl = (dsName: string, relFile: string) =>
     `${host.apiBase}/api/plugins/${pluginId}/${encodeURIComponent(dsName)}/image?file=${encodeURIComponent(relFile)}`;
@@ -124,52 +163,67 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     }
   };
 
-  const confirmDelete = async () => {
-    if (!deletingTarget) return;
-    const name = deletingTarget.name;
-    setBusy(true);
-    try {
-      const res = await host.fetchJson<{ action: string }>(`/api/plugins/${pluginId}/${encodeURIComponent(name)}`, { method: 'DELETE' });
-      host.toast('success', res.action === 'unlinked' ? '已解除联接' : '已删除', name);
-      if (selected === name) {
-        gallerySeqRef.current += 1;
-        setSelected(null);
-        setItems([]);
-        setHealth(null);
-        setDedupeResult(null);
-      }
-      setDeletingTarget(null);
-      await loadList();
-    } catch (err) {
-      host.toast('error', '删除失败', err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
+  const clearRemovedSelection = (name: string) => {
+    if (selectedRef.current !== name) return;
+    gallerySeqRef.current += 1;
+    selectedRef.current = null;
+    closeBatch();
+    setSelected(null);
+    setItems([]);
+    setHealth(null);
+    setDedupeResult(null);
   };
 
   const handleSaveCaption = async (filename: string, caption: string): Promise<boolean> => {
-    if (!selected) return false;
+    if (!selected || saveCaptionPendingRef.current) return false;
     const current = items.find((it) => it.filename === filename);
     if (current && (current.captionStatus === 'read_error' || current.captionEditable === false)) {
       host.toast('error', '标注已锁定只读', current.captionError || '标注文件读取失败，已禁止保存以保护原件');
       return false;
     }
+    saveCaptionPendingRef.current = true;
     setBusy(true);
     try {
       await host.fetchJson(`/api/plugins/${pluginId}/${encodeURIComponent(selected)}/caption`, { method: 'PUT', body: JSON.stringify({ filename, caption }) });
       host.toast('success', '标注已保存', filename);
-      await loadDatasetDetail(selected);
+      await loadDatasetDetail(selected, true);
       return true;
     } catch (err) {
       host.toast('error', '保存标注失败', err instanceof Error ? err.message : String(err));
-      await loadDatasetDetail(selected);
+      await loadDatasetDetail(selected, true);
       return false;
     } finally {
+      saveCaptionPendingRef.current = false;
       setBusy(false);
     }
   };
 
+  useEffect(() => {
+    const handoff = host.handoff;
+    if (!listLoaded || handoff?.kind !== 'spotlight.dataset' || spotlightDatasetRef.current === handoff.id) return;
+    spotlightDatasetRef.current = handoff.id;
+    const { datasetId, providerId } = handoff.payload;
+    const match = providerId === pluginId && typeof datasetId === 'string' ? datasets.find((dataset) => dataset.id === datasetId) : undefined;
+    if (match && !match.broken) void loadDatasetDetail(match.name);
+    else host.toast('warning', '此数据集已不可用');
+  }, [datasets, host, host.handoff, listLoaded, loadDatasetDetail, pluginId]);
+
   const selectedDataset = datasets.find((d) => d.name === selected) ?? null;
+  const activeBatch = batchTarget && selectedDataset && sameCaptionDataset(selectedDataset, batchTarget.dataset) ? batchTarget : null;
+  const beginCaptionBatch = () => {
+    if (!selectedDataset || selectedDataset.broken || selectedRef.current !== selectedDataset.name) return;
+    const target = { dataset: selectedDataset, generation: ++batchGenerationRef.current };
+    batchTargetRef.current = target;
+    setBatchTarget(target);
+  };
+  const selectedDirectory = selectedDataset?.localPath;
+  const copySelectedDirectory = async () => {
+    if (!selectedDirectory) return;
+    try {
+      await navigator.clipboard.writeText(selectedDirectory);
+      host.toast('success', '已复制目录路径');
+    } catch { host.toast('warning', '无法自动复制目录', '可选中完整路径后复制。'); }
+  };
   const dedupeGroups = dedupeResult?.groups ?? [];
   const legacyGroups = dedupeGroups.length > 0 ? [] : (dedupeResult?.duplicateGroups ?? []);
 
@@ -183,23 +237,26 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         </div>
       </div>
 
-      {datasets.length === 0 ? (
+      {listError ? <ErrorState description="暂时无法读取本机数据集。" onRetry={() => void loadList()} /> : !listLoaded ? <Skeleton label="正在读取数据集" /> : datasets.length === 0 ? (
         <Card elevated>
           <EmptyState title="暂无数据集" description="导入本地文件夹或压缩包" action={<Button variant="primary" onClick={() => setImportOpen(true)}>导入数据集</Button>} />
         </Card>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
           {datasets.map((ds) => (
-            <Card key={ds.name} elevated style={selected === ds.name ? { borderColor: 'var(--nova-accent)' } : undefined} className="cursor-pointer min-w-0" onClick={() => void loadDatasetDetail(ds.name)}>
+            <Card key={ds.id} elevated style={selectedDataset?.id === ds.id ? { borderColor: 'var(--nova-accent)' } : undefined} className="min-w-0">
               <CardContent className="space-y-2.5 p-4">
                 <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="text-[14px] font-semibold truncate">{ds.name}</div>
-                    <div className="text-xs mt-0.5 tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}>
+                  <button type="button" data-testid="dataset-open" data-dataset-id={ds.id}
+                    aria-label={`打开数据集 ${ds.name}`} aria-pressed={selectedDataset?.id === ds.id}
+                    className="min-w-0 flex-1 cursor-pointer rounded-md text-left" onClick={() => void loadDatasetDetail(ds.name)}>
+                    <span className="block text-sm font-semibold [overflow-wrap:anywhere]">{ds.name}</span>
+                    <span className="block text-xs mt-0.5 tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}>
                       {ds.imageCount} 张 · {(ds.totalBytes / (1024 * 1024)).toFixed(1)} MB
-                    </div>
-                  </div>
-                  <Button variant="ghost" size="sm" aria-label={`删除数据集 ${ds.name}`} onClick={(e) => { e.stopPropagation(); setDeletingTarget(ds); }}>
+                    </span>
+                  </button>
+                  <Button type="button" variant="ghost" size="sm" aria-label={`删除数据集 ${ds.name}`} disabled={busy || !ds.deleteTag}
+                    title={ds.deleteTag ? undefined : '无法核对数据集目录'} onClick={() => openDelete(ds)}>
                     <Trash2 className="w-3.5 h-3.5" />
                   </Button>
                 </div>
@@ -212,7 +269,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                     {ds.broken ? <Badge tone="danger">失效</Badge> : null}
                   </div>
                   {trainerAvailable && !ds.broken ? (
-                    <Button variant="secondary" size="sm" onClick={(e) => { e.stopPropagation(); void handleUseForTraining(ds); }}>
+                    <Button type="button" variant="secondary" size="sm" onClick={() => void handleUseForTraining(ds)}>
                       <Flame className="w-3.5 h-3.5" />用于炼丹
                     </Button>
                   ) : null}
@@ -226,9 +283,10 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       {selected ? (
         <div className="space-y-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-[15px] font-semibold truncate min-w-0">{selected}</h2>
+            <h2 className="min-w-0 max-w-full text-sm font-semibold [overflow-wrap:anywhere]">{selected}</h2>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <Button variant="secondary" size="sm" disabled={busy || !items.length} onClick={() => setBatchOpen(true)}><Sparkles className="w-3.5 h-3.5" />批量标注</Button>
+              <Button variant="secondary" size="sm" disabled={busy || !items.length || !selectedDataset || selectedDataset.broken}
+                onClick={beginCaptionBatch}><Sparkles className="w-3.5 h-3.5" />批量标注</Button>
               <Button variant="secondary" size="sm" disabled={busy || !items.length} onClick={() => void handleRunDedupe()}><Layers className="w-3.5 h-3.5" />去重检测</Button>
               {trainerAvailable && selectedDataset && !selectedDataset.broken ? (
                 <Button variant="primary" size="sm" onClick={() => void handleUseForTraining(selectedDataset)}><Flame className="w-3.5 h-3.5" />用于炼丹</Button>
@@ -236,6 +294,15 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
             </div>
           </div>
 
+          {selectedDirectory && (
+            <div className="flex min-w-0 items-start gap-2 text-xs" data-testid="dataset-selected-directory">
+              <div className="flex min-w-0 flex-1 flex-col gap-1 sm:flex-row sm:gap-2" style={{ color: 'var(--nova-text-secondary)' }}>
+                <span className="shrink-0 font-medium">本机目录</span>
+                <span className="min-w-0 select-text whitespace-pre-wrap font-mono [overflow-wrap:anywhere]">{selectedDirectory}</span>
+              </div>
+              <Button type="button" variant="ghost" size="sm" className="shrink-0" onClick={() => void copySelectedDirectory()}><Copy className="w-3.5 h-3.5" />复制路径</Button>
+            </div>
+          )}
           <DatasetHealthBar health={health} loading={healthLoading} />
 
           {dedupeGroups.length > 0 || legacyGroups.length > 0 ? (
@@ -248,10 +315,10 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                 {dedupeGroups.map((g) => (
                   <div key={g.id} className="flex flex-wrap items-center gap-1.5">
                     <Badge tone={g.kind === 'exact' ? 'danger' : 'warning'}>{g.kind === 'exact' ? '精确' : '近似'}</Badge>
-                    <span>{g.files.join(' · ')}</span>
+                    <span className="min-w-0 select-text [overflow-wrap:anywhere]">{g.files.join(' · ')}</span>
                   </div>
                 ))}
-                {legacyGroups.map((g, idx) => <div key={idx}>{g.join(' · ')}</div>)}
+                {legacyGroups.map((g, idx) => <div key={idx} className="select-text [overflow-wrap:anywhere]">{g.join(' · ')}</div>)}
               </div>
             </div>
           ) : null}
@@ -261,9 +328,12 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       ) : null}
 
       <DatasetImportModal open={importOpen} onClose={() => setImportOpen(false)} host={host} pluginId={pluginId} busy={busy} setBusy={setBusy} onImported={async (name) => { await loadList(); await loadDatasetDetail(name); }} />
-      <DatasetDeleteModal target={deletingTarget} busy={busy} onClose={() => setDeletingTarget(null)} onConfirm={confirmDelete} />
-      {selected ? (
-        <CaptionBatchModal open={batchOpen} onClose={() => setBatchOpen(false)} host={host} pluginId={pluginId} datasetName={selected} initialUndoAvailable={Boolean(health?.undoAvailable)} onApplied={() => loadDatasetDetail(selected)} />
+      <DatasetDeleteModal target={deletingTarget} busy={busy} onClose={closeDelete} onConfirm={() => confirmDelete(setBusy, clearRemovedSelection, loadList)} />
+      {activeBatch ? (
+        <CaptionBatchModal key={activeBatch.generation} open onClose={closeBatch} host={host} pluginId={pluginId}
+          datasetName={activeBatch.dataset.name} initialUndoAvailable={Boolean(health?.undoAvailable)}
+          isCurrentTarget={() => batchTargetRef.current === activeBatch}
+          onApplied={() => batchTargetRef.current === activeBatch ? loadDatasetDetail(activeBatch.dataset.name, true) : Promise.resolve()} />
       ) : null}
     </div>
   );

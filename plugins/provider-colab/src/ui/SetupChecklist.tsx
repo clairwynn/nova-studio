@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Download, Globe, Key, RefreshCw, Square, Wrench, XCircle } from 'lucide-react';
 import type { PluginClientHost } from '@nova/plugin-sdk';
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, InfoTooltip, SegmentedControl, TerminalLog } from '@nova/ui';
 import type { CliInstallState, EnvironmentReport, KeyringSlotStatus } from './types.js';
+import { ProviderActionDialog } from './ProviderActionDialog.js';
 
 interface SetupChecklistProps {
   host: PluginClientHost;
@@ -35,6 +36,8 @@ export const SetupChecklist: React.FC<SetupChecklistProps> = ({
     env.uvAvailable ? 'uv' : env.pipAvailable ? 'pip_user' : 'uv_install',
   );
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const actionPending = useRef(false);
+  const [clearLegacyOpen, setClearLegacyOpen] = useState(false);
 
   useEffect(() => {
     if (cliInstall.running) return;
@@ -49,13 +52,15 @@ export const SetupChecklist: React.FC<SetupChecklistProps> = ({
   const keyringBroken = Boolean(slotStatus && (!slotStatus.keyringAvailable || !slotStatus.ok));
 
   const runAction = async (key: string, fn: () => Promise<void>, failTitle: string) => {
-    if (anyBusy) return;
+    if (actionPending.current) return;
+    actionPending.current = true;
     setBusyKey(key);
     try {
       await fn();
     } catch (err) {
       host.toast('error', failTitle, err instanceof Error ? err.message : String(err));
     } finally {
+      actionPending.current = false;
       setBusyKey(null);
     }
   };
@@ -88,6 +93,7 @@ export const SetupChecklist: React.FC<SetupChecklistProps> = ({
     runAction('legacy', async () => {
       await host.fetchJson(`/api/plugins/${pluginId}/accounts/clear-legacy`, { method: 'POST', body: '{}' });
       host.toast('success', '已清理旧令牌');
+      setClearLegacyOpen(false);
       onRefresh();
     }, '清理失败');
 
@@ -252,7 +258,7 @@ export const SetupChecklist: React.FC<SetupChecklistProps> = ({
             </Button>
           ) : null}
           {env.wslOk && env.cliOk && slotStatus?.legacyTokenPresent ? (
-            <Button variant="secondary" size="sm" disabled={anyBusy} onClick={() => void handleClearLegacy()}>
+            <Button variant="secondary" size="sm" disabled={anyBusy} data-testid="provider-clear-legacy-token" onClick={() => setClearLegacyOpen(true)}>
               {busyKey === 'legacy' ? '清理中...' : '清理旧令牌'}
             </Button>
           ) : null}
@@ -272,6 +278,10 @@ export const SetupChecklist: React.FC<SetupChecklistProps> = ({
             </>
           ) : null}
         </div>
+        <ProviderActionDialog open={clearLegacyOpen} title="清理旧令牌" testId="provider-confirm-clear-legacy-token" confirmLabel="确认清理" busy={anyBusy}
+          onClose={() => setClearLegacyOpen(false)} onConfirm={handleClearLegacy}>
+          清理后，依赖这份旧令牌的 Colab CLI 需要重新登录。已保存的账号凭证会保留。
+        </ProviderActionDialog>
       </CardContent>
     </Card>
   );

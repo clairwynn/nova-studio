@@ -28,7 +28,7 @@ export const ComfyLinkedSelectionNotice: React.FC<{
         </div>
       </div>
       <div className="flex flex-wrap gap-2">
-        {onSync ? <Button type="button" variant="primary" size="sm" data-testid="btn-sync-linked-delivery" disabled={syncing} onClick={onSync}>{syncing ? '同步中…' : '同步到当前 ComfyUI'}</Button> : null}
+        {onSync ? <Button type="button" variant="primary" size="sm" data-testid="btn-sync-linked-delivery" disabled={syncing} onClick={onSync}>{syncing ? '同步中…' : '同步到会话'}</Button> : null}
         <Button type="button" variant="secondary" size="sm" data-testid="btn-clear-comfy-selection" onClick={clear}>清除选择</Button>
       </div>
     </CardContent>

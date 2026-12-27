@@ -249,10 +249,11 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
         </div>
       ) : null}
 
-      <Modal
+      <Modal dangerous
         open={confirmTarget !== null}
-        title="确认清理模型缓存？"
-        onClose={() => { if (!evictingKey) setConfirmTarget(null); }}
+        title="清理模型缓存"
+        closeDisabled={evictingKey !== null}
+        onClose={() => { if (!evictLockRef.current) setConfirmTarget(null); }}
       >
         {confirmTarget ? (
           <div className="space-y-4">
@@ -260,13 +261,13 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
               确认从持久化缓存卷中清理「{confirmTarget.name || confirmTarget.repoOrUrl}」（{fmtBytes(confirmTarget.sizeBytes)}）？清理后下次下载将重新回源拉取。
             </p>
             <div className="flex justify-end gap-2">
-              <Button variant="secondary" disabled={evictingKey !== null} onClick={() => setConfirmTarget(null)}>
+              <Button type="button" data-nova-cancel variant="secondary" disabled={evictingKey !== null} onClick={() => { if (!evictLockRef.current) setConfirmTarget(null); }}>
                 取消
               </Button>
               <Button
                 variant="danger"
                 disabled={evictingKey !== null}
-                data-testid="cache-evict-confirm"
+                type="button" data-nova-confirm data-testid="cache-evict-confirm"
                 onClick={() => void handleEvict()}
               >
                 {evictingKey ? '清理中...' : '确认清理'}

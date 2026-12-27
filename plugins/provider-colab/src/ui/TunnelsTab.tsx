@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Plus, ExternalLink, Copy, X, AlertTriangle } from 'lucide-react';
 import type { ComputeSession, PluginClientHost, PortForwardInfo } from '@nova/plugin-sdk';
+import { ProviderActionDialog } from './ProviderActionDialog.js';
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, InfoTooltip, Input, Modal, Select, StatusDot } from '@nova/ui';
 
 interface TunnelsTabProps {
@@ -20,6 +21,7 @@ export const TunnelsTab: React.FC<TunnelsTabProps> = ({
   onOpenModal,
 }) => {
   const [closing, setClosing] = useState<number | null>(null);
+  const [closeTarget, setCloseTarget] = useState<PortForwardInfo | null>(null);
 
   const handleClose = async (localPort: number) => {
     setClosing(localPort);
@@ -29,6 +31,7 @@ export const TunnelsTab: React.FC<TunnelsTabProps> = ({
         body: JSON.stringify({ localPort }),
       });
       host.toast('info', `已关闭本地端口 ${localPort}`);
+      setCloseTarget(null);
       onRefresh();
     } catch (err) {
       host.toast('error', '关闭转发失败', err instanceof Error ? err.message : String(err));
@@ -108,7 +111,7 @@ export const TunnelsTab: React.FC<TunnelsTabProps> = ({
                     variant="ghost"
                     size="sm"
                     disabled={closing === f.localPort}
-                    onClick={() => handleClose(f.localPort)}
+                    aria-label="关闭转发" onClick={() => setCloseTarget(f)}
                   >
                     <X className="w-3.5 h-3.5" />
                   </Button>
@@ -118,6 +121,10 @@ export const TunnelsTab: React.FC<TunnelsTabProps> = ({
           </div>
         )}
       </CardContent>
+      <ProviderActionDialog open={closeTarget !== null} title="关闭转发" confirmLabel="确认关闭" busy={closing !== null}
+        onClose={() => setCloseTarget(null)} onConfirm={async () => { if (closeTarget) await handleClose(closeTarget.localPort); }}>
+        本机端口 {closeTarget?.localPort} 的连接会关闭，云端会话继续运行。
+      </ProviderActionDialog>
     </Card>
   );
 };

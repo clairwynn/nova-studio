@@ -8,9 +8,8 @@ import {
   type HTMLAttributes,
   type InputHTMLAttributes,
   type ReactNode,
-  type RefObject,
 } from 'react';
-import { X, FolderOpen } from 'lucide-react';
+import { FolderOpen } from 'lucide-react';
 
 export const cn = (...classes: (string | false | null | undefined)[]): string => classes.filter(Boolean).join(' ');
 
@@ -32,19 +31,26 @@ const FIELD_S: CSSProperties = {
 };
 
 const BTN_V: Record<NonNullable<ButtonProps['variant']>, CSSProperties> = {
-  primary: { background: 'var(--nova-accent)', color: '#fff' },
+  primary: { background: 'var(--nova-primary-bg)', color: 'var(--nova-primary-fg)' },
   ink: { background: 'var(--nova-ink)', color: 'var(--nova-ink-fg)' },
-  danger: { background: 'var(--nova-red)', color: '#fff' },
+  danger: { background: 'var(--nova-danger-bg)', color: 'var(--nova-danger-fg)' },
   ghost: { background: 'transparent', color: 'var(--nova-text-secondary)' },
   secondary: { ...FIELD_S, boxShadow: 'var(--nova-shadow-sm)' },
 };
 
-export const Button: FC<ButtonProps> = ({ variant = 'secondary', size = 'md', className, style, ...rest }) => (
+const DISABLED_BUTTON: CSSProperties = {
+  background: 'var(--nova-surface-active)',
+  color: 'var(--nova-text-muted)',
+  borderColor: 'var(--nova-border)',
+};
+
+export const Button: FC<ButtonProps> = ({ variant = 'secondary', size = 'md', className, style, disabled, ...rest }) => (
   <button
     {...rest}
-    style={{ ...BTN_V[variant], ...style }}
+    disabled={disabled}
+    style={{ ...(disabled ? DISABLED_BUTTON : BTN_V[variant]), ...style }}
     className={cn(
-      'inline-flex items-center justify-center font-medium border border-transparent whitespace-nowrap shrink-0 transition select-none cursor-pointer hover:opacity-90 disabled:opacity-40',
+      'inline-flex items-center justify-center font-medium border border-transparent whitespace-nowrap shrink-0 transition select-none cursor-pointer enabled:hover:opacity-90 disabled:cursor-not-allowed',
       BTN_SZ[size],
       className,
     )}
@@ -88,12 +94,12 @@ export const CardTitle = mkEl('h3', 'text-sm font-semibold tracking-tight');
 export const CardContent = mkEl('div', 'p-5');
 
 const FIELD_CLS =
-  'w-full px-3 rounded-xl border text-[13px] outline-none transition focus:ring-2 focus:ring-[#007aff]/25 disabled:opacity-40';
+  'w-full px-3 rounded-xl border text-[13px] transition disabled:cursor-not-allowed disabled:opacity-75';
 export const Input = mkEl('input', `${FIELD_CLS} h-9 placeholder:text-[color:var(--nova-text-muted)]`, FIELD_S);
 export const Textarea = mkEl('textarea', `${FIELD_CLS} py-2 placeholder:text-[color:var(--nova-text-muted)]`, FIELD_S);
 export const Select = mkEl('select', `${FIELD_CLS} h-9`, FIELD_S);
 
-const DOT_C = { idle: 'var(--nova-text-muted)', active: 'var(--nova-green)', warning: 'var(--nova-amber)', error: 'var(--nova-red)' };
+const DOT_C = { idle: 'var(--nova-text-muted)', active: 'var(--nova-green-signal)', warning: 'var(--nova-amber-signal)', error: 'var(--nova-red-signal)' };
 
 export const StatusDot: FC<{ tone: keyof typeof DOT_C; pulse?: boolean; label?: string }> = ({ tone, pulse, label }) => (
   <span className="inline-flex items-center gap-1.5 text-xs font-medium">
@@ -105,9 +111,9 @@ export const StatusDot: FC<{ tone: keyof typeof DOT_C; pulse?: boolean; label?: 
 const BADGE_S: Record<string, CSSProperties> = {
   neutral: { background: 'var(--nova-surface-hover)', color: 'var(--nova-text-secondary)' },
   accent: { background: 'var(--nova-accent-soft)', color: 'var(--nova-accent)' },
-  success: { background: 'rgba(52,199,89,.14)', color: 'var(--nova-green)' },
-  warning: { background: 'rgba(255,149,0,.14)', color: 'var(--nova-amber)' },
-  danger: { background: 'rgba(255,59,48,.14)', color: 'var(--nova-red)' },
+  success: { background: 'var(--nova-green-soft)', color: 'var(--nova-green)' },
+  warning: { background: 'var(--nova-amber-soft)', color: 'var(--nova-amber)' },
+  danger: { background: 'var(--nova-red-soft)', color: 'var(--nova-red)' },
 };
 
 export const Badge: FC<{
@@ -115,32 +121,37 @@ export const Badge: FC<{
   tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'danger';
   className?: string;
 }> = ({ children, tone = 'neutral', className }) => (
-  <span style={BADGE_S[tone]} className={cn('inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium', className)}>
+  <span style={BADGE_S[tone]} className={cn('inline-flex min-w-0 items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium [overflow-wrap:anywhere]', className)}>
     {children}
   </span>
 );
 
-export const Switch: FC<{ checked: boolean; onChange: (next: boolean) => void; disabled?: boolean; label?: string }> = ({
+export const Switch: FC<{ checked: boolean; onChange: (next: boolean) => void; disabled?: boolean; label?: string; ariaLabel?: string }> = ({
   checked,
   onChange,
   disabled,
   label,
+  ariaLabel,
 }) => (
   <button
     type="button"
     role="switch"
+    aria-label={ariaLabel ?? label}
     aria-checked={checked}
     disabled={disabled}
     onClick={() => onChange(!checked)}
-    className="inline-flex items-center gap-2 shrink-0 cursor-pointer disabled:opacity-40 select-none"
+    className="inline-flex items-center gap-2 shrink-0 cursor-pointer disabled:cursor-not-allowed select-none"
   >
     <span
-      style={{ background: checked ? 'var(--nova-accent)' : 'var(--nova-border-strong)' }}
+      style={{ background: disabled ? 'var(--nova-surface-active)' : checked ? 'var(--nova-primary-bg)' : 'var(--nova-control-track)' }}
       className="inline-flex h-5 w-9 items-center rounded-full p-0.5 transition"
     >
-      <span className={cn('w-4 h-4 rounded-full bg-white shadow transition', checked && 'translate-x-4')} />
+      <span
+        style={{ background: disabled ? 'var(--nova-control-track)' : checked ? 'var(--nova-primary-fg)' : 'var(--nova-control-knob)' }}
+        className={cn('w-4 h-4 rounded-full shadow transition', checked && 'translate-x-4')}
+      />
     </span>
-    {label && <span className="text-[13px]">{label}</span>}
+    {label && <span className="text-[13px]" style={disabled ? { color: 'var(--nova-text-muted)' } : undefined}>{label}</span>}
   </button>
 );
 
@@ -189,243 +200,41 @@ export const MetricCard: FC<{ label: string; value: string | number; hint?: stri
       {dot && <StatusDot tone={dot} pulse={dot === 'active'} />}
     </div>
     <div className="text-2xl font-semibold tracking-tight tabular-nums">{value}</div>
-    {hint && <div className="text-[11px] mt-1 truncate" style={{ color: 'var(--nova-text-muted)' }}>{hint}</div>}
+    {hint && <div className="mt-1 text-xs [overflow-wrap:anywhere]" style={{ color: 'var(--nova-text-muted)' }}>{hint}</div>}
   </Card>
 );
 
-export interface OverlayLayerOptions {
-  open: boolean;
-  locked?: boolean;
-  containerRef: RefObject<HTMLElement | null>;
-  onKeyDown?: (e: KeyboardEvent) => void;
-}
-
-interface OverlayEntry {
-  l: boolean;
-  r: RefObject<HTMLElement | null>;
-  k?: (e: KeyboardEvent) => void;
-  o: boolean;
-  p: HTMLElement | null;
-}
-
-const FOCUSABLE = 'textarea,button,a[href],select,input,[tabindex]:not([tabindex="-1"])';
-const ENTER_BLOCK = 'textarea,button,a,select,[role=tooltip],[role=button],[contenteditable=true]';
-const stack: OverlayEntry[] = [];
-let winRef: Window | undefined;
-
-const getActive = (): HTMLElement | null => (globalThis.document?.activeElement as HTMLElement | null) ?? null;
-const hasMod = (e: KeyboardEvent): boolean => e.altKey || e.ctrlKey || e.metaKey;
-
-function onOverlayKey(e: KeyboardEvent): void {
-  const top = stack.at(-1);
-  if (!top || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
-  const k = e.key;
-  if (k === 'Tab' && !hasMod(e)) {
-    const root = top.r.current;
-    if (!root?.querySelectorAll) return;
-    e.preventDefault();
-    const list = [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
-      (el) =>
-        !(
-          (el as HTMLButtonElement).disabled ||
-          el.hidden ||
-          (el as HTMLInputElement).type === 'hidden' ||
-          el.tabIndex < 0 ||
-          el.getAttribute?.('aria-hidden') === 'true' ||
-          el.getClientRects?.().length === 0
-        ),
-    );
-    const n = list.length;
-    const d = e.shiftKey ? -1 : 1;
-    const i = list.indexOf(getActive() as HTMLElement);
-    (n ? list[((i < 0 ? (d < 0 ? 0 : -1) : i) + d + n) % n] : root)?.focus?.();
-  } else if (top.l) {
-    if (k === 'Escape') e.preventDefault();
-    if (k === 'Escape' || k === 'Enter') e.stopPropagation();
-  } else {
-    top.k?.(e);
-  }
-}
-
-function syncStack(entry: OverlayEntry, add?: boolean): void {
-  const i = stack.indexOf(entry);
-  if (i >= 0) stack.splice(i, 1);
-  if (add) stack.push(entry);
-  const w = stack.length ? globalThis.window : undefined;
-  if (winRef !== w) {
-    winRef?.removeEventListener('keydown', onOverlayKey);
-    w?.addEventListener('keydown', onOverlayKey);
-    winRef = w;
-  }
-}
-
-export const hasLockedOverlay = (): boolean => stack.some((e) => e.l);
-
-export function useOverlayLayer({ open, locked, containerRef, onKeyDown }: OverlayLayerOptions): void {
-  const e = useRef<OverlayEntry>({ l: false, r: containerRef, o: false, p: null }).current;
-  e.l = Boolean(locked);
-  e.r = containerRef;
-  e.k = onKeyDown;
-  if (open && !e.o) e.p = getActive();
-  e.o = open;
-
-  useEffect(() => {
-    if (!open) return;
-    const prev = e.p;
-    const root = e.r.current;
-    syncStack(e, true);
-    if (root && !root.contains?.(getActive())) root.focus?.();
-    return () => {
-      const top = stack.at(-1) === e;
-      syncStack(e);
-      if (top || (e.r.current ?? root)?.contains?.(getActive())) {
-        const nr = stack.at(-1)?.r.current;
-        const p = prev?.isConnected === false ? null : prev;
-        (stack.length ? (nr?.contains?.(p) ? p : nr) : p)?.focus?.();
-      }
-    };
-  }, [open]);
-}
-
-function isBlockedEnter(t: EventTarget | null): boolean {
-  const el = t as { tagName?: string; isContentEditable?: boolean; closest?: (s: string) => unknown } | null;
-  return Boolean(
-    el &&
-      (el.isContentEditable ||
-        (el.closest ? el.closest(ENTER_BLOCK) : el.tagName && ENTER_BLOCK.split(',', 4).includes(el.tagName.toLowerCase()))),
-  );
-}
-
-function useDialog(
-  open: boolean,
-  title: string,
-  onClose: () => void,
-  body: ReactNode,
-  asDrawer?: boolean,
-  extra?: string,
-  locked?: boolean,
-  onConfirm?: () => void,
-  confirmDisabled?: boolean,
-) {
-  const ref = useRef<HTMLElement>(null);
-  useOverlayLayer({
-    open,
-    locked,
-    containerRef: ref,
-    onKeyDown: (e) => {
-      const fn =
-        e.key === 'Escape'
-          ? onClose
-          : e.key === 'Enter' &&
-              onConfirm &&
-              !confirmDisabled &&
-              !e.repeat &&
-              !hasMod(e) &&
-              !e.shiftKey &&
-              !isBlockedEnter(e.target) &&
-              !isBlockedEnter(getActive())
-            ? onConfirm
-            : null;
-      if (fn) {
-        e.preventDefault();
-        e.stopPropagation();
-        fn();
-      }
-    },
-  });
-  if (!open) return null;
-  const close = () => {
-    if (!locked) onClose();
-  };
-  const Tag = (asDrawer ? 'aside' : 'div') as 'aside';
-  return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={title}
-      className={cn(
-        'fixed inset-0 z-50 flex bg-black/25 backdrop-blur-sm',
-        asDrawer ? 'justify-end' : 'items-center justify-center p-4',
-      )}
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) close();
-      }}
-    >
-      <Tag
-        ref={ref}
-        tabIndex={-1}
-        style={{
-          background: 'var(--nova-surface-elevated)',
-          borderColor: 'var(--nova-border)',
-          boxShadow: 'var(--nova-shadow-md)',
-        }}
-        className={cn(
-          'w-full flex flex-col outline-none',
-          asDrawer ? 'max-w-[380px] h-full border-l' : 'max-h-[90vh] rounded-2xl overflow-hidden border',
-          !asDrawer && extra,
-        )}
-      >
-        <div
-          style={{ borderColor: 'var(--nova-border)' }}
-          className="px-5 py-3.5 border-b flex items-center justify-between gap-3 shrink-0"
-        >
-          {asDrawer ? (
-            <div className="min-w-0">
-              <div className="text-sm font-semibold truncate">{title}</div>
-              {extra && <div className="text-xs mt-0.5 truncate" style={{ color: 'var(--nova-text-secondary)' }}>{extra}</div>}
-            </div>
-          ) : (
-            <h3 className="text-sm font-semibold min-w-0">{title}</h3>
-          )}
-          <Button type="button" variant="ghost" size="sm" disabled={locked} onClick={close} aria-label={asDrawer ? '关闭检查器' : '关闭弹窗'}>
-            <X className="w-4 h-4" />
-          </Button>
-        </div>
-        <div className={cn('flex-1 overflow-y-auto p-5', asDrawer && 'space-y-4')}>{body}</div>
-      </Tag>
-    </div>
-  );
-}
-
-export const InspectorDrawer: FC<{
-  open: boolean;
-  title: string;
-  subtitle?: string;
-  onClose: () => void;
-  children: ReactNode;
-}> = ({ open, title, subtitle, onClose, children }) => useDialog(open, title, onClose, children, true, subtitle);
-
-export interface ModalProps {
-  open: boolean;
-  title: string;
-  onClose: () => void;
-  children: ReactNode;
-  maxWidthClass?: string;
-  closeDisabled?: boolean;
-  onConfirm?: () => void;
-  confirmDisabled?: boolean;
-}
-
-export const Modal: FC<ModalProps> = ({
-  open,
-  title,
-  onClose,
-  children,
-  maxWidthClass = 'max-w-lg',
-  closeDisabled,
-  onConfirm,
-  confirmDisabled,
-}) => useDialog(open, title, onClose, children, false, maxWidthClass, closeDisabled, onConfirm, confirmDisabled);
+export { hasActiveOverlay, hasLockedOverlay, InspectorDrawer, isTopOverlay, Modal, renderOverlayPortal, useOverlayLayer } from './overlays.js';
+export type { ModalProps, OverlayLayerOptions } from './overlays.js';
 
 export const EmptyState: FC<{ title: string; description?: string; action?: ReactNode }> = ({ title, description, action }) => (
   <div className="py-12 px-6 text-center flex flex-col items-center justify-center min-w-0">
     <div className="text-sm font-semibold">{title}</div>
     {description && (
-      <p title={description} className="text-xs mt-1.5 w-full max-w-md truncate" style={{ color: 'var(--nova-text-secondary)' }}>
+      <p data-nova-empty-description="" title={description} className="mt-1.5 w-full max-w-md text-xs [overflow-wrap:anywhere]" style={{ color: 'var(--nova-text-secondary)' }}>
         {description}
       </p>
     )}
     {action && <div className="mt-4">{action}</div>}
+  </div>
+);
+
+export const Skeleton: FC<{ lines?: number; label?: string; className?: string }> = ({
+  lines = 3, label = '加载中', className,
+}) => (
+  <div role="status" className={cn('min-w-0 space-y-2', className)}>
+    <span className="sr-only">{label}</span>
+    {Array.from({ length: lines }, (_, index) => (
+      <div key={index} aria-hidden="true" className={cn('nova-skeleton h-9 rounded-xl', index === lines - 1 && 'w-3/4')} />
+    ))}
+  </div>
+);
+
+export const ErrorState: FC<{ title?: string; description: string; onRetry: () => void }> = ({
+  title = '加载失败', description, onRetry,
+}) => (
+  <div role="alert">
+    <EmptyState title={title} description={description} action={<Button type="button" onClick={onRetry}>重试</Button>} />
   </div>
 );
 
@@ -457,7 +266,7 @@ export const TerminalLog: FC<{
           </div>
         ))
       ) : (
-        <div className="opacity-50">暂无日志输出...</div>
+        <div>暂无日志输出...</div>
       )}
     </div>
   );

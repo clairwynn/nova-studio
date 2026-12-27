@@ -1,7 +1,7 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Monitor, RefreshCw } from 'lucide-react';
 import type { PluginClientHost } from '@nova/plugin-sdk';
-import { Button } from '@nova/ui';
+import { Button, ErrorState, Skeleton } from '@nova/ui';
 import { ComfyLauncher } from './ui/ComfyLauncher.js';
 import { ComfyRunningPanel } from './ui/ComfyRunningPanel.js';
 import { ComfyLinkedSelectionNotice } from './ui/ComfyLinkedSelectionNotice.js';
@@ -12,6 +12,13 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const selection = useComfyLinkedSelection(host, pluginId, typeof window === 'undefined' ? '' : window.location.search);
   const s = useComfyState(host, pluginId, selection.links);
   const linkedDelivery = selection.links?.deliverySelection;
+  const launchIntent = useRef<number | null>(null);
+  useEffect(() => {
+    const handoff = host.handoff;
+    if (!s.meta || handoff?.kind !== 'spotlight.comfy' || launchIntent.current === handoff.id) return;
+    launchIntent.current = handoff.id;
+    if (s.activeRun?.status === 'failed') s.handleBackToLauncher();
+  }, [host.handoff, s.activeRun, s.handleBackToLauncher, s.meta]);
 
   return (
     <div className="max-w-5xl mx-auto px-6 py-6 space-y-5">
@@ -31,7 +38,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
               onClick={() => void s.handleLaunchDesktop()}
             >
               <Monitor className="w-3.5 h-3.5" />
-              Comfy Desktop
+              本机 Comfy
             </Button>
           ) : null}
         </div>
@@ -66,7 +73,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           confirmingDrive={s.confirmingDrive}
           launchingDesktop={s.launchingDesktop}
         />
-      ) : (
+      ) : s.metaError ? <ErrorState description="暂时无法读取 ComfyUI 启动配置。" onRetry={() => void s.loadMetaAndPresets()} /> : !s.meta ? <Skeleton label="正在加载启动配置" /> : (
         <ComfyLauncher
           meta={s.meta}
           presets={s.presets}

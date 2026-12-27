@@ -65,9 +65,11 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, plugi
   const post = <T,>(path: string, body: BodyInit = '{}', headers?: HeadersInit) =>
     apiFetch<T>(`/api/core/plugins/${path}`, { method: 'POST', body, headers });
 
-  const done = (verb: string, detail: string, p?: PluginDescriptor) => {
-    if (p && p.status === 'error') toast('error', `${verb}激活失败`, p.lastError || detail);
-    else toast('success', `已${verb}`, detail);
+  const done = (verb: string, detail: string, p?: PluginDescriptor, subject?: string) => {
+    if (p && p.status === 'error') {
+      const reason = p.lastError ? detail + ' · ' + p.lastError : detail;
+      toast('error', verb + '激活失败', reason, subject);
+    } else toast('success', '已' + verb, detail, subject);
     onRefresh();
   };
 
@@ -92,7 +94,8 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, plugi
     return run(id, VERBS[action], async () => {
       try {
         const { plugin } = await post<{ plugin?: PluginDescriptor }>(`${encodeURIComponent(id)}/${action}`, forced ? '{"force":true}' : undefined);
-        done(VERBS[action], id, plugin);
+        const name = plugin?.manifest.name || plugins.find((item) => item.manifest.id === id)?.manifest.name || '插件';
+        done(VERBS[action], name, plugin, 'plugin:' + id);
       } catch (e) {
         if (!forced && (action === 'disable' || action === 'uninstall') && e instanceof ApiError && e.status === 409 && e.code === 'PLUGIN_IN_USE') {
           const runs = e.payload && (e.payload as { activeRuns?: ActiveRunSummary[] }).activeRuns;
@@ -118,8 +121,12 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, plugi
     <div className="space-y-3">
       {body}
       <div className="flex justify-end gap-2">
-        <Button disabled={busy} onClick={cancel}>取消</Button>
-        <Button variant="danger" disabled={busy} onClick={async () => { await act(id, action, forced); cancel(); }}>{label}</Button>
+        <Button data-nova-cancel disabled={busy} onClick={cancel}>取消</Button>
+        <Button variant="danger" disabled={busy} onClick={async () => {
+          if (busyRef.current) return;
+          await act(id, action, forced);
+          cancel();
+        }}>{label}</Button>
       </div>
     </div>
   );
@@ -194,11 +201,11 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, plugi
                 <div className="flex items-center justify-between gap-2 min-w-0">
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <StatusDot tone={p.status === 'disabled' ? 'idle' : p.status} />
-                    <span className="text-[15px] font-semibold truncate" title={name}>{name}</span>
+                    <span className="text-[15px] font-semibold min-w-0 [overflow-wrap:anywhere]">{name}</span>
                     <Badge className="tabular-nums">v{version}</Badge>
                     <Badge tone={isUser ? 'accent' : 'neutral'}>{isUser ? '外部' : '内置'}</Badge>
                   </div>
-                  <Switch aria-label={`启停 ${name}`} checked={p.enabled} disabled={busy} onChange={(next) => act(id, next ? 'enable' : 'disable')} />
+                  <Switch ariaLabel={`启停 ${name}`} checked={p.enabled} disabled={busy} onChange={(next) => act(id, next ? 'enable' : 'disable')} />
                 </div>
                 <div className="flex items-center gap-1.5 min-w-0">
                   <p className="text-xs truncate min-w-0" style={S_SEC}>{desc.short || '暂无说明'}</p>
@@ -225,20 +232,20 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, plugi
           })}
         </div>
       )}
-      <Modal open={!!force} closeDisabled={busyId !== null} onClose={closeForce} title={`确认${forceLabel}？`}>
+      <Modal dangerous open={!!force} closeDisabled={busyId !== null} onClose={closeForce} title={`确认${forceLabel}？`}>
         {force && confirmBox(
           closeForce, force[0], force[1], `仍要${forceLabel}`, true,
           notice('var(--nova-amber)', `${force[2].length} 个活跃任务占用 ${force[0]}，强制将中断`),
           <div className="space-y-2 max-h-40 overflow-y-auto">
             {force[2].map((r) => (
               <Card key={r.id} className="p-3 text-xs flex items-center justify-between gap-2 min-w-0">
-                <span className="truncate min-w-0">{r.title}</span><Badge tone="warning">{r.status}</Badge>
+                <span className="min-w-0 [overflow-wrap:anywhere]">{r.title}</span><Badge tone="warning">{r.status}</Badge>
               </Card>
             ))}
           </div>,
         )}
       </Modal>
-      <Modal open={!!uninstall} title="确认卸载？" closeDisabled={busyId !== null} onClose={() => setUninstall(null)}>
+      <Modal dangerous open={!!uninstall} title="确认卸载？" closeDisabled={busyId !== null} onClose={() => setUninstall(null)}>
         {uninstall && confirmBox(
           () => setUninstall(null), uninstall[0], 'uninstall', '确认卸载', false,
           <p className="text-xs break-words" style={S_SEC}>卸载 {uninstall[1]} ({uninstall[0]}) 将删除目录与数据</p>,

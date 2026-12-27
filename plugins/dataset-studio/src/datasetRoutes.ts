@@ -4,6 +4,7 @@ import type { DatasetRecord, PluginContext, PluginHttpResponse } from '@nova/plu
 import { invalidateDatasetHealthCache } from './analyzer.js';
 import { extractTarArchiveSafely, extractZipArchiveSafely } from './archiveImport.js';
 import type { CaptionUndoStore } from './captionUndo.js';
+import { DatasetDeleteConflict, datasetDeleteTag, removeConfirmedDataset } from './datasetDeletion.js';
 import {
   getImageMime,
   IMAGE_EXTS,
@@ -12,18 +13,17 @@ import {
   pathExistsOrSymlink,
   resolveSafeChildPath,
   resolveSingleSegmentChild,
-  safeDeleteDatasetDir,
   sanitizeDatasetName,
   scanDatasetStats,
 } from './utils.js';
 
-export type DatasetRecordWithImages = DatasetRecord & { imageCount: number; broken?: boolean };
+export type DatasetRecordWithImages = DatasetRecord & { imageCount: number; broken?: boolean; deleteTag?: string };
 
 export interface DatasetStoreHelpers {
   getRoot(): string;
-  readDatasetRecord(root: string, name: string): DatasetRecordWithImages | null;
+  readDatasetRecord(root: string, name: string, includeDeleteTag?: boolean): DatasetRecordWithImages | null;
   resolveExistingDir(rawName: string | undefined): { dir: string; name: string } | PluginHttpResponse;
-  listAll(): Promise<DatasetRecordWithImages[]>;
+  listAll(root?: string, includeDeleteTag?: boolean): Promise<DatasetRecordWithImages[]>;
 }
 
 export function createDatasetStoreHelpers(ctx: PluginContext): DatasetStoreHelpers {
@@ -34,7 +34,7 @@ export function createDatasetStoreHelpers(ctx: PluginContext): DatasetStoreHelpe
     return dir;
   };
 
-  const readDatasetRecord = (root: string, name: string): DatasetRecordWithImages | null => {
+  const readDatasetRecord = (root: string, name: string, includeDeleteTag = false): DatasetRecordWithImages | null => {
     const full = resolveSingleSegmentChild(root, name);
     if (!full) return null;
     let lst: fs.Stats;
@@ -56,18 +56,22 @@ export function createDatasetStoreHelpers(ctx: PluginContext): DatasetStoreHelpe
     } else if (!lst.isDirectory()) {
       return null;
     }
+    const importMode = isLink ? 'junction' : 'folder';
+    const deleteTag = includeDeleteTag ? datasetDeleteTag(root, name, importMode) : undefined;
     const stats = broken ? { fileCount: 0, imageCount: 0, totalBytes: 0 } : scanDatasetStats(full);
+    const currentTag = deleteTag && datasetDeleteTag(root, name, importMode) === deleteTag ? deleteTag : undefined;
     return {
       id: name,
       name,
       localPath: full,
-      importMode: isLink ? 'junction' : 'folder',
+      importMode,
       sourcePath: targetPath,
       fileCount: stats.fileCount,
       imageCount: stats.imageCount,
       totalBytes: stats.totalBytes,
       createdAt: Math.floor(lst.birthtimeMs || lst.mtimeMs),
       ...(broken ? { broken: true } : {}),
+      ...(currentTag ? { deleteTag: currentTag } : {}),
     };
   };
 
@@ -83,12 +87,11 @@ export function createDatasetStoreHelpers(ctx: PluginContext): DatasetStoreHelpe
     return { dir, name };
   };
 
-  const listAll = async (): Promise<DatasetRecordWithImages[]> => {
-    const root = getRoot();
+  const listAll = async (root = getRoot(), includeDeleteTag = false): Promise<DatasetRecordWithImages[]> => {
     const out: DatasetRecordWithImages[] = [];
     for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
       if (ent.name.startsWith('.')) continue;
-      const rec = readDatasetRecord(root, ent.name);
+      const rec = readDatasetRecord(root, ent.name, includeDeleteTag);
       if (rec) out.push(rec);
     }
     return out.sort((a, b) => b.createdAt - a.createdAt);
@@ -105,7 +108,10 @@ export function registerBaseDatasetRoutes(
   ctx.registerRoute({
     method: 'GET',
     path: '/list',
-    handler: async () => ({ body: { root: store.getRoot(), datasets: await store.listAll() } }),
+    handler: async () => {
+      const root = store.getRoot();
+      return { body: { root, datasets: await store.listAll(root, true) } };
+    },
   });
 
   ctx.registerRoute({
@@ -180,15 +186,26 @@ export function registerBaseDatasetRoutes(
     method: 'DELETE',
     path: '/:name',
     handler: async (req) => {
-      const dst = resolveSingleSegmentChild(store.getRoot(), req.params.name || '');
-      if (!dst || !pathExistsOrSymlink(dst)) {
-        return { status: 404, body: { ok: false, error: '数据集不存在' } };
+      const headers = req.headers ?? {};
+      const ifMatch = headers['if-match'];
+      const tag = typeof ifMatch === 'string' ? /^"([a-f0-9]{64})"$/.exec(ifMatch)?.[1] : undefined;
+      if (!tag && (ifMatch !== undefined || headers['x-nova-plugin-activation'] !== undefined)) {
+        return { status: 428, body: { ok: false, code: 'DATASET_DELETE_STALE', error: '请重新打开数据集的移除确认' } };
       }
-      invalidateDatasetHealthCache(dst);
-      undoStore.clear(dst);
-      const action = safeDeleteDatasetDir(dst);
-      ctx.events.emit({ type: 'dataset.changed' });
-      return { body: { ok: true, action } };
+      const root = store.getRoot();
+      const name = req.params.name || '';
+      const dst = resolveSingleSegmentChild(root, name);
+      if (!dst || (!tag && !pathExistsOrSymlink(dst))) return { status: 404, body: { ok: false, error: '数据集不存在' } };
+      try {
+        const { action } = removeConfirmedDataset(root, name, tag);
+        invalidateDatasetHealthCache(dst);
+        undoStore.clear(dst);
+        ctx.events.emit({ type: 'dataset.changed' });
+        return { body: { ok: true, action } };
+      } catch (error) {
+        if (!(error instanceof DatasetDeleteConflict)) throw error;
+        return { status: 412, body: { ok: false, code: 'DATASET_DELETE_STALE', error: error.message } };
+      }
     },
   });
 

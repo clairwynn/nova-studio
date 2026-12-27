@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Copy, ExternalLink, Key, Plus, Sparkles, Trash2 } from 'lucide-react';
 import type { ComputeSession, PluginClientHost } from '@nova/plugin-sdk';
 import { Badge, Button, Card, CardContent, CardHeader, EmptyState, InfoTooltip, Input, Modal, StatusDot } from '@nova/ui';
+import { ProviderActionDialog } from './ProviderActionDialog.js';
 import { formatCooldownBadge, type AccountWithCooldown, type AutoSelectResponseView, type CooldownEntryView } from './TopbarWidget.js';
 import type { KeyringSlotStatus, PendingOAuthState, SwitchImpactView } from './types.js';
 
@@ -31,6 +32,8 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   const [busy, setBusy] = useState(false); const [selecting, setSelecting] = useState(false);
   const [oauthLocal, setOauthLocal] = useState<PendingOAuthState | null>(pendingOAuth);
   const [authCode, setAuthCode] = useState(''); const [removeTarget, setRemoveTarget] = useState<AccountWithCooldown | null>(null);
+  const [clearLegacyOpen, setClearLegacyOpen] = useState(false);
+  const postPendingRef = useRef(false);
   const wasAddOpenRef = useRef(false); const oauthSeqRef = useRef(0);
 
   useEffect(() => {
@@ -65,7 +68,8 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   }, [addModalOpen, pendingOAuth, busy, startOAuth, forceReplaceOAuth]);
 
   const postAction = async (path: string, body: Record<string, unknown>, okMsg: string, failMsg: string, after?: () => void) => {
-    if (busy) return;
+    if (busy || postPendingRef.current) return;
+    postPendingRef.current = true;
     setBusy(true);
     try {
       await host.fetchJson(`/api/plugins/${pluginId}${path}`, { method: 'POST', body: JSON.stringify(body) });
@@ -73,6 +77,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
     } catch (err) {
       host.toast('error', failMsg, err instanceof Error ? err.message : String(err));
     } finally {
+      postPendingRef.current = false;
       setBusy(false);
     }
   };
@@ -131,7 +136,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
       {slotStatus?.legacyTokenPresent ? (
         <div style={{ background: 'rgba(255,149,0,0.09)', color: 'var(--nova-amber)' }} className="rounded-xl px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2"><AlertTriangle className="w-4 h-4 shrink-0" /><span>检测到旧版 token.json</span><InfoTooltip content="清理旧版 ~/.config/colab-cli/token.json 后方可启用多账号凭证库" /></div>
-          <Button variant="secondary" size="sm" disabled={locked} onClick={() => void postAction('/accounts/clear-legacy', {}, '已清理旧令牌', '清理失败')}>清理旧令牌</Button>
+          <Button variant="secondary" size="sm" disabled={locked} data-testid="provider-clear-legacy-token" onClick={() => setClearLegacyOpen(true)}>清理旧令牌</Button>
         </div>
       ) : null}
 
@@ -237,13 +242,17 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
         </div>
       </Modal>
 
-      <Modal open={removeTarget !== null} title="移除账号？" onClose={() => setRemoveTarget(null)} closeDisabled={busy}>
+      <ProviderActionDialog open={clearLegacyOpen} title="清理旧令牌" testId="provider-confirm-clear-legacy-token" confirmLabel="确认清理" busy={busy} onClose={() => setClearLegacyOpen(false)}
+        onConfirm={() => postAction('/accounts/clear-legacy', {}, '已清理旧令牌', '清理失败', () => setClearLegacyOpen(false))}>
+        清理后，依赖这份旧令牌的 Colab CLI 需要重新登录。已保存的账号凭证会保留。
+      </ProviderActionDialog>
+      <Modal dangerous open={removeTarget !== null} title="移除账号？" onClose={() => setRemoveTarget(null)} closeDisabled={busy}>
         {removeTarget ? (
           <div className="space-y-4">
             <p className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>将移除 <strong>{removeTarget.email}</strong> 的本地凭证，可随时重新登录。</p>
             <div className="flex justify-end gap-2">
-              <Button variant="secondary" disabled={busy} onClick={() => setRemoveTarget(null)}>取消</Button>
-              <Button variant="danger" disabled={busy} onClick={() => void postAction('/accounts/remove', { accountId: removeTarget.id }, '已移除账号', '移除失败', () => setRemoveTarget(null))}>{busy ? '移除中...' : '确认移除'}</Button>
+              <Button type="button" data-nova-cancel variant="secondary" disabled={busy} onClick={() => setRemoveTarget(null)}>取消</Button>
+              <Button type="button" data-nova-confirm variant="danger" disabled={busy} onClick={() => void postAction('/accounts/remove', { accountId: removeTarget.id }, '已移除账号', '移除失败', () => setRemoveTarget(null))}>{busy ? '移除中...' : '确认移除'}</Button>
             </div>
           </div>
         ) : null}
@@ -262,7 +271,7 @@ const Metric: React.FC<{ label: string; value: string; small?: boolean }> = ({ l
 export const SwitchAccountModal: React.FC<{
   impact: SwitchImpactView | null; busy: boolean; onClose: () => void; onConfirm: () => void;
 }> = ({ impact, busy, onClose, onConfirm }) => (
-  <Modal open={impact !== null} title="切换账号？" onClose={onClose} closeDisabled={busy}>
+  <Modal dangerous open={impact !== null} title="切换账号？" onClose={onClose} closeDisabled={busy}>
     {impact ? (
       <div className="space-y-4">
         <p className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>切换活跃账号至 <strong>{impact.targetAccount.email}</strong></p>
@@ -278,8 +287,8 @@ export const SwitchAccountModal: React.FC<{
           </div>
         ) : null}
         <div className="flex justify-end gap-2">
-          <Button variant="secondary" disabled={busy} onClick={onClose}>取消</Button>
-          <Button variant="primary" disabled={busy} onClick={onConfirm}>{busy ? '切换中...' : '确认切换'}</Button>
+          <Button type="button" data-nova-cancel variant="secondary" disabled={busy} onClick={onClose}>取消</Button>
+          <Button type="button" data-nova-confirm variant="primary" disabled={busy} onClick={onConfirm}>{busy ? '切换中...' : '确认切换'}</Button>
         </div>
       </div>
     ) : null}

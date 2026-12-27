@@ -153,11 +153,16 @@ describe('QuitGuardModal React 19 render, 0012 bindings, interactive behavior, a
     expect(renderToStaticMarkup(React.createElement(QuitGuardModal))).toBe('');
     const queryClient = new QueryClient();
     try {
-      const html = renderToStaticMarkup(React.createElement(
+      const renderHost = (children: React.ReactNode) => renderToStaticMarkup(React.createElement(
         QueryClientProvider, { client: queryClient },
-        React.createElement(ToastProvider, null, React.createElement(EventStreamProvider, null, React.createElement(QuitGuardModal))),
+        React.createElement(ToastProvider, null, React.createElement(EventStreamProvider, null, children)),
       ));
-      expect([html.includes('fixed top-12 right-4'), html.includes('role="dialog"')]).toEqual([true, false]);
+      const content = React.createElement('main', null, '工作台内容');
+      const html = renderHost(React.createElement(React.Fragment, null, content, React.createElement(QuitGuardModal)));
+      expect(html).toContain('<main>工作台内容</main>');
+      expect(html).toBe(renderHost(content));
+      expect(html).not.toContain('role="dialog"');
+      expect(html).not.toContain('data-testid="toast-region"');
     } finally { queryClient.clear(); }
   });
 

@@ -73,6 +73,15 @@ const SafeRelativeEntrySchema = z
     '插件入口路径必须为插件目录内的相对安全路径',
   );
 
+const SpotlightReadPathSchema = z.string().max(100).regex(/^\/(?:[a-z0-9][a-z0-9._-]*)(?:\/[a-z0-9][a-z0-9._-]*)*$/u);
+
+const SpotlightContributionsSchema = z.object({
+  datasetList: SpotlightReadPathSchema.optional(),
+  trainingCatalog: SpotlightReadPathSchema.optional(),
+  accountOverview: SpotlightReadPathSchema.optional(),
+  launch: z.boolean().optional(),
+});
+
 export const PluginManifestSchema = z
   .object({
     id: z.string().regex(/^[a-z0-9][a-z0-9.-]{1,62}[a-z0-9]$/, '插件 ID 仅允许小写字母、数字、点与连字符'),
@@ -92,6 +101,7 @@ export const PluginManifestSchema = z
         group: PluginGroupSchema.optional(),
         navItems: z.array(PluginNavItemSchema).default([]),
         topbarWidget: z.boolean().default(false),
+        spotlight: SpotlightContributionsSchema.optional(),
         settings: z.array(SettingsFieldSchema).default([]),
       })
       .default({}),
@@ -156,11 +166,19 @@ export const PluginManifestSchema = z
       }
       settingKeys.add(field.key);
     });
-    if ((data.contributes.navItems.length > 0 || data.contributes.topbarWidget) && !data.entry.client) {
+    if ((data.contributes.navItems.length > 0 || data.contributes.topbarWidget || data.contributes.spotlight) && !data.entry.client) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['entry', 'client'],
         message: '声明了导航项或顶栏挂件时，必须提供 entry.client 前端入口',
+      });
+    }
+    const spotlight = data.contributes.spotlight;
+    if ((spotlight?.datasetList || spotlight?.trainingCatalog || spotlight?.accountOverview) && !data.entry.server) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['entry', 'server'],
+        message: 'Spotlight 查询需要插件服务入口',
       });
     }
   });

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Download, Globe, HardDrive, Loader2, Plus, RefreshCw, Search, ShieldCheck, Trash2, XCircle, Zap } from 'lucide-react';
 import type { CloudDownloadProgress, ModelAssetRole, PluginClientHost } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, EmptyState, Input, Modal, ProgressBar, Select, Switch, Tabs } from '@nova/ui';
+import { Badge, Button, Card, CardContent, EmptyState, ErrorState, Input, Modal, ProgressBar, Select, Skeleton, Switch, Tabs } from '@nova/ui';
 import { CacheTab, fmtBytes } from './CacheTab.js';
 import { SourceFavoriteActions, useFavoriteTargets } from './SourceFavoriteActions.js';
 import { EMPTY_FORM, validateDraft, type DraftForm } from './sourceDraft.js';
@@ -142,9 +142,9 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         <div className="flex flex-wrap items-center gap-3">
           <h1 className="text-[22px] font-semibold tracking-tight">模型与存储</h1>
           <div className="flex flex-wrap items-center gap-1.5">
-            <Badge tone={status ? 'success' : 'neutral'}><ShieldCheck className="w-3 h-3" />{status ? (usingMirror ? 'HF 就绪 · 镜像' : 'HF 就绪') : 'HF 待检测'}</Badge>
-            <Badge tone={status ? 'success' : 'neutral'}><Globe className="w-3 h-3" />{status ? 'ModelScope 就绪' : 'ModelScope 待检测'}</Badge>
-            <Badge tone={status?.civitaiTokenConfigured ? 'success' : 'warning'}>{status ? (status.civitaiTokenConfigured ? 'Civitai 已配置 Token' : 'Civitai 未配置 Token') : 'Civitai 待检测'}</Badge>
+            <Badge tone={status ? 'success' : 'neutral'}><ShieldCheck className="w-3 h-3" />{status ? (usingMirror ? 'HF 镜像源' : 'HF 官方源') : 'HF 配置加载中'}</Badge>
+            <Badge tone={status ? 'success' : 'neutral'}><Globe className="w-3 h-3" />{status ? 'ModelScope 源' : 'ModelScope 配置加载中'}</Badge>
+            <Badge tone={status?.civitaiTokenConfigured ? 'success' : 'warning'}>{status ? (status.civitaiTokenConfigured ? 'Civitai 已配置凭证' : 'Civitai 缺少凭证') : 'Civitai 待检测'}</Badge>
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -169,7 +169,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
               {status ? <span className="text-xs tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}>并发 {status.downloadConcurrency}</span> : null}
             </div>
           </div>
-          {loadError ? <Card elevated><CardContent className="flex items-center justify-between gap-3"><span className="text-xs" style={{ color: 'var(--nova-red)' }}>读取失败：{loadError}</span><Button variant="secondary" size="sm" onClick={() => void loadSources()}>重试</Button></CardContent></Card> : null}
+          {loadError ? <ErrorState description="暂时无法读取模型来源。" onRetry={() => void loadSources()} /> : !status ? <Skeleton label="正在加载模型来源" /> : null}
           {progressList.length > 0 ? (
             <Card elevated><CardContent className="space-y-3">
               {progressList.map((p) => (
@@ -183,7 +183,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
               ))}
             </CardContent></Card>
           ) : null}
-          {filteredSources.length === 0 ? (
+          {!status || loadError ? null : filteredSources.length === 0 ? (
             <Card elevated><EmptyState title={sources.length === 0 ? '暂无收藏的模型源' : '没有匹配的模型源'} action={<Button variant="primary" onClick={openAddModal}><Plus className="w-3.5 h-3.5" />添加模型源</Button>} /></Card>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -193,8 +193,8 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                   <Card key={entry.id} elevated><CardContent className="space-y-3">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 space-y-1">
-                        <div className="flex items-center gap-2 min-w-0"><HardDrive className="w-3.5 h-3.5 flex-shrink-0" style={{ color: 'var(--nova-text-muted)' }} /><span className="text-[14px] font-semibold truncate">{entry.name}</span></div>
-                        <div className="text-xs font-mono truncate" title={entry.repoOrUrl} style={{ color: 'var(--nova-text-secondary)' }}>{entry.repoOrUrl}{entry.filename ? ` · ${entry.filename}` : ''}</div>
+                        <div className="flex items-center gap-2 min-w-0"><HardDrive className="w-3.5 h-3.5 flex-shrink-0" style={{ color: 'var(--nova-text-muted)' }} /><span className="text-sm font-semibold [overflow-wrap:anywhere]">{entry.name}</span></div>
+                        <div className="text-xs font-mono [overflow-wrap:anywhere]" title={entry.repoOrUrl} style={{ color: 'var(--nova-text-secondary)' }}>{entry.repoOrUrl}{entry.filename ? ` · ${entry.filename}` : ''}</div>
                       </div>
                       <Button variant="ghost" size="sm" disabled={isBusy} aria-label={`删除 ${entry.name}`} onClick={() => setDeleting(entry)}><Trash2 className="w-3.5 h-3.5" /></Button>
                     </div>
@@ -203,7 +203,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                       {hitCount > 0 ? <Badge tone="success"><Zap className="w-3 h-3" />缓存命中</Badge> : null}
                       {entry.tags.map((tag) => <Badge key={tag} tone="neutral">{tag}</Badge>)}
                     </div>
-                    {check ? <div className="flex items-center gap-1.5 text-xs" style={{ color: check.ok ? 'var(--nova-green)' : 'var(--nova-red)' }}>{check.ok ? <CheckCircle2 className="w-3.5 h-3.5 flex-shrink-0" /> : <XCircle className="w-3.5 h-3.5 flex-shrink-0" />}<span className="truncate tabular-nums" title={check.detail}>{check.statusCode ? `[${check.statusCode}] ` : ''}{check.detail}</span></div> : null}
+                    {check ? <div className="flex items-center gap-1.5 text-xs" style={{ color: check.ok ? 'var(--nova-green)' : 'var(--nova-red)' }}>{check.ok ? <CheckCircle2 className="w-3.5 h-3.5 flex-shrink-0" /> : <XCircle className="w-3.5 h-3.5 flex-shrink-0" />}<span className="min-w-0 tabular-nums [overflow-wrap:anywhere]" title={check.detail}>{check.statusCode ? `[${check.statusCode}] ` : ''}{check.detail}</span></div> : null}
                     <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
                       <SourceFavoriteActions host={host} entry={entry} targets={{ ...favoriteTargets, trainer: favoriteTargets.trainer && status?.trainFavoritesAvailable === true }} />
                       <Button variant="secondary" size="sm" disabled={isBusy} onClick={() => void handleCheck(entry)}>{busyKey === `chk:${entry.id}` ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Globe className="w-3.5 h-3.5" />}检测可达性</Button>
@@ -228,8 +228,8 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           <div className="flex justify-end gap-2 pt-2"><Button variant="secondary" disabled={busyKey === 'create'} onClick={() => setAddOpen(false)}>取消</Button><Button variant="primary" disabled={Boolean(formError) || isBusy} onClick={() => void handleCreate()}>{busyKey === 'create' ? '保存中...' : '保存'}</Button></div>
         </div>
       </Modal>
-      <Modal open={deleting !== null} title="确认移除模型源？" onClose={() => { if (!busyKey?.startsWith('del:')) setDeleting(null); }}>
-        {deleting ? <div className="space-y-4"><p className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>确认移除收藏「{deleting.name}」？此操作不会删除云端已有文件。</p><div className="flex justify-end gap-2"><Button variant="secondary" disabled={isBusy} onClick={() => setDeleting(null)}>取消</Button><Button variant="danger" disabled={isBusy} onClick={() => void handleDelete()}>确认移除</Button></div></div> : null}
+      <Modal dangerous open={deleting !== null} title="移除模型来源" closeDisabled={isBusy} onClose={() => { if (!busyRef.current) setDeleting(null); }}>
+        {deleting ? <div className="space-y-4"><p className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>确认移除收藏「{deleting.name}」？此操作不会删除云端已有文件。</p><div className="flex justify-end gap-2"><Button type="button" data-nova-cancel variant="secondary" disabled={isBusy} onClick={() => { if (!busyRef.current) setDeleting(null); }}>取消</Button><Button type="button" data-nova-confirm variant="danger" disabled={isBusy} onClick={() => void handleDelete()}>确认移除</Button></div></div> : null}
       </Modal>
     </div>
   );

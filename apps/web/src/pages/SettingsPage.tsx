@@ -2,7 +2,7 @@ import React, { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { RefreshCw, Save } from 'lucide-react';
 import type { PluginDiagnosticItem, SettingsField } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, InfoTooltip, SchemaForm } from '@nova/ui';
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, hasActiveOverlay, InfoTooltip, SchemaForm, Skeleton } from '@nova/ui';
 import { apiFetch } from '../lib/api.js';
 import { pickDirectory, pickFile } from '../lib/desktopBridge.js';
 import { useTheme } from '../lib/theme.js';
@@ -138,7 +138,8 @@ export const SettingsPage: React.FC = () => {
           </CardContent>
         </Card>
       )}
-      {(qErr || q.isLoading) && (
+      {q.isLoading && !qErr && <Card elevated><CardContent><Skeleton lines={4} label="加载设置" /></CardContent></Card>}
+      {qErr && (
         <Card elevated>
           <CardContent className="flex items-center justify-between gap-3 text-xs">
             <span role={qErr ? 'alert' : undefined} className="break-words min-w-0" style={{ color: qErr ? RED : SEC }}>
@@ -151,7 +152,13 @@ export const SettingsPage: React.FC = () => {
       {(q.data?.scopes ?? []).map((s) => {
         const id = s.scope, ps = s.pluginStatus, dirty = dirtyKeys[id], vals = dirty ? { ...s.values, ...dirty } : s.values, errs = collectErrors(s.fields, vals), busy = savingScope === id;
         return (
-          <Card key={id} elevated>
+          <Card key={id} elevated onKeyDown={(event) => {
+            if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229
+                || event.repeat || event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey)
+                || event.key.toLowerCase() !== 's' || hasActiveOverlay()) return;
+            event.preventDefault();
+            if (dirty) void onSave(s, vals, errs);
+          }}>
             <CardHeader>
               <div className="flex items-center gap-2 flex-wrap min-w-0 flex-1">
                 <CardTitle>{s.title}</CardTitle>

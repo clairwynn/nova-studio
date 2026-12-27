@@ -137,6 +137,7 @@ export interface WorkflowQueueItem {
   handledTerminalRunIds: string[];
   settledRunIds: string[];
   cancelRequested: boolean;
+  cancelRequestStatus?: 'pending' | 'accepted' | 'failed';
   userCancelled: boolean;
   lastError: string | null;
   blockedReason: string | null;

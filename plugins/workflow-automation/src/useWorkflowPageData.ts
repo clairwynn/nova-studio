@@ -7,6 +7,7 @@ interface DatasetsResponse { ok?: boolean; datasets?: DatasetOption[]; error?: s
 
 export function useWorkflowPageData(host: PluginClientHost, pluginId: string) {
   const [state, setState] = useState<WorkflowStateSnapshot | null>(null);
+  const [stateError, setStateError] = useState(false);
   const [datasets, setDatasets] = useState<DatasetOption[]>([]);
   const [datasetsLoaded, setDatasetsLoaded] = useState(false);
   const [datasetsError, setDatasetsError] = useState<string | null>(null);
@@ -16,9 +17,9 @@ export function useWorkflowPageData(host: PluginClientHost, pluginId: string) {
     const reqId = ++stateReqRef.current;
     try {
       const next = await host.fetchJson<WorkflowStateSnapshot>(`/api/plugins/${pluginId}/state`);
-      if (reqId === stateReqRef.current) setState(next);
-    } catch (err) {
-      if (reqId === stateReqRef.current) host.toast('error', '读取自动化队列失败', err instanceof Error ? err.message : String(err));
+      if (reqId === stateReqRef.current) { setState(next); setStateError(false); }
+    } catch {
+      if (reqId === stateReqRef.current) setStateError(true);
     }
   }, [host, pluginId]);
 
@@ -40,5 +41,5 @@ export function useWorkflowPageData(host: PluginClientHost, pluginId: string) {
   const loadAll = useCallback(() => { void loadState(); void loadDatasets(); }, [loadState, loadDatasets]);
 
   const invalidate = useCallback(() => { dsReqRef.current++; stateReqRef.current++; }, []);
-  return { invalidate, state, datasets, datasetsLoaded, datasetsError, loadAll, loadDatasets, loadState };
+  return { invalidate, state, stateError, datasets, datasetsLoaded, datasetsError, loadAll, loadDatasets, loadState };
 }

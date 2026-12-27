@@ -47,6 +47,7 @@ export const WorkflowQueueItemSchema = z.object({
   handledTerminalRunIds: z.array(z.string()),
   settledRunIds: z.array(z.string()).default([]),
   cancelRequested: z.boolean().default(false),
+  cancelRequestStatus: z.enum(['pending', 'accepted', 'failed']).optional().catch(undefined),
   userCancelled: z.boolean(),
   lastError: z.string().nullable(),
   blockedReason: z.string().nullable(),

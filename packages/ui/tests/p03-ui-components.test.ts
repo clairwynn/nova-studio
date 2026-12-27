@@ -227,11 +227,12 @@ describe('InfoTooltip, EmptyState, Modal, Button & SchemaForm P03 rendering cont
     expect(html).not.toContain('role="tooltip"');
   });
 
-  it('enforces single-line truncate on EmptyState, nowrap on Button, and closeDisabled on Modal', () => {
+  it('wraps full EmptyState copy and preserves Button labels and Modal close protection', () => {
     const emptyHtml = renderHtml(React.createElement(EmptyState, {
       title: '暂无任务', description: '导入数据集或启动训练后在此查看进度', action: React.createElement(Button, null, '新建'),
     }));
-    for (const tok of ['truncate', 'title="导入数据集或启动训练后在此查看进度"', 'whitespace-nowrap']) expect(emptyHtml).toContain(tok);
+    for (const tok of ['[overflow-wrap:anywhere]', 'title="导入数据集或启动训练后在此查看进度"', '>导入数据集或启动训练后在此查看进度</p>', 'whitespace-nowrap']) expect(emptyHtml).toContain(tok);
+    expect(emptyHtml).not.toMatch(/<p\b[^>]*\btruncate\b/);
 
     expect(renderHtml(React.createElement(Modal, { open: false, title: '隐藏', onClose: () => {}, children: 'x' }))).toBe('');
     const locked = renderHtml(React.createElement(Modal, {

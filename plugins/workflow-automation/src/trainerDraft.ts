@@ -5,7 +5,7 @@ type TrainerConfig = Record<string, unknown> & {
   datasetId: string; datasetProviderId: string; engineId: string; jobName: string;
   learningRate: number; loraRank: number; steps: number;
 };
-export interface TrainerDraft { mode: 'queue' | 'grid'; draft: TrainerConfig; estimatedCu: number | null; autoRelayOnDisconnect: boolean }
+export interface TrainerDraft { mode: 'queue' | 'grid'; draft: TrainerConfig; estimatedCu: number | null; autoRelayOnDisconnect: boolean; engineLabel?: string; profileLabel?: string }
 
 const hasText = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
 const positive = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0;
@@ -24,7 +24,7 @@ function isTransferable(value: unknown, depth = 0): boolean {
 
 export function readTrainerDraft(handoff?: PluginClientHost['handoff']): TrainerDraft | null {
   if (handoff?.kind !== 'trainer.workflow-draft') return null;
-  const { draft: raw, mode, estimatedCu, autoRelayOnDisconnect } = handoff.payload;
+  const { draft: raw, mode, estimatedCu, autoRelayOnDisconnect, engineLabel, profileLabel } = handoff.payload;
   if ((mode !== 'queue' && mode !== 'grid') || !raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const draft = raw as Record<string, unknown>;
   if (!hasText(draft.datasetId) || !hasText(draft.datasetProviderId) || !hasText(draft.engineId) || !hasText(draft.jobName)
@@ -33,7 +33,9 @@ export function readTrainerDraft(handoff?: PluginClientHost['handoff']): Trainer
       || !positive(draft.steps) || !Number.isInteger(draft.steps) || !isTransferable(draft)) return null;
   if ((draft.storageFavorite !== undefined || draft.storageFavoriteIdentity !== undefined)
       && (!hasText(draft.storageFavorite) || !hasText(draft.storageFavoriteIdentity) || !/^[a-f0-9]{64}$/.test(draft.storageFavoriteIdentity))) return null;
-  return { mode, draft: draft as TrainerConfig, estimatedCu: typeof estimatedCu === 'number' && Number.isFinite(estimatedCu) && estimatedCu >= 0 ? estimatedCu : null, autoRelayOnDisconnect: autoRelayOnDisconnect === true };
+  const label = (value: unknown): string | undefined => hasText(value) && value.length <= 120 && !credentialText.test(value) ? value.trim() : undefined;
+  return { mode, draft: draft as TrainerConfig, estimatedCu: typeof estimatedCu === 'number' && Number.isFinite(estimatedCu) && estimatedCu >= 0 ? estimatedCu : null,
+    autoRelayOnDisconnect: autoRelayOnDisconnect === true, engineLabel: label(engineLabel), profileLabel: label(profileLabel) };
 }
 
 export function datasetSelectionKey(dataset: DatasetOption): string { return JSON.stringify([dataset.providerId ?? '', dataset.id]); }

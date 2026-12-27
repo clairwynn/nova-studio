@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, CheckCircle2, Clock, Copy, FolderOpen, Image, Package, RefreshCw, RotateCcw, Shield, Sparkles, XCircle,
 } from 'lucide-react';
@@ -12,7 +12,7 @@ import {
 export interface DeliveryCompleteCardProps {
   host: PluginClientHost; pluginId?: string; run: RunRecord; samples: readonly SamplePreviewItem[];
   latestCheckpoint?: string | null; deliveredLoraFiles?: readonly string[]; hasComfyUi?: boolean;
-  onReproduceRun: () => void; onNavigate?: (path: string) => void;
+  onReproduceRun: () => void; showReproduceAction?: boolean; onNavigate?: (path: string) => void;
   onDeliveryUpdated?: (run?: RunRecord, deliveryState?: RunDeliveryState) => void;
 }
 interface ActionFeedback { tone: 'success' | 'info' | 'warning' | 'error'; text: string }
@@ -67,10 +67,11 @@ const pickBestSample = (samples: readonly SamplePreviewItem[]): SamplePreviewIte
   samples.reduce<SamplePreviewItem | null>((best, s) => (!best || s.step > best.step || (s.step === best.step && s.promptIndex < best.promptIndex) ? s : best), null);
 
 export const DeliveryCompleteCard: React.FC<DeliveryCompleteCardProps> = ({
-  host, pluginId, run, samples, latestCheckpoint, deliveredLoraFiles, hasComfyUi, onReproduceRun, onNavigate, onDeliveryUpdated,
+  host, pluginId, run, samples, latestCheckpoint, deliveredLoraFiles, hasComfyUi, onReproduceRun, showReproduceAction = true, onNavigate, onDeliveryUpdated,
 }) => {
   const [busy, setBusy] = useState<'folder' | 'comfy' | 'retry' | null>(null), [previewFailed, setPreviewFailed] = useState(false);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
+  const actionPending = useRef(false);
   useEffect(() => { setPreviewFailed(false); setFeedback(null); }, [run.id]);
   const metrics = getRunMetrics(run), ds = metrics.deliveryState ?? null, resolvedPluginId = pluginId || run.pluginId || 'nova.trainer-studio';
   const hasLocal = Boolean(metrics.localOutputPath), hasDrive = Boolean(metrics.driveOutputPath);
@@ -90,9 +91,9 @@ export const DeliveryCompleteCard: React.FC<DeliveryCompleteCardProps> = ({
     : '重试归档交付';
   const retryHint = needsLocalRecovery
     ? (ds?.manifestPath
-      ? '请按提示恢复原始副本。重试时会根据冻结清单逐项核验。'
-      : '重试时会从原云端会话重新收集训练产物，核验通过后再归档。')
-    : '已完成目标不会重复覆写，点击重试仅补齐失败目标。';
+      ? '恢复原始副本后按交付清单重新核验。此操作只处理本轮产物。'
+      : '从原云端会话重新收集本轮产物，核验后再归档。')
+    : '本轮权重已核验。重试仅补齐未完成的归档位置。';
   const showCompleteCard = run.status !== 'failed' && Boolean(run.status === 'completed' || ds?.deliveryVerified || hasLocal || hasDrive || allFiles.length > 0);
   if (!showRetryCard && !showCompleteCard) return null;
   const primaryRaw = ds?.primaryWeight?.file || allFiles[0] || latestCheckpoint || '', primaryName = extractSampleFileName(primaryRaw) || '未检测到权重文件';
@@ -106,11 +107,18 @@ export const DeliveryCompleteCard: React.FC<DeliveryCompleteCardProps> = ({
   const comfyDisabled = !hasComfyUi || !canSendVerifiedWeight || busy !== null;
   const comfyTooltip = !hasComfyUi ? '未启用 ComfyUI 插件（nova.workload-comfyui），请前往插件中心启用后再发送验丹'
     : !canSendVerifiedWeight ? '当前交付无可同步的已核验权重' : `发送 ${primaryName} 至 ComfyUI 验丹`;
-  const copyPath = (text: string) => { if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) void navigator.clipboard.writeText(text).then(() => host.toast('success', '已复制路径', text)).catch(() => {}); };
+  const copyPath = async (text: string) => {
+    try {
+      if (typeof navigator === 'undefined' || !navigator.clipboard) throw new Error('clipboard unavailable');
+      await navigator.clipboard.writeText(text);
+      host.toast('success', '已复制路径', text);
+    } catch { host.toast('warning', '无法自动复制路径', '可选中完整路径后复制。'); }
+  };
   const runAction = async (kind: 'folder' | 'comfy' | 'retry', errTitle: string, fn: () => Promise<void>) => {
-    if (busy !== null) return;
+    if (actionPending.current) return;
+    actionPending.current = true;
     setBusy(kind);
-    try { await fn(); } catch (err) { const msg = errMsg(err); setFeedback({ tone: 'error', text: `${errTitle}：${msg}` }); host.toast('error', errTitle, msg); } finally { setBusy(null); }
+    try { await fn(); } catch (err) { const msg = errMsg(err); setFeedback({ tone: 'error', text: `${errTitle}：${msg}` }); host.toast('error', errTitle, msg); } finally { actionPending.current = false; setBusy(null); }
   };
   const handleOpenFolder = () => { if (!openFolderDisabled) void runAction('folder', '打开产物文件夹失败', async () => {
     const res = await host.fetchJson<OpenFolderResponse>(`/api/plugins/${resolvedPluginId}/runs/${encodeURIComponent(run.id)}/open-folder`, { method: 'POST', body: '{}' });
@@ -169,9 +177,9 @@ export const DeliveryCompleteCard: React.FC<DeliveryCompleteCardProps> = ({
     );
   };
   const renderPathRow = (testId: string, label: string, p: string, showLabel: boolean, copyBtnLabel: string) => (
-    <div className="flex items-center justify-between gap-2 text-xs min-w-0" data-testid={testId}>
-      <div className="flex items-center gap-1.5 min-w-0 flex-1">{showLabel && <span className="text-[11px] font-medium shrink-0" style={{ color: 'var(--nova-text-secondary)' }}>{label}</span>}<span className="font-mono truncate" title={p}>{p}</span></div>
-      {showLabel && <Button type="button" variant="ghost" size="sm" onClick={() => copyPath(p)}><Copy className="w-3 h-3" />{copyBtnLabel}</Button>}
+    <div className="flex min-w-0 items-start justify-between gap-2 text-xs" data-testid={testId}>
+      <div className="flex min-w-0 flex-1 flex-col gap-1 sm:flex-row sm:items-baseline sm:gap-2">{showLabel && <span className="shrink-0 font-medium" style={{ color: 'var(--nova-text-secondary)' }}>{label}</span>}<span className="min-w-0 select-text whitespace-pre-wrap font-mono [overflow-wrap:anywhere]">{p}</span></div>
+      {showLabel && <Button type="button" variant="ghost" size="sm" className="shrink-0" onClick={() => void copyPath(p)}><Copy className="w-3 h-3" />{copyBtnLabel}</Button>}
     </div>
   );
 
@@ -183,15 +191,17 @@ export const DeliveryCompleteCard: React.FC<DeliveryCompleteCardProps> = ({
             <div className="flex items-start gap-2.5 min-w-0 flex-1">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--nova-amber)' }} />
               <div className="space-y-1 min-w-0 flex-1">
-                <div className="text-sm font-semibold">{needsLocalRecovery ? '训练产物待核验' : '部分必需归档目标未完成（可恢复重试）'}</div>
+                <div className="text-sm font-semibold">{needsLocalRecovery ? '训练产物待核验' : '归档待补齐'}</div>
                 <div className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>{retryHint}</div>
-                {metrics.autoStopped === false && <div className="flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--nova-text-secondary)' }}><Shield className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--nova-accent)' }} /><span>云卡已保留，未自动释放</span></div>}
+                {metrics.autoStopped === false && run.session?.status !== 'stopped' && <div className="flex items-center gap-1.5 text-xs" style={{ color: 'var(--nova-text-secondary)' }}><Shield className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--nova-accent)' }} /><span>云卡已保留，未自动释放。{run.session?.status === 'running' ? '会话仍可能计费。' : '请在算力页查看当前状态。'}</span></div>}
               </div>
             </div>
             <Button type="button" variant="primary" size="sm" data-testid="btn-retry-delivery" disabled={busy !== null} onClick={handleRetryDelivery}><RefreshCw className="w-3.5 h-3.5" />{busy === 'retry' ? '重试中...' : retryLabel}</Button>
           </div>
           {renderTargetBadges()}
           {ds.failedTargets.length > 0 && <div className="space-y-1 text-xs" data-testid="delivery-failed-targets">{ds.failedTargets.map((f) => <div key={f.target} className="break-words" style={{ color: 'var(--nova-red)' }}>{TARGET_LABELS[f.target] ?? f.target}：{f.error}</div>)}</div>}
+          {!showCompleteCard && metrics.localOutputPath && renderPathRow('artifact-local-path', '本机', metrics.localOutputPath, true, '复制本机')}
+          {!showCompleteCard && metrics.driveOutputPath && renderPathRow('artifact-drive-path', 'Drive', metrics.driveOutputPath, true, '复制 Drive')}
           {!showCompleteCard && feedback && <div style={FB_STYLES[feedback.tone]} className="rounded-xl border px-3 py-2 text-xs break-all min-w-0" data-testid="delivery-action-feedback">{feedback.text}</div>}
         </div>
       )}
@@ -199,7 +209,7 @@ export const DeliveryCompleteCard: React.FC<DeliveryCompleteCardProps> = ({
       {showCompleteCard && (
         <Card elevated className="min-w-0" data-testid="delivery-complete-card">
           <CardHeader className="flex-wrap">
-            <div className="flex flex-wrap items-center gap-2 min-w-0"><CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: 'var(--nova-green)' }} /><CardTitle>交付完成</CardTitle>{renderTargetBadges()}</div>
+            <div className="flex flex-wrap items-center gap-2 min-w-0"><CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: 'var(--nova-green)' }} /><CardTitle>{showRetryCard ? '已保存产物' : '交付完成'}</CardTitle>{renderTargetBadges()}</div>
             <span data-testid="delivery-weight-sha256" title={fullSha || '暂无 SHA-256 指纹'} className="text-[11px] font-mono tabular-nums" style={{ color: 'var(--nova-text-muted)' }}>SHA-256 {shortSha}</span>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -211,7 +221,7 @@ export const DeliveryCompleteCard: React.FC<DeliveryCompleteCardProps> = ({
               </div>
               <div className="flex flex-col justify-between gap-3 min-w-0">
                 <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
-                  <div className="flex items-center gap-2 min-w-0 flex-1"><Package className="w-4 h-4 shrink-0" style={{ color: 'var(--nova-accent)' }} /><span className="font-mono text-sm font-semibold truncate" title={primaryRaw || primaryName} data-testid="delivery-weight-name">{primaryName}</span></div>
+                  <div className="flex items-center gap-2 min-w-0 flex-1"><Package className="w-4 h-4 shrink-0" style={{ color: 'var(--nova-accent)' }} /><span className="min-w-0 font-mono text-sm font-semibold [overflow-wrap:anywhere]" title={primaryRaw || primaryName} data-testid="delivery-weight-name">{primaryName}</span></div>
                   <span data-testid="delivery-weight-size"><Badge tone="neutral" className="tabular-nums shrink-0">{weightSizeText}</Badge></span>
                 </div>
                 <div className="grid grid-cols-3 gap-2 min-w-0">
@@ -221,8 +231,8 @@ export const DeliveryCompleteCard: React.FC<DeliveryCompleteCardProps> = ({
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <Button type="button" variant="primary" size="sm" data-testid="btn-delivery-open-folder" disabled={openFolderDisabled} title={openFolderDisabled ? '无本机产物目录' : '在系统中定位并打开产物文件夹'} onClick={handleOpenFolder}><FolderOpen className="w-3.5 h-3.5" />{busy === 'folder' ? '打开中...' : '打开产物文件夹'}</Button>
-                  <Button type="button" variant="secondary" size="sm" data-testid="btn-delivery-send-comfyui" data-comfyui-state={!hasComfyUi ? 'disabled' : !canSendVerifiedWeight ? 'no-lora' : 'enabled'} disabled={comfyDisabled} title={comfyTooltip} onClick={handleSendComfy}><Sparkles className="w-3.5 h-3.5" />{busy === 'comfy' ? '发送中...' : '发送到 ComfyUI 验丹'}</Button>
-                  <Button type="button" variant="secondary" size="sm" data-testid="btn-delivery-retrain" onClick={onReproduceRun}><RotateCcw className="w-3.5 h-3.5" />以此配置再炼一轮</Button>
+                  <Button type="button" variant="secondary" size="sm" data-testid="btn-delivery-send-comfyui" data-comfyui-state={!hasComfyUi ? 'disabled' : !canSendVerifiedWeight ? 'no-lora' : 'enabled'} disabled={comfyDisabled} title={comfyTooltip} onClick={handleSendComfy}><Sparkles className="w-3.5 h-3.5" />{busy === 'comfy' ? '发送中…' : '发送验丹'}</Button>
+                  {showReproduceAction && <Button type="button" variant="secondary" size="sm" data-testid="btn-delivery-retrain" onClick={onReproduceRun}><RotateCcw className="w-3.5 h-3.5" />新建同配置</Button>}
                 </div>
               </div>
             </div>

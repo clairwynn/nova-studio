@@ -20,8 +20,8 @@ export interface ComfyRunningPanelProps {
   onDismissBanner: () => void;
   onOpenExternal: (url: string) => void;
   onSyncLoras: (loraPaths: string[], deliveries?: DeliverySelection[]) => Promise<boolean>;
-  onRestartService: () => Promise<void>;
-  onStop: (stopSession: boolean) => Promise<void>;
+  onRestartService: () => Promise<void | boolean>;
+  onStop: (stopSession: boolean) => Promise<void | boolean>;
   onConfirmDrive: () => Promise<void>;
   onLaunchDesktop: () => Promise<void>;
   onRetry: () => void;
@@ -39,7 +39,7 @@ const loraChoiceKey = (item: RecentTrainedLora): string => item.index === undefi
 export const ComfyRunningPanel: React.FC<ComfyRunningPanelProps> = (p) => {
   const [logsExpanded, setLogsExpanded] = useState(false);
   const [syncDrawerOpen, setSyncDrawerOpen] = useState(false);
-  const [stopModalOpen, setStopModalOpen] = useState(false);
+  const [stopModalOpen, setStopModalOpen] = useState(false), [restartOpen, setRestartOpen] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [pickedSyncLoras, setPickedSyncLoras] = useState<string[]>([]);
   const prevRunIdRef = useRef(p.run.id);
@@ -50,10 +50,11 @@ export const ComfyRunningPanel: React.FC<ComfyRunningPanelProps> = (p) => {
   const isDeploying = !isReady && !isFailed && p.run.status !== 'stopped' && p.run.status !== 'completed';
   useEffect(() => {
     if (prevRunIdRef.current !== p.run.id) {
-      prevRunIdRef.current = p.run.id; setStopModalOpen(false); setSyncDrawerOpen(false); setCopiedUrl(false);
+      prevRunIdRef.current = p.run.id; setStopModalOpen(false); setRestartOpen(false); setSyncDrawerOpen(false); setCopiedUrl(false);
     } else if (tunnelClosePending) setStopModalOpen(false);
   }, [p.run.id, tunnelClosePending]);
   const controlLocked = p.busy || p.restarting;
+  const stopReleaseProtected = /(?:^|[^a-z0-9])(?:g4|rtx[\s_-]*pro[\s_-]*6000)(?:$|[^a-z0-9])/i.test(`${p.run.session?.hardware ?? ''} ${p.run.session?.gpuName ?? ''}`);
   const localPort = p.run.metrics.localPort ?? p.meta?.defaultPort ?? 8188;
   const localUrl = resolvedReadyUrl || '';
   const showAuthBanner = p.run.status === 'awaiting_auth' && Boolean(p.run.metrics.authUrl);
@@ -184,7 +185,7 @@ export const ComfyRunningPanel: React.FC<ComfyRunningPanelProps> = (p) => {
                   <Button type="button" variant="secondary" disabled={p.syncing || controlLocked} onClick={openSyncDrawer}>
                     <UploadCloud className="w-3.5 h-3.5" />同步 LoRA
                   </Button>
-                  <Button type="button" variant="secondary" disabled={controlLocked} onClick={() => void p.onRestartService()}>
+                  <Button type="button" variant="secondary" disabled={controlLocked} onClick={() => setRestartOpen(true)}>
                     <RotateCw className={`w-3.5 h-3.5 ${p.restarting ? 'animate-spin' : ''}`} />
                     {p.restarting ? '重启中...' : '热重启'}
                   </Button>
@@ -193,7 +194,7 @@ export const ComfyRunningPanel: React.FC<ComfyRunningPanelProps> = (p) => {
                       <Monitor className="w-3.5 h-3.5" />Desktop
                     </Button>
                   ) : null}
-                  <Button type="button" variant="danger" disabled={controlLocked} onClick={() => setStopModalOpen(true)}>
+                  <Button type="button" variant="danger" data-testid="comfy-stop" disabled={controlLocked} onClick={() => setStopModalOpen(true)}>
                     <Square className="w-3.5 h-3.5" />停卡
                   </Button>
                 </>
@@ -209,11 +210,11 @@ export const ComfyRunningPanel: React.FC<ComfyRunningPanelProps> = (p) => {
                     <>
                       {p.run.session ? (
                         <>
-                          <Button type="button" variant="secondary" disabled={controlLocked} onClick={() => void p.onRestartService()}>
+                          <Button type="button" variant="secondary" disabled={controlLocked} onClick={() => setRestartOpen(true)}>
                             <RotateCw className={`w-3.5 h-3.5 ${p.restarting ? 'animate-spin' : ''}`} />
                             {p.restarting ? '恢复中...' : '热重启恢复'}
                           </Button>
-                          <Button type="button" variant="danger" disabled={controlLocked} onClick={() => setStopModalOpen(true)}>
+                          <Button type="button" variant="danger" data-testid="comfy-stop" disabled={controlLocked} onClick={() => setStopModalOpen(true)}>
                             <Square className="w-3.5 h-3.5" />停卡
                           </Button>
                         </>
@@ -225,7 +226,7 @@ export const ComfyRunningPanel: React.FC<ComfyRunningPanelProps> = (p) => {
                   )}
                 </>
               ) : isDeploying ? (
-                <Button type="button" variant="secondary" disabled={controlLocked} onClick={() => setStopModalOpen(true)}>
+                <Button type="button" variant="secondary" data-testid="comfy-stop" disabled={controlLocked} onClick={() => setStopModalOpen(true)}>
                   <Square className="w-3.5 h-3.5" />停止
                 </Button>
               ) : (
@@ -305,10 +306,11 @@ export const ComfyRunningPanel: React.FC<ComfyRunningPanelProps> = (p) => {
         candidates={candidates} pickedLoras={pickedSyncLoras}
         onToggleLora={(rel) => setPickedSyncLoras((prev) => (prev.includes(rel) ? prev.filter((x) => x !== rel) : [...prev, rel]))}
         onConfirmSync={handleDrawerSync} syncing={p.syncing}
-        stopModalOpen={stopModalOpen && !tunnelClosePending} onCloseStopModal={() => setStopModalOpen(false)}
+        stopModalOpen={stopModalOpen && !tunnelClosePending} onCloseStopModal={() => setStopModalOpen(false)} stopReleaseProtected={stopReleaseProtected}
+        restartOpen={restartOpen} onCloseRestart={() => setRestartOpen(false)} onConfirmRestart={async () => { if (await p.onRestartService() !== false) setRestartOpen(false); }}
         onStopChoice={async (stopSession) => {
-          if (controlLocked || tunnelClosePending) return;
-          setStopModalOpen(false); await p.onStop(stopSession);
+          if (controlLocked || tunnelClosePending || (stopSession && stopReleaseProtected)) return;
+          if (await p.onStop(stopSession) !== false) setStopModalOpen(false);
         }}
         busy={p.busy} restarting={p.restarting} tunnelClosePending={tunnelClosePending}
       />

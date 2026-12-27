@@ -1137,96 +1137,76 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
     expect(world.compute.uploadedFiles.has(syncRes.body.uploaded[0]!.remotePath)).toBe(true);
   });
 
-  it('[d] 可选插件平滑降级矩阵（缺 storage-cloud / 缺 workload-comfyui / 缺 workflow-automation / 三者全缺 + G4 与复用卡 0 释放）', async () => {
-    const topologies: Array<{
-      name: string;
-      enableStorageCloud: boolean;
-      enableComfyUi: boolean;
-      enableWorkflowAutomation: boolean;
-    }> = [
-      { name: 'missing-storage-cloud', enableStorageCloud: false, enableComfyUi: true, enableWorkflowAutomation: true },
-      { name: 'missing-workload-comfyui', enableStorageCloud: true, enableComfyUi: false, enableWorkflowAutomation: true },
-      { name: 'missing-workflow-automation', enableStorageCloud: true, enableComfyUi: true, enableWorkflowAutomation: false },
-      { name: 'missing-all-three', enableStorageCloud: false, enableComfyUi: false, enableWorkflowAutomation: false },
-    ];
+  const noOptionalPlugins = {
+    enableStorageCloud: false,
+    enableComfyUi: false,
+    enableWorkflowAutomation: false,
+  };
 
-    for (const topo of topologies) {
-      const world = await createRealP15World({
-        enableStorageCloud: topo.enableStorageCloud,
-        enableComfyUi: topo.enableComfyUi,
-        enableWorkflowAutomation: topo.enableWorkflowAutomation,
-      });
+  it.each([
+    { name: 'missing-storage-cloud', enableStorageCloud: false, enableComfyUi: true, enableWorkflowAutomation: true },
+    { name: 'missing-workload-comfyui', enableStorageCloud: true, enableComfyUi: false, enableWorkflowAutomation: true },
+    { name: 'missing-workflow-automation', enableStorageCloud: true, enableComfyUi: true, enableWorkflowAutomation: false },
+    { name: 'missing-all-three', ...noOptionalPlugins },
+  ])('[d] 可选插件平滑降级矩阵：$name', async ({ name, ...pluginOptions }) => {
+    const world = await createRealP15World(pluginOptions);
 
-      const cat = await world.invokePlugin<CatalogBody>('nova.trainer-studio', 'GET', '/catalog');
-      expect(cat.body.hasStorageCloud, topo.name).toBe(topo.enableStorageCloud);
-      expect(cat.body.hasComfyUi, topo.name).toBe(topo.enableComfyUi);
-      expect(cat.body.hasWorkflowAutomation, topo.name).toBe(topo.enableWorkflowAutomation);
+    const cat = await world.invokePlugin<CatalogBody>('nova.trainer-studio', 'GET', '/catalog');
+    expect(cat.body.hasStorageCloud, name).toBe(pluginOptions.enableStorageCloud);
+    expect(cat.body.hasComfyUi, name).toBe(pluginOptions.enableComfyUi);
+    expect(cat.body.hasWorkflowAutomation, name).toBe(pluginOptions.enableWorkflowAutomation);
 
-      // L4 fresh card -> smooth local delivery + safe auto-stop (releaseCalls === 1)
-      const startL4 = await world.invokePlugin<{ ok: boolean; run: RunRecord }>('nova.trainer-studio', 'POST', '/start', {
-        body: buildBaseStartPayload(world.datasetId, { jobName: `deg_${topo.name}_l4`, autoStopOnFinish: true }),
-      });
-      expect(startL4.status, `${topo.name}: ${JSON.stringify(startL4.body)}`).toBe(200);
-      const doneL4 = await world.waitForRunTerminal(startL4.body.run.id);
-      expect(doneL4.status, topo.name).toBe('completed');
-      const dsL4 = extractDeliveryState(doneL4);
-      expect(dsL4?.deliveryVerified, topo.name).toBe(true);
-      expect(dsL4?.archivedAllRequiredTargets, topo.name).toBe(true);
-      expect(dsL4?.manifestPath && fs.existsSync(dsL4.manifestPath), topo.name).toBe(true);
-      expect(world.emittedEvents.filter((e) => e.type === 'train.artifact.delivered'), topo.name).toHaveLength(1);
-      expect(world.compute.releaseCalls, topo.name).toBe(1);
+    // L4 fresh card -> smooth local delivery + safe auto-stop (releaseCalls === 1)
+    const startL4 = await world.invokePlugin<{ ok: boolean; run: RunRecord }>('nova.trainer-studio', 'POST', '/start', {
+      body: buildBaseStartPayload(world.datasetId, { jobName: `deg_${name}_l4`, autoStopOnFinish: true }),
+    });
+    expect(startL4.status, `${name}: ${JSON.stringify(startL4.body)}`).toBe(200);
+    const doneL4 = await world.waitForRunTerminal(startL4.body.run.id);
+    expect(doneL4.status, name).toBe('completed');
+    const dsL4 = extractDeliveryState(doneL4);
+    expect(dsL4?.deliveryVerified, name).toBe(true);
+    expect(dsL4?.archivedAllRequiredTargets, name).toBe(true);
+    expect(dsL4?.manifestPath && fs.existsSync(dsL4.manifestPath), name).toBe(true);
+    expect(world.emittedEvents.filter((e) => e.type === 'train.artifact.delivered'), name).toHaveLength(1);
+    expect(world.compute.releaseCalls, name).toBe(1);
 
-      if (topo.enableComfyUi) {
-        const meta = await world.invokePlugin<{ recentTrainedLoras: Array<{ relPath: string }> }>(
-          'nova.workload-comfyui',
-          'GET',
-          '/meta',
-        );
-        expect(meta.body.recentTrainedLoras.length, topo.name).toBeGreaterThanOrEqual(1);
-      }
-
-      // On all-three-missing topology, also prove G4 & reused sessions keep releaseCalls === 0
-      if (!topo.enableStorageCloud && !topo.enableComfyUi && !topo.enableWorkflowAutomation) {
-        world.compute.resetCounters();
-        world.emittedEvents.length = 0;
-        const startG4 = await world.invokePlugin<{ ok: boolean; run: RunRecord }>('nova.trainer-studio', 'POST', '/start', {
-          body: buildBaseStartPayload(world.datasetId, {
-            jobName: 'deg_all_missing_g4',
-            hardware: 'G4',
-            autoStopOnFinish: true,
-          }),
-        });
-        expect(startG4.status).toBe(200);
-        const doneG4 = await world.waitForRunTerminal(startG4.body.run.id);
-        expect(doneG4.status).toBe('completed');
-        expect(world.emittedEvents.filter((e) => e.type === 'train.artifact.delivered')).toHaveLength(1);
-        expect(world.compute.releaseCalls).toBe(0);
-
-        world.compute.resetCounters();
-        world.emittedEvents.length = 0;
-        world.compute.setBehavior({
-          liveSessions: [{
-            id: 'reused-l4-id', name: 'reused-l4-sess', providerId: 'mock.compute',
-            hardware: 'L4', gpuName: 'NVIDIA L4', vramMib: 23040,
-            accountId: DEFAULT_ACCOUNT_ID, status: 'running', reused: true,
-          }],
-        });
-        const startReused = await world.invokePlugin<{ ok: boolean; run: RunRecord }>('nova.trainer-studio', 'POST', '/start', {
-          body: buildBaseStartPayload(world.datasetId, {
-            jobName: 'deg_all_missing_reused',
-            hardware: 'L4',
-            reuseSession: 'reused-l4-sess',
-            autoStopOnFinish: true,
-          }),
-        });
-        expect(startReused.status).toBe(200);
-        const doneReused = await world.waitForRunTerminal(startReused.body.run.id);
-        expect(doneReused.status).toBe('completed');
-        expect(world.emittedEvents.filter((e) => e.type === 'train.artifact.delivered')).toHaveLength(1);
-        expect(world.compute.releaseCalls).toBe(0);
-      }
-
-      world.cleanup();
+    if (pluginOptions.enableComfyUi) {
+      const meta = await world.invokePlugin<{ recentTrainedLoras: Array<{ relPath: string }> }>(
+        'nova.workload-comfyui',
+        'GET',
+        '/meta',
+      );
+      expect(meta.body.recentTrainedLoras.length, name).toBeGreaterThanOrEqual(1);
     }
+  });
+
+  it.each([
+    { name: 'G4', hardware: 'G4', jobName: 'deg_all_missing_g4', reuseSession: undefined },
+    { name: '复用 L4', hardware: 'L4', jobName: 'deg_all_missing_reused', reuseSession: 'reused-l4-sess' },
+  ])('[d] 可选插件全缺：$name 正常交付且不释放会话', async ({ hardware, jobName, reuseSession }) => {
+    const world = await createRealP15World(noOptionalPlugins);
+    if (reuseSession) {
+      world.compute.setBehavior({
+        liveSessions: [{
+          id: 'reused-l4-id', name: reuseSession, providerId: 'mock.compute',
+          hardware: 'L4', gpuName: 'NVIDIA L4', vramMib: 23040,
+          accountId: DEFAULT_ACCOUNT_ID, status: 'running', reused: true,
+        }],
+      });
+    }
+
+    const start = await world.invokePlugin<{ ok: boolean; run: RunRecord }>('nova.trainer-studio', 'POST', '/start', {
+      body: buildBaseStartPayload(world.datasetId, {
+        jobName,
+        hardware,
+        ...(reuseSession ? { reuseSession } : {}),
+        autoStopOnFinish: true,
+      }),
+    });
+    expect(start.status).toBe(200);
+    const done = await world.waitForRunTerminal(start.body.run.id);
+    expect(done.status).toBe('completed');
+    expect(world.emittedEvents.filter((e) => e.type === 'train.artifact.delivered')).toHaveLength(1);
+    expect(world.compute.releaseCalls).toBe(0);
   });
 });

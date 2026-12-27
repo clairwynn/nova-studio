@@ -3570,7 +3570,9 @@ describe('P10 0028 concurrency, stale-op preemption, tunnel close errors, and UI
       restarting: true,
       busy: false,
     };
-    const modalTree = ComfySyncStopModals(modalProps);
+    const modalRuntime = reactHookHarness.createRuntime();
+    const modalTree = reactHookHarness.render(modalRuntime, () => ComfySyncStopModals(modalProps));
+    reactHookHarness.unmount(modalRuntime);
     const modalElements = collectReactElements(modalTree);
     const stopModalEl = modalElements.find((el) => el.props?.title === '停止 ComfyUI');
     expect(stopModalEl).toBeTruthy();

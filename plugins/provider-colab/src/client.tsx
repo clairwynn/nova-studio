@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Plus, RefreshCw } from 'lucide-react';
 import type { ComputeSession, PluginClientHost } from '@nova/plugin-sdk';
-import { Button, SegmentedControl } from '@nova/ui';
+import { Button, ErrorState, SegmentedControl, Skeleton } from '@nova/ui';
 import { AccountsTab, SwitchAccountModal } from './ui/AccountsTab.js';
 import { GuardDefaultsTab } from './ui/GuardDefaultsTab.js';
 import { NewSessionModal } from './ui/NewSessionModal.js';
@@ -30,6 +30,9 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const [fwdModal, setFwdModal] = useState<{ open: boolean; session: ComputeSession | null }>({ open: false, session: null });
   const [switchImpact, setSwitchImpact] = useState<SwitchImpactView | null>(null);
   const [switching, setSwitching] = useState(false);
+  const switchBusyRef = useRef(false);
+  const switchPreviewRef = useRef<AbortController | null>(null);
+  const handledHandoff = useRef<number | null>(null);
   const reqSeqRef = useRef(0);
   const sseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -75,20 +78,43 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     };
   }, [host, load, pluginId]);
 
-  const requestSwitchAccount = async (accountId: string) => {
+  const requestSwitchAccount = useCallback(async (accountId: string) => {
+    if (switchBusyRef.current) return;
+    switchPreviewRef.current?.abort();
+    const controller = new AbortController();
+    switchPreviewRef.current = controller;
+    setSwitchImpact(null);
     try {
       const res = await host.fetchJson<{ impact: SwitchImpactView }>(`/api/plugins/${pluginId}/accounts/switch-preview`, {
         method: 'POST',
+        signal: controller.signal,
         body: JSON.stringify({ accountId }),
       });
-      setSwitchImpact(res.impact);
+      if (!controller.signal.aborted && res.impact?.targetAccount.id === accountId) setSwitchImpact(res.impact);
     } catch (err) {
-      host.toast('error', '预览切号失败', err instanceof Error ? err.message : String(err));
+      if (!controller.signal.aborted) host.toast('error', '预览切号失败', err instanceof Error ? err.message : String(err));
+    } finally {
+      if (switchPreviewRef.current === controller) switchPreviewRef.current = null;
     }
-  };
+  }, [host, pluginId]);
+
+  useEffect(() => () => switchPreviewRef.current?.abort(), [host, pluginId]);
+
+  useEffect(() => {
+    const request = host.handoff;
+    if (!request || request.kind !== 'spotlight.account' || handledHandoff.current === request.id || !state || switchBusyRef.current) return;
+    handledHandoff.current = request.id;
+    setTab('accounts');
+    const id = request.payload.accountId;
+    if (typeof id !== 'string' || !id.trim()) return;
+    const account = state.overview.accounts.find((entry) => entry.id === id);
+    if (!account) { host.toast('warning', '算力账号已失效', '请重新选择账号'); return; }
+    if (!account.active) void requestSwitchAccount(id);
+  }, [host, requestSwitchAccount, state, switching]);
 
   const confirmSwitch = async () => {
-    if (!switchImpact || switching) return;
+    if (!switchImpact || switchBusyRef.current) return;
+    switchBusyRef.current = true;
     setSwitching(true);
     try {
       await host.fetchJson(`/api/plugins/${pluginId}/switch-account`, {
@@ -101,6 +127,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     } catch (err) {
       host.toast('error', '切号失败', err instanceof Error ? err.message : String(err));
     } finally {
+      switchBusyRef.current = false;
       setSwitching(false);
     }
   };
@@ -145,15 +172,8 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
 
       {!state ? (
         <div style={{ background: 'var(--nova-surface-elevated)', border: '1px solid var(--nova-border)' }} className="rounded-2xl p-8 text-center space-y-3">
-          {loadError ? (
-            <>
-              <div className="text-sm font-semibold" style={{ color: 'var(--nova-red)' }}>加载失败</div>
-              <div className="text-xs break-all" style={{ color: 'var(--nova-text-secondary)' }}>{loadError}</div>
-              <Button variant="primary" size="sm" disabled={refreshing} onClick={() => void load(true, true)}>重试</Button>
-            </>
-          ) : (
-            <div className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>检测环境中...</div>
-          )}
+          {loadError ? <ErrorState title="暂无法读取云端算力" description={loadError} onRetry={() => void load(true, true)} />
+            : <Skeleton lines={4} label="正在检查云端算力" />}
         </div>
       ) : null}
 
@@ -240,7 +260,11 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
             activeAccountId={state.overview.activeAccountId} host={host} pluginId={pluginId}
             onClose={() => setFwdModal({ open: false, session: null })} onCreated={() => void load(false, false)}
           />
-          <SwitchAccountModal impact={switchImpact} busy={switching} onClose={() => setSwitchImpact(null)} onConfirm={() => void confirmSwitch()} />
+          <SwitchAccountModal impact={switchImpact} busy={switching} onClose={() => {
+            if (switchBusyRef.current) return;
+            switchPreviewRef.current?.abort();
+            setSwitchImpact(null);
+          }} onConfirm={() => void confirmSwitch()} />
         </>
       ) : null}
     </div>

@@ -43,16 +43,25 @@ export const SchemaForm: FC<SchemaFormProps> = ({
         const a11y = err
           ? { id: inputId, 'aria-invalid': true as const, 'aria-describedby': errorId, style: { borderColor: 'var(--nova-red)' } }
           : { id: inputId };
-        let displayLabel = field.label, unit = '', extra = '';
-        if (isNum) {
-          const m = /^(.+?)\s*[（(]([^（）()]+)[）)]\s*$/.exec(displayLabel), a = m && m[1]!.trim(), b = m && m[2]!.trim();
-          if (a && b) {
-            const [u, ...rest] = b.split(/\s*[，,;；]\s*/);
-            if (/^(?:秒|分钟|小时|次|步|%|ms|s|min|h|[kmg]?b|px|cu)$/i.test(u!)) { displayLabel = a; unit = u!; extra = rest.join('，'); }
-            else if (b.length > 6 || rest.length || /[=：:]/.test(b)) { displayLabel = a; extra = b; }
+        let displayLabel = field.label;
+        let unit = '';
+        let extra = '';
+        const trailing = /^(.+?)\s*[（(]([^（）()]+)[）)]\s*$/.exec(field.label);
+        const title = trailing?.[1]?.trim();
+        const note = trailing?.[2]?.trim();
+        if (title && note) {
+          const [unitName = '', ...rest] = note.split(/\s*[，,;；]\s*/);
+          if (isNum && /^(?:秒|分钟|小时|次|步|%|ms|s|min|h|[kmg]?b|px|cu)$/i.test(unitName)) {
+            displayLabel = title;
+            unit = unitName;
+            extra = rest.join('，');
+          } else if (/(?:选填|必填|默认|留空|示例|例如|只读|禁用|启用|不限)/u.test(note)
+              || (isNum && (note.length > 6 || rest.length > 0 || /[=：:]/u.test(note)))) {
+            displayLabel = title;
+            extra = note;
           }
         }
-        const tip = [extra, field.description?.trim()].filter(Boolean).join(' · ');
+        const tip = Array.from(new Set([extra, field.description?.trim()].filter(Boolean))).join(' · ');
         const set = (v: unknown) => onChange(k, v);
         const onStr = (e: ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => set(e.target.value);
         const picker = t === 'folder' ? onPickFolder : onPickFile;

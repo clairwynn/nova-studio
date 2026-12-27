@@ -362,7 +362,7 @@ function makeRun(id: string, status: RunRecord['status'], extra: Partial<RunReco
   };
 }
 
-function createSchedulerRig(initialSettings: Partial<WorkflowSettings> = {}, startTime = 1_700_000_000_000) {
+function createSchedulerRig(initialSettings: Partial<WorkflowSettings> = {}, startTime = 1_700_000_000_000, cancelJob?: WorkflowJobExecutor['cancelJob']) {
   let clock = startTime;
   const now = () => clock;
   const dataDir = makeTmpDir();
@@ -397,7 +397,7 @@ function createSchedulerRig(initialSettings: Partial<WorkflowSettings> = {}, sta
 
   const executor: WorkflowJobExecutor = {
     checkTrainingReady: () => trainingReady,
-    verifyRelayCheckpoint: () => ({ state: 'ready' }),
+    verifyRelayCheckpoint: () => ({ state: 'ready' }), cancelJob,
     dispatchJob: async (dctx) => {
       activeDispatches += 1;
       maxConcurrentDispatches = Math.max(maxConcurrentDispatches, activeDispatches);
@@ -905,6 +905,79 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
     expect(bound.store.getItem(rejected.id)?.blockedReason).toContain('不一致');
     expect(bound.dispatched).toHaveLength(0);
     expect(switchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('P18 forwards concurrent cancellation once, honors a rejection retry, and persists a successful receipt', async () => {
+    let settleFirst: ((result: { accepted: boolean; error?: string }) => void) | undefined;
+    let settleRetry: ((result: { accepted: boolean; error?: string }) => void) | undefined;
+    const cancel = vi.fn<NonNullable<WorkflowJobExecutor['cancelJob']>>()
+      .mockImplementationOnce(() => new Promise((resolve) => { settleFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { settleRetry = resolve; }))
+      .mockResolvedValue({ accepted: true });
+    const rig = createSchedulerRig({}, 1_700_000_000_000, cancel);
+    const item = await rig.scheduler.enqueue({ kind: 'train_single', title: 'p18-cancel', payload: {} });
+    const first = rig.scheduler.cancelItem(item.id, '取消');
+    const duplicate = rig.scheduler.cancelItem(item.id, '再次取消');
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
+    settleFirst?.({ accepted: false, error: '训练服务暂未接受' });
+    const rejected = await Promise.all([first, duplicate]);
+    expect(rejected.every((row) => row?.status === 'cancelling' && row.cancelRequestStatus === 'failed')).toBe(true);
+    expect(cancel).toHaveBeenCalledTimes(1);
+
+    const retry = rig.scheduler.cancelItem(item.id, '重试取消');
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(2));
+    const duringRetry = rig.restartScheduler();
+    try {
+      expect(await duringRetry.cancelItem(item.id, '重启期间的重复取消')).toMatchObject({ status: 'cancelling', cancelRequestStatus: 'pending' });
+      expect(cancel).toHaveBeenCalledTimes(2);
+    } finally {
+      settleRetry?.({ accepted: true });
+      duringRetry.dispose();
+    }
+    expect(await retry).toMatchObject({ status: 'cancelling', cancelRequestStatus: 'accepted' });
+    const restarted = rig.restartScheduler();
+    expect(await restarted.cancelItem(item.id, '已受理重复取消')).toMatchObject({ cancelRequestStatus: 'accepted' });
+    expect(cancel).toHaveBeenCalledTimes(2);
+
+    await restarted.handleRunUpdated(makeRun('run-1', 'stopped', {}, rig.now()));
+    expect(await restarted.cancelItem(item.id, '终态重复取消')).toMatchObject({ status: 'cancelled' });
+    expect(cancel).toHaveBeenCalledTimes(2);
+  });
+
+  it('P18 keeps an uncertain cancellation closed after restart', async () => {
+    const cancel = vi.fn<NonNullable<WorkflowJobExecutor['cancelJob']>>().mockRejectedValue(new Error('transport lost'));
+    const rig = createSchedulerRig({}, 1_700_000_000_000, cancel);
+    const item = await rig.scheduler.enqueue({ kind: 'train_single', title: 'p18-cancel-unknown', payload: {} });
+    expect(await rig.scheduler.cancelItem(item.id, '取消')).toMatchObject({ status: 'cancelling', cancelRequestStatus: 'pending' });
+    const restarted = rig.restartScheduler();
+    expect(await restarted.cancelItem(item.id, '请求结果待核对')).toMatchObject({ status: 'cancelling', cancelRequestStatus: 'pending' });
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('P18 leaves an old cancelling queue item with no receipt untouched', async () => {
+    const cancel = vi.fn<NonNullable<WorkflowJobExecutor['cancelJob']>>().mockResolvedValue({ accepted: true });
+    const rig = createSchedulerRig({}, 1_700_000_000_000, cancel);
+    const item = await rig.scheduler.enqueue({ kind: 'train_single', title: 'p18-legacy-cancelling', payload: {} });
+    rig.store.mutateItem(item.id, (saved) => {
+      saved.status = 'cancelling';
+      saved.cancelRequested = true;
+      saved.userCancelled = true;
+      delete saved.cancelRequestStatus;
+    });
+    const restarted = rig.restartScheduler();
+    const result = await restarted.cancelItem(item.id, '重复取消');
+    expect(result?.status).toBe('cancelling');
+    expect(result?.cancelRequestStatus).toBeUndefined();
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it('P18 does not forward a cancel when the underlying run is already cancelling', async () => {
+    const cancel = vi.fn<NonNullable<WorkflowJobExecutor['cancelJob']>>().mockResolvedValue({ accepted: true });
+    const rig = createSchedulerRig({}, 1_700_000_000_000, cancel);
+    const item = await rig.scheduler.enqueue({ kind: 'train_single', title: 'p18-trainer-cancelling', payload: {} });
+    rig.harness.ctx.runs.updateRun('run-1', { status: 'cancelling' });
+    expect(await rig.scheduler.cancelItem(item.id, '取消')).toMatchObject({ status: 'cancelling', cancelRequestStatus: 'accepted' });
+    expect(cancel).not.toHaveBeenCalled();
   });
 
   it('blocks low-CU account switching while a connection or a G4 session is present', async () => {

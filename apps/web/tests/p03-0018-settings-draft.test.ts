@@ -268,9 +268,11 @@ function createSettingsHarness(options: HarnessOptions) {
     if (cached) return cached;
     const mod = evalCjs(loadUiCode(relFile), (id) => {
       if (id === 'react') return { __esModule: true, default: react, ...react };
+      if (id === 'react-dom') return { createPortal: (content: unknown) => content };
       if (id === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: react.Fragment };
       if (id === 'lucide-react') return iconStub;
       if (id === './components.js') return loadUi('components.tsx');
+      if (id === './overlays.js') return loadUi('overlays.tsx');
       if (id === './InfoTooltip.js') return loadUi('InfoTooltip.tsx');
       throw new Error(`Unexpected UI require: ${id}`);
     });

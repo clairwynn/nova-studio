@@ -124,9 +124,11 @@ function createRuntime() {
     cache.set(file, mod);
     const req = (id: string): unknown => {
       if (id === 'react') return { __esModule: true, default: react, ...react };
+      if (id === 'react-dom') return { createPortal: (node: unknown) => node };
       if (id === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'Fragment' };
       if (id === 'lucide-react') return { X: 'X', FolderOpen: 'FolderOpen' };
       if (id === './components.js') return load('components.tsx');
+      if (id === './overlays.js') return load('overlays.tsx');
       if (id === './InfoTooltip.js') return load('InfoTooltip.tsx');
       throw new Error(`unexpected require: ${id}`);
     };

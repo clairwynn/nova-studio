@@ -24,6 +24,7 @@ const mergePayload = (prev: ComfyLaunchPayload | null, next: ComfyLaunchPayload 
 
 export function useComfyState(host: PluginClientHost, pluginId: string, links?: ComfyLinkedSelection) {
   const [meta, setMeta] = useState<ComfyMetaResponse | null>(null);
+  const [metaError, setMetaError] = useState(false);
   const [presets, setPresets] = useState<ComfyPreset[]>([]);
   const [presetId, setPresetId] = useState('standard-image'); const [customNodes, setCustomNodes] = useState<ComfyCustomNodeSpec[]>([]);
   const [providerId, setProviderId] = useState(''); const [hardware, setHardware] = useState<GpuTier>('L4');
@@ -100,14 +101,14 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
         host.fetchJson<{ presets: ComfyPreset[] }>(`/api/plugins/${pluginId}/presets`),
       ]);
       if (seq !== metaSeqRef.current || !isComfyPluginAvailable(host, pluginId)) return;
-      setMeta(m); setPresets(p.presets ?? []);
+      setMeta(m); setMetaError(false); setPresets(p.presets ?? []);
       setRecentTrainedLoras(isComfyPluginAvailable(host, 'nova.trainer-studio') ? m.recentTrainedLoras ?? [] : []);
       const wfSet = new Set((m.workflows ?? []).map((w) => w.relPath));
       if (!initAssetsRef.current) { initAssetsRef.current = true; setSelectedWorkflows((m.workflows ?? []).map((w) => w.relPath)); }
       else setSelectedWorkflows((prev) => prev.filter((x) => wfSet.has(x)));
       const provs = m.providers ?? [];
       setProviderId((prev) => (prev && provs.some((x) => x.id === prev) ? prev : provs[0]?.id ?? ''));
-    } catch { /* ignore initial load error */ }
+    } catch { if (seq === metaSeqRef.current && isComfyPluginAvailable(host, pluginId)) setMetaError(true); }
   }, [host, pluginId]);
 
   useEffect(() => {
@@ -223,9 +224,12 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
   };
 
   const handleDeletePreset = async (id: string) => {
-    if (!isComfyPluginAvailable(host, pluginId)) return;
-    try { setPresets(await deleteComfyPreset(host, pluginId, id)); if (presetId === id) setPresetId('standard-image'); host.toast('info', '已删除自定义预设'); }
-    catch (err) { host.toast('error', '删除预设失败', errMsg(err)); }
+    if (!isComfyPluginAvailable(host, pluginId)) return false;
+    try {
+      setPresets(await deleteComfyPreset(host, pluginId, id));
+      setPresetId((selected) => selected === id ? 'standard-image' : selected);
+      host.toast('info', '已删除自定义预设'); return true;
+    } catch (err) { host.toast('error', '删除预设失败', errMsg(err)); return false; }
   };
 
   const handleSyncLoras = async (loraPaths: string[], deliveries: DeliverySelection[] = []) => {
@@ -246,30 +250,32 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
 
   const handleRestartService = async (explicitRunId?: string) => {
     const target = resolveControlRunId(explicitRunId);
-    if (target.invalid) { host.toast('warning', STALE_RUN_FEEDBACK_TITLE, '无效的任务编号 runId，未影响当前运行中的任务'); return; }
-    const targetRunId = target.runId; if (!targetRunId || isControlLocked()) return;
+    if (target.invalid) { host.toast('warning', STALE_RUN_FEEDBACK_TITLE, '无效的任务编号 runId，未影响当前运行中的任务'); return false; }
+    const targetRunId = target.runId; if (!targetRunId || isControlLocked()) return false;
     const curRun = activeRunRef.current ?? activeRun; const reqSeq = ++controlSeqRef.current; const initialStatus = curRun?.id === targetRunId ? curRun.status : undefined;
     restartingRef.current = true; setRestarting(true);
     try {
       const res = await restartComfyService(host, pluginId, targetRunId); const cur = activeRunRef.current;
       const crossTask = isCrossTaskControlResponse(targetRunId, cur?.id, res.runId);
       const fb = resolveRestartFeedback(res, crossTask ? { crossTask: true } : undefined);
-      if (!fb.ok) return notifyControlFailure(targetRunId, fb, reqSeq);
+      if (!fb.ok) { notifyControlFailure(targetRunId, fb, reqSeq); return false; }
       const superseded = Boolean(cur && (cur.id !== targetRunId || cur.status === 'stopped' || (initialStatus === 'running' && cur.status === 'failed')));
-      if (controlSeqRef.current !== reqSeq || superseded) { if (cur?.id === targetRunId && cur.status !== 'running') setReadyUrl(null); void refreshLatestRun(); return; }
+      if (controlSeqRef.current !== reqSeq || superseded) { if (cur?.id === targetRunId && cur.status !== 'running') setReadyUrl(null); void refreshLatestRun(); return false; }
       if (res.localUrl && cur?.id === targetRunId && cur.status === 'running') setReadyUrl(res.localUrl);
       host.toast('success', fb.title); if (cur?.status !== 'running') await refreshLatestRun();
+      return true;
     } catch (err) {
       const info = extractControlError<RestartComfyResponse>(err);
       const crossTask = isCrossTaskControlResponse(targetRunId, activeRunRef.current?.id, info.payload?.runId);
       notifyControlFailure(targetRunId, resolveRestartFeedback(info.payload, { status: info.status, message: info.message, crossTask }), reqSeq);
+      return false;
     } finally { restartingRef.current = false; setRestarting(false); }
   };
 
   const handleStop = async (stopSession: boolean, explicitRunId?: string) => {
     const target = resolveControlRunId(explicitRunId);
-    if (target.invalid) { host.toast('warning', STALE_RUN_FEEDBACK_TITLE, '无效的任务编号 runId，未影响当前运行中的任务'); return; }
-    if (isControlLocked()) return;
+    if (target.invalid) { host.toast('warning', STALE_RUN_FEEDBACK_TITLE, '无效的任务编号 runId，未影响当前运行中的任务'); return false; }
+    if (isControlLocked()) return false;
     const targetRunId = target.runId; const reqSeq = ++controlSeqRef.current;
     const curAtStart = activeRunRef.current ?? activeRun;
     const wasTunnelClosePending = Boolean(curAtStart && (!targetRunId || curAtStart.id === targetRunId) && isTunnelClosePendingRun(curAtStart));
@@ -279,13 +285,15 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
       const cur = activeRunRef.current;
       const crossTask = isCrossTaskControlResponse(targetRunId, cur?.id, res.runId);
       const fb = resolveStopFeedback(stopSession, res, { ...(crossTask ? { crossTask: true } : {}), ...(wasTunnelClosePending ? { tunnelClosePending: true } : {}) });
-      if (!fb.ok) return notifyControlFailure(targetRunId, fb, reqSeq);
+      if (!fb.ok) { notifyControlFailure(targetRunId, fb, reqSeq); return false; }
       if (controlSeqRef.current === reqSeq && (!targetRunId || !cur || cur.id === targetRunId)) { setReadyUrl(null); host.toast('info', fb.title); }
       void loadMetaAndPresets(); void refreshLatestRun();
+      return true;
     } catch (err) {
       const info = extractControlError<StopComfyResponse>(err);
       const crossTask = isCrossTaskControlResponse(targetRunId, activeRunRef.current?.id, info.payload?.runId);
       notifyControlFailure(targetRunId, resolveStopFeedback(stopSession, info.payload, { status: info.status, message: info.message, crossTask, tunnelClosePending: wasTunnelClosePending }), reqSeq);
+      return false;
     } finally { busyRef.current = false; setBusy(false); }
   };
 
@@ -314,7 +322,7 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
   const dismissedFailedRun = activeRun?.status === 'failed' && dismissedFailedRunId === activeRun.id ? activeRun : null;
   const showRunningPanel = Boolean(activeRun && (isActiveComfyStatus(activeRun.status) || (activeRun.status === 'failed' && dismissedFailedRunId !== activeRun.id)));
   return {
-    meta, presets, presetId, setPresetId, customNodes, setCustomNodes, providerId, setProviderId,
+    meta, metaError, presets, presetId, setPresetId, customNodes, setCustomNodes, providerId, setProviderId,
     hardware, setHardware, reuseSession, setReuseSession, localPort, setLocalPort, portCheck, checkingPort, checkPort,
     selectedWorkflows, setSelectedWorkflows, selectedLoras, setSelectedLoras, useDrive, setUseDrive,
     driveSubdir, setDriveSubdir, selectedCloudAssetIds, setSelectedCloudAssetIds,

@@ -10,6 +10,7 @@ import type {
   WizardFormState,
 } from './wizardTypes.js';
 import type { FavoriteSource } from './useFavoriteSource.js';
+import { useTrainingDeletion } from './useTrainingDeletion.js';
 
 export interface Step1DatasetModelProps {
   catalog: CatalogResponse;
@@ -28,8 +29,8 @@ export interface Step1DatasetModelProps {
   onSelectRecipe: (recipe: TrainingRecipe) => void;
   onSelectPreset: (preset: UserTrainingPreset) => void;
   onOpenImportProfile: () => void;
-  onDeleteProfile: (profile: ModelProfile) => void;
-  onDeletePreset: (preset: UserTrainingPreset) => void;
+  onDeleteProfile: (profile: ModelProfile, engineId: string) => void | Promise<boolean>;
+  onDeletePreset: (preset: UserTrainingPreset) => void | Promise<boolean>;
   onCheckUpdate: () => void;
   onNavigate: (path: string) => void;
   onNext: () => void;
@@ -47,10 +48,13 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
   onOpenImportProfile, onDeleteProfile, onDeletePreset, onCheckUpdate, onNavigate, onNext,
   onLocalDatasetPath, onPickLocalDataset, favoriteSource, onClearFavorite,
 }) => {
+  const deletion = useTrainingDeletion(onDeleteProfile, onDeletePreset);
   const hasSelection = Boolean((state.datasetId || state.localDatasetPath?.trim()) && state.engineId
     && (state.profileId || state.recipeId) && (!favoriteSource || 'favorite' in favoriteSource));
   const profiles = currentEngine?.profiles ?? [];
   const recipes = currentEngine?.recipes ?? [];
+  const datasetNameCounts = new Map<string, number>();
+  for (const dataset of catalog.datasets) datasetNameCounts.set(dataset.name, (datasetNameCounts.get(dataset.name) ?? 0) + 1);
 
   return (
     <div className="space-y-4 min-w-0">
@@ -96,20 +100,20 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
                 const h = ds.health;
                 const issueCount = h ? h.corruptedCount + h.captionReadErrorCount : 0;
                 const imgCount = h ? h.totalImages : ds.fileCount;
+                const duplicateName = (datasetNameCounts.get(ds.name) ?? 0) > 1;
+                const origin = duplicateName && [
+                  ds.localPath.split(/[\\/]+/).filter(Boolean).slice(-2).join(' / '),
+                  `${ds.providerId} / ${ds.id}`,
+                ].filter(Boolean).join(' · ');
                 return (
-                  <button
-                    key={ds.id}
-                    type="button"
-                    data-testid={`dataset-card-${ds.id}`}
-                    aria-pressed={selected}
-                    onClick={() => onSelectDataset(ds)}
-                    style={cardStyle(selected)}
-                    className="text-left rounded-xl border p-3.5 space-y-2 transition cursor-pointer min-w-0 outline-none focus:ring-2 focus:ring-[#007aff]/25"
-                  >
+                  <div data-testid={`dataset-summary-${ds.id}`} data-dataset-provider={ds.providerId} key={`${ds.providerId}:${ds.id}`} style={cardStyle(selected)} className="relative min-w-0 space-y-2 rounded-xl border p-3.5 text-left transition-colors">
+                    <button type="button" data-testid={`dataset-card-${ds.id}`} aria-label={origin ? `选择 ${ds.name}，${origin}` : `选择 ${ds.name}`} aria-pressed={selected}
+                      onClick={() => onSelectDataset(ds)} className="absolute inset-0 z-10 cursor-pointer rounded-xl focus-visible:outline-2 focus-visible:outline-[var(--nova-accent)]" />
                     <div className="flex items-center justify-between gap-2 min-w-0">
-                      <span className="text-[13px] font-semibold truncate">{ds.name}</span>
+                      <span className="text-sm font-semibold [overflow-wrap:anywhere]">{ds.name}</span>
                       {selected && <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--nova-accent)' }} />}
                     </div>
+                    {origin && <div data-testid="trainer-dataset-origin" className="text-xs [overflow-wrap:anywhere]" style={{ color: 'var(--nova-text-muted)' }}>{origin}</div>}
                     <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
                       <Badge tone="neutral">{imgCount} 张</Badge>
                       {h?.status === 'ready' && <Badge tone="success">健康</Badge>}
@@ -118,7 +122,7 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
                       {issueCount > 0 && <Badge tone="danger">损坏/读错 {issueCount}</Badge>}
                       {h && h.suggestedResolution > 0 && <Badge tone="neutral">建议 {h.suggestedResolution}</Badge>}
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -184,9 +188,9 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
                         tabIndex={0}
                         aria-pressed={selected}
                         onClick={() => onSelectProfile(prof)}
-                        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelectProfile(prof); } }}
+                        onKeyDown={(e) => { if (e.target === e.currentTarget && !e.nativeEvent.isComposing && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onSelectProfile(prof); } }}
                         style={cardStyle(selected)}
-                        className="rounded-xl border p-3.5 space-y-2 transition cursor-pointer min-w-0 outline-none focus:ring-2 focus:ring-[#007aff]/25"
+                        className="rounded-xl border p-3.5 space-y-2 transition cursor-pointer min-w-0 outline-none focus-visible:ring-2 focus-visible:ring-[var(--nova-accent)]"
                       >
                         <div className="flex items-start justify-between gap-2 min-w-0">
                           <div className="min-w-0">
@@ -198,8 +202,8 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
                           <div className="flex items-center gap-1 shrink-0">
                             {!prof.isBuiltin && (
                               <Button
-                                type="button" variant="ghost" size="sm" disabled={busyDel} aria-label={`删除画像 ${prof.name}`}
-                                onClick={(e) => { e.stopPropagation(); onDeleteProfile(prof); }}
+                                type="button" variant="ghost" size="sm" disabled={busyDel} aria-label={`删除画像 ${prof.name}`} data-testid={`trainer-delete-profile-${prof.id}`}
+                                onClick={(e) => { e.stopPropagation(); deletion.requestProfile(prof, state.engineId); }}
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </Button>
@@ -248,7 +252,7 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
                 {catalog.presets.map((preset) => (
                   <div
                     key={preset.id} role="button" tabIndex={0} onClick={() => onSelectPreset(preset)}
-                    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelectPreset(preset); } }}
+                    onKeyDown={(e) => { if (e.target === e.currentTarget && !e.nativeEvent.isComposing && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onSelectPreset(preset); } }}
                     style={{ background: 'var(--nova-surface)', borderColor: 'var(--nova-border)' }}
                     className="rounded-xl border px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer hover:opacity-90 min-w-0"
                   >
@@ -260,8 +264,8 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
                     </div>
                     <Button
                       type="button" variant="ghost" size="sm" disabled={deletingId === `preset:${preset.id}`}
-                      aria-label={`删除预设 ${preset.name}`}
-                      onClick={(e) => { e.stopPropagation(); onDeletePreset(preset); }}
+                      aria-label={`删除预设 ${preset.name}`} data-testid={`trainer-delete-preset-${preset.id}`}
+                      onClick={(e) => { e.stopPropagation(); deletion.requestPreset(preset); }}
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </Button>
@@ -275,13 +279,14 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
 
       <div className="flex items-center justify-between gap-3">
         <span className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
-          {!state.datasetId ? '请选择数据集' : !state.engineId ? '请启用训练引擎' : ''}
+          {!state.datasetId && !state.localDatasetPath?.trim() ? '请选择训练数据' : !state.engineId ? '请启用训练引擎' : ''}
         </span>
         <Button variant="primary" disabled={!hasSelection} onClick={onNext}>
           下一步
           <ArrowRight className="w-3.5 h-3.5" />
         </Button>
       </div>
+      {deletion.dialog}
     </div>
   );
 };

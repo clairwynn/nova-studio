@@ -12,6 +12,7 @@
   },
   "contributes": {
     "group": "training",
+    "spotlight": { "datasetList": "/list" },
     "navItems": [
       {
         "id": "datasets",

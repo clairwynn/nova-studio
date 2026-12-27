@@ -83,7 +83,7 @@ export const App: React.FC = () => {
   };
 
   return (
-    <AppShell plugins={plugins} groups={groups} navigation={navigation} pluginsLoading={pluginsLoading} pluginsError={pluginsError} host={host} onScanPlugins={() => runOp()} onReloadPlugin={runOp}>
+    <AppShell plugins={plugins} groups={groups} navigation={navigation} pluginsLoading={pluginsLoading} pluginsError={pluginsError} host={host} readPluginVersion={readVersion} onScanPlugins={() => runOp()} onReloadPlugin={runOp}>
       <Routes>
         <Route path="/" element={<DashboardPage plugins={plugins} groups={groups} navigation={navigation} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRetryPlugins={retry} />} />
         <Route path="/plugins" element={<PluginsPage plugins={plugins} groups={groups} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRefresh={retry} />} />

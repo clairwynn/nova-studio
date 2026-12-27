@@ -3,11 +3,12 @@ import {
   AlertTriangle, ArrowRight, CheckCircle2, Clock, Layers, LayoutGrid, Pause, Play, Plus, RefreshCw, Shield, Sliders, Square, XCircle, Zap,
 } from 'lucide-react';
 import type { PluginClientHost } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, Input, Modal, ProgressBar, Select, Tabs } from '@nova/ui';
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, ErrorState, Input, Modal, ProgressBar, Select, Skeleton, Tabs } from '@nova/ui';
 import type { GridComparisonRow, QueueItemStatus, WorkflowQueueItem } from './types.js';
 
 import { datasetSelectionKey, makeTrainingPayload, readTrainerDraft, type DatasetOption, type TrainerDraft } from './trainerDraft.js';
 import { useWorkflowPageData } from './useWorkflowPageData.js';
+import { WorkflowCancelDialog, WorkflowDraftSummary } from './WorkflowDraftSummary.js';
 import { useTrainerDraftEstimate, type DraftCostInputs } from './useTrainerDraftEstimate.js';
 import { evaluateGridInputs, formatGridLr, MAX_GRID } from './workflowGridClient.js';
 
@@ -23,11 +24,15 @@ const isSafeImgUrl = (u: string | null | undefined): u is string => Boolean(u &&
 const EMPTY_JOB = { title: '', datasetId: '', lr: '1e-4', rank: '16', steps: '1000', relay: false };
 const EMPTY_GRID = { name: 'lora-sweep', datasetId: '', lr: '5e-5, 1e-4, 2e-4', rank: '16, 32', steps: '1000', estCu: '2', relay: false };
 
+const canCancelItem = (item: WorkflowQueueItem): boolean => !['completed', 'failed', 'cancelled'].includes(item.status)
+  && (item.status !== 'cancelling' || item.cancelRequestStatus === 'failed');
+
 const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pluginId }) => {
-  const { state, datasets, datasetsLoaded, datasetsError, loadAll, loadDatasets, loadState, invalidate } = useWorkflowPageData(host, pluginId);
+  const { state, stateError, datasets, datasetsLoaded, datasetsError, loadAll, loadDatasets, loadState, invalidate } = useWorkflowPageData(host, pluginId);
   const [jobDraft, setJobDraft] = useState<TrainerDraft | null>(null), [gridDraft, setGridDraft] = useState<TrainerDraft | null>(null);
   const consumedHandoff = useRef<number | null>(null);
   const [tab, setTab] = useState('queue');
+  const [cancelTarget, setCancelTarget] = useState<WorkflowQueueItem | null>(null);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const [addOpen, setAddOpen] = useState(false), [autoSwitch, setAutoSwitch] = useState(false);
@@ -71,9 +76,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const liveEngines = state?.capabilities.trainingEngineIds ?? [];
   const engineId = liveEngines[0] ?? '';
   const draftBlocked = (source: TrainerDraft | null): boolean => Boolean(source && (!state?.capabilities.trainingAvailable || !liveEngines.includes(source.draft.engineId)));
-  const draftNotice = (source: TrainerDraft | null) => source && <div className="text-xs" data-testid="workflow-trainer-draft">
-    {draftBlocked(source) ? '当前训练引擎不可用，等待插件恢复' : [source.draft.engineId, source.draft.profileId || source.draft.recipeId, source.draft.hardware || '默认显卡'].join(' · ')}
-  </div>;
+  const draftNotice = (source: TrainerDraft | null) => source && <WorkflowDraftSummary source={source} blocked={draftBlocked(source)} host={host} />;
   const datasetHint = (selectedId: string): string | null =>
     !datasetsLoaded ? '正在加载数据集...' : datasetsError ? '数据集列表读取失败' : !datasets.length ? '暂无可用数据集，请先在数据集插件导入' : !findDataset(selectedId) ? '请选择数据集后再提交' : null;
 
@@ -114,7 +117,8 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     if (busyRef.current || host.isPluginActive?.(pluginId) === false) return false;
     busyRef.current = true; setBusy(true);
     try {
-      const res = await host.fetchJson<{ ok?: boolean; error?: string }>(`/api/plugins/${pluginId}${path}`, { method: 'POST', body: JSON.stringify(body) });
+      const res = await host.fetchJson<{ ok?: boolean; error?: string; item?: WorkflowQueueItem }>(`/api/plugins/${pluginId}${path}`, { method: 'POST', body: JSON.stringify(body) });
+      if (res?.item?.cancelRequestStatus === 'failed' && res.item.status === 'cancelling') { host.toast('error', '取消请求失败', res.item.lastError || '请重试'); await loadState(); return false; }
       if (res && res.ok === false) { host.toast('warning', '操作未完成', res.error || okMsg); return false; }
       host.toast('success', okMsg); await loadState(); return true;
     } catch (err) {
@@ -189,7 +193,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         {state ? <div className="flex items-center gap-3 min-w-[220px] text-xs tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}><span>CU {state.totalSpentCu.toFixed(1)} / {state.maxTotalCuBudget}</span><ProgressBar value={budgetPct} className="w-28" /></div> : null}
       </div>
 
-      {tab === 'queue' ? ((state?.items.length ?? 0) === 0 ? (
+      {stateError ? <ErrorState description="暂时无法读取任务队列。" onRetry={loadAll} /> : !state ? <Skeleton label="正在加载队列" /> : tab === 'queue' ? ((state?.items.length ?? 0) === 0 ? (
         <Card elevated><EmptyState title="暂无队列任务" description="点击「入队」或切换至「网格实验」批量创建任务。" /></Card>
       ) : (
         <div className="space-y-2.5">
@@ -199,7 +203,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
               <Card key={item.id} elevated><CardContent className="py-3.5 flex flex-wrap items-center justify-between gap-3">
                 <div className="min-w-0 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[13px] font-semibold truncate">{item.title}</span><Badge tone={meta.tone}>{meta.label}</Badge>
+                    <span className="text-sm font-semibold [overflow-wrap:anywhere]">{item.title}</span><Badge tone={meta.tone}>{meta.label}</Badge>
                     {item.batchId ? <Badge tone="neutral"><Layers className="w-3 h-3" />批次</Badge> : null}
                     {item.relayCount > 0 ? <Badge tone="warning" className="tabular-nums">接力 {item.relayCount}/{item.maxAutoRelays}</Badge> : null}
                   </div>
@@ -212,7 +216,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                 </div>
                 <div className="flex items-center gap-1.5">
                   {!done && item.status !== 'running' && item.status !== 'dispatching' && item.status !== 'cancelling' ? <Button size="sm" variant="secondary" disabled={busy} onClick={() => void act(`/queue/${encodeURIComponent(item.id)}/prioritize`, {}, '已置顶')}><ArrowRight className="w-3.5 h-3.5" />置顶</Button> : null}
-                  {!done ? <Button size="sm" variant="ghost" disabled={busy} onClick={() => void act(`/queue/${encodeURIComponent(item.id)}/cancel`, { reason: '用户取消' }, '已取消')}><Square className="w-3.5 h-3.5" />取消</Button> : null}
+                  {canCancelItem(item) ? <Button size="sm" variant="ghost" disabled={busy} data-testid={`workflow-cancel-${item.id}`} onClick={() => setCancelTarget(item)}><Square className="w-3.5 h-3.5" />{item.status === 'cancelling' ? '重试取消' : '取消'}</Button> : null}
                 </div>
               </CardContent></Card>
             );
@@ -268,6 +272,11 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           })}</tbody>
         </table></CardContent></Card>
       )}
+
+      <WorkflowCancelDialog item={cancelTarget && (state?.items.find((item) => item.id === cancelTarget.id && canCancelItem(item)) ?? null)} busy={busy} onClose={() => { if (!busyRef.current) setCancelTarget(null); }}
+        onConfirm={async (item) => {
+          if (await act(`/queue/${encodeURIComponent(item.id)}/cancel`, { reason: '用户取消' }, '已请求取消')) setCancelTarget(null);
+        }} />
 
       <Modal open={addOpen} title="新增排队任务" onClose={closeAdd}>
         <div className="space-y-3">

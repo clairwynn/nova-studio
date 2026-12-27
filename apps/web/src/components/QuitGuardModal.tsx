@@ -170,6 +170,7 @@ export const QuitGuardModal: React.FC<{ onActiveChange?: (active: boolean) => vo
 
   return (
     <Modal
+      dangerous
       open={open}
       title={modalTitle}
       closeDisabled={stopping || confirming}
@@ -184,14 +185,14 @@ export const QuitGuardModal: React.FC<{ onActiveChange?: (active: boolean) => vo
         ) : (
           <>
             {checkError ? (
-              <div style={{ background: 'rgba(255,59,48,0.1)', color: 'var(--nova-red)' }} className="rounded-xl p-3 text-xs flex items-start gap-2.5 min-w-0">
+              <div style={{ background: 'color-mix(in srgb, var(--nova-red) 9%, var(--nova-surface))', color: 'var(--nova-red)' }} className="rounded-xl p-3 text-xs flex items-start gap-2.5 min-w-0">
                 <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
                 <span className="min-w-0 break-words leading-relaxed">{checkError}。请重试核查，或确认风险后再退出。</span>
               </div>
             ) : null}
 
             {providerErrors.length > 0 ? (
-              <div style={{ background: 'rgba(255,59,48,0.1)', color: 'var(--nova-red)' }} className="rounded-xl p-3 text-xs space-y-1 min-w-0">
+              <div style={{ background: 'color-mix(in srgb, var(--nova-red) 9%, var(--nova-surface))', color: 'var(--nova-red)' }} className="rounded-xl p-3 text-xs space-y-1 min-w-0">
                 <div className="font-semibold flex items-center gap-1.5">
                   <AlertTriangle className="w-4 h-4 flex-shrink-0" />部分算力插件核查失败
                 </div>
@@ -202,7 +203,7 @@ export const QuitGuardModal: React.FC<{ onActiveChange?: (active: boolean) => vo
             ) : null}
 
             {hasActiveRuns ? (
-              <div style={{ background: 'rgba(255,149,0,0.1)', color: 'var(--nova-amber)' }} className="rounded-xl p-3 text-xs flex items-start gap-2.5 min-w-0">
+              <div style={{ background: 'color-mix(in srgb, var(--nova-amber) 9%, var(--nova-surface))', color: 'var(--nova-amber)' }} className="rounded-xl p-3 text-xs flex items-start gap-2.5 min-w-0">
                 <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
                 <span className="min-w-0 leading-relaxed">仍有 <strong className="tabular-nums">{activeRunsCount}</strong> 个活跃任务（含预检、下载或运行），退出可能中断流程。</span>
               </div>
@@ -210,7 +211,7 @@ export const QuitGuardModal: React.FC<{ onActiveChange?: (active: boolean) => vo
 
             {hasBillingSessions ? (
               <>
-                <div style={{ background: 'rgba(255,149,0,0.1)', color: 'var(--nova-amber)' }} className="rounded-xl p-3 text-xs flex items-start gap-2.5 min-w-0">
+                <div style={{ background: 'color-mix(in srgb, var(--nova-amber) 9%, var(--nova-surface))', color: 'var(--nova-amber)' }} className="rounded-xl p-3 text-xs flex items-start gap-2.5 min-w-0">
                   <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
                   <span className="min-w-0 leading-relaxed">仍有 <strong className="tabular-nums">{billingSessions.length}</strong> 个会话计费中。已武装看门狗的实例会按策略自停，其余继续计费。</span>
                 </div>
@@ -223,10 +224,10 @@ export const QuitGuardModal: React.FC<{ onActiveChange?: (active: boolean) => vo
                     >
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="font-mono font-semibold truncate">{s.name}</span>
+                          <span className="font-mono font-semibold min-w-0 [overflow-wrap:anywhere]">{s.name}</span>
                           {distinctProviders.size > 1 ? <Badge tone="neutral" className="flex-shrink-0">{s.providerId}</Badge> : null}
                         </div>
-                        <div className="text-[11px] truncate tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}>
+                        <div className="text-xs [overflow-wrap:anywhere] tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}>
                           {s.gpuName || s.hardware}{s.accountEmail || s.accountId ? ` · ${s.accountEmail || s.accountId}` : ''}
                         </div>
                       </div>
@@ -242,7 +243,7 @@ export const QuitGuardModal: React.FC<{ onActiveChange?: (active: boolean) => vo
         )}
 
         <div className="flex flex-wrap justify-end gap-2 pt-1">
-          <Button variant="secondary" disabled={stopping || confirming} onClick={() => controller.cancelQuit()}>取消退出</Button>
+          <Button data-nova-cancel variant="secondary" disabled={stopping || confirming} onClick={() => controller.cancelQuit()}>取消退出</Button>
           {checking || confirming ? null : hasBillingSessions ? (
             <>
               {hasQueryFailure ? <Button variant="secondary" disabled={actionDisabled} onClick={handleRetryCheck}>重试核查</Button> : null}

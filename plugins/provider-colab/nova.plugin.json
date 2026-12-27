@@ -12,6 +12,7 @@
   },
   "contributes": {
     "group": "compute",
+    "spotlight": { "accountOverview": "/overview" },
     "navItems": [
       {
         "id": "compute-colab",

@@ -12,6 +12,7 @@
   },
   "contributes": {
     "group": "training",
+    "spotlight": { "trainingCatalog": "/catalog" },
     "navItems": [
       {
         "id": "train",

@@ -83,11 +83,11 @@ export const RunHistoryDrawer: React.FC<RunHistoryDrawerProps> = ({
                   background: selected ? 'var(--nova-accent-soft)' : 'var(--nova-surface)',
                   borderColor: selected ? 'var(--nova-accent)' : 'var(--nova-border)',
                 }}
-                className="rounded-xl border p-3.5 space-y-2.5 transition cursor-pointer outline-none focus:ring-2 focus:ring-[#007aff]/25 min-w-0"
+                className="rounded-xl border p-3.5 space-y-2.5 transition cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[var(--nova-accent)] min-w-0"
               >
                 <div className="flex items-start justify-between gap-2 min-w-0">
                   <div className="min-w-0">
-                    <div className="text-[13px] font-semibold truncate">{run.title}</div>
+                    <div className="text-sm font-semibold [overflow-wrap:anywhere]">{run.title}</div>
                     <div className="flex items-center gap-1.5 text-[11px] mt-0.5 tabular-nums" style={{ color: 'var(--nova-text-muted)' }}>
                       <Clock className="w-3 h-3 shrink-0" />
                       <span>{formatTimestampShort(run.startedAt)}</span>
@@ -102,7 +102,7 @@ export const RunHistoryDrawer: React.FC<RunHistoryDrawerProps> = ({
                 <MetricSparkline points={sparkPoints} height={40} valueFormatter={(y) => y.toFixed(4)} emptyText="无 Loss 曲线" />
 
                 {run.status === 'failed' && metrics.message && (
-                  <div className="text-[11px] break-words line-clamp-2" style={{ color: 'var(--nova-red)' }}>
+                  <div className="text-xs [overflow-wrap:anywhere]" style={{ color: 'var(--nova-red)' }}>
                     {metrics.message}
                   </div>
                 )}
@@ -111,7 +111,7 @@ export const RunHistoryDrawer: React.FC<RunHistoryDrawerProps> = ({
                   <div className="flex items-center justify-between gap-1.5 text-[11px] min-w-0" style={{ color: 'var(--nova-text-secondary)' }}>
                     <div className="flex items-center gap-1 min-w-0">
                       <FolderOpen className="w-3 h-3 shrink-0" />
-                      <span className="font-mono truncate" title={outputPath}>{outputPath}</span>
+                      <span className="min-w-0 select-text whitespace-pre-wrap font-mono [overflow-wrap:anywhere]" title={outputPath}>{outputPath}</span>
                     </div>
                     {onCopyPath && (
                       <Button type="button" variant="ghost" size="sm" aria-label="复制产物路径"
@@ -127,7 +127,7 @@ export const RunHistoryDrawer: React.FC<RunHistoryDrawerProps> = ({
                     <div className="flex items-center gap-1 min-w-0">
                       <FolderOpen className="w-3 h-3 shrink-0" />
                       <span className="shrink-0">Drive 副本</span>
-                      <span className="font-mono truncate" title={metrics.driveOutputPath}>{metrics.driveOutputPath}</span>
+                      <span className="min-w-0 select-text whitespace-pre-wrap font-mono [overflow-wrap:anywhere]" title={metrics.driveOutputPath}>{metrics.driveOutputPath}</span>
                     </div>
                     {onCopyPath && (
                       <Button type="button" variant="ghost" size="sm" aria-label="复制 Drive 路径"
@@ -145,7 +145,7 @@ export const RunHistoryDrawer: React.FC<RunHistoryDrawerProps> = ({
                     style={{ color: 'var(--nova-green)' }}
                   >
                     <span className="shrink-0">最新模型权重</span>
-                    <span className="font-mono truncate" title={ckptLabel}>{ckptLabel}</span>
+                    <span className="min-w-0 select-text whitespace-pre-wrap font-mono [overflow-wrap:anywhere]" title={ckptLabel}>{ckptLabel}</span>
                     {typeof item.latestCheckpoint === 'object' && item.latestCheckpoint?.step !== undefined && (
                       <Badge tone="neutral" className="shrink-0 tabular-nums">step {item.latestCheckpoint.step}</Badge>
                     )}

@@ -165,7 +165,7 @@ export const DatasetGallery: React.FC<DatasetGalleryProps> = ({
           {filters.map((f) => {
             const active = filter === f.id;
             const pillStyle = active
-              ? { background: f.danger ? 'var(--nova-red)' : 'var(--nova-accent)', color: '#fff', borderColor: 'transparent' }
+              ? { background: f.danger ? 'var(--nova-danger-bg)' : 'var(--nova-primary-bg)', color: f.danger ? 'var(--nova-danger-fg)' : 'var(--nova-primary-fg)', borderColor: 'transparent' }
               : f.danger
                 ? { background: 'rgba(255,59,48,0.10)', color: 'var(--nova-red)', borderColor: 'rgba(255,59,48,0.35)' }
                 : { background: 'var(--nova-surface-elevated)', color: 'var(--nova-text-secondary)', borderColor: 'var(--nova-border)' };
@@ -217,23 +217,16 @@ export const DatasetGallery: React.FC<DatasetGalleryProps> = ({
             const readError = captionStatus === 'read_error';
             const previewText = formatCaptionCardPreview(it, captionStatus);
             return (
-              <button
-                key={it.filename}
-                type="button"
-                disabled={busy}
-                data-filename={it.filename}
-                data-caption-status={captionStatus}
-                onClick={() => {
-                  setActiveFile(it.filename);
-                  setCaptionDraft(readError ? '' : it.caption);
-                }}
-                style={{
+              <div key={it.filename} style={{
                   background: 'var(--nova-surface-elevated)',
                   borderColor: activeFile === it.filename ? 'var(--nova-accent)' : readError ? 'rgba(255,59,48,0.45)' : 'var(--nova-border)',
                 }}
-                className="rounded-xl border overflow-hidden text-left hover:border-[var(--nova-accent)] transition-colors cursor-pointer min-w-0"
+                className="relative min-w-0 rounded-xl border text-left transition-colors hover:border-[var(--nova-accent)]"
               >
-                <div className="relative aspect-square bg-black/5 overflow-hidden flex items-center justify-center">
+                <button type="button" disabled={busy} data-filename={it.filename} data-caption-status={captionStatus}
+                  aria-label={`编辑标注 ${it.filename}`} className="absolute inset-0 z-10 cursor-pointer rounded-xl focus-visible:outline-2 focus-visible:outline-[var(--nova-accent)]"
+                  onClick={() => { setActiveFile(it.filename); setCaptionDraft(readError ? '' : it.caption); }} />
+                <div className="relative aspect-square bg-[var(--nova-surface)] rounded-t-xl overflow-hidden flex items-center justify-center">
                   {bad ? (
                     <div className="flex flex-col items-center gap-1 text-[10px]" style={{ color: 'var(--nova-red)' }}>
                       <AlertTriangle className="w-5 h-5" />
@@ -256,16 +249,16 @@ export const DatasetGallery: React.FC<DatasetGalleryProps> = ({
                   </div>
                 </div>
                 <div className="p-2 min-w-0">
-                  <div className="text-[11px] font-medium truncate" title={it.filename}>{it.filename}</div>
+                  <div className="text-xs font-medium [overflow-wrap:anywhere]">{it.filename}</div>
                   <div
-                    className="text-[10px] truncate mt-0.5 tabular-nums"
+                    className="mt-0.5 text-xs tabular-nums [overflow-wrap:anywhere]"
                     title={previewText}
                     style={{ color: readError ? 'var(--nova-red)' : 'var(--nova-text-muted)' }}
                   >
                     {previewText}
                   </div>
                 </div>
-              </button>
+              </div>
             );
           })}
         </div>

@@ -426,7 +426,7 @@ describe('dataset-studio server routes & DatasetProvider.getDatasetHealth', () =
   });
 });
 
-function createRouteTestCtx(appData: string) {
+function createRouteTestCtx(appData: string, getDatasetRoot?: () => string) {
   const routes = new Map<string, PluginRouteDefinition>();
   const emitted: NovaEvent[] = [];
   const ctx = {
@@ -437,7 +437,10 @@ function createRouteTestCtx(appData: string) {
     appDataRoot: appData,
     logger: { info: () => {}, warn: () => {}, error: () => {} },
     events: { emit: (ev: NovaEvent) => { emitted.push(ev); }, on: () => ({ dispose: () => {} }) },
-    settings: { getAll: () => ({}), get: <T,>(_k: string, fb?: T) => fb as T, set: () => {}, getCore: <T,>(_k: string, fb?: T) => fb as T },
+    settings: {
+      getAll: () => ({}), get: <T,>(key: string, fb?: T) => (key === 'datasetsDir' ? getDatasetRoot?.() ?? fb : fb) as T,
+      set: () => {}, getCore: <T,>(_k: string, fb?: T) => fb as T,
+    },
     registry: { registerDatasetProvider: () => ({ dispose: () => {} }) } as unknown as PluginContext['registry'],
     runs: {} as PluginContext['runs'],
     subscriptions: [],
@@ -445,18 +448,91 @@ function createRouteTestCtx(appData: string) {
     registerInterval: () => ({ dispose: () => {} }),
     registerDiagnostic: () => ({ dispose: () => {} }),
   } as unknown as PluginContext;
-  const call = async (key: string, params: Record<string, string>, body: unknown = {}) =>
+  const call = async (key: string, params: Record<string, string>, body: unknown = {}, headers: Record<string, string> = {}) =>
     routes.get(key)!.handler({
       method: key.split(' ')[0] ?? 'GET',
       path: key.split(' ')[1] ?? '',
       query: {},
       params,
       body,
-      headers: {},
+      headers,
       signal: new AbortController().signal,
     });
   return { ctx, emitted, call };
 }
+
+describe('P18 dataset deletion identity', () => {
+  async function getDeleteTag(call: ReturnType<typeof createRouteTestCtx>['call'], mode: 'junction' | 'folder') {
+    const res = await call('GET /list', {});
+    const { datasets } = res.body as { datasets: Array<{ name: string; importMode: string; deleteTag: string }> };
+    const record = datasets.find((row) => row.name === 'same');
+    expect(record?.importMode).toBe(mode);
+    expect(record?.deleteTag).toMatch(/^[a-f0-9]{64}$/);
+    return record!.deleteTag;
+  }
+
+  const browserHeaders = (tag?: string) => ({ 'x-nova-plugin-activation': '1', ...(tag && { 'if-match': `"${tag}"` }) });
+
+  it('preserves a same-name real directory after the approved junction was replaced and unlinks a verified junction', async () => {
+    const appData = makeTmp();
+    const original = makeTmp();
+    const { ctx, call, emitted } = createRouteTestCtx(appData);
+    await pluginDefault.activate(ctx);
+    const sourceFile = path.join(original, 'source.txt');
+    fs.writeFileSync(sourceFile, 'source');
+    const attach = () => call('POST /import-folder', {}, { sourcePath: original, datasetName: 'same', mode: 'link' });
+    expect((await attach()).body).toMatchObject({ ok: true });
+    const staleTag = await getDeleteTag(call, 'junction');
+    const dst = path.join(appData, 'datasets', 'same');
+    fs.unlinkSync(dst);
+    fs.mkdirSync(dst);
+    const replacementFile = path.join(dst, 'replacement.txt');
+    fs.writeFileSync(replacementFile, 'replacement');
+    const events = emitted.length;
+    const stale = await call('DELETE /:name', { name: 'same' }, {}, browserHeaders(staleTag));
+    expect(stale).toMatchObject({ status: 412, body: { ok: false, code: 'DATASET_DELETE_STALE' } });
+    expect((await call('DELETE /:name', { name: 'same' }, {}, browserHeaders())).status).toBe(428);
+    expect(fs.readFileSync(replacementFile, 'utf8')).toBe('replacement');
+    expect(fs.readFileSync(sourceFile, 'utf8')).toBe('source');
+    expect(emitted).toHaveLength(events);
+
+    fs.renameSync(dst, path.join(appData, 'kept-replacement'));
+    expect((await attach()).body).toMatchObject({ ok: true });
+    const current = await getDeleteTag(call, 'junction');
+    expect((await call('DELETE /:name', { name: 'same' }, {}, browserHeaders(current))).body).toMatchObject({ ok: true, action: 'unlinked' });
+    expect(fs.existsSync(dst)).toBe(false);
+    expect(fs.readFileSync(sourceFile, 'utf8')).toBe('source');
+    expect(fs.readFileSync(path.join(appData, 'kept-replacement', 'replacement.txt'), 'utf8')).toBe('replacement');
+  });
+
+  it('rejects a previous root and a same-type replacement object, then removes only the newly confirmed folder', async () => {
+    const appData = makeTmp();
+    const rootA = makeTmp(), rootB = makeTmp();
+    let root = rootA;
+    const { ctx, call } = createRouteTestCtx(appData, () => root);
+    await pluginDefault.activate(ctx);
+    const a = path.join(rootA, 'same'), b = path.join(rootB, 'same');
+    for (const [dir, marker] of [[a, 'A'], [b, 'B']] as const) {
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, 'marker.txt'), marker);
+    }
+    const confirmedA = await getDeleteTag(call, 'folder');
+    root = rootB;
+    const removeWith = (tag: string) => call('DELETE /:name', { name: 'same' }, {}, browserHeaders(tag));
+    expect((await removeWith(confirmedA)).status).toBe(412);
+    const confirmedB = await getDeleteTag(call, 'folder');
+    const parkedB = path.join(rootB, 'parked');
+    fs.renameSync(b, parkedB);
+    fs.mkdirSync(b);
+    fs.writeFileSync(path.join(b, 'marker.txt'), 'B2');
+    expect((await removeWith(confirmedB)).status).toBe(412);
+    expect(fs.readFileSync(path.join(b, 'marker.txt'), 'utf8')).toBe('B2');
+    expect((await removeWith(await getDeleteTag(call, 'folder'))).body).toMatchObject({ ok: true, action: 'deleted' });
+    expect(fs.existsSync(b)).toBe(false);
+    expect(fs.readFileSync(path.join(parkedB, 'marker.txt'), 'utf8')).toBe('B');
+    expect(fs.readFileSync(path.join(a, 'marker.txt'), 'utf8')).toBe('A');
+  });
+});
 
 async function withSimulatedReadError<T>(targetPath: string, code: string, times: number, fn: () => Promise<T> | T): Promise<{ value?: T; error?: unknown; hits: number }> {
   const orig = fs.readFileSync;

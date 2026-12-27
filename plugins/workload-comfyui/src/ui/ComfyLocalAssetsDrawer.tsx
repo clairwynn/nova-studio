@@ -48,24 +48,20 @@ export const ComfyLocalAssetsDrawer: React.FC<ComfyLocalAssetsDrawerProps> = ({
     <div className="space-y-4">
       {/* Collapsible Read-Only Local Assets Drawer */}
       <div style={{ borderColor: 'var(--nova-border)' }} className="rounded-xl border overflow-hidden">
-        <button
-          type="button"
-          onClick={() => setAssetsOpen((v) => !v)}
-          style={{ background: 'var(--nova-surface)' }}
-          className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left cursor-pointer hover:opacity-90"
-        >
-          <span className="flex items-center gap-2 text-xs font-medium min-w-0">
-            <FolderOpen className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--nova-text-secondary)' }} />
-            <span>本地资产同步</span>
-            <InfoTooltip content="只读扫描本机工作流与 LoRA，绝不修改任何本机配置" />
+        <div style={{ background: 'var(--nova-surface)' }} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+          <div className="flex items-center gap-2">
+            <button type="button" aria-expanded={assetsOpen} onClick={() => setAssetsOpen((v) => !v)}
+              className="flex cursor-pointer items-center gap-2 rounded-md text-xs font-medium">
+              <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+              本机资产
+              <ChevronDown className={`h-3.5 w-3.5 transition-transform ${assetsOpen ? 'rotate-180' : ''}`} />
+            </button>
+            <InfoTooltip content="读取本机工作流和 LoRA，可选择要同步到云端的文件。" />
+          </div>
+          <span className="text-xs tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}>
+            {selectedWorkflows.length}/{workflows.length} 工作流 · {selectedLoras.length}/{loras.length} LoRA
           </span>
-          <span className="flex items-center gap-2 shrink-0 text-[11px] tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}>
-            <span>
-              {selectedWorkflows.length}/{workflows.length} 工作流 · {selectedLoras.length}/{loras.length} LoRA
-            </span>
-            <ChevronDown className={`w-3.5 h-3.5 transition-transform ${assetsOpen ? 'rotate-180' : ''}`} />
-          </span>
-        </button>
+        </div>
 
         {assetsOpen ? (
           <div style={{ borderColor: 'var(--nova-border)' }} className="p-3.5 border-t space-y-3">
@@ -104,7 +100,7 @@ export const ComfyLocalAssetsDrawer: React.FC<ComfyLocalAssetsDrawerProps> = ({
                           checked={selectedWorkflows.includes(wf.relPath)}
                           onChange={() => toggleValue(selectedWorkflows, wf.relPath, onChangeSelectedWorkflows)}
                         />
-                        <span className="truncate font-mono text-[11px]">{wf.relPath}</span>
+                        <span className="min-w-0 select-text whitespace-pre-wrap font-mono text-xs [overflow-wrap:anywhere]">{wf.relPath}</span>
                       </label>
                     ))}
                   </div>
@@ -146,7 +142,7 @@ export const ComfyLocalAssetsDrawer: React.FC<ComfyLocalAssetsDrawerProps> = ({
                             checked={selectedLoras.includes(lora.relPath)}
                             onChange={() => toggleValue(selectedLoras, lora.relPath, onChangeSelectedLoras)}
                           />
-                          <span className="truncate font-mono text-[11px]">{lora.relPath}</span>
+                          <span className="min-w-0 select-text whitespace-pre-wrap font-mono text-xs [overflow-wrap:anywhere]">{lora.relPath}</span>
                         </span>
                         <span className="tabular-nums text-[11px] shrink-0" style={{ color: 'var(--nova-text-muted)' }}>
                           {lora.sizeMb} MB
@@ -201,7 +197,7 @@ export const ComfyLocalAssetsDrawer: React.FC<ComfyLocalAssetsDrawerProps> = ({
                       checked={checked}
                       onChange={() => toggleValue(selectedCloudAssetIds, opt.id, onChangeSelectedCloudAssetIds)}
                     />
-                    <span className="truncate font-medium">{opt.label}</span>
+                    <span className="min-w-0 font-medium [overflow-wrap:anywhere]">{opt.label}</span>
                   </span>
                   <Badge tone={opt.cached ? 'success' : 'neutral'} className="shrink-0 tabular-nums">
                     {opt.hint}

@@ -164,11 +164,11 @@ export const SampleGallery: React.FC<SampleGalleryProps> = ({
                       data-testid={`sample-card-${item.step}-${item.promptIndex}`}
                       onClick={() => openPreview(item)}
                       style={{ background: 'var(--nova-surface)', borderColor: 'var(--nova-border)' }}
-                      className="group relative rounded-xl border overflow-hidden p-1 text-left transition cursor-pointer outline-none focus:ring-2 focus:ring-[#007aff]/25 min-w-0"
+                      className="group relative rounded-xl border overflow-hidden p-1 text-left transition cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[var(--nova-accent)] min-w-0"
                     >
                       <SampleFrame item={item} failed={Boolean(failedKeys[item.key])} onError={markFailed} />
-                      <div className="mt-1 px-1 flex items-center justify-between gap-1 text-[11px] tabular-nums">
-                        <span className="truncate" style={{ color: 'var(--nova-text-secondary)' }}>
+                      <div className="mt-1 flex min-w-0 items-start justify-between gap-1 px-1 text-xs tabular-nums">
+                        <span className="min-w-0 [overflow-wrap:anywhere]" style={{ color: 'var(--nova-text-secondary)' }}>
                           #{item.promptIndex + 1} · {item.file}
                         </span>
                         <Eye className="w-3 h-3 shrink-0 opacity-60 group-hover:opacity-100" />
@@ -193,7 +193,7 @@ export const SampleGallery: React.FC<SampleGalleryProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <Badge tone="accent" className="tabular-nums">Step {selectedItem.step}</Badge>
-                <span className="text-xs font-mono truncate" style={{ color: 'var(--nova-text-secondary)' }}>
+                <span className="min-w-0 select-text font-mono text-xs [overflow-wrap:anywhere]" style={{ color: 'var(--nova-text-secondary)' }}>
                   {selectedItem.file}
                 </span>
               </div>

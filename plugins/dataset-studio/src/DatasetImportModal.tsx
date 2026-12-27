@@ -1,7 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { FolderOpen, Image as ImageIcon, Upload } from 'lucide-react';
 import type { DatasetRecord, PluginClientHost } from '@nova/plugin-sdk';
-import { Button, Input, Modal, SegmentedControl } from '@nova/ui';
+import { Button, InfoTooltip, Input, Modal, SegmentedControl, Textarea } from '@nova/ui';
 
 export type DatasetWithImages = DatasetRecord & { imageCount: number; broken?: boolean };
 
@@ -32,34 +32,39 @@ export const DatasetImportModal: React.FC<DatasetImportModalProps> = ({
   const [folderMode, setFolderMode] = useState<'link' | 'copy'>('link');
   const zipRef = useRef<HTMLInputElement>(null);
 
+  const pending = useRef(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [archiveFile, setArchiveFile] = useState<File | null>(null);
+
+  const finishImport = async (name: string) => {
+    onClose(); setSourcePath(''); setDatasetName(''); setArchiveFile(null);
+    try { await onImported(name); } catch { host.toast('warning', '已导入，列表刷新失败'); }
+  };
+
   const handleImportFolder = async () => {
-    setBusy(true);
+    if (pending.current || busy || !sourcePath.trim()) return;
+    pending.current = true; setBusy(true); setFormError(null);
     try {
       const res = await host.fetchJson<{ name: string }>(`/api/plugins/${pluginId}/import-folder`, {
-        method: 'POST',
-        body: JSON.stringify({ sourcePath, datasetName, mode: folderMode }),
+        method: 'POST', body: JSON.stringify({ sourcePath, datasetName, mode: folderMode }),
       });
       host.toast('success', '导入成功', res.name);
-      onClose();
-      setSourcePath('');
-      setDatasetName('');
-      await onImported(res.name);
+      await finishImport(res.name);
     } catch (err) {
-      host.toast('error', '导入失败', err instanceof Error ? err.message : String(err));
+      setFormError(err instanceof Error ? err.message : '暂时无法导入这个文件夹，请重试。');
     } finally {
-      setBusy(false);
+      pending.current = false; setBusy(false);
     }
   };
 
-  const handleArchiveUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const handleArchiveUpload = async (file: File) => {
+    if (pending.current || busy) return;
     if (file.size > MAX_ARCHIVE_UPLOAD_BYTES) {
-      host.toast('error', '压缩包超过 512 MB', '大素材请改用本机文件夹联接');
+      setArchiveFile(null); setFormError('压缩包超过 512 MB，请改用本机文件夹。');
       return;
     }
-    setBusy(true);
+    setArchiveFile(file);
+    pending.current = true; setBusy(true); setFormError(null);
     try {
       const buf = await file.arrayBuffer();
       const q = new URLSearchParams({ filename: file.name, datasetName: datasetName.trim() });
@@ -68,22 +73,20 @@ export const DatasetImportModal: React.FC<DatasetImportModalProps> = ({
         { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: buf },
       );
       host.toast('success', '导入成功', `${res.name} · ${res.extractedFiles} 文件`);
-      onClose();
-      setDatasetName('');
-      await onImported(res.name);
+      await finishImport(res.name);
     } catch (err) {
-      host.toast('error', '压缩包导入失败', err instanceof Error ? err.message : String(err));
+      setFormError(err instanceof Error ? err.message : '暂时无法导入这个压缩包，请重试。');
     } finally {
-      setBusy(false);
+      pending.current = false; setBusy(false);
     }
   };
 
   return (
-    <Modal open={open} title="导入数据集" onClose={onClose} closeDisabled={busy}>
+    <Modal open={open} title="导入数据集" onClose={() => { if (!pending.current) onClose(); }} closeDisabled={busy}>
       <div className="space-y-4">
         <SegmentedControl
           value={importTab}
-          onChange={setImportTab}
+          onChange={(tab) => { if (!pending.current) { setImportTab(tab); setFormError(null); } }}
           className="[&_button]:whitespace-nowrap"
           options={[
             { value: 'folder', label: '本机文件夹' },
@@ -91,19 +94,19 @@ export const DatasetImportModal: React.FC<DatasetImportModalProps> = ({
           ]}
         />
         <div className="space-y-1.5">
-          <label className="text-xs font-medium">名称（留空自动取名）</label>
-          <Input value={datasetName} onChange={(e) => setDatasetName(e.target.value)} placeholder="anima_style_v1" />
+          <div className="flex items-center gap-1.5"><label htmlFor="dataset-import-name" className="text-xs font-medium">名称</label><InfoTooltip content="留空时，自动使用文件夹或压缩包名称。" /></div>
+          <Input id="dataset-import-name" value={datasetName} disabled={busy} onChange={(e) => setDatasetName(e.target.value)} placeholder="anima_style_v1" />
         </div>
         {importTab === 'folder' ? (
           <>
             <div className="space-y-1.5">
-              <label className="text-xs font-medium">素材路径</label>
-              <div className="flex gap-2">
-                <Input
-                  value={sourcePath}
-                  onChange={(e) => setSourcePath(e.target.value)}
+              <label htmlFor="dataset-source-directory" className="text-xs font-medium">素材路径</label>
+              <div className="flex items-start gap-2">
+                <Textarea id="dataset-source-directory" rows={2}
+                  data-testid="dataset-import-source-path" value={sourcePath} disabled={busy}
+                  onChange={(e) => setSourcePath(e.target.value.replace(/[\r\n]/g, ''))}
                   placeholder="粘贴路径或点击浏览"
-                  className="font-mono"
+                  className="min-w-0 flex-1 resize-y font-mono [overflow-wrap:anywhere]"
                 />
                 <Button
                   variant="secondary"
@@ -135,8 +138,8 @@ export const DatasetImportModal: React.FC<DatasetImportModalProps> = ({
               <Button variant="secondary" onClick={onClose}>
                 取消
               </Button>
-              <Button variant="primary" disabled={busy || !sourcePath.trim()} onClick={() => void handleImportFolder()}>
-                {busy ? '导入中...' : '确认导入'}
+              <Button type="button" data-testid="dataset-import-folder-submit" variant="primary" disabled={busy || !sourcePath.trim()} onClick={() => void handleImportFolder()}>
+                {busy ? '导入中…' : formError ? '重试导入' : '确认导入'}
               </Button>
             </div>
           </>
@@ -145,17 +148,19 @@ export const DatasetImportModal: React.FC<DatasetImportModalProps> = ({
             style={{ borderColor: 'var(--nova-border-strong)', background: 'var(--nova-surface)' }}
             className="rounded-xl border border-dashed p-6 text-center space-y-2"
           >
-            <input ref={zipRef} type="file" accept=".zip,.tar,.tgz,.tar.gz" className="hidden" onChange={handleArchiveUpload} />
+            <input ref={zipRef} type="file" accept=".zip,.tar,.tgz,.tar.gz" className="hidden" onChange={(e) => { const file = e.currentTarget.files?.[0]; e.currentTarget.value = ''; if (file) void handleArchiveUpload(file); }} />
             <ImageIcon className="w-6 h-6 mx-auto opacity-50" />
             <div className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
               .zip / .tar / .tar.gz / .tgz
             </div>
             <Button variant="primary" disabled={busy} onClick={() => zipRef.current?.click()}>
               <Upload className="w-3.5 h-3.5" />
-              {busy ? '解压中...' : '选择压缩包'}
+              {busy ? '解压中…' : '选择压缩包'}
             </Button>
+            {formError && archiveFile && <Button type="button" variant="secondary" disabled={busy} onClick={() => void handleArchiveUpload(archiveFile)}>重试导入</Button>}
           </div>
         )}
+        {formError && <p role="alert" data-testid="dataset-import-error" className="rounded-lg px-3 py-2 text-sm [overflow-wrap:anywhere]" style={{ color: 'var(--nova-red)', background: 'var(--nova-red-soft)' }}>{formError}</p>}
       </div>
     </Modal>
   );
@@ -169,7 +174,7 @@ interface DatasetDeleteModalProps {
 }
 
 export const DatasetDeleteModal: React.FC<DatasetDeleteModalProps> = ({ target, busy, onClose, onConfirm }) => (
-  <Modal open={target !== null} title="移除数据集？" onClose={onClose} closeDisabled={busy}>
+  <Modal dangerous open={target !== null} title="移除数据集？" onClose={onClose} closeDisabled={busy}>
     {target ? (
       <div className="space-y-4">
         <p className="text-xs leading-relaxed" style={{ color: 'var(--nova-text-secondary)' }}>
@@ -178,10 +183,10 @@ export const DatasetDeleteModal: React.FC<DatasetDeleteModalProps> = ({ target, 
             : `「${target.name}」含 ${target.fileCount} 个文件，删除后不可恢复。`}
         </p>
         <div className="flex justify-end gap-2">
-          <Button variant="secondary" onClick={onClose}>
+          <Button type="button" data-nova-cancel variant="secondary" disabled={busy} onClick={onClose}>
             取消
           </Button>
-          <Button variant="danger" disabled={busy} onClick={() => void onConfirm()}>
+          <Button type="button" data-nova-confirm variant="danger" disabled={busy} onClick={() => void onConfirm()}>
             {target.importMode === 'junction' ? '解除联接' : '确认删除'}
           </Button>
         </div>

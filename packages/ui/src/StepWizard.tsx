@@ -63,19 +63,18 @@ export function StepWizard({ steps, activeStep, onStepChange, allowJumpForward, 
                 }}
                 style={cur ? { background: 'var(--nova-surface-elevated)', borderColor: 'var(--nova-border-strong)', boxShadow: 'var(--nova-shadow-sm)' } : { borderColor: 'transparent' }}
                 className={cn(
-                  'flex items-center gap-2 w-full min-w-0 rounded-xl border px-2.5 py-2 text-left transition outline-none focus:ring-2',
+                  'flex items-center gap-2 w-full min-w-0 rounded-xl border px-2.5 py-2 text-left transition',
                   canNav && 'cursor-pointer hover:opacity-90',
-                  !cur && (step.disabled || status === 'pending') && 'opacity-50',
                 )}
               >
-                <span style={status === 'active' ? { background: fg, color: '#fff' } : tone} className="inline-flex items-center justify-center h-5 w-5 shrink-0 rounded-full text-[11px] font-semibold">
+                <span style={status === 'active' ? { background: 'var(--nova-primary-bg)', color: 'var(--nova-primary-fg)' } : tone} className="inline-flex items-center justify-center h-5 w-5 shrink-0 rounded-full text-[11px] font-semibold">
                   {d ? <svg width={12} height={12} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.5} aria-hidden><path d={d} /></svg> : i + 1}
                 </span>
-                <span title={step.label} style={status === 'pending' && !cur ? { color: fg } : undefined} className={cn('min-w-0 flex-1 truncate text-[13px]', cur ? 'font-semibold' : 'font-medium')}>
+                <span title={step.label} style={status === 'pending' && !cur ? { color: fg } : undefined} className={cn('min-w-0 flex-1 text-[13px] [overflow-wrap:anywhere]', cur ? 'font-semibold' : 'font-medium')}>
                   {step.label}
                 </span>
                 <span className="sr-only">{`（${cur ? '当前步骤，' : ''}${sr}）`}</span>
-                {step.badge && <span style={tone} className="px-2 py-0.5 rounded-full text-[11px] font-medium truncate">{step.badge}</span>}
+                {step.badge && <span style={tone} className="px-2 py-0.5 rounded-full text-xs font-medium [overflow-wrap:anywhere]">{step.badge}</span>}
               </button>
             </li>
           );

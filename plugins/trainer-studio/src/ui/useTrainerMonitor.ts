@@ -9,7 +9,7 @@ import type { CatalogResponse } from './wizardTypes.js';
 import { useDiagnosticFix } from './useDiagnosticFix.js';
 
 export interface UseTrainerMonitorOptions {
-  host: PluginClientHost; pluginId: string; catalog: CatalogResponse; hasUrlDataset: boolean;
+  host: PluginClientHost; pluginId: string; catalog: CatalogResponse; hasUrlDataset: boolean; skipHistoryAutoSelect?: boolean;
   onSwitchToRunView: () => void; onApplyRunConfig: (config: Record<string, unknown>, opts: ApplyRunConfigOptions) => void;
 }
 
@@ -28,7 +28,7 @@ function mergeSamples(a: readonly SamplePreviewItem[], b: readonly SamplePreview
 }
 
 export function useTrainerMonitor(opts: UseTrainerMonitorOptions) {
-  const { host, pluginId, catalog, hasUrlDataset, onSwitchToRunView, onApplyRunConfig } = opts;
+  const { host, pluginId, catalog, hasUrlDataset, skipHistoryAutoSelect = false, onSwitchToRunView, onApplyRunConfig } = opts;
   const [selectedRun, setSelectedRun] = useState<RunRecord | null>(null), [logs, setLogs] = useState<RunEventRecord[]>([]);
   const [samples, setSamples] = useState<SamplePreviewItem[]>([]), [history, setHistory] = useState<RunHistoryItem[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false), [sampling, setSampling] = useState(false);
@@ -102,14 +102,14 @@ export function useTrainerMonitor(opts: UseTrainerMonitorOptions) {
           const fromRun = extractRunSamples(matched.run, host.apiBase, pluginId);
           if (fromRun.length > 0) { const merged = mergeSamples(samplesByRunRef.current.get(curId) ?? [], fromRun); samplesByRunRef.current.set(curId, merged); setSamples(merged); }
         }
-      } else if (allowAutoSelect && !initializedRef.current && items[0]) {
+      } else if (allowAutoSelect && !skipHistoryAutoSelect && !initializedRef.current && items[0]) {
         initializedRef.current = true;
         selectRun(items[0].run);
         if (isActiveTrainStatus(items[0].run.status) && !hasUrlDataset) onSwitchToRunView();
       }
     } catch { /* keep previous history */ }
     finally { if (historySeqRef.current === reqSeq) setHistoryLoading(false); }
-  }, [hasUrlDataset, host, onSwitchToRunView, pluginId, selectRun, syncDownloadFromRun]);
+  }, [hasUrlDataset, host, onSwitchToRunView, pluginId, selectRun, skipHistoryAutoSelect, syncDownloadFromRun]);
 
   useEffect(() => { void loadHistory(true); }, [loadHistory]);
 

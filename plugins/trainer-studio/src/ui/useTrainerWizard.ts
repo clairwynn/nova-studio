@@ -7,11 +7,12 @@ import {
   createDefaultWizardState, DEFAULT_GPU_TIERS, extractDatasetIdFromUrl,
   extractPreflightReportFromError, extractPreflightReportFromResponse, extractPresetConfig,
   findCatalogSmokeSupport, pruneUnsupportedDirtyFields, resolveDefaultEnableSmokeTest, serializeTrainJson,
-  type CatalogResponse, type DatasetCatalogItem, type EngineCatalogItem, type EstimateResponse,
+  type CatalogResponse, type DatasetCatalogItem, type EstimateResponse,
   type TrainerPreflightReport, type UserTrainingPreset, type WizardFormState, type WizardPreflightResponse,
 } from './wizardTypes.js';
 import { useFavoriteSource } from './useFavoriteSource.js';
 import { useTrainerCatalogEvents } from './useTrainerCatalogEvents.js';
+import { applyTrainerCatalogDefaults, supportsFavoriteLanding } from './wizardCatalogDefaults.js';
 
 const EMPTY_CATALOG: CatalogResponse = {
   engines: [], profiles: [], datasets: [], providers: [], presets: [],
@@ -25,8 +26,6 @@ const RESTORED_DIRTY_KEYS: readonly string[] = [
   'disableSampling', 'sampleEvery', 'samplePrompts', 'resumeCheckpointPath', 'modelNameOrPath',
 ];
 const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
-const supportsFavoriteLanding = (engine?: EngineCatalogItem): boolean =>
-  engine?.supportsStorageFavorite === true && (engine.profiles.length > 0 || engine.recipes.length > 0);
 const findUniqueDataset = (datasets: DatasetCatalogItem[], id: string): DatasetCatalogItem | undefined => {
   if (!id) return undefined;
   const matches = datasets.filter((dataset) => dataset.id === id);
@@ -35,6 +34,7 @@ const findUniqueDataset = (datasets: DatasetCatalogItem[], id: string): DatasetC
 
 export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPath?: string) {
   const [catalog, setCatalog] = useState<CatalogResponse>(EMPTY_CATALOG);
+  const [catalogError, setCatalogError] = useState(false);
   const [form, setForm] = useState<WizardFormState>(() => createDefaultWizardState());
   const [estimate, setEstimate] = useState<EstimateResponse | null>(null);
   const [estimating, setEstimating] = useState(false);
@@ -85,39 +85,17 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
       const norm: CatalogResponse = { ...EMPTY_CATALOG, ...res, smokeSeenProfileIds: seen, gpuTiers: res.gpuTiers?.length ? res.gpuTiers : [...DEFAULT_GPU_TIERS] };
       smokeSeenRef.current = seen;
       setCatalog(norm);
+      setCatalogError(false);
       syncDatasetFromLocation();
       const wantedDs = pendingDatasetRef.current;
       const matchedDs = findUniqueDataset(norm.datasets, wantedDs);
       if (matchedDs) pendingDatasetRef.current = '';
       const compatibleEngine = pendingFavoriteEngineRef.current ? norm.engines.find(supportsFavoriteLanding) : undefined;
       if (compatibleEngine) pendingFavoriteEngineRef.current = false;
-      setForm((prev) => {
-        let next = { ...prev };
-        next.providerId = norm.providers.some((p) => p.id === next.providerId) ? next.providerId : norm.providers[0]?.id || '';
-        if (matchedDs) next.localDatasetPath = '';
-        const chosenDs = matchedDs ?? (wantedDs || next.localDatasetPath?.trim() ? null
-          : norm.datasets.find((d) => d.id === next.datasetId && d.providerId === next.datasetProviderId) ?? norm.datasets[0]);
-        next.datasetId = chosenDs?.id || '';
-        next.datasetProviderId = chosenDs?.providerId || '';
-        const current = norm.engines.find((e) => e.id === next.engineId);
-        const eng = (compatibleEngine && !supportsFavoriteLanding(current) ? compatibleEngine : current) ?? norm.engines[0] ?? null;
-        if (!eng) return { ...next, engineId: '', profileId: '', recipeId: '' };
-        const engChanged = eng.id !== next.engineId;
-        next.engineId = eng.id;
-        if (eng.profiles.length > 0) {
-          const prof = (!engChanged && eng.profiles.find((p) => p.id === next.profileId)) || eng.profiles[0]!;
-          const { profile: catProf, supported } = findCatalogSmokeSupport(norm, eng.id, prof.id, next.extraConfig);
-          if (engChanged || prof.id !== next.profileId) next = applyProfileDefaultsRespectingDirty(next, { ...prof, ...(catProf ?? {}), engineId: eng.id }, dirtyRef.current, { smokeSeenProfileIds: seen, supportsOneStepSmoke: supported });
-          else if (!dirtyRef.current.has('enableSmokeTest')) next.enableSmokeTest = resolveDefaultEnableSmokeTest(prof.id, seen, supported);
-        } else if (eng.recipes.length > 0) {
-          const rec = (!engChanged && eng.recipes.find((r) => r.id === next.recipeId)) || eng.recipes[0]!;
-          const { supported } = findCatalogSmokeSupport(norm, eng.id, '', next.extraConfig);
-          if (engChanged || rec.id !== next.recipeId || next.profileId) next = applyRecipeDefaultsRespectingDirty(next, rec, dirtyRef.current, { smokeSeenProfileIds: seen, supportsOneStepSmoke: supported });
-          else if (!dirtyRef.current.has('enableSmokeTest')) next.enableSmokeTest = resolveDefaultEnableSmokeTest(rec.id, seen, supported);
-        }
-        return next;
-      });
-    } catch (err) { if (seq === catalogSeqRef.current) host.toast('error', '加载炼丹目录失败', errMsg(err)); }
+      setForm((prev) => applyTrainerCatalogDefaults(prev, norm, {
+        chosenDataset: matchedDs, waitingForDataset: Boolean(wantedDs), compatibleEngine, dirty: dirtyRef.current,
+      }));
+    } catch { if (seq === catalogSeqRef.current) setCatalogError(true); }
   }, [host, pluginId, syncDatasetFromLocation]);
 
   useEffect(() => { syncDatasetFromLocation(); void loadCatalog(); }, [loadCatalog, syncDatasetFromLocation]);
@@ -207,17 +185,19 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
       ? applyProfileDefaultsRespectingDirty(p, { ...eng.profiles[0], ...(catProf ?? {}), engineId: eng.id }, dirtyRef.current, opts)
       : eng?.recipes[0] ? applyRecipeDefaultsRespectingDirty(p, eng.recipes[0], dirtyRef.current, opts) : { ...p, engineId: nextId, profileId: '', recipeId: '' });
   }, [catalog, clearPreflight]);
-  const onSelectProfile = useCallback((prof: ModelProfile) => {
+  const onSelectProfile = useCallback((prof: ModelProfile, engineId = form.engineId) => {
+    pendingFavoriteEngineRef.current = false;
     clearPreflight(); pruneUnsupportedDirtyFields(dirtyRef.current, prof);
-    if (prof.id !== form.profileId) dirtyRef.current.delete('enableSmokeTest');
-    const { profile: catProf, supported } = findCatalogSmokeSupport(catalog, form.engineId, prof.id);
-    setForm((p) => applyProfileDefaultsRespectingDirty(p, { ...prof, ...(catProf ?? {}), engineId: p.engineId }, dirtyRef.current, { smokeSeenProfileIds: smokeSeenRef.current, supportsOneStepSmoke: supported }));
+    if (prof.id !== form.profileId || engineId !== form.engineId) dirtyRef.current.delete('enableSmokeTest');
+    const { profile: catProf, supported } = findCatalogSmokeSupport(catalog, engineId, prof.id);
+    setForm((p) => applyProfileDefaultsRespectingDirty(p, { ...prof, ...(catProf ?? {}), engineId }, dirtyRef.current, { smokeSeenProfileIds: smokeSeenRef.current, supportsOneStepSmoke: supported }));
   }, [catalog, clearPreflight, form.engineId, form.profileId]);
-  const onSelectRecipe = useCallback((rec: TrainingRecipe) => {
+  const onSelectRecipe = useCallback((rec: TrainingRecipe, engineId = form.engineId) => {
+    pendingFavoriteEngineRef.current = false;
     clearPreflight();
     if (rec.id !== form.recipeId || form.profileId) dirtyRef.current.delete('enableSmokeTest');
-    const { supported } = findCatalogSmokeSupport(catalog, form.engineId, '');
-    setForm((p) => applyRecipeDefaultsRespectingDirty(p, rec, dirtyRef.current, { smokeSeenProfileIds: smokeSeenRef.current, supportsOneStepSmoke: supported }));
+    const { supported } = findCatalogSmokeSupport(catalog, engineId, '');
+    setForm((p) => applyRecipeDefaultsRespectingDirty(p, { ...rec, engineId }, dirtyRef.current, { smokeSeenProfileIds: smokeSeenRef.current, supportsOneStepSmoke: supported }));
   }, [catalog, clearPreflight, form.engineId, form.profileId, form.recipeId]);
   const onSelectPreset = useCallback((preset: UserTrainingPreset) => {
     pendingFavoriteEngineRef.current = false;
@@ -259,17 +239,17 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
       host.toast('success', '预设已保存', name); await loadCatalog(); return true;
     } catch (err) { host.toast('error', '保存预设失败', errMsg(err)); return false; } finally { setSavingPreset(false); }
   }, [form, host, loadCatalog, pluginId, savingPreset]);
-  const onDeleteProfile = useCallback(async (prof: ModelProfile) => {
-    if (deletingId) return;
+  const onDeleteProfile = useCallback(async (prof: ModelProfile, engineId = form.engineId) => {
+    if (deletingId) return false;
     setDeletingId(`profile:${prof.id}`);
-    try { await host.fetchJson(`/api/plugins/${pluginId}/profiles/${encodeURIComponent(prof.id)}?engineId=${encodeURIComponent(form.engineId)}`, { method: 'DELETE' }); host.toast('success', '已删除画像', prof.name); await loadCatalog(); }
-    catch (err) { host.toast('error', '删除画像失败', errMsg(err)); } finally { setDeletingId(null); }
+    try { await host.fetchJson(`/api/plugins/${pluginId}/profiles/${encodeURIComponent(prof.id)}?engineId=${encodeURIComponent(engineId)}`, { method: 'DELETE' }); host.toast('success', '已删除画像', prof.name); await loadCatalog(); return true; }
+    catch (err) { host.toast('error', '删除画像失败', errMsg(err)); return false; } finally { setDeletingId(null); }
   }, [deletingId, form.engineId, host, loadCatalog, pluginId]);
   const onDeletePreset = useCallback(async (preset: UserTrainingPreset) => {
-    if (deletingId) return;
+    if (deletingId) return false;
     setDeletingId(`preset:${preset.id}`);
-    try { await host.fetchJson(`/api/plugins/${pluginId}/presets/${encodeURIComponent(preset.id)}`, { method: 'DELETE' }); host.toast('success', '已删除预设', preset.name); await loadCatalog(); }
-    catch (err) { host.toast('error', '删除预设失败', errMsg(err)); } finally { setDeletingId(null); }
+    try { await host.fetchJson(`/api/plugins/${pluginId}/presets/${encodeURIComponent(preset.id)}`, { method: 'DELETE' }); host.toast('success', '已删除预设', preset.name); await loadCatalog(); return true; }
+    catch (err) { host.toast('error', '删除预设失败', errMsg(err)); return false; } finally { setDeletingId(null); }
   }, [deletingId, host, loadCatalog, pluginId]);
   const onCheckUpdate = useCallback(async () => {
     if (!form.engineId || checkingUpdate) return;
@@ -317,7 +297,7 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
   }, [catalog, loadCatalog]);
 
   return {
-    catalog, form, estimate, estimating, estimateError, hasUrlDataset, refreshCatalog: loadCatalog,
+    catalog, catalogReady: catalog !== EMPTY_CATALOG, catalogError, form, estimate, estimating, estimateError, hasUrlDataset, refreshCatalog: loadCatalog,
     estimatedCuForHandoff: estimateBody && lastEstimateBodyRef.current === estimateBody ? estimate?.estimatedCu : undefined,
     preflightReport, preflighting, preflightModalOpen, setPreflightModalOpen, clearPreflight, onRunPreflight,
     starting, savingPreset, checkingUpdate, deletingId, updateMsg,

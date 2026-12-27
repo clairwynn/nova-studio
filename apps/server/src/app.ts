@@ -16,6 +16,7 @@ import { registerControlApi } from './controlApi.js';
 import { registerCoreDiscoveryRoutes } from './coreDiscoveryRoutes.js';
 import { getDashboardBusiness } from './coreDashboard.js';
 import { registerCoreSettingsRoutes } from './settingsRoutes.js';
+import { registerRunSearchRoute } from './spotlightRunRoute.js';
 
 export interface NovaServerOptions {
   rootDir: string;
@@ -339,6 +340,8 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
 
   // --- Core & Plugin Settings ---
   registerCoreSettingsRoutes({ app, db, events, plugins });
+
+  registerRunSearchRoute({ app, db, plugins });
 
   // --- Unified Runs API ---
   app.get('/api/core/runs', async (req) => {

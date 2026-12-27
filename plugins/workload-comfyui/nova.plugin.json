@@ -12,6 +12,7 @@
   },
   "contributes": {
     "group": "comfyui",
+    "spotlight": { "launch": true },
     "navItems": [
       {
         "id": "comfyui",

@@ -57,7 +57,7 @@ const hostExternalsPlugin = {
       }
       if (args.path === '@nova/ui') {
         return {
-          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod; export const { Button, Card, CardHeader, CardTitle, CardContent, Badge, StatusDot, Input, PathPickerInput, Textarea, Select, Switch, SegmentedControl, Tabs, InspectorDrawer, Modal, EmptyState, TerminalLog, MetricCard, SchemaForm, ProgressBar, cn, MetricSparkline, VramBudgetBar, StepWizard, InfoTooltip } = mod;`,
+          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod; export const { Button, Card, CardHeader, CardTitle, CardContent, Badge, StatusDot, Input, PathPickerInput, Textarea, Select, Switch, SegmentedControl, Tabs, InspectorDrawer, Modal, EmptyState, Skeleton, ErrorState, useOverlayLayer, hasActiveOverlay, hasLockedOverlay, isTopOverlay, renderOverlayPortal, TerminalLog, MetricCard, SchemaForm, ProgressBar, cn, MetricSparkline, VramBudgetBar, StepWizard, InfoTooltip } = mod;`,
           loader: 'js',
         };
       }
@@ -75,7 +75,7 @@ const hostExternalsPlugin = {
   },
 };
 
-async function buildPlugin(pluginDir, productDir = pluginDir) {
+async function buildPlugin(pluginDir, productDir, { clientsOnly, serversOnly }) {
   const manifestPath = path.join(pluginDir, 'nova.plugin.json');
   if (!fs.existsSync(manifestPath)) return;
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
@@ -83,7 +83,7 @@ async function buildPlugin(pluginDir, productDir = pluginDir) {
   fs.mkdirSync(distDir, { recursive: true });
 
   const serverSrc = path.join(pluginDir, 'src', 'server.ts');
-  if (fs.existsSync(serverSrc)) {
+  if (!clientsOnly && fs.existsSync(serverSrc)) {
     await esbuild.build({
       entryPoints: [serverSrc],
       outfile: path.join(distDir, 'server.mjs'),
@@ -107,7 +107,7 @@ async function buildPlugin(pluginDir, productDir = pluginDir) {
       ? clientSrcTs
       : null;
 
-  if (clientSrc) {
+  if (!serversOnly && clientSrc) {
     await esbuild.build({
       entryPoints: [clientSrc],
       outfile: path.join(distDir, 'client.mjs'),
@@ -124,7 +124,9 @@ async function buildPlugin(pluginDir, productDir = pluginDir) {
     });
   }
 
-  console.log(`[plugins] built ${manifest.id} (${path.basename(pluginDir)})`);
+  if (!clientsOnly || clientSrc) {
+    console.log(`[plugins] built ${manifest.id} (${path.basename(pluginDir)})`);
+  }
 }
 
 async function main() {
@@ -133,13 +135,21 @@ async function main() {
     return;
   }
   const entries = fs.readdirSync(pluginsRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
-  const outArg = process.argv.slice(2);
+  const args = process.argv.slice(2);
+  const clientsOnly = args[0] === '--client-only';
+  const serversOnly = args[0] === '--server-only';
+  const namedServers = serversOnly ? new Set(args.slice(1)) : null;
+  if (namedServers && (!namedServers.size || [...namedServers].some((name) => !entries.some((item) => item.name === name)))) {
+    throw new Error('Choose installed plugin directories for --server-only');
+  }
+  const outArg = serversOnly ? [] : clientsOnly ? args.slice(1) : args;
   if (outArg.length && (outArg.length !== 2 || outArg[0] !== '--output-root' || !outArg[1]?.trim())) {
-    throw new Error('Usage: node scripts/build-plugins.mjs [--output-root <directory>]');
+    throw new Error('Usage: node scripts/build-plugins.mjs [--client-only] [--output-root <directory>]');
   }
   const productRoot = outArg.length ? path.resolve(outArg[1]) : pluginsRoot;
   for (const entry of entries) {
-    await buildPlugin(path.join(pluginsRoot, entry.name), path.join(productRoot, entry.name));
+    if (namedServers && !namedServers.has(entry.name)) continue;
+    await buildPlugin(path.join(pluginsRoot, entry.name), path.join(productRoot, entry.name), { clientsOnly, serversOnly });
   }
 }
 

@@ -1,8 +1,9 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Loader2, Play, Trash2 } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Loader2, Play } from 'lucide-react';
 import type { GpuTier, ModelAssetSource, RunRecord } from '@nova/plugin-sdk';
 import { Badge, Button, Card, CardContent, InfoTooltip, Input, Select } from '@nova/ui';
 import { ComfyCustomNodesEditor } from './ComfyCustomNodesEditor.js';
+import { ComfyPresetPicker } from './ComfyPresetPicker.js';
 import { ComfyLocalAssetsDrawer } from './ComfyLocalAssetsDrawer.js';
 import { collectMetaPendingCount, isPendingOutcomeMessage } from './comfyPayload.js';
 import {
@@ -18,7 +19,7 @@ export interface ComfyLauncherProps {
   customNodes: ComfyCustomNodeSpec[];
   onChangeCustomNodes: (next: ComfyCustomNodeSpec[]) => void;
   onSavePreset: (input: { id: string; name: string; customNodes: ComfyCustomNodeSpec[] }) => Promise<boolean>;
-  onDeletePreset: (id: string) => Promise<void>;
+  onDeletePreset: (id: string) => Promise<void | boolean>;
   savingPreset: boolean;
   providerId: string;
   onChangeProviderId: (id: string) => void;
@@ -53,7 +54,6 @@ export interface ComfyLauncherProps {
 
 export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
   const [customJsonValid, setCustomJsonValid] = useState(true);
-  const [deletingPresetId, setDeletingPresetId] = useState<string | null>(null);
   const cloudLabels = useRef(new Map<string, string>());
 
   const providers = p.meta?.providers ?? [];
@@ -87,12 +87,6 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
     if (!canStart) return;
     const picked = cloudOptions.filter((o) => p.selectedCloudAssetIds.includes(o.id)).map((o) => o.asset);
     p.onStart(picked);
-  };
-
-  const handleDeleteCustom = async (id: string) => {
-    if (deletingPresetId) return;
-    setDeletingPresetId(id);
-    try { await p.onDeletePreset(id); } finally { setDeletingPresetId(null); }
   };
 
   return (
@@ -131,54 +125,7 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
               <span className="text-xs font-semibold">环境预设</span>
               <InfoTooltip content="选择云端 ComfyUI 预装节点环境，或自定义 JSON 节点清单" />
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              {p.presets.map((preset) => {
-                const selected = preset.id === p.presetId;
-                return (
-                  <div
-                    key={preset.id}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => p.onSelectPreset(preset.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        p.onSelectPreset(preset.id);
-                      }
-                    }}
-                    style={{
-                      background: selected ? 'var(--nova-accent-soft)' : 'var(--nova-surface)',
-                      borderColor: selected ? 'var(--nova-accent)' : 'var(--nova-border)',
-                    }}
-                    className="rounded-xl border px-3.5 py-2.5 text-left transition cursor-pointer select-none min-w-0"
-                  >
-                    <div className="flex items-center justify-between gap-1.5 min-w-0">
-                      <span className="text-[13px] font-semibold truncate">{preset.name}</span>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <Badge tone={selected ? 'accent' : 'neutral'} className="tabular-nums">
-                          {preset.id === 'custom' ? `${p.customNodes.length} 节点` : `${preset.customNodes.length} 节点`}
-                        </Badge>
-                        {!preset.isBuiltin ? (
-                          <button
-                            type="button"
-                            aria-label={`删除预设 ${preset.name}`}
-                            disabled={deletingPresetId === preset.id}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleDeleteCustom(preset.id);
-                            }}
-                            style={{ color: 'var(--nova-text-muted)' }}
-                            className="p-0.5 rounded hover:opacity-80 cursor-pointer disabled:opacity-40"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
-                        ) : null}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+            <ComfyPresetPicker presets={p.presets} presetId={p.presetId} customNodeCount={p.customNodes.length} onSelect={p.onSelectPreset} onDelete={p.onDeletePreset} />
             {p.presetId === 'custom' ? (
               <ComfyCustomNodesEditor
                 nodes={p.customNodes}
@@ -310,7 +257,7 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
             </span>
             <Button type="button" variant="primary" size="lg" data-testid="btn-comfy-start" disabled={!canStart} onClick={handleLaunch}>
               {p.starting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
-              {p.starting ? '启动中...' : '启动云端 ComfyUI'}
+              {p.starting ? '启动中…' : '启动云端'}
             </Button>
           </div>
         </CardContent>
