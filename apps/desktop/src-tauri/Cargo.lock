@@ -2042,8 +2042,9 @@ dependencies = [
 
 [[package]]
 name = "nova-studio"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
+ "getrandom 0.4.4",
  "serde",
  "serde_json",
  "tauri",

@@ -32,7 +32,10 @@ function inspectOverview(overview: ComputeOverview, notifier: WorkflowNotifierPo
 
 export async function inspectProviderOverview(
   provider: ComputeProvider, notifier: WorkflowNotifierPort, item: WorkflowQueueItem, settings: WorkflowSettings,
+  signal?: AbortSignal,
 ): Promise<ComputeGateResult> {
+  const stopped = () => deny('工作流已停用，未提交本次训练');
+  if (signal?.aborted) return stopped();
   const expected = accountId(item.payload.expectedAccountId);
   if (item.payload.expectedAccountId !== undefined && !expected) return deny('核准算力账号无效，禁止发车');
   const fetchOverview = async () => inspectOverview(await provider.getOverview({ bypassCache: true }), notifier);
@@ -41,6 +44,7 @@ export async function inspectProviderOverview(
   catch (error) {
     return deny('算力池状态探测失败，禁止盲目发车（' + notifier.redactSensitiveText(error instanceof Error ? error.message : String(error)) + '）');
   }
+  if (signal?.aborted) return stopped();
   if ('blockReason' in available) return deny(available.blockReason);
   if (provider.supportsAccountBoundAcquire !== true) return deny('当前算力插件无法绑定核准账号，禁止发车');
 
@@ -73,10 +77,12 @@ export async function inspectProviderOverview(
   pendingSwitch.set(provider, targetId);
   try {
     const switched = await provider.switchAccount(targetId);
+    if (signal?.aborted) return stopped();
     if (!switched.ok) {
       return deny('低余额自动切号失败：' + notifier.redactSensitiveText(switched.message));
     }
     const confirmed = await fetchOverview();
+    if (signal?.aborted) return stopped();
     if ('blockReason' in confirmed || accountId(confirmed.active.id) !== targetId || confirmed.active.balanceCu < settings.minBalanceCu) {
       return deny('自动切号结果未核实，已暂停派发');
     }

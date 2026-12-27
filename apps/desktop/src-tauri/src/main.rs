@@ -1,227 +1,34 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::net::TcpStream;
+mod quit_authorization;
+mod sidecar;
+
+use quit_authorization::QuitAuthorization;
+use sidecar::OwnedKernel;
+use std::fs;
+use std::io::{self, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::{thread, time::Duration};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, EventTarget, Manager, State, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
-struct MicrokernelProcess(Mutex<Option<Child>>);
+struct MicrokernelProcess(Mutex<Option<OwnedKernel>>);
 struct CloseToTray(AtomicBool);
 
-fn strip_win_verbatim_prefix(path: PathBuf) -> PathBuf {
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(s) = path.to_str() {
-            if let Some(rest) = s.strip_prefix(r"\\?\") {
-                if rest.len() >= 2 && rest.as_bytes()[1] == b':' {
-                    return PathBuf::from(rest);
-                }
-            }
-        }
-    }
-    path
-}
+const TRAY_ID: &str = "nova-main";
+const STARTING: &str = "星枢正在启动本机后端";
 
-fn is_tcp_open(addr: &str, timeout_ms: u64) -> bool {
-    TcpStream::connect_timeout(
-        &addr.parse().expect("valid loopback addr"),
-        Duration::from_millis(timeout_ms),
-    )
-    .is_ok()
-}
-
-fn is_nova_kernel_healthy() -> bool {
-    let Ok(mut stream) = TcpStream::connect_timeout(
-        &"127.0.0.1:8675".parse().expect("valid loopback addr"),
-        Duration::from_millis(200),
-    ) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-    if stream
-        .write_all(b"GET /api/core/health HTTP/1.1\r\nHost: 127.0.0.1:8675\r\nConnection: close\r\n\r\n")
-        .is_err()
-    {
-        return false;
-    }
-    let mut buf = String::new();
-    let _ = stream.read_to_string(&mut buf);
-    buf.contains("200 OK") && buf.contains("Nova Studio")
-}
-
-fn has_server_entry(dir: &PathBuf) -> bool {
-    dir.join("apps").join("server").join("dist").join("index.js").exists()
-}
-
-fn resolve_writable_data_dir(app: &tauri::App) -> Option<PathBuf> {
-    std::env::var("LOCALAPPDATA")
-        .map(|base| PathBuf::from(base).join("NovaStudio").join("data"))
-        .ok()
-        .or_else(|| app.path().app_local_data_dir().ok().map(|d| d.join("data")))
-        .map(strip_win_verbatim_prefix)
-}
-
-fn find_runtime_root(app: &tauri::App) -> Option<(PathBuf, Option<PathBuf>)> {
-    if let Ok(env_root) = std::env::var("NOVA_ROOT_DIR") {
-        let p = strip_win_verbatim_prefix(PathBuf::from(env_root));
-        if has_server_entry(&p) {
-            return Some((p, None));
-        }
+impl MicrokernelProcess {
+    fn take(&self) -> Option<OwnedKernel> {
+        self.0.lock().ok().and_then(|mut child| child.take())
     }
 
-    // In packaged release builds, prefer the bundled resource_dir/runtime first
-    #[cfg(not(debug_assertions))]
-    {
-        if let Ok(res_dir) = app.path().resource_dir() {
-            let runtime = strip_win_verbatim_prefix(res_dir.join("runtime"));
-            if has_server_entry(&runtime) {
-                return Some((runtime, resolve_writable_data_dir(app)));
-            }
-        }
-    }
-
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        let mut cur = Some(cwd.as_path());
-        for _ in 0..5 {
-            if let Some(d) = cur {
-                candidates.push(strip_win_verbatim_prefix(d.to_path_buf()));
-                cur = d.parent();
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        for _ in 0..6 {
-            if let Some(d) = cur {
-                candidates.push(strip_win_verbatim_prefix(d.to_path_buf()));
-                cur = d.parent();
-            }
-        }
-    }
-    for dir in &candidates {
-        if has_server_entry(dir) && dir.join("packages").exists() {
-            return Some((dir.clone(), None));
-        }
-    }
-
-    if let Ok(res_dir) = app.path().resource_dir() {
-        let runtime = strip_win_verbatim_prefix(res_dir.join("runtime"));
-        if has_server_entry(&runtime) {
-            return Some((runtime, resolve_writable_data_dir(app)));
-        }
-    }
-
-    for dir in candidates {
-        if has_server_entry(&dir) {
-            return Some((dir, None));
-        }
-    }
-    None
-}
-
-fn has_any_proxy_env() -> bool {
-    ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
-        .iter()
-        .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false))
-}
-
-fn spawn_microkernel_if_needed(app: &tauri::App) -> Option<Child> {
-    if is_nova_kernel_healthy() {
-        return None;
-    }
-    let (root, data_dir) = find_runtime_root(app)?;
-    let entry = root.join("apps").join("server").join("dist").join("index.js");
-    let mut cmd = Command::new("node");
-    cmd.arg(entry)
-        .current_dir(&root)
-        .stdin(Stdio::piped())
-        .env("NOVA_ROOT_DIR", &root)
-        .env("NOVA_PORT", "8675")
-        .env("NOVA_SHUTDOWN_ON_STDIN_EOF", "1");
-
-    // Persist sidecar logs so startup failures are diagnosable under windows_subsystem = "windows"
-    let log_dir = data_dir
-        .as_ref()
-        .and_then(|d| d.parent().map(|p| p.join("logs")))
-        .unwrap_or_else(|| root.join("data").join("logs"));
-    if fs::create_dir_all(&log_dir).is_ok() {
-        if let Ok(log_file) = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(log_dir.join("kernel.log"))
-        {
-            if let Ok(err_file) = log_file.try_clone() {
-                cmd.stdout(Stdio::from(log_file)).stderr(Stdio::from(err_file));
-            }
-        }
-    }
-
-    if let Some(data) = data_dir {
-        cmd.env("NOVA_DATA_DIR", data);
-    }
-
-    let disable_auto_proxy = std::env::var("NOVA_DISABLE_AUTO_PROXY")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    if !disable_auto_proxy && !has_any_proxy_env() && is_tcp_open("127.0.0.1:7890", 80) {
-        cmd.env("HTTP_PROXY", "http://127.0.0.1:7890")
-            .env("HTTPS_PROXY", "http://127.0.0.1:7890")
-            .env("ALL_PROXY", "http://127.0.0.1:7890")
-            .env("NO_PROXY", "127.0.0.1,localhost,::1");
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    cmd.spawn().ok()
-}
-
-fn wait_for_kernel_ready(child: &mut Child, max_wait: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < max_wait {
-        if is_nova_kernel_healthy() {
-            return;
-        }
-        if let Ok(Some(_)) = child.try_wait() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-}
-
-fn stop_microkernel(state: &MicrokernelProcess) {
-    if let Ok(mut guard) = state.0.lock() {
-        if let Some(mut child) = guard.take() {
-            // Closing stdin signals the Node microkernel to close SSE/tunnels/DB and remove control-token.json.
-            drop(child.stdin.take());
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_millis(2500) {
-                match child.try_wait() {
-                    Ok(Some(_)) => return,
-                    Ok(None) => thread::sleep(Duration::from_millis(50)),
-                    Err(_) => break,
-                }
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+    fn is_running(&self) -> bool {
+        self.0.lock().is_ok_and(|mut child| child.as_mut().is_some_and(OwnedKernel::is_running))
     }
 }
 
@@ -233,20 +40,168 @@ fn focus_main_window(app: &AppHandle) {
     }
 }
 
-fn request_app_quit(app: &AppHandle) {
+fn destroy_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
-        focus_main_window(app);
-        let _ = win.emit("nova://request-quit", ());
-    } else {
-        force_app_quit(app);
+        let _ = win.hide();
+        let _ = win.destroy();
     }
 }
 
-fn force_app_quit(app: &AppHandle) {
-    if let Some(state) = app.try_state::<MicrokernelProcess>() {
-        stop_microkernel(&state);
+fn request_app_quit(app: &AppHandle) {
+    if app.get_webview_window("main").is_none() || !app.state::<MicrokernelProcess>().is_running() {
+        return;
     }
-    app.exit(0);
+    let auth = app.state::<QuitAuthorization>();
+    if let Ok(id) = auth.issue() {
+        focus_main_window(app);
+        let target = EventTarget::webview_window("main");
+        if app.emit_to(target, "nova://request-quit", &id).is_err() {
+            auth.cancel(&id);
+        }
+    }
+}
+
+fn interactive() -> bool {
+    !std::env::var_os("NOVA_DESKTOP_NONINTERACTIVE").is_some_and(|v| v == "1")
+}
+
+fn show_or_check_startup(app: &AppHandle) {
+    if app.get_webview_window("main").is_some() {
+        focus_main_window(app);
+    } else if interactive() && app.tray_by_id(TRAY_ID).is_some() {
+        app.dialog().message("正在启动本机后端并加载插件。启动完成后会自动打开星枢窗口。")
+            .title(STARTING)
+            .show(|_| {});
+    }
+}
+
+fn startup_failure(error: io::ErrorKind) -> &'static str {
+    match error {
+        io::ErrorKind::AddrInUse => "本机端口 8675 已被占用。请在确认占用程序后释放端口，再重新打开星枢。",
+        io::ErrorKind::NotFound => "随包 Node 或后端文件未找到。请核对安装内容，再重新打开星枢。",
+        io::ErrorKind::PermissionDenied => "星枢无法读取安装文件或写入本机数据。请核对目录权限，再重新打开星枢。",
+        io::ErrorKind::InvalidData => "本机后端身份校验失败。请核对端口 8675 的占用情况，再重新打开星枢。",
+        io::ErrorKind::TimedOut => "星枢未能在等待时间内确认本机后端。请查看本机日志，再重新打开星枢。",
+        _ => "本机后端启动失败。请检查端口 8675 和本机应用日志，再重新打开星枢。",
+    }
+}
+
+fn report_failure(app: &AppHandle, reason: &'static str) {
+    eprintln!("{reason}");
+    let log_dir = std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("NovaStudio/logs"))
+        .or_else(|| app.path().app_local_data_dir().ok().map(|dir| dir.join("logs")));
+    if let Some(dir) = log_dir {
+        if fs::create_dir_all(&dir).is_ok() {
+            if let Ok(mut log) = fs::OpenOptions::new().create(true).append(true).open(dir.join("shell-error.log")) {
+                let _ = writeln!(log, "{reason}");
+            }
+        }
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        destroy_main_window(&handle);
+        if !interactive() {
+            handle.exit(1);
+            return;
+        }
+        let on_close = handle.clone();
+        handle.dialog().message(reason).title("星枢 · Nova Studio").kind(MessageDialogKind::Error)
+            .show(move |_| on_close.exit(1));
+    });
+}
+
+fn create_startup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "show", "显示星枢 Nova Studio", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "退出星枢...", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+    let mut tray = TrayIconBuilder::with_id(TRAY_ID)
+        .menu(&menu)
+        .tooltip(STARTING)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => show_or_check_startup(app),
+            "quit" => request_app_quit(app),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event {
+                show_or_check_startup(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
+fn open_desktop(app: &AppHandle) -> tauri::Result<()> {
+    let Some(config) = app.config().app.windows.iter().find(|config| config.label == "main") else {
+        return Err(io::Error::other("缺少主窗口配置").into());
+    };
+    let window = WebviewWindowBuilder::from_config(app, config)?.build()?;
+    window.show()?;
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some("星枢 · Nova Studio"));
+    }
+    let _ = window.set_focus();
+    Ok(())
+}
+
+fn supervise_kernel(app: AppHandle) {
+    let kernel = match OwnedKernel::start(&app) {
+        Ok(kernel) => kernel,
+        Err(error) => {
+            report_failure(&app, startup_failure(error.kind()));
+            return;
+        }
+    };
+    let state = app.state::<MicrokernelProcess>();
+    if let Ok(mut child) = state.0.lock() {
+        *child = Some(kernel);
+    } else {
+        report_failure(&app, "无法监管本机后端。请重新打开星枢。");
+        return;
+    }
+
+    let handle = app.clone();
+    if app.run_on_main_thread(move || {
+        if !handle.state::<MicrokernelProcess>().is_running() {
+            return; // The supervisor will report the child exit.
+        }
+        if open_desktop(&handle).is_err() {
+            let owned = handle.state::<MicrokernelProcess>().take();
+            tauri::async_runtime::spawn_blocking(move || drop(owned));
+            report_failure(&handle, "桌面窗口启动失败。请核对应用文件和 WebView2 Runtime，再重新打开星枢。");
+        }
+    }).is_err() {
+        drop(state.take());
+        return;
+    }
+
+    loop {
+        thread::sleep(Duration::from_millis(125));
+        let mut child = match state.0.lock() {
+            Ok(child) => child,
+            Err(_) => return,
+        };
+        match child.as_mut() {
+            Some(owned) => {
+                if owned.is_running() {
+                    continue;
+                }
+            }
+            None => return, // Explicit quit took ownership before signalling EOF.
+        }
+        let stopped = child.take();
+        drop(child);
+        report_failure(&app, "本机后端已退出，桌面操作已关闭。请查看本机应用日志，再重新打开星枢。");
+        drop(stopped);
+        return;
+    }
 }
 
 #[tauri::command]
@@ -255,79 +210,73 @@ fn set_close_to_tray(enabled: bool, state: State<'_, CloseToTray>) {
 }
 
 #[tauri::command]
-fn confirm_quit(app: AppHandle, state: State<'_, MicrokernelProcess>) {
-    stop_microkernel(&state);
+fn validate_quit_request(
+    request_id: String, window: tauri::WebviewWindow, state: State<'_, MicrokernelProcess>,
+    auth: State<'_, QuitAuthorization>,
+) -> bool {
+    window.label() == "main" && state.is_running() && auth.is_pending(&request_id)
+}
+
+#[tauri::command]
+fn cancel_quit(request_id: String, window: tauri::WebviewWindow, auth: State<'_, QuitAuthorization>) {
+    if window.label() == "main" {
+        auth.cancel(&request_id);
+    }
+}
+
+#[tauri::command]
+async fn confirm_quit(
+    request_id: String, window: tauri::WebviewWindow, state: State<'_, MicrokernelProcess>,
+    auth: State<'_, QuitAuthorization>,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("仅主窗口可以确认退出".into());
+    }
+    let owned = {
+        let mut child = state.0.lock().map_err(|_| "暂时无法确认本机后端".to_owned())?;
+        if !child.as_mut().is_some_and(OwnedKernel::is_running) {
+            return Err("本机后端已退出，请重新打开星枢".into());
+        }
+        auth.consume(&request_id).map_err(str::to_owned)?;
+        child.take()
+    };
+    let app = window.app_handle().clone();
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || destroy_main_window(&handle));
+    let _ = tauri::async_runtime::spawn_blocking(move || drop(owned)).await;
     app.exit(0);
+    Ok(())
 }
 
 fn main() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(MicrokernelProcess(Mutex::new(None)))
         .manage(CloseToTray(AtomicBool::new(true)))
-        .invoke_handler(tauri::generate_handler![set_close_to_tray, confirm_quit])
+        .manage(QuitAuthorization::default())
+        .invoke_handler(tauri::generate_handler![set_close_to_tray, confirm_quit, cancel_quit, validate_quit_request])
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            focus_main_window(app);
+            show_or_check_startup(app);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_shell::init())
         .setup(|app| {
-            let mut spawned = spawn_microkernel_if_needed(app);
-            if let Some(ref mut child) = spawned {
-                wait_for_kernel_ready(child, Duration::from_secs(6));
+            let handle = app.handle().clone();
+            if create_startup_tray(&handle).is_err() {
+                report_failure(&handle, "星枢无法打开本机托盘。请检查桌面环境，再重新打开星枢。");
+                return Ok(());
             }
-            if let Some(child) = spawned {
-                if let Some(state) = app.try_state::<MicrokernelProcess>() {
-                    if let Ok(mut guard) = state.0.lock() {
-                        *guard = Some(child);
-                    }
-                }
-            }
-
-            let show_item = MenuItem::with_id(app, "show", "显示星枢 Nova Studio", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "退出星枢...", true, None::<&str>)?;
-            let force_quit_item = MenuItem::with_id(app, "force_quit", "强制退出（跳过弹窗）", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &quit_item, &force_quit_item])?;
-
-            let mut tray_builder = TrayIconBuilder::new()
-                .menu(&menu)
-                .tooltip("星枢 · Nova Studio")
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => focus_main_window(app),
-                    "quit" => request_app_quit(app),
-                    "force_quit" => force_app_quit(app),
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        focus_main_window(tray.app_handle());
-                    }
-                });
-
-            if let Some(icon) = app.default_window_icon() {
-                tray_builder = tray_builder.icon(icon.clone());
-            }
-            tray_builder.build(app)?;
-
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.set_focus();
+            if thread::Builder::new().name("nova-kernel-supervisor".into())
+                .spawn(move || supervise_kernel(handle)).is_err()
+            {
+                report_failure(app.handle(), "无法启动本机后端监控。请重新打开星枢。");
             }
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let tray_mode = window
-                    .app_handle()
-                    .try_state::<CloseToTray>()
-                    .map(|s| s.0.load(Ordering::Relaxed))
-                    .unwrap_or(true);
+                let tray_mode = window.app_handle().state::<CloseToTray>().0.load(Ordering::Relaxed);
                 if tray_mode {
                     let _ = window.hide();
                 } else {
@@ -335,13 +284,14 @@ fn main() {
                 }
             }
         })
-        .build(tauri::generate_context!())
-        .expect("failed to build Nova Studio desktop shell")
-        .run(|app, event| {
-            if let tauri::RunEvent::Exit = event {
-                if let Some(state) = app.try_state::<MicrokernelProcess>() {
-                    stop_microkernel(&state);
-                }
-            }
-        });
+        .build(tauri::generate_context!());
+    let Ok(app) = app else {
+        eprintln!("星枢桌面组件初始化失败。请核对安装内容和 WebView2 Runtime，再重新打开星枢。");
+        std::process::exit(1);
+    };
+    app.run(|app, event| match event {
+        tauri::RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
+        tauri::RunEvent::Exit => drop(app.state::<MicrokernelProcess>().take()),
+        _ => {}
+    });
 }

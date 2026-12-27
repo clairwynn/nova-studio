@@ -1,10 +1,11 @@
-import type { ComputeSession } from '@nova/plugin-sdk';
+import type { ComputeConfirmedRelease, ComputeSession } from '@nova/plugin-sdk';
 import type { ColabExecRunner } from './execRunner.js';
 import type { AccountStore } from './accountStore.js';
 import type { ColabLedgerStore, ManagedSessionRecord } from './ledger.js';
 import type { AccountUsageSnapshot } from './usageTracker.js';
 import { buildAccountStatePathExpr, buildColabResolveSnippet } from './wslHost.js';
 import { runWslScript, shellQuote } from './wslTransport.js';
+import { isG4Tier } from './provisionerGuards.js';
 
 export interface GuardEvaluation {
   warnings: string[];
@@ -104,6 +105,11 @@ export interface CostGuardDeps {
   closeTunnelsForSession: (sessionName: string) => Promise<void>;
   onEndpointStopped?: (accountId: string, endpoint: string) => void;
   onNotify: (level: 'info' | 'warning' | 'error', title: string, body: string) => void;
+}
+
+export class ComputeSessionChangedError extends Error {
+  readonly code = 'compute_session_changed';
+  constructor() { super('已核准会话无法确认'); }
 }
 
 export class ColabCostGuard {
@@ -242,6 +248,58 @@ export class ColabCostGuard {
       rec.accountId,
     );
     return { ok: true };
+  }
+
+  /** Exit confirmation uses the approved account and immutable remote endpoint. */
+  async stopConfirmedSession({ session, expectedActiveAccountId, deadlineMs, signal }: ComputeConfirmedRelease): Promise<void> {
+    const { accountId, endpoint, hardware, gpuName, name, startedAt, id } = session;
+    const mayDispatch = () => {
+      if (signal.aborted || Date.now() >= deadlineMs || !expectedActiveAccountId ||
+          this.deps.accounts.isOAuthInProgress() || this.deps.accounts.getActiveAccountId() !== expectedActiveAccountId ||
+          !this.deps.accounts.listSaved().some((account) => account.id === accountId) ||
+          session.unmanaged || session.reused || session.status !== 'running' || id !== name || isG4Tier(hardware, gpuName)) return false;
+      const matches = this.deps.ledger.listManaged().filter((rec) =>
+        rec.accountId === accountId && (rec.endpoint === endpoint || rec.name === name || rec.name === endpoint));
+      const match = matches[0];
+      return matches.length === 1 && match !== undefined && match.name === name && match.endpoint === endpoint &&
+        match.startedAtMs === Date.parse(startedAt) && match.hardware === hardware.toUpperCase() &&
+        (match.gpuName ?? match.hardware).trim().toUpperCase() === (gpuName ?? hardware).trim().toUpperCase() &&
+        !isG4Tier(match.hardware, match.gpuName) &&
+        !this.deps.ledger.listPendingAllocations().some((item) =>
+          item.accountId === accountId && (item.endpoint === endpoint || item.sessionName === name));
+    };
+    const stopKey = accountId + ':' + endpoint;
+    if (!mayDispatch() || this.stoppingEndpoints.has(stopKey)) throw new ComputeSessionChangedError();
+    this.stoppingEndpoints.add(stopKey);
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    let expired = false;
+    const pending = new Promise<never>((_, reject) => {
+      deadline = setTimeout(() => { expired = true; reject(new ComputeSessionChangedError()); }, Math.max(0, deadlineMs - Date.now()));
+    });
+    const operation = this.deps.accounts.slotLock.acquireRead(async () => {
+      if (expired || !mayDispatch()) throw new ComputeSessionChangedError();
+      // Once dispatched, wait for the result. The helper separately enforces
+      // the same deadline and identity before issuing the irreversible call.
+      const result = await this.deps.accounts.callHelper(
+        'unassign-confirmed', [accountId, endpoint, hardware.toUpperCase(), expectedActiveAccountId!, String(deadlineMs)],
+        undefined, 30_000, { check: () => !expired && mayDispatch(), onDispatch: () => clearTimeout(deadline) },
+      );
+      if (!result.ok) {
+        if (result.error?.kind === 'compute_session_changed') throw new ComputeSessionChangedError();
+        throw new Error('停卡结果未能核实');
+      }
+      this.deps.onEndpointStopped?.(accountId, endpoint);
+      const current = this.deps.ledger.getManaged(endpoint, accountId);
+      if (current?.endpoint === endpoint && current.startedAtMs === Date.parse(startedAt)) {
+        this.deps.ledger.markEnded(endpoint, 'user', accountId);
+      }
+    });
+    try {
+      await Promise.race([operation, pending]);
+    } finally {
+      this.stoppingEndpoints.delete(stopKey);
+      clearTimeout(deadline);
+    }
   }
 
   /**

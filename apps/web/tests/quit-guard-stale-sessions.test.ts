@@ -18,9 +18,10 @@ interface HarnessState {
   stopCalls: { providerId: string; name: string }[];
   confirmCalls: number;
   sessionCalls: number;
+  nativeAuthorized: boolean;
   healthCalls: number;
   toasts: { kind: string; title: string; detail?: string }[];
-  onSessions: (call: number) => Promise<AggregatedSessionsResponse> | AggregatedSessionsResponse;
+  onSessions: (call: number, signal?: AbortSignal | null) => Promise<AggregatedSessionsResponse> | AggregatedSessionsResponse;
   onHealth: (call: number) => Promise<CoreHealthResponse> | CoreHealthResponse;
   onStop: (session: ComputeSession) => Promise<void> | void;
   onConfirm: () => Promise<void> | void;
@@ -28,8 +29,9 @@ interface HarnessState {
 
 const sessionOf = (name: string, providerId = 'fixture'): ComputeSession => ({
   id: `sess-${name}`, providerId, name, hardware: 'T4', gpuName: 'Tesla T4', status: 'running', watchdogArmed: false,
+  accountId: 'test-account', endpoint: `test-endpoint-${name}`, startedAt: '2026-12-26T12:00:00.000Z',
 });
-const emptySessions = (): AggregatedSessionsResponse => ({ providersCount: 1, sessions: [], errors: [] });
+const emptySessions = (): AggregatedSessionsResponse => ({ providersCount: 1, complete: true, sessions: [], errors: [] });
 const deferred = <T = void>() => {
   let resolve!: (value: T | PromiseLike<T>) => void;
   return { promise: new Promise<T>((res) => { resolve = res; }), resolve };
@@ -39,8 +41,8 @@ const flush = async (): Promise<void> => { for (let i = 0; i < 8; i += 1) await 
 const harness = vi.hoisted(() => {
   const fresh = (): HarnessState => ({
     states: [], effects: [], pending: [], hookIdx: 0, effectIdx: 0, quitHandler: null,
-    stopTargets: [], stopCalls: [], confirmCalls: 0, sessionCalls: 0, healthCalls: 0, toasts: [],
-    onSessions: () => ({ providersCount: 1, sessions: [], errors: [] }),
+    stopTargets: [], stopCalls: [], confirmCalls: 0, sessionCalls: 0, healthCalls: 0, nativeAuthorized: true, toasts: [],
+    onSessions: () => ({ providersCount: 1, complete: true, sessions: [], errors: [] }),
     onHealth: () => ({ ok: true, runsActive: 0 }),
     onStop: () => undefined,
     onConfirm: () => undefined,
@@ -86,7 +88,7 @@ vi.mock('../src/lib/api.js', () => ({
   apiFetch: async (url: string, init?: RequestInit): Promise<unknown> => {
     const h = harness.current;
     if (url === '/api/core/settings') return { scopes: [] };
-    if (url === '/api/core/compute/sessions?fresh=1') return h.onSessions(++h.sessionCalls);
+    if (url === '/api/core/compute/sessions?fresh=1') return h.onSessions(++h.sessionCalls, init?.signal);
     if (url === '/api/core/health') return h.onHealth(++h.healthCalls);
     if (url === '/api/core/compute/stop') {
       const payload = JSON.parse(String(init?.body ?? '{}')) as { providerId: string; session: ComputeSession };
@@ -101,6 +103,9 @@ vi.mock('../src/lib/api.js', () => ({
 
 vi.mock('../src/lib/desktopBridge.js', () => ({
   setCloseToTray: async (): Promise<void> => undefined,
+  cancelDesktopQuit: async (): Promise<void> => undefined,
+  getDesktopQuitRequest: () => 'test-request',
+  validateDesktopQuitRequest: async () => harness.current.nativeAuthorized,
   onDesktopQuitRequested: async (handler: () => void): Promise<() => void> => {
     harness.current.quitHandler = handler;
     return () => { if (harness.current.quitHandler === handler) harness.current.quitHandler = null; };
@@ -166,13 +171,13 @@ const unmountModal = (): void => {
 
 describe('QuitGuardModal stale session protection and stop target isolation', () => {
   beforeEach(() => { harness.current = harness.reset(); });
-  afterEach(() => { unmountModal(); });
+  afterEach(() => { unmountModal(); vi.useRealTimers(); });
 
   it('window 1 (checking): shows checking title, hides stale stop, and blocks captured old onClick', async () => {
     const h = harness.current;
     const retryGate = deferred<AggregatedSessionsResponse>();
     h.onSessions = (call) => call === 1
-      ? { sessions: [sessionOf('old-A')], errors: [{ providerId: 'other', error: 'offline' }] }
+      ? { complete: true, sessions: [sessionOf('old-A')], errors: [{ providerId: 'other', error: 'offline' }] }
       : retryGate.promise;
     const first = await mountAndPrompt();
     const oldStop = first.enabledButton('全部停卡并退出')?.onClick;
@@ -207,7 +212,7 @@ describe('QuitGuardModal stale session protection and stop target isolation', ()
     const h = harness.current;
     const [retryGate, quitGate] = [deferred<AggregatedSessionsResponse>(), deferred<void>()];
     h.onSessions = (call) => call === 1
-      ? { sessions: [sessionOf('old-A')], errors: [{ providerId: 'other', error: 'offline' }] }
+      ? { complete: true, sessions: [sessionOf('old-A')], errors: [{ providerId: 'other', error: 'offline' }] }
       : retryGate.promise;
     h.onConfirm = () => quitGate.promise;
     const first = await mountAndPrompt();
@@ -229,8 +234,8 @@ describe('QuitGuardModal stale session protection and stop target isolation', ()
   it('A -> B switch: rejects stale A closures and stops only fresh-B once before confirming quit once', async () => {
     const h = harness.current;
     h.onSessions = (call) => call === 1
-      ? { sessions: [sessionOf('old-A', 'prov-a')], errors: [{ providerId: 'other', error: 'offline' }] }
-      : { sessions: [sessionOf('fresh-B', 'prov-b')], errors: [] };
+      ? { complete: true, sessions: [sessionOf('old-A', 'prov-a')], errors: [{ providerId: 'other', error: 'offline' }] }
+      : { complete: true, sessions: [sessionOf('fresh-B', 'prov-b')], errors: [] };
     const viewA = await mountAndPrompt();
     const oldStopA = viewA.enabledButton('全部停卡并退出')!.onClick!;
     const oldKeepA = viewA.enabledButton('保留会话并退出')!.onClick!;
@@ -251,22 +256,194 @@ describe('QuitGuardModal stale session protection and stop target isolation', ()
   it('double click: synchronous double-click on fresh-B sends only one simulated stop', async () => {
     const h = harness.current;
     const stopGate = deferred<void>();
-    h.onSessions = () => ({ sessions: [sessionOf('fresh-B', 'prov-b')], errors: [] });
+    h.onSessions = () => ({ complete: true, sessions: [sessionOf('fresh-B', 'prov-b')], errors: [] });
     h.onStop = () => stopGate.promise;
     const view = await mountAndPrompt();
     const stopClick = view.enabledButton('全部停卡并退出')!.onClick!;
     const [firstClick, secondClick] = [stopClick(), stopClick()];
+    await flush();
     expect([h.stopTargets, h.confirmCalls]).toEqual([['fresh-B'], 0]);
     stopGate.resolve();
     await Promise.all([firstClick, secondClick]); await flush();
     expect([h.stopTargets, h.confirmCalls]).toEqual([['fresh-B'], 1]);
   });
 
+  it.each(['expired', 'changed', 'provider-timeout', 'new-g4'] as const)(
+    'posts no stop when the pre-stop review reports %s', async (mode) => {
+      const h = harness.current;
+      const original = sessionOf('selected');
+      const secondQuery = deferred<AggregatedSessionsResponse>();
+      h.onSessions = (call) => call === 1 ? { complete: true, sessions: [original], errors: [] } : secondQuery.promise;
+      const initial = await mountAndPrompt();
+      const stop = initial.enabledButton('全部停卡并退出')!.onClick!();
+      await flush();
+      expect([h.sessionCalls, h.stopTargets, h.confirmCalls]).toEqual([2, [], 0]);
+      if (mode === 'expired') h.nativeAuthorized = false;
+      const replacement = mode === 'changed' ? sessionOf('different') : mode === 'new-g4'
+        ? { ...original, hardware: 'GPU', gpuName: 'NVIDIA RTX PRO 6000 Blackwell' } : original;
+      const errors = mode === 'provider-timeout' ? [{ providerId: 'other', error: '查询超时' }] : [];
+      secondQuery.resolve({ complete: true, sessions: [replacement], errors });
+      await stop; await flush();
+      const refreshed = renderModal();
+      expect([refreshed.open, h.stopTargets, h.confirmCalls]).toEqual([true, [], 0]);
+      if (mode === 'expired') {
+        expect(refreshed.text).toContain('退出请求已失效');
+        expect(refreshed.enabledButton('全部停卡并退出')).toBeUndefined();
+      } else {
+        expect(refreshed.enabledButton('重试核查')).toBeDefined();
+        expect(refreshed.enabledButton('保留会话并退出')).toBeDefined();
+      }
+      if (mode === 'changed') expect(refreshed.text).toContain('different');
+      if (mode === 'new-g4') {
+        expect(refreshed.text).toContain('G4 保持连接');
+        expect(refreshed.enabledButton('全部停卡并退出')).toBeUndefined();
+      }
+    },
+  );
+
+  it('rechecks native authorization between releases and keeps remaining sessions on revocation', async () => {
+    const h = harness.current;
+    h.onSessions = () => ({ complete: true, sessions: [sessionOf('first'), sessionOf('second')], errors: [] });
+    h.onStop = () => { h.nativeAuthorized = false; };
+    const initial = await mountAndPrompt();
+    await initial.enabledButton('全部停卡并退出')!.onClick!();
+    const refreshed = renderModal();
+    expect([h.stopTargets, h.confirmCalls]).toEqual([['first'], 0]);
+    expect(refreshed.text).toContain('second');
+    expect(refreshed.text).not.toContain('first');
+    expect(refreshed.text).toContain('退出请求已失效');
+  });
+
+  it.each(['endpoint', 'account', 'startedAt', 'protected', 'duplicate', 'unknown', 'timeout', 'new-session', 'incomplete'] as const)(
+    'stops after the first acknowledged card when the next fresh check reports %s', async (mode) => {
+      const h = harness.current;
+      const first = { ...sessionOf('first', 'prov-a'), accountId: 'account-a', endpoint: 'endpoint-a' };
+      const second = {
+        ...sessionOf('same-name', 'prov-b'), accountId: 'account-b', endpoint: 'endpoint-b',
+        startedAt: '2026-12-26T12:00:00.000Z',
+      };
+      const initialSessions = { complete: true, sessions: [first, second], errors: [] };
+      const firstStop = deferred<void>();
+      h.onStop = (session) => session.id === first.id ? firstStop.promise : undefined;
+      h.onSessions = (call, signal) => {
+        if (call <= 2) return initialSessions;
+        if (mode === 'timeout') {
+          return new Promise((_, reject) => {
+            signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        }
+        const changed = {
+          ...second,
+          ...(mode === 'endpoint' ? { endpoint: 'replacement-endpoint' } : {}),
+          ...(mode === 'account' ? { accountId: 'different-account' } : {}),
+          ...(mode === 'startedAt' ? { startedAt: '2026-12-26T12:05:00.000Z' } : {}),
+          ...(mode === 'protected' ? { hardware: 'G4' } : {}),
+          ...(mode === 'unknown' ? { accountId: undefined } : {}),
+        };
+        const sessions = [
+          first, changed,
+          ...(mode === 'duplicate' ? [changed] : mode === 'new-session' ? [sessionOf('unconfirmed-third')] : []),
+        ];
+        return { complete: mode !== 'incomplete', sessions, errors: [] };
+      };
+
+      vi.useFakeTimers();
+      const initial = await mountAndPrompt();
+      const pending = initial.enabledButton('全部停卡并退出')!.onClick!();
+      await flush();
+      expect([h.sessionCalls, h.stopTargets, h.confirmCalls]).toEqual([2, ['first'], 0]);
+      firstStop.resolve();
+      await flush();
+      expect(h.sessionCalls).toBe(3);
+      if (mode === 'timeout') {
+        expect(h.stopTargets).toEqual(['first']);
+        await vi.advanceTimersByTimeAsync(8_000);
+      }
+      await pending; await flush();
+      const refreshed = renderModal();
+      expect([refreshed.open, h.stopTargets, h.confirmCalls]).toEqual([true, ['first'], 0]);
+      expect(refreshed.text).toContain('已暂停停卡');
+      expect(refreshed.text).not.toContain('first');
+      expect(refreshed.enabledButton('重试核查')).toBeDefined();
+      expect(refreshed.enabledButton('保留会话并退出')).toBeDefined();
+    },
+  );
+
+  it.each([true, false])('continues with the exact second card when the acknowledged first is still listed = %s', async (showFirst) => {
+    const h = harness.current;
+    const first = sessionOf('first');
+    const second = sessionOf('second');
+    h.onSessions = (call) => ({
+      complete: true, sessions: call <= 2 ? [first, second] : showFirst ? [second, { ...first, status: 'stopping' }] : [second],
+      errors: [],
+    });
+    const initial = await mountAndPrompt();
+    await initial.enabledButton('全部停卡并退出')!.onClick!();
+    expect([h.sessionCalls, h.stopTargets, h.confirmCalls]).toEqual([3, ['first', 'second'], 1]);
+  });
+
+  it.each(['id', 'address'] as const)('sends no stop when two displayed rows share the same provider %s', async (alias) => {
+    const h = harness.current;
+    const first = sessionOf('first');
+    const second = {
+      ...sessionOf('second'),
+      ...(alias === 'id' ? { id: first.id } : { endpoint: first.endpoint }),
+    };
+    h.onSessions = () => ({ complete: true, sessions: [first, second], errors: [] });
+    const initial = await mountAndPrompt();
+    await initial.enabledButton('全部停卡并退出')!.onClick!();
+    expect([h.sessionCalls, h.stopTargets, h.confirmCalls]).toEqual([2, [], 0]);
+    expect(renderModal().text).toContain('已暂停停卡');
+  });
+
+  it.each([false, undefined])('keeps an incomplete empty overview open when complete is %s', async (complete) => {
+    const h = harness.current;
+    h.onSessions = () => ({ complete, sessions: [], errors: [] });
+    const refreshed = await mountAndPrompt();
+    expect([refreshed.open, h.stopTargets, h.confirmCalls]).toEqual([true, [], 0]);
+    expect(refreshed.text).toContain('未能完整核查云端算力会话');
+    expect(refreshed.text).toContain('退出会保留云端会话');
+    expect(refreshed.enabledButton('重试核查')).toBeDefined();
+    expect(refreshed.enabledButton('全部停卡并退出')).toBeUndefined();
+    await refreshed.enabledButton('仍要退出')!.onClick!();
+    expect([h.stopTargets, h.confirmCalls]).toEqual([[], 1]);
+  });
+
+  it('retains cached rows for a known incomplete overview without offering bulk release', async () => {
+    const h = harness.current;
+    h.onSessions = () => ({ complete: false, sessions: [sessionOf('cached-card')], errors: [] });
+    const refreshed = await mountAndPrompt();
+    expect(refreshed.text).toContain('cached-card');
+    expect(refreshed.enabledButton('全部停卡并退出')).toBeUndefined();
+    expect(refreshed.enabledButton('保留会话并退出')).toBeDefined();
+    expect(refreshed.enabledButton('重试核查')).toBeDefined();
+    expect([h.stopTargets, h.confirmCalls]).toEqual([[], 0]);
+  });
+
+  it('returns to an explicit recheck when the backend rejects a stale snapshot with 409', async () => {
+    const h = harness.current;
+    h.onSessions = () => ({ complete: true, sessions: [sessionOf('same-name')], errors: [] });
+    h.onStop = () => { throw Object.assign(new Error('should not show unknown details'), { status: 409, code: 'compute_session_changed' }); };
+    const initial = await mountAndPrompt();
+    await initial.enabledButton('全部停卡并退出')!.onClick!();
+    const refreshed = renderModal();
+    expect([refreshed.open, h.stopTargets, h.confirmCalls]).toEqual([true, ['same-name'], 0]);
+    expect(refreshed.text).toContain('会话身份核对失败');
+    expect(refreshed.text).not.toContain('should not show unknown details');
+    expect(refreshed.enabledButton('重试核查')).toBeDefined();
+  });
+
   it('partial stop failure: keeps only B2 after B1 succeeds and B2 throws, retry never re-stops B1', async () => {
     const h = harness.current;
     let b2Attempts = 0;
-    h.onSessions = () => ({ sessions: [sessionOf('B1', 'prov-1'), sessionOf('B2', 'prov-2')], errors: [] });
-    h.onStop = (session) => { if (session.name === 'B2' && ++b2Attempts === 1) throw new Error('stop B2 failed'); };
+    let b1Released = false;
+    h.onSessions = () => ({ complete: true, sessions: [
+      { ...sessionOf('B1', 'prov-1'), status: b1Released ? 'stopping' : 'running' }, sessionOf('B2', 'prov-2'),
+    ], errors: [] });
+    h.onStop = (session) => {
+      if (session.name === 'B1') b1Released = true;
+      if (session.name === 'B2' && ++b2Attempts === 1) throw new Error('stop B2 failed');
+    };
     const initial = await mountAndPrompt();
     await initial.enabledButton('全部停卡并退出')!.onClick!(); await flush();
     expect([h.stopTargets, h.confirmCalls, h.toasts.length]).toEqual([['B1', 'B2'], 0, 1]);

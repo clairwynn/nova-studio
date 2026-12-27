@@ -5,6 +5,7 @@ import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import type { ComputeSession } from '@nova/plugin-sdk';
 import { createQuitGuardController } from '../src/components/quitGuardCheck.js';
+import { getQuitSessionProtection, recheckQuitStopTargets } from '../src/components/quitGuardSessions.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WEB_SRC = path.resolve(HERE, '../src');
@@ -114,7 +115,7 @@ interface QuitGuardExports {
   QuitGuardModal: (props: Record<string, unknown>) => VNode | null;
 }
 interface SessionsReply {
-  sessions: ComputeSession[];
+  complete?: boolean; sessions: ComputeSession[];
   errors: { providerId: string; error: string }[];
 }
 
@@ -560,6 +561,7 @@ function createSharedRuntime(options?: {
     const req = (id: string): unknown => {
       const overridden = options?.overrideModule?.(id, resolved);
       if (overridden !== undefined) return overridden;
+      if (id === '../../package.json') return JSON.parse(fs.readFileSync(path.resolve(resolved, '../../../package.json'), 'utf8')) as unknown;
       if (id === 'react') return { __esModule: true, default: react, ...react };
       if (id === 'react-dom') return { createPortal: (content: unknown) => content };
       if (id === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'Fragment' };
@@ -593,13 +595,16 @@ function createSharedRuntime(options?: {
           closeOrHideWindow: async () => {},
           setCloseToTray: async () => {},
           confirmDesktopQuit: async () => {},
+          cancelDesktopQuit: async () => {},
           onDesktopQuitRequested: async () => () => {},
         };
       }
       if (id === '../lib/pluginHost.js') return { HOST_ICONS: {}, PluginTopbarSlot: 'PluginTopbarSlot' };
       if (id === '../lib/api.js') return { apiFetch: async () => ({ scopes: [] }) };
       if (id === './quitGuardCheck.js') return { createQuitGuardController };
+      if (id === './quitGuardSessions.js') return { getQuitSessionProtection, recheckQuitStopTargets };
       if (id === './SpotlightModal.js') return loadFile(SPOT_PATH);
+      if (id === './SidebarVisitor.js') return { SidebarVisitor: 'SidebarVisitor' };
       if (id === './QuitGuardModal.js') return loadFile(QUIT_PATH);
       if (id === './components.js') return loadFile(UI_CMP_PATH);
       if (id === './overlays.js') return loadFile(path.join(UI_SRC, 'overlays.tsx'));
@@ -659,6 +664,9 @@ const mkSession = (name: string): ComputeSession => ({
   id: `id-${name}`,
   name,
   providerId: 'fixture',
+  accountId: 'test-account',
+  endpoint: `test-${name}`,
+  startedAt: '2026-12-26T12:00:00.000Z',
   hardware: 'L4',
   status: 'running',
 });
@@ -1178,6 +1186,9 @@ describe('AppShell & QuitGuardModal Ctrl+K / Cmd+K blocking', () => {
                 };
               },
               confirmDesktopQuit: () => confirmGate.promise,
+              cancelDesktopQuit: async () => {},
+              getDesktopQuitRequest: () => 'test-request',
+              validateDesktopQuitRequest: async () => true,
             };
           }
           if (id === '../lib/api.js') {
@@ -1219,7 +1230,7 @@ describe('AppShell & QuitGuardModal Ctrl+K / Cmd+K blocking', () => {
       expect(activeChanges.at(-1)).toBe(true);
 
       // open state (prompt with billing session)
-      sessionsGate.resolve({ sessions: [mkSession('gpu-a')], errors: [] });
+      sessionsGate.resolve({ complete: true, sessions: [mkSession('gpu-a')], errors: [] });
       await tick();
       render();
       expect(activeChanges.at(-1)).toBe(true);

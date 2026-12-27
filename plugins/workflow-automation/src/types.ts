@@ -269,6 +269,7 @@ export interface WorkflowNotifierPort {
 export interface TrainingReadinessResult { available: boolean; reason?: string; }
 export interface DispatchJobContext {
   item: WorkflowQueueItem; attempt: number; idempotencyKey: string; resumeCheckpointPath?: string; accountId?: string;
+  signal?: AbortSignal;
 }
 export interface DispatchJobResult {
   runId: string; accepted?: boolean; deduplicated?: boolean; estimatedCu?: number; error?: string;

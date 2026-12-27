@@ -6,7 +6,7 @@ import { QuitGuardModal } from '../src/components/QuitGuardModal.js';
 import { createQuitGuardController, type AggregatedSessionsResponse, type CoreHealthResponse, type QuitGuardDeps, type QuitGuardState } from '../src/components/quitGuardCheck.js';
 
 const SESSIONS_URL = '/api/core/compute/sessions?fresh=1';
-const IDLE_S: AggregatedSessionsResponse = { providersCount: 1, sessions: [], errors: [] };
+const IDLE_S: AggregatedSessionsResponse = { providersCount: 1, complete: true, sessions: [], errors: [] };
 const healthOf = (runsActive: number): CoreHealthResponse => ({ ok: true, runsActive });
 const IDLE_H = healthOf(0);
 const idleFetch: QuitGuardDeps['fetchJson'] = async <T>(url: string): Promise<T> => (url === SESSIONS_URL ? IDLE_S : IDLE_H) as T;
@@ -288,7 +288,7 @@ describe('QuitGuardController lifecycle, cancellation, mutex, retry, and QuitGua
     expect(src.match(/setOpen\(false\)/g)).toHaveLength(4);
     expect(src.match(/setOpen\(true\)/g)).toHaveLength(1);
     expect(src).not.toMatch(/on(?:Close|Click)=\{[^}]*setOpen\(false\)/);
-    expect(src).toMatch(/handleStopAllAndQuit[\s\S]*?controller\.isActionable\(promptEpoch\)[\s\S]*?controller\.getLatestPromptState\(promptEpoch\)\?\.billingSessions[\s\S]*?for \(const s of sessions\)[\s\S]*?\/api\/core\/compute\/stop[\s\S]*?controller\.syncRemainingBillingSessions\(promptEpoch, remaining\)[\s\S]*?controller\.confirmExplicitQuit\(\);/);
+    expect(src).toMatch(/handleStopAllAndQuit[\s\S]*?controller\.isActionable\(promptEpoch\)[\s\S]*?controller\.getLatestPromptState\(promptEpoch\)[\s\S]*?validateDesktopQuitRequest[\s\S]*?recheckQuitStopTargets[\s\S]*?stillAuthorized\(review.state\)[\s\S]*?\/api\/core\/compute\/stop[\s\S]*?controller\.syncRemainingBillingSessions\(promptEpoch, remaining\)[\s\S]*?controller\.confirmExplicitQuit\(\);/);
     expect(src).toMatch(/handleExplicitQuit[\s\S]*?controller\.isActionable\(promptEpoch\)[\s\S]*?controller\.confirmExplicitQuit\(\);/);
   });
 });

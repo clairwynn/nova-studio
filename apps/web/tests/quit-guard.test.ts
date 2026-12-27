@@ -11,7 +11,7 @@ type RouteHandler = () => RouteReply | Promise<RouteReply>;
 
 const nativeFetch = globalThis.fetch;
 const closers: (() => Promise<void>)[] = [];
-const EMPTY_SESSIONS = { providersCount: 1, sessions: [], errors: [] };
+const EMPTY_SESSIONS = { providersCount: 1, complete: true, sessions: [], errors: [] };
 const SAMPLE_SESSION: ComputeSession = {
   id: 'sess-colab-01', name: 'colab-l4-01', providerId: 'nova.provider-colab',
   accountId: 'acct-demo', accountEmail: 'demo@example.test', hardware: 'L4',
@@ -119,7 +119,7 @@ describe('QuitGuardModal and createQuitGuardController over real apiFetch loopba
     const cases: { health: RouteReply; sessions: RouteReply; expected: QuitGuardState }[] = [
       { health: { json: { ok: true, runsActive: 1 } }, sessions: { json: EMPTY_SESSIONS }, expected: { billingSessions: [], providerErrors: [], activeRunsCount: 1, checkError: null } },
       { health: { json: { ok: true, runsActive: 2 } }, sessions: { json: EMPTY_SESSIONS }, expected: { billingSessions: [], providerErrors: [], activeRunsCount: 2, checkError: null } },
-      { health: { json: { ok: true, runsActive: 0 } }, sessions: { json: { providersCount: 1, sessions: [SAMPLE_SESSION], errors: [] } }, expected: { billingSessions: [SAMPLE_SESSION], providerErrors: [], activeRunsCount: 0, checkError: null } },
+      { health: { json: { ok: true, runsActive: 0 } }, sessions: { json: { providersCount: 1, complete: true, sessions: [SAMPLE_SESSION], errors: [] } }, expected: { billingSessions: [SAMPLE_SESSION], providerErrors: [], activeRunsCount: 0, checkError: null } },
     ];
     for (const c of cases) {
       srv.setHealth(() => c.health);
@@ -193,7 +193,7 @@ describe('QuitGuardModal and createQuitGuardController over real apiFetch loopba
     const srv = await startLoopbackServer();
     const h = await mountController();
     srv.setSessions(() => ({
-      json: { providersCount: 1, sessions: [], errors: [{ providerId: 'nova.provider-colab', error: 'wsl_unavailable' }] },
+      json: { providersCount: 1, complete: true, sessions: [], errors: [{ providerId: 'nova.provider-colab', error: 'wsl_unavailable' }] },
     }));
     await h.triggerAndSettle();
     expect(h.confirmQuit).toHaveBeenCalledTimes(0);
@@ -206,7 +206,7 @@ describe('QuitGuardModal and createQuitGuardController over real apiFetch loopba
     });
     for (const bad of [
       { json: { providersCount: 1, sessions: 'bad', errors: [] } },
-      { json: { providersCount: 1, sessions: [] } },
+      { json: { providersCount: 1, complete: true, sessions: [] } },
       { raw: 'not-json' },
     ] satisfies RouteReply[]) {
       srv.setSessions(() => bad);

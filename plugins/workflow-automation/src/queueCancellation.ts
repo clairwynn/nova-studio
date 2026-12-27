@@ -5,16 +5,18 @@ import type { WorkflowQueueItem } from './types.js';
 
 export async function forwardQueueCancel(
   { ctx, store, executor, notifier }: Pick<WorkflowSchedulerOptions, 'ctx' | 'store' | 'executor' | 'notifier'>,
-  { itemId, runId, reason, stopSession = false, observedRun }: {
-    itemId: string; runId: string; reason: string; stopSession?: boolean; observedRun?: RunRecord | null;
+  { itemId, runId, reason, stopSession = false, observedRun, signal }: {
+    itemId: string; runId: string; reason: string; stopSession?: boolean; observedRun?: RunRecord | null; signal?: AbortSignal;
   },
 ): Promise<void> {
+  if (signal?.aborted) return;
   const item = store.getItem(itemId);
   if (!item || item.status !== 'cancelling' || item.activeRunId !== runId || item.cancelRequestStatus !== undefined) return;
   const run = readLocalRun(ctx, runId) ?? (observedRun?.id === runId ? observedRun : null);
   if (run && isTerminalOrCancelledRunStatus(run.status)) return;
 
   const recordOutcome = (status: NonNullable<WorkflowQueueItem['cancelRequestStatus']>, error?: string) => {
+    if (signal?.aborted) return null;
     const safeError = error ? notifier.redactSensitiveText(error) : '';
     return store.mutateItem(itemId, (current) => {
       if (current.status !== 'cancelling' || current.activeRunId !== runId) return;
@@ -30,7 +32,7 @@ export async function forwardQueueCancel(
 
   // A missing response can outlive this scheduler. Arm the guard before contacting the workload.
   const pending = recordOutcome('pending');
-  if (pending?.status !== 'cancelling' || pending.activeRunId !== runId || pending.cancelRequestStatus !== 'pending') return;
+  if (signal?.aborted || pending?.status !== 'cancelling' || pending.activeRunId !== runId || pending.cancelRequestStatus !== 'pending') return;
   try {
     const receipt = await executor.cancelJob?.(runId, { stopSession });
     if (receipt?.accepted === true) recordOutcome('accepted');

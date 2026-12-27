@@ -296,11 +296,11 @@ async function createIntegratedRig(opts: {
   let seq = 0;
   let runSeq = 0;
 
-  const emitEvent = (ev: NovaEvent): void => {
+  const deliverEvent = (ev: NovaEvent) => {
     events.push(ev);
-    const set = listeners.get(ev.type);
-    if (set) for (const fn of Array.from(set)) fn(ev);
+    return Array.from(listeners.get(ev.type) ?? [], (fn) => fn(ev));
   };
+  const emitEvent = (ev: NovaEvent): void => { deliverEvent(ev); };
 
   const runsPort: PluginContext['runs'] = {
     createRun(input) {
@@ -452,6 +452,10 @@ async function createIntegratedRig(opts: {
 
   if (workflowEnabled) {
     await wfMods.createWorkflowPlugin({ disableInterval: true, now }).activate(ctx);
+    await Promise.all(deliverEvent({ type: 'plugin.changed', plugins: [{
+      manifest: wfMods.manifest, sourceType: 'builtin', sourcePath: WORKFLOW_ROOT,
+      enabled: true, status: 'active', loadedAt: now(), lastError: null,
+    }] }));
   }
 
   const invokeWorkflow = async (
@@ -513,13 +517,13 @@ async function createIntegratedRig(opts: {
     async emitRunFailed(runId, metricsPatch = {}) {
       const updated = runsPort.updateRun(runId, { status: 'failed', metrics: metricsPatch });
       if (!updated) throw new Error(`Missing run ${runId}`);
-      emitEvent({ type: 'run.updated', run: updated });
+      await Promise.all(deliverEvent({ type: 'run.updated', run: updated }));
       await flushAsync();
     },
     async emitRunStopped(runId, message = '用户取消任务') {
       const updated = runsPort.updateRun(runId, { status: 'stopped', metrics: { message } });
       if (!updated) throw new Error(`Missing run ${runId}`);
-      emitEvent({ type: 'run.updated', run: updated });
+      await Promise.all(deliverEvent({ type: 'run.updated', run: updated }));
       await flushAsync();
     },
     async disposeAll() {

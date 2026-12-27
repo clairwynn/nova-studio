@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { version as appVersion } from '../../package.json';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { LayoutGrid, Minus, Moon, PanelLeft, PanelLeftClose, Puzzle, Search, Settings, Square, Sun, X } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
@@ -13,8 +14,17 @@ import { shortcutDestination, spotlightDestinations } from '../lib/spotlightSear
 import { useTheme } from '../lib/theme.js';
 import { QuitGuardModal } from './QuitGuardModal.js';
 import { SpotlightModal } from './SpotlightModal.js';
+import { SidebarVisitor } from './SidebarVisitor.js';
 
 type IconCmp = React.ComponentType<{ className?: string }>;
+type VisitorPress = { pointerId: number; at: number; x: number; y: number };
+type VisitorSequence = { clicks: number[]; press?: VisitorPress };
+
+function hasVisitorSpace(nav: HTMLElement | null): boolean {
+  if (!nav?.lastElementChild || nav.scrollHeight > nav.clientHeight + 1) return false;
+  return nav.getBoundingClientRect().bottom - nav.lastElementChild.getBoundingClientRect().bottom >= 60;
+}
+
 const BDR = '1px solid var(--nova-border)', SIDE = 'var(--nova-sidebar)', MUTED: React.CSSProperties = { color: 'var(--nova-text-muted)' }, DRAG = <div data-tauri-drag-region className="flex-1 h-full min-w-1" />, I35 = 'w-3.5 h-3.5';
 
 export interface AppShellProps {
@@ -42,6 +52,74 @@ export const AppShell: React.FC<AppShellProps> = ({
   const [quit, setQuit] = useState(false);
   const qRef = useRef(false);
   const canOpen = () => !qRef.current && !hasLockedOverlay();
+  const versionLabel = useRef<HTMLSpanElement>(null);
+  const sidebarNav = useRef<HTMLElement>(null);
+  const visitorSequence = useRef<VisitorSequence>({ clicks: [] });
+  const [visitorVisible, setVisitorVisible] = useState(false);
+  const clearVisitorSequence = React.useCallback(() => {
+    visitorSequence.current = { clicks: [] };
+  }, []);
+  const visitorBlocked = () => collapsed || spot || qRef.current || hasActiveOverlay() || visitorVisible;
+
+  useEffect(() => {
+    clearVisitorSequence();
+    setVisitorVisible(false);
+  }, [collapsed, pathname, resolved, spot, quit, clearVisitorSequence]);
+
+  useEffect(() => {
+    const onBlur = () => {
+      clearVisitorSequence();
+      setVisitorVisible(false);
+    };
+    window.addEventListener('blur', onBlur);
+    return () => window.removeEventListener('blur', onBlur);
+  }, [clearVisitorSequence]);
+
+  useEffect(() => {
+    if (!visitorVisible) return;
+    const checkSpace = () => {
+      if (!hasVisitorSpace(sidebarNav.current)) setVisitorVisible(false);
+    };
+    const timer = window.setTimeout(() => setVisitorVisible(false), 4_000);
+    const nav = sidebarNav.current;
+    const observer = typeof MutationObserver === 'undefined' ? undefined : new MutationObserver(checkSpace);
+    if (nav) observer?.observe(nav, { childList: true, subtree: true });
+    window.addEventListener('resize', checkSpace);
+    return () => {
+      window.clearTimeout(timer);
+      observer?.disconnect();
+      window.removeEventListener('resize', checkSpace);
+    };
+  }, [visitorVisible]);
+
+  const rememberVisitorPress = (event: React.PointerEvent<HTMLDivElement>) => {
+    const sequence = visitorSequence.current;
+    if (!event.isTrusted || event.target !== versionLabel.current || event.button !== 0 || event.buttons !== 1 || event.pointerType !== 'mouse' ||
+        !event.isPrimary || sequence.press || visitorBlocked()) {
+      clearVisitorSequence();
+      return;
+    }
+    sequence.press = { pointerId: event.pointerId, at: event.timeStamp, x: event.clientX, y: event.clientY };
+  };
+  const finishVisitorPress = (event: React.PointerEvent<HTMLSpanElement>) => {
+    const sequence = visitorSequence.current;
+    const press = sequence.press;
+    sequence.press = undefined;
+    const now = event.timeStamp;
+    if (!event.isTrusted || !press || press.pointerId !== event.pointerId || event.button !== 0 || event.buttons !== 0 || event.pointerType !== 'mouse' ||
+        !event.isPrimary || now - press.at > 500 || Math.hypot(event.clientX - press.x, event.clientY - press.y) > 6 ||
+        visitorBlocked()) {
+      clearVisitorSequence();
+      return;
+    }
+    sequence.clicks = sequence.clicks.filter((time) => now - time <= 3_000);
+    sequence.clicks.push(now);
+    if (sequence.clicks.length === 7) {
+      clearVisitorSequence();
+      if (hasVisitorSpace(sidebarNav.current)) setVisitorVisible(true);
+    }
+  };
+
   const keyHandler = useRef<(event: KeyboardEvent) => void>(() => {});
   keyHandler.current = (event) => {
     if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat
@@ -108,7 +186,9 @@ export const AppShell: React.FC<AppShellProps> = ({
   );
 
   return (
-    <div className="h-full w-full flex flex-col overflow-hidden select-none">
+    <div className="h-full w-full flex flex-col overflow-hidden select-none"
+      onPointerDownCapture={rememberVisitorPress} onPointerCancelCapture={clearVisitorSequence}
+      onClickCapture={(event) => { if (event.target !== versionLabel.current) clearVisitorSequence(); }}>
       <header data-tauri-drag-region style={{ background: SIDE, borderBottom: BDR }} className="h-10 px-2.5 sm:px-3 flex items-center justify-between gap-2 shrink-0 min-w-0">
         <div className="flex items-center gap-2 min-w-0 shrink-0">
           {icb(collapsed ? '展开侧边栏' : '收起侧边栏', () => setCollapsed((c) => !c), collapsed ? PanelLeft : PanelLeftClose, 'w-4 h-4', !collapsed)}
@@ -146,7 +226,7 @@ export const AppShell: React.FC<AppShellProps> = ({
       </header>
       <div className="flex-1 flex min-h-0 min-w-0">
         <aside aria-label="主导航" style={{ background: SIDE, borderRight: BDR }} className={cn('flex flex-col py-3 transition-all shrink-0 overflow-hidden', collapsed ? 'w-[56px] px-1' : 'w-[196px] lg:w-[216px] px-2.5')}>
-          <nav className="min-h-0 flex-1 space-y-4 overflow-y-auto px-1.5 py-1.5 [scroll-padding-block:6px]">
+          <nav ref={sidebarNav} className="min-h-0 flex-1 space-y-4 overflow-y-auto px-1.5 py-1.5 [scroll-padding-block:6px]">
             <ul className="space-y-0.5">{ni('/', '总控台', LayoutGrid, pathname === '/')}</ul>
             {secs.map((g) => (
               <div key={g.id}>
@@ -159,8 +239,12 @@ export const AppShell: React.FC<AppShellProps> = ({
             ))}
           </nav>
           {!collapsed && (
-            <div style={{ borderTop: BDR, ...MUTED }} className="pt-2.5 px-2.5 flex items-center justify-between gap-2 text-[11px]">
-              <span className="tabular-nums shrink-0">v2.0.0</span>
+            <div style={{ borderTop: BDR, ...MUTED }} className="relative pt-2.5 px-2.5 flex items-center justify-between gap-2 text-[11px]">
+              {visitorVisible && !spot && !quit && (
+                <div className="absolute inset-x-0 bottom-full flex justify-center pointer-events-none pb-1"><SidebarVisitor /></div>
+              )}
+              <span ref={versionLabel} data-shell-version className="tabular-nums shrink-0"
+                onPointerUp={finishVisitorPress} onPointerLeave={() => { if (visitorSequence.current.press) clearVisitorSequence(); }}>v{appVersion}</span>
               <Link to="/plugins" className="hover:underline tabular-nums [overflow-wrap:anywhere]">{pluginsError ? '加载失败' : pluginsLoading ? '加载中' : act.length + ' 活跃'}</Link>
             </div>
           )}

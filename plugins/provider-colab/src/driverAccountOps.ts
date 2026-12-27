@@ -41,7 +41,7 @@ export async function buildFreshComputeOverview(deps: {
   getEnvironment: (force: boolean) => Promise<EnvironmentReport>;
   getSlotStatus: (force: boolean) => Promise<KeyringSlotStatus>;
   listTunnels: () => PortForwardInfo[];
-  refreshUsage: () => Promise<{ accounts: ComputeOverview['accounts']; sessions: ComputeOverview['sessions'] }>;
+  refreshUsage: () => Promise<{ accounts: ComputeOverview['accounts']; sessions: ComputeOverview['sessions']; sessionsFresh?: boolean }>;
   buildUsageSnapshot: () => { accounts: ComputeOverview['accounts']; sessions: ComputeOverview['sessions'] };
 }): Promise<ComputeOverview> {
   const env = await deps.getEnvironment(deps.forceRefresh);
@@ -74,7 +74,8 @@ export async function buildFreshComputeOverview(deps: {
       },
     };
   }
-  const { accounts, sessions } = deps.forceRefresh ? await deps.refreshUsage() : deps.buildUsageSnapshot();
+  const usage = deps.forceRefresh ? await deps.refreshUsage() : { ...deps.buildUsageSnapshot(), sessionsFresh: false };
+  const { accounts, sessions, sessionsFresh } = usage;
   const activeAcc = accounts.find((a) => a.active);
   const knownBalances = accounts.map((a) => a.balanceCu).filter((v): v is number => typeof v === 'number');
   const knownRates = accounts.map((a) => a.burnRateCuPerHour).filter((v): v is number => typeof v === 'number');
@@ -82,6 +83,7 @@ export async function buildFreshComputeOverview(deps: {
     providerId: deps.providerId,
     connected: true,
     canMutate: Boolean(activeAcc),
+    sessionsFresh: sessionsFresh === true,
     activeAccountId: activeAcc?.id,
     activeAccountEmail: activeAcc?.email,
     accounts,

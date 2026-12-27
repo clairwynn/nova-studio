@@ -59,7 +59,7 @@ function createMockComputeProvider(
     displayName: 'Mock Compute Provider',
     getOverview: async (opts) => {
       onGetOverview?.(Boolean(opts?.bypassCache));
-      return { providerId, connected: true, canMutate: true, accounts: [], sessions, forwards: [] };
+      return { providerId, connected: true, canMutate: true, sessionsFresh: true, accounts: [], sessions, forwards: [] };
     },
     acquire: async () => { throw new Error('acquire not used in health-history test'); },
     release: async () => {},
@@ -229,7 +229,7 @@ describe('Phase 01 health full-history counting and real quit guard integration'
         });
         expect(sessionsRes.statusCode).toBe(200);
         expect(sessionsRes.json<AggregatedSessionsResponse>()).toEqual({
-          providersCount: 1, sessions: [billingSession], errors: [],
+          providersCount: 1, sessions: [billingSession], errors: [], complete: true,
         });
 
         expect(await getHealth(ctx)).toMatchObject({ ok: true, runsActive: 0 });

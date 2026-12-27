@@ -75,6 +75,26 @@ export const hostExternalsPlugin = {
   },
 };
 
+export async function buildPluginEntry({ role, source, output, manifest }, { projectRoot, sourcemap = true, minifyServerWhitespace = false, serverPlugins = [] } = {}) {
+  const server = role === 'server';
+  const label = server ? 'Server' : 'Client';
+  const identity = `// Nova Studio Plugin ${label} Bundle: ${manifest.id}@${manifest.version}`;
+  const serverRequire = "import { createRequire as __novaCreateRequire } from 'node:module'; const require = __novaCreateRequire(import.meta.url);";
+  return esbuild.build({
+    ...(projectRoot && { absWorkingDir: projectRoot, metafile: true }),
+    entryPoints: [source],
+    outfile: output,
+    bundle: true,
+    format: 'esm',
+    sourcemap,
+    minifyWhitespace: server && minifyServerWhitespace,
+    ...(server
+      ? { platform: 'node', target: 'node24', external: ['node:*'], plugins: serverPlugins }
+      : { platform: 'browser', target: 'es2022', jsx: 'automatic', plugins: [hostExternalsPlugin] }),
+    banner: { js: server ? identity + '\n' + serverRequire : identity },
+  });
+}
+
 async function buildPlugin(pluginDir, productDir, { clientsOnly, serversOnly }) {
   const manifestPath = path.join(pluginDir, 'nova.plugin.json');
   if (!fs.existsSync(manifestPath)) return;
@@ -84,19 +104,7 @@ async function buildPlugin(pluginDir, productDir, { clientsOnly, serversOnly }) 
 
   const serverSrc = path.join(pluginDir, 'src', 'server.ts');
   if (!clientsOnly && fs.existsSync(serverSrc)) {
-    await esbuild.build({
-      entryPoints: [serverSrc],
-      outfile: path.join(distDir, 'server.mjs'),
-      bundle: true,
-      format: 'esm',
-      platform: 'node',
-      target: 'node24',
-      sourcemap: true,
-      external: ['node:*'],
-      banner: {
-        js: `// Nova Studio Plugin Server Bundle: ${manifest.id}@${manifest.version}\nimport { createRequire as __novaCreateRequire } from 'node:module'; const require = __novaCreateRequire(import.meta.url);`,
-      },
-    });
+    await buildPluginEntry({ role: 'server', source: serverSrc, output: path.join(distDir, 'server.mjs'), manifest });
   }
 
   const clientSrcTsx = path.join(pluginDir, 'src', 'client.tsx');
@@ -108,20 +116,7 @@ async function buildPlugin(pluginDir, productDir, { clientsOnly, serversOnly }) 
       : null;
 
   if (!serversOnly && clientSrc) {
-    await esbuild.build({
-      entryPoints: [clientSrc],
-      outfile: path.join(distDir, 'client.mjs'),
-      bundle: true,
-      format: 'esm',
-      platform: 'browser',
-      target: 'es2022',
-      jsx: 'automatic',
-      sourcemap: true,
-      plugins: [hostExternalsPlugin],
-      banner: {
-        js: `// Nova Studio Plugin Client Bundle: ${manifest.id}@${manifest.version}`,
-      },
-    });
+    await buildPluginEntry({ role: 'client', source: clientSrc, output: path.join(distDir, 'client.mjs'), manifest });
   }
 
   if (!clientsOnly || clientSrc) {

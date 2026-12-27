@@ -43,18 +43,56 @@ export async function setCloseToTray(enabled: boolean): Promise<void> {
   }
 }
 
+let pendingQuitRequest: string | null = null;
+
+export function getDesktopQuitRequest(): string | null {
+  return pendingQuitRequest;
+}
+
+export async function validateDesktopQuitRequest(requestId: string | null): Promise<boolean> {
+  if (!isTauriDesktop() || !requestId || requestId !== pendingQuitRequest) return false;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return requestId === pendingQuitRequest
+      && await invoke<boolean>('validate_quit_request', { requestId })
+      && requestId === pendingQuitRequest;
+  } catch {
+    return false;
+  }
+}
+
 export async function confirmDesktopQuit(): Promise<void> {
   if (!isTauriDesktop()) return;
+  const requestId = pendingQuitRequest;
+  if (!requestId) throw new Error('退出请求已失效，请重新发起');
   const { invoke } = await import('@tauri-apps/api/core');
-  await invoke('confirm_quit');
+  await invoke('confirm_quit', { requestId });
+  if (pendingQuitRequest === requestId) pendingQuitRequest = null;
+}
+
+export async function cancelDesktopQuit(): Promise<void> {
+  const requestId = pendingQuitRequest;
+  pendingQuitRequest = null;
+  if (!isTauriDesktop() || !requestId) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('cancel_quit', { requestId });
+  } catch {
+    // The local request is already cleared, and the native request expires.
+  }
 }
 
 export async function onDesktopQuitRequested(handler: () => void): Promise<() => void> {
   if (!isTauriDesktop()) return () => {};
   const { listen } = await import('@tauri-apps/api/event');
-  const unlisten = await listen('nova://request-quit', () => handler());
+  const unlisten = await listen<string>('nova://request-quit', ({ payload }) => {
+    if (typeof payload !== 'string' || !/^[0-9a-f]{32}$/.test(payload)) return;
+    pendingQuitRequest = payload;
+    handler();
+  }, { target: { kind: 'WebviewWindow', label: 'main' } });
   return () => {
     unlisten();
+    void cancelDesktopQuit();
   };
 }
 

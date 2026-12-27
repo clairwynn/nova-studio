@@ -10,6 +10,7 @@ export interface ControlApiDeps {
   registry: CoreCapabilityRegistry;
   plugins: PluginManager;
   dataDir: string;
+  launchId: string;
 }
 
 export function checkExternalControlPermission(opts: {
@@ -53,28 +54,50 @@ export function registerControlApi(
 ): { tokenFile: string; token: string; publishTokenFile: (port?: number) => void; cleanup: () => void } {
   const token = crypto.randomBytes(32).toString('hex');
   const tokenFile = path.join(deps.dataDir, 'control-token.json');
+  let published = false;
+
+  // Both publish and removal use the data directory's SQLite writer lock. This
+  // keeps an older process from unlinking a newer owner's atomically replaced file.
+  const withTokenFileLock = (update: () => void) => {
+    deps.db.db.exec('BEGIN IMMEDIATE');
+    try {
+      update();
+      deps.db.db.exec('COMMIT');
+    } catch (err) {
+      try { deps.db.db.exec('ROLLBACK'); } catch { /* keep the original error */ }
+      throw err;
+    }
+  };
 
   const publishTokenFile = (port?: number) => {
     const listenPort = port ?? Number(process.env.NOVA_PORT || process.env.PORT || 8675);
     fs.mkdirSync(deps.dataDir, { recursive: true });
-    fs.writeFileSync(
-      tokenFile,
-      JSON.stringify({ token, port: listenPort, pid: process.pid }, null, 2),
-      { encoding: 'utf8', mode: 0o600 },
-    );
+    const temporary = path.join(deps.dataDir, '.control-token-' + crypto.randomUUID());
+    try {
+      const owner = { token, port: listenPort, pid: process.pid, launchId: deps.launchId };
+      fs.writeFileSync(temporary, JSON.stringify(owner, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      withTokenFileLock(() => fs.renameSync(temporary, tokenFile));
+      published = true;
+    } finally {
+      fs.rmSync(temporary, { force: true });
+    }
   };
 
   const cleanup = () => {
+    if (!published) return;
     try {
-      if (!fs.existsSync(tokenFile)) return;
-      const meta = JSON.parse(fs.readFileSync(tokenFile, 'utf8')) as { pid?: number };
-      if (meta.pid === process.pid) {
-        fs.unlinkSync(tokenFile);
-      }
+      withTokenFileLock(() => {
+        if (!fs.existsSync(tokenFile)) return;
+        const meta = JSON.parse(fs.readFileSync(tokenFile, 'utf8')) as { pid?: number; token?: string; launchId?: string };
+        if (meta.pid === process.pid && meta.launchId === deps.launchId && meta.token === token) {
+          fs.unlinkSync(tokenFile);
+        }
+      });
     } catch {
-      // ignore cleanup error on shutdown
+      // A stale file will be replaced on the next successful launch.
     }
   };
+
 
   const guard = (req: FastifyRequest, reply: FastifyReply, mutating: boolean): FastifyReply | null => {
     const check = checkExternalControlPermission({

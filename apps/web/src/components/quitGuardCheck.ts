@@ -1,7 +1,9 @@
 import type { ComputeSession } from '@nova/plugin-sdk';
+import { isRecord, isValidSessionsResponse, settleFetch, SESSIONS_PATH, type Settled } from './quitGuardSessions.js';
 
 export interface AggregatedSessionsResponse {
   providersCount?: number;
+  complete?: boolean;
   sessions: ComputeSession[];
   errors: { providerId: string; error: string }[];
 }
@@ -20,11 +22,12 @@ export interface QuitGuardState {
   billingSessions: ComputeSession[];
   providerErrors: { providerId: string; error: string }[];
   activeRunsCount: number | null;
+  sessionsIncomplete?: boolean;
   checkError: string | null;
 }
 
 export interface QuitGuardDeps {
-  fetchJson: <T>(path: string) => Promise<T>;
+  fetchJson: <T>(path: string, init?: RequestInit) => Promise<T>;
   confirmQuit: () => Promise<void>;
 }
 
@@ -54,19 +57,11 @@ export interface QuitGuardController {
   getPromptEpoch: () => number | null;
   isActionable: (expectedEpoch?: number) => boolean;
   getLatestPromptState: (expectedEpoch?: number) => QuitGuardState | null;
+  reviewStopPrompt: (expectedEpoch: number, state: QuitGuardState) => void;
   syncRemainingBillingSessions: (expectedEpoch: number, remaining: ComputeSession[]) => boolean;
 }
 
-type Settled<T> = { ok: true; value: T } | { ok: false; reason: unknown };
-
-const SESSIONS_PATH = '/api/core/compute/sessions?fresh=1';
 const HEALTH_PATH = '/api/core/health';
-
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v);
-
-const isValidSessionsResponse = (v: unknown): v is AggregatedSessionsResponse =>
-  isRecord(v) && Array.isArray(v.sessions) && Array.isArray(v.errors);
 
 const isValidHealthResponse = (v: unknown): v is CoreHealthResponse =>
   isRecord(v) && v.ok === true && typeof v.runsActive === 'number' && Number.isSafeInteger(v.runsActive) && v.runsActive >= 0;
@@ -74,16 +69,12 @@ const isValidHealthResponse = (v: unknown): v is CoreHealthResponse =>
 const toErrorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 const cloneState = (s: QuitGuardState): QuitGuardState => ({
+  ...s,
   billingSessions: s.billingSessions.map((item) => ({ ...item })),
   providerErrors: s.providerErrors.map((item) => ({ ...item })),
   activeRunsCount: s.activeRunsCount,
   checkError: s.checkError,
 });
-
-const settleFetch = async <T>(deps: QuitGuardDeps, path: string): Promise<Settled<T>> => {
-  try { return { ok: true, value: await deps.fetchJson<T>(path) }; }
-  catch (reason) { return { ok: false, reason }; }
-};
 
 function buildQuitGuardState(
   sessionsRes: Settled<AggregatedSessionsResponse>,
@@ -92,27 +83,33 @@ function buildQuitGuardState(
   let billingSessions: ComputeSession[] = [];
   let providerErrors: { providerId: string; error: string }[] = [];
   let activeRunsCount: number | null = null;
+  let sessionsIncomplete = false;
   const errors: string[] = [];
 
   if (!sessionsRes.ok) errors.push(`云端算力会话核查失败：${toErrorMessage(sessionsRes.reason)}`);
   else if (isValidSessionsResponse(sessionsRes.value)) {
     billingSessions = sessionsRes.value.sessions;
     providerErrors = sessionsRes.value.errors;
+    sessionsIncomplete = sessionsRes.value.complete !== true;
+    if (sessionsIncomplete && providerErrors.length === 0) errors.push('未能完整核查云端算力会话');
   } else errors.push('云端算力会话响应格式异常');
 
   if (!healthRes.ok) errors.push(`活跃任务状态核查失败：${toErrorMessage(healthRes.reason)}`);
   else if (isValidHealthResponse(healthRes.value)) activeRunsCount = healthRes.value.runsActive;
   else errors.push('活跃任务状态响应异常或未知');
 
-  return { billingSessions, providerErrors, activeRunsCount, checkError: errors.length > 0 ? errors.join('；') : null };
+  return {
+    billingSessions, providerErrors, activeRunsCount, checkError: errors.length > 0 ? errors.join('；') : null,
+    ...(sessionsIncomplete ? { sessionsIncomplete } : {}),
+  };
 }
 
 const isIdleSafeState = (s: QuitGuardState): boolean =>
-  s.checkError === null && s.billingSessions.length === 0 && s.providerErrors.length === 0 && s.activeRunsCount === 0;
+  !s.sessionsIncomplete && s.checkError === null && s.billingSessions.length === 0 && s.providerErrors.length === 0 && s.activeRunsCount === 0;
 
 export async function runQuitGuardCheck(deps: QuitGuardDeps): Promise<QuitGuardResult> {
-  const sessionsRes = await settleFetch<AggregatedSessionsResponse>(deps, SESSIONS_PATH);
-  const healthRes = await settleFetch<CoreHealthResponse>(deps, HEALTH_PATH);
+  const sessionsRes = await settleFetch<AggregatedSessionsResponse>(deps.fetchJson, SESSIONS_PATH);
+  const healthRes = await settleFetch<CoreHealthResponse>(deps.fetchJson, HEALTH_PATH);
   const state = buildQuitGuardState(sessionsRes, healthRes);
   if (isIdleSafeState(state)) {
     await deps.confirmQuit();
@@ -217,9 +214,9 @@ export function createQuitGuardController(deps: QuitGuardControllerDeps): QuitGu
     try {
       deps.onCheckStart?.();
       if (!isCurrent()) return null;
-      const sessionsRes = await settleFetch<AggregatedSessionsResponse>(deps, SESSIONS_PATH);
+      const sessionsRes = await settleFetch<AggregatedSessionsResponse>(deps.fetchJson, SESSIONS_PATH);
       if (!isCurrent()) return null;
-      const healthRes = await settleFetch<CoreHealthResponse>(deps, HEALTH_PATH);
+      const healthRes = await settleFetch<CoreHealthResponse>(deps.fetchJson, HEALTH_PATH);
       if (!isCurrent()) return null;
 
       const state = buildQuitGuardState(sessionsRes, healthRes);
@@ -289,5 +286,6 @@ export function createQuitGuardController(deps: QuitGuardControllerDeps): QuitGu
     isConfirming: () => confirming,
     isConfirmed: () => confirmed,
     getPromptEpoch, isActionable, getLatestPromptState, syncRemainingBillingSessions,
+    reviewStopPrompt: (expectedEpoch, state) => { if (isActionable(expectedEpoch)) commitPrompt(state); },
   };
 }

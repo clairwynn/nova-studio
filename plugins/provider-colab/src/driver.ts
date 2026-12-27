@@ -1,5 +1,5 @@
 import type {
-  ComputeOverview, ComputeSession, ExecOptions, ExecResult, GpuTier, InteractiveAuthHooks,
+  ComputeConfirmedRelease, ComputeOverview, ComputeSession, ExecOptions, ExecResult, GpuTier, InteractiveAuthHooks,
   MountStorageRequest, MountStorageResult, PortForwardInfo, ProvisionEvent, TransferOptions,
 } from '@nova/plugin-sdk';
 import { AccountCooldownTracker, type AccountCooldownEntry, type AccountRoutingResult } from './accountRouter.js';
@@ -194,13 +194,22 @@ export class WslColabDriver implements ColabDriver {
     this.usage.purgeAccount(targetId); this.cooldowns.clearCooldown(targetId);
     this.lastSlotStatus = null; this.overviewCache = null; this.opts.onChanged();
   }
+  getKnownEmptySessionsOverview(): ComputeOverview | null {
+    if (!this.accounts.hasConfirmedNoSavedAccounts() || !this.ledger.hasConfirmedNoBillableRecords() ||
+        this.provisioner.listActiveTasks().length > 0 || this.tunnels.list().length > 0) return null;
+    return {
+      providerId: this.opts.providerId, connected: false, canMutate: false, sessionsFresh: true,
+      accounts: [], sessions: [], forwards: [],
+    };
+  }
+
   async getOverview(bypassCache = false): Promise<ComputeOverview> {
     if (!bypassCache && this.overviewCache && Date.now() - this.overviewCache.ts < 2_000) return this.overviewCache.data;
     if (!bypassCache && this.inflightOverview) return this.inflightOverview;
     const task = buildFreshComputeOverview({
       providerId: this.opts.providerId, forceRefresh: bypassCache,
       getEnvironment: (f) => this.getEnvironment(f), getSlotStatus: (f) => this.getSlotStatus(f),
-      listTunnels: () => this.tunnels.list(), refreshUsage: () => this.usage.refreshAll(),
+      listTunnels: () => this.tunnels.list(), refreshUsage: () => this.usage.refreshAll(true),
       buildUsageSnapshot: () => this.usage.buildAccountsAndSessions(),
     }).then((data) => { this.overviewCache = { ts: Date.now(), data }; return data; })
       .finally(() => { if (this.inflightOverview === task) this.inflightOverview = null; });
@@ -238,6 +247,12 @@ export class WslColabDriver implements ColabDriver {
   listPendingAllocations(): PendingAllocationRecord[] { return this.provisioner.listPendingAllocations(); }
   reconcilePendingAllocations(accountId?: string): Promise<PendingReconcileReport> { return this.provisioner.reconcilePendingAllocations(accountId); }
   cancelProvision(taskId: string): boolean { return this.provisioner.cancelTask(taskId); }
+
+  async stopConfirmedSession(request: ComputeConfirmedRelease): Promise<void> {
+    await this.costGuard.stopConfirmedSession(request);
+    this.overviewCache = null;
+    this.opts.onChanged();
+  }
 
   async stopSession(target: Pick<ComputeSession, 'name' | 'endpoint' | 'accountId'>, reason: 'user' | 'cli' | 'cost_guard' = 'user'): Promise<void> {
     await this.costGuard.stopSession(target, reason); this.overviewCache = null;

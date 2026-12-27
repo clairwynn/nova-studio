@@ -1,45 +1,12 @@
 #!/usr/bin/env node
 /**
- * Nova Studio 2.0 Stdio MCP Server (`nova-mcp.mjs`, zero external dependencies).
+ * Nova Studio Stdio MCP Server (`nova-mcp.mjs`, zero external dependencies).
  * Exposes provider-agnostic Nova Studio kernel & compute control tools over JSON-RPC 2.0 stdio,
  * gated by Nova Studio's two-stage external control switches in System Settings.
  */
-import fs from 'node:fs';
-import path from 'node:path';
 import readline from 'node:readline';
-import { fileURLToPath } from 'node:url';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-
-function isPidAlive(pid) {
-  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err && err.code === 'EPERM';
-  }
-}
-
-function resolveTokenFile() {
-  if (process.env.NOVA_DATA_DIR) {
-    return path.join(path.resolve(process.env.NOVA_DATA_DIR), 'control-token.json');
-  }
-  const candidates = [path.join(path.resolve(__dirname, '..', 'data'), 'control-token.json')];
-  if (process.env.LOCALAPPDATA) {
-    candidates.push(path.join(process.env.LOCALAPPDATA, 'NovaStudio', 'data', 'control-token.json'));
-  }
-  for (const file of candidates) {
-    if (!fs.existsSync(file)) continue;
-    try {
-      const meta = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (typeof meta.token === 'string' && meta.token && isPidAlive(meta.pid)) return file;
-    } catch {
-      // ignore
-    }
-  }
-  return candidates.find((f) => fs.existsSync(f)) || candidates[0];
-}
+import packageMeta from '../package.json' with { type: 'json' };
+import { publicControlError, requestControl } from './lib/control-target.mjs';
 
 const TOOLS = [
   { name: 'nova_status', method: 'GET', path: 'status', description: 'Get Nova Studio kernel, installed plugins, active compute providers, and active provider status (works even with 0 plugins)', inputSchema: { type: 'object', properties: { providerId: { type: 'string' } } } },
@@ -184,31 +151,17 @@ function send(msg) {
 }
 
 async function callControl(tool, args) {
-  const tokenFile = resolveTokenFile();
-  if (!fs.existsSync(tokenFile)) {
-    return { isError: true, data: { ok: false, error: { code: 'not_running', message: 'Nova Studio desktop kernel is not running' } } };
-  }
-  let meta;
-  try {
-    meta = JSON.parse(fs.readFileSync(tokenFile, 'utf8'));
-  } catch (err) {
-    return { isError: true, data: { ok: false, error: { code: 'invalid_token_file', message: err.message } } };
-  }
   const timeoutMs = tool.path === 'exec' || tool.path === 'start' ? 600_000 : 45_000;
   const queryStr =
     tool.method === 'GET' && args && typeof args.providerId === 'string' && args.providerId
       ? `?providerId=${encodeURIComponent(args.providerId)}`
       : '';
-  const res = await fetch(`http://127.0.0.1:${meta.port || 8675}/api/control/${tool.path}${queryStr}`, {
+  const res = await requestControl(tool.path + queryStr, {
     method: tool.method,
-    signal: AbortSignal.timeout(timeoutMs),
-    headers: {
-      Authorization: `Bearer ${meta.token}`,
-      ...(tool.method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
-    },
-    body: tool.method === 'POST' ? JSON.stringify(args ?? {}) : undefined,
+    body: tool.method === 'POST' ? args ?? {} : undefined,
+    timeoutMs,
   });
-  const rawText = await res.text();
+  const rawText = res.text;
   let data;
   try {
     data = rawText ? JSON.parse(rawText) : { ok: res.ok };
@@ -241,7 +194,7 @@ rl.on('line', async (line) => {
       result: {
         protocolVersion: '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'nova-studio', version: '2.0.0' },
+        serverInfo: { name: 'nova-studio', version: packageMeta.version },
       },
     });
   } else if (req.method === 'ping') {
@@ -274,7 +227,7 @@ rl.on('line', async (line) => {
       send({
         jsonrpc: '2.0',
         id: req.id,
-        result: { isError: true, content: [{ type: 'text', text: err.message }] },
+        result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ ok: false, error: publicControlError(err) }) }] },
       });
     }
   } else {

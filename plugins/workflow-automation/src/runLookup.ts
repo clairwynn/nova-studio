@@ -51,7 +51,9 @@ export async function lookupActiveRun(
   ctx: PluginContext,
   executor: WorkflowJobExecutor,
   item: WorkflowQueueItem,
+  signal?: AbortSignal,
 ): Promise<ActiveRunLookupResult> {
+  if (signal?.aborted) return { state: 'unknown' };
   const runId = typeof item.activeRunId === 'string' ? item.activeRunId.trim() : '';
   if (!runId) return { state: 'unknown' };
 
@@ -61,22 +63,24 @@ export async function lookupActiveRun(
   if (typeof executor.getRun === 'function') {
     try {
       const byId = normalizeMatchingRunRecord(await executor.getRun(runId), runId);
-      if (byId) return { state: 'found', run: byId };
+      if (byId && !signal?.aborted) return { state: 'found', run: byId };
     } catch {
       // Fall through to idempotency key lookup
     }
   }
 
+  if (signal?.aborted) return { state: 'unknown' };
   if (typeof executor.findRunByIdempotencyKey === 'function') {
     const key = resolveItemDispatchKey(item);
     try {
       const byKey = normalizeMatchingRunRecord(await executor.findRunByIdempotencyKey(key), runId);
-      if (byKey) return { state: 'found', run: byKey };
+      if (byKey && !signal?.aborted) return { state: 'found', run: byKey };
     } catch {
       // Fall through to local list scan
     }
   }
 
+  if (signal?.aborted) return { state: 'unknown' };
   if (typeof ctx.runs.listRuns === 'function') {
     try {
       const hit =
@@ -98,9 +102,11 @@ export async function reconcileActiveInFlightItems(
   store: WorkflowQueueStore,
   onTerminalRun: (run: RunRecord) => Promise<void>,
   excludeIds?: ReadonlySet<string>,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   let changed = false;
   for (const item of store.listInFlightItems()) {
+    if (signal?.aborted) return changed;
     if (item.status === 'dispatching' || excludeIds?.has(item.id)) continue;
     const preservedStatus = item.userCancelled || item.cancelRequested ? 'cancelling' : item.status;
     if (!item.activeRunId) {
@@ -114,7 +120,8 @@ export async function reconcileActiveInFlightItems(
       continue;
     }
 
-    const lookup = await lookupActiveRun(ctx, executor, item);
+    const lookup = await lookupActiveRun(ctx, executor, item, signal);
+    if (signal?.aborted) return changed;
     if (lookup.state === 'found') {
       if (isTerminalOrCancelledRunStatus(lookup.run.status)) {
         await onTerminalRun(lookup.run);

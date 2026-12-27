@@ -8,7 +8,7 @@ type NodeLike = { type?: unknown; props?: Record<string, unknown> };
 type BtnInfo = { disabled: boolean; onClick?: () => unknown };
 type View = { open: boolean; title: string; onClose?: () => unknown; text: string; buttons: Map<string, BtnInfo> };
 type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void };
-type SessionsReply = { sessions: ComputeSession[]; errors: { providerId: string; error: string }[] };
+type SessionsReply = { complete?: boolean; sessions: ComputeSession[]; errors: { providerId: string; error: string }[] };
 type HealthReply = { ok: boolean; runsActive: number };
 
 const deferred = <T>(): Deferred<T> => {
@@ -17,12 +17,13 @@ const deferred = <T>(): Deferred<T> => {
   return { promise: new Promise<T>((res, rej) => { resolve = res; reject = rej; }), resolve, reject };
 };
 const sess = (name: string): ComputeSession => ({
+  accountId: 'test-account', endpoint: `test-${name}`, startedAt: '2026-12-26T12:00:00.000Z',
   id: `id-${name}`, name, providerId: 'fixture', hardware: 'L4', gpuName: 'NVIDIA L4', vramMib: 23034, status: 'running', watchdogArmed: false,
 });
 const ERR_OTHER = [{ providerId: 'other', error: 'offline' }];
-const IDLE_S: SessionsReply = { sessions: [], errors: [] };
+const IDLE_S: SessionsReply = { complete: true, sessions: [], errors: [] };
 const IDLE_H: HealthReply = { ok: true, runsActive: 0 };
-const OLD_A: SessionsReply = { sessions: [sess('old-A')], errors: ERR_OTHER };
+const OLD_A: SessionsReply = { complete: true, sessions: [sess('old-A')], errors: ERR_OTHER };
 const SESSIONS_URL = '/api/core/compute/sessions?fresh=1';
 const HEALTH_URL = '/api/core/health';
 const STOP_URL = '/api/core/compute/stop';
@@ -82,7 +83,9 @@ vi.mock('../src/lib/eventStream.js', () => ({ useEventStream: () => ({ subscribe
 vi.mock('../src/lib/toast.js', () => ({ useToast: () => ({ toast: mocks.toast }) }));
 vi.mock('../src/lib/api.js', () => ({ apiFetch: mocks.apiFetch }));
 vi.mock('../src/lib/desktopBridge.js', () => ({
-  setCloseToTray: async () => {}, onDesktopQuitRequested: mocks.onDesktopQuitRequested, confirmDesktopQuit: mocks.confirmDesktopQuit,
+  setCloseToTray: async () => {}, cancelDesktopQuit: async () => {},
+  getDesktopQuitRequest: () => 'test-request', validateDesktopQuitRequest: async () => true,
+  onDesktopQuitRequested: mocks.onDesktopQuitRequested, confirmDesktopQuit: mocks.confirmDesktopQuit,
 }));
 
 import { QuitGuardModal } from '../src/components/QuitGuardModal.js';
@@ -166,7 +169,7 @@ describe('QuitGuardModal failure, cancel, confirm-error, and remount regressions
   it.each([
     { mode: 'http-500', expected: 'HTTP 500', reply: async () => { throw new Error('HTTP 500: server down'); } },
     { mode: 'throw', expected: 'socket reset', reply: async () => { throw new Error('socket reset'); } },
-    { mode: 'provider-error-only', expected: 'timeout', reply: async () => ({ sessions: [], errors: [{ providerId: 'other', error: 'timeout' }] }) },
+    { mode: 'provider-error-only', expected: 'timeout', reply: async () => ({ complete: true, sessions: [], errors: [{ providerId: 'other', error: 'timeout' }] }) },
   ])('clears old-A and blocks stale closures when retry fails ($mode)', async ({ expected, reply }) => {
     const first = await startWithOldA();
     mocks.state.onSessions = async (n) => (n === 1 ? OLD_A : reply());
@@ -182,7 +185,7 @@ describe('QuitGuardModal failure, cancel, confirm-error, and remount regressions
   it.each(['cancel-button', 'modal-close'] as const)('ignores stale retry result after %s and only allows fresh-C afterwards', async (via) => {
     const gate = deferred<SessionsReply>();
     const first = await startWithOldA();
-    mocks.state.onSessions = async (n) => (n === 2 ? gate.promise : { sessions: [sess('fresh-C')], errors: [] });
+    mocks.state.onSessions = async (n) => (n === 2 ? gate.promise : { complete: true, sessions: [sess('fresh-C')], errors: [] });
     await first.retry(); await tick();
     const checking = renderSlot(first.slot);
     expect([checking.open, checking.title.includes('正在核查'), checking.text.includes('old-A')]).toEqual([true, true, false]);
@@ -190,7 +193,7 @@ describe('QuitGuardModal failure, cancel, confirm-error, and remount regressions
     const cancel = btn(checking, '取消退出');
     await (via === 'cancel-button' ? cancel() : checking.onClose?.()); await tick();
     expect(renderSlot(first.slot).open).toBe(false);
-    gate.resolve({ sessions: [sess('stale-X')], errors: [] }); await tick();
+    gate.resolve({ complete: true, sessions: [sess('stale-X')], errors: [] }); await tick();
     await first.oldStop(); await first.oldKeep(); await tick();
     expect([renderSlot(first.slot).open, mocks.state.queries, mocks.state.stopTargets, mocks.state.confirmCalls]).toEqual([false, { sessions: 2, health: 1 }, [], 0]);
     await emitQuit(first.slot);
@@ -227,7 +230,7 @@ describe('QuitGuardModal failure, cancel, confirm-error, and remount regressions
     await first.oldStop(); await first.oldKeep(); await tick();
     expect([mocks.state.stopTargets, mocks.state.confirmCalls]).toEqual([[], 1]);
     if (recovery === 'retry') {
-      mocks.state.onSessions = async () => ({ sessions: [sess('fresh-C')], errors: [] });
+      mocks.state.onSessions = async () => ({ complete: true, sessions: [sess('fresh-C')], errors: [] });
       await btn(failed, '重试核查')(); await tick();
       const fresh = renderSlot(first.slot);
       expect([fresh.text.includes('fresh-C'), fresh.text.includes('old-A')]).toEqual([true, false]);
@@ -244,13 +247,13 @@ describe('QuitGuardModal failure, cancel, confirm-error, and remount regressions
       resetCounters();
       const gate = deferred<SessionsReply>();
       const first = await startWithOldA();
-      mocks.state.onSessions = async (n) => (n === 2 ? gate.promise : { sessions: [sess('fresh-D')], errors: [] });
+      mocks.state.onSessions = async (n) => (n === 2 ? gate.promise : { complete: true, sessions: [sess('fresh-D')], errors: [] });
       await first.retry(); await tick();
       unmountSlot(first.slot);
       const target = kind === 'same' ? first.slot : createSlot();
       expect((kind === 'same' ? remountSlot(target) : renderSlot(target)).open).toBe(false);
       await tick();
-      gate.resolve(lateMode === 'old-A' ? { sessions: [sess('old-A')], errors: [] } : IDLE_S); await tick();
+      gate.resolve(lateMode === 'old-A' ? { complete: true, sessions: [sess('old-A')], errors: [] } : IDLE_S); await tick();
       await first.oldStop(); await first.oldKeep(); await tick();
       expect([renderSlot(target).open, mocks.state.queries, mocks.state.stopTargets, mocks.state.confirmCalls]).toEqual([false, { sessions: 2, health: 1 }, [], 0]);
       await emitQuit(target);

@@ -1,0 +1,95 @@
+import { VALID_GPU_TIERS, type ComputeConfirmedRelease, type ComputeProvider, type ComputeSession } from '@nova/plugin-sdk';
+
+const PROVIDER_OVERVIEW_TIMEOUT_MS = 5_000;
+const unavailable = '无法读取算力会话';
+const timeout = '读取算力会话超时';
+const incomplete = '算力会话未完整核实';
+const knownHardware: ReadonlySet<string> = new Set(VALID_GPU_TIERS);
+const g4 = /(?:^|[^a-z0-9])(?:g4|rtx[\s_-]*pro[\s_-]*6000)(?:$|[^a-z0-9])/i;
+
+interface ReadResult {
+  sessions: ComputeSession[];
+  complete: boolean;
+  activeAccountId?: string;
+  canMutate?: boolean;
+  error?: string;
+}
+
+async function readProvider(provider: ComputeProvider, bypassCache: boolean): Promise<ReadResult> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const failed = (error: string) => ({ sessions: [], complete: false, error });
+  const elapsed = new Promise<ReadResult>((resolve) => {
+    timer = setTimeout(() => resolve(failed(timeout)), PROVIDER_OVERVIEW_TIMEOUT_MS);
+  });
+  const overview = Promise.resolve().then(async (): Promise<ReadResult> => {
+    try {
+      const result = await provider.getOverview({ bypassCache });
+      const sessions = result.sessions.map((session) => ({ ...session, providerId: session.providerId || provider.id }));
+      const knownEmpty = result.connected === false && result.canMutate === false &&
+        Array.isArray(result.accounts) && result.accounts.length === 0 && sessions.length === 0;
+      const complete = bypassCache && (result.connected === true || knownEmpty) && result.sessionsFresh === true && !result.error &&
+        result.sessions.every((session) => session.providerId === provider.id);
+      return {
+        sessions, complete, activeAccountId: result.activeAccountId, canMutate: result.canMutate,
+        error: result.error ? unavailable : bypassCache && !complete ? incomplete : undefined,
+      };
+    } catch {
+      return failed(unavailable);
+    }
+  });
+  try {
+    return await Promise.race([overview, elapsed]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export async function readComputeSessions(providers: ComputeProvider[], bypassCache: boolean) {
+  const results = await Promise.all(providers.map((provider) => readProvider(provider, bypassCache)));
+  const sessions = results.flatMap((result) => result.sessions);
+  const errors = results.flatMap(({ error }, index) => error ? [{ providerId: providers[index]!.id, error }] : []);
+  return { providersCount: providers.length, sessions, errors, complete: bypassCache && results.every((result) => result.complete) };
+}
+
+function nonEmpty(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.trim() === value;
+}
+
+function normalizedIdentity(raw: unknown, providerId: string) {
+  if (!raw || typeof raw !== 'object') return null;
+  const session = raw as Partial<ComputeSession>;
+  if (session.providerId !== providerId || !nonEmpty(session.id) || !nonEmpty(session.name) ||
+      !nonEmpty(session.accountId) || !nonEmpty(session.endpoint) || !nonEmpty(session.startedAt) ||
+      !/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d\d:\d\d)$/i.test(session.startedAt) ||
+      !nonEmpty(session.hardware) || session.status !== 'running' ||
+      (session.unmanaged !== undefined && session.unmanaged !== false) ||
+      (session.reused !== undefined && session.reused !== false)) return null;
+  const startedAt = Date.parse(session.startedAt);
+  const hardware = session.hardware.toUpperCase();
+  if (session.gpuName !== undefined && typeof session.gpuName !== 'string') return null;
+  const gpuName = session.gpuName?.trim().toUpperCase() ?? '';
+  if (!Number.isFinite(startedAt) || !knownHardware.has(hardware) || g4.test(hardware + ' ' + gpuName)) return null;
+  return { id: session.id, name: session.name, accountId: session.accountId, endpoint: session.endpoint, startedAt, hardware, gpuName };
+}
+
+export async function confirmReleaseTarget(provider: ComputeProvider, submitted: unknown): Promise<
+  Pick<ComputeConfirmedRelease, 'session' | 'expectedActiveAccountId'> | null
+> {
+  const expected = normalizedIdentity(submitted, provider.id);
+  if (!expected) return null;
+  const result = await readProvider(provider, true);
+  if (!result.complete || result.canMutate !== true) return null;
+  const candidates = result.sessions.filter((session) =>
+    session.providerId === provider.id && (session.id === expected.id ||
+      (session.accountId === expected.accountId && session.endpoint === expected.endpoint)));
+  if (candidates.length !== 1) return null;
+  const actual = normalizedIdentity(candidates[0], provider.id);
+  if (!actual || Object.keys(expected).some((key) => actual[key as keyof typeof actual] !== expected[key as keyof typeof expected])) return null;
+  return {
+    session: {
+      ...candidates[0]!, accountId: actual.accountId, endpoint: actual.endpoint,
+      startedAt: new Date(actual.startedAt).toISOString(),
+    },
+    expectedActiveAccountId: result.activeAccountId,
+  };
+}

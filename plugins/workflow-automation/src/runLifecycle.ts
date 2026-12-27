@@ -20,6 +20,7 @@ export interface RunLifecycleDeps {
   emitQueueUpdated: () => void;
   tickNext: () => Promise<void>;
   cancelAdoptedRun?: (itemId: string, runId: string, reason: string) => Promise<void>;
+  signal?: AbortSignal;
 }
 
 export function adoptDispatchedRun(store: WorkflowQueueStore, now: () => number, itemId: string, run: RunRecord): void {
@@ -47,9 +48,11 @@ export async function reconcileInFlightItems(
 ): Promise<void> {
   const handledIds = new Set<string>();
   for (const item of deps.store.listInFlightItems()) {
+    if (deps.signal?.aborted) return;
     if (item.status !== 'dispatching') continue;
     handledIds.add(item.id);
     const lookup = item.pendingDispatchKey ? await findRunByDispatchKey(ctx, executor, item.pendingDispatchKey) : { state: 'unknown' as const };
+    if (deps.signal?.aborted) return;
     if (lookup.state === 'found') {
       adoptDispatchedRun(deps.store, deps.now, item.id, lookup.run);
       if (isTerminalOrCancelledRunStatus(lookup.run.status)) await processRunUpdated(deps, lookup.run, false);
@@ -60,7 +63,27 @@ export async function reconcileInFlightItems(
       deps.store.mutateItem(item.id, (t) => { t.status = 'paused'; t.blockedReason = UNCONFIRMED_DISPATCH_MSG; t.lastError = UNCONFIRMED_DISPATCH_MSG; });
     }
   }
-  await reconcileActiveInFlightItems(ctx, executor, deps.store, (run) => processRunUpdated(deps, run, false), handledIds);
+  if (deps.signal?.aborted) return;
+  await reconcileActiveInFlightItems(ctx, executor, deps.store, (run) => processRunUpdated(deps, run, false), handledIds, deps.signal);
+}
+
+function pauseForBudget(
+  deps: RunLifecycleDeps,
+  batchId: string | null,
+  settings: WorkflowSettings,
+): Promise<unknown> | undefined {
+  if (deps.signal?.aborted) return;
+  const reason = findBudgetExceededReason(deps.store, batchId, settings);
+  if (!reason) return;
+  deps.store.pauseAll(reason);
+  deps.emitQueueUpdated();
+  return deps.notifier.notify({
+    level: 'warning',
+    title: 'CU 预算熔断暂停',
+    body: reason,
+    eventType: 'budget_reached',
+    timestamp: deps.now(),
+  });
 }
 
 export async function enforceBudgetPause(
@@ -68,21 +91,14 @@ export async function enforceBudgetPause(
   batchId: string | null,
   settings: WorkflowSettings,
 ): Promise<boolean> {
-  const reason = findBudgetExceededReason(deps.store, batchId, settings);
-  if (!reason) return false;
-  deps.store.pauseAll(reason);
-  deps.emitQueueUpdated();
-  await deps.notifier.notify({
-    level: 'warning',
-    title: 'CU 预算熔断暂停',
-    body: reason,
-    eventType: 'budget_reached',
-    timestamp: deps.now(),
-  });
+  const notice = pauseForBudget(deps, batchId, settings);
+  if (!notice) return false;
+  await notice;
   return true;
 }
 
 export function pauseUnconfirmedDispatch(deps: RunLifecycleDeps, itemId: string, err?: unknown): void {
+  if (deps.signal?.aborted) return;
   const detail = err ? deps.notifier.redactSensitiveText(err instanceof Error ? err.message : String(err)) : '';
   const msg = detail ? `${UNCONFIRMED_DISPATCH_MSG}（${detail}）` : UNCONFIRMED_DISPATCH_MSG;
   deps.store.mutateItem(itemId, (t) => { t.status = 'paused'; t.blockedReason = UNCONFIRMED_DISPATCH_MSG; t.lastError = msg; });
@@ -94,6 +110,7 @@ export async function handleDispatchError(
   item: WorkflowQueueItem,
   err: unknown,
 ): Promise<void> {
+  if (deps.signal?.aborted) return;
   const safeErr = deps.notifier.redactSensitiveText(err instanceof Error ? err.message : String(err));
   const breaker = deps.store.recordFailureAndCheckBreaker(safeErr, item.id);
   deps.store.mutateItem(item.id, (t) => {
@@ -113,6 +130,7 @@ export async function handleDispatchError(
       timestamp: deps.now(),
     });
   }
+  if (deps.signal?.aborted) return;
   deps.emitQueueUpdated();
   if (!breaker.tripped && !deps.store.getState().paused) await deps.tickNext();
 }
@@ -125,6 +143,7 @@ async function handleFailedRun(
   ts: number,
   allowNextTick: boolean,
 ): Promise<void> {
+  if (deps.signal?.aborted) return;
   const failReason = deps.notifier.redactSensitiveText(run.metrics.message?.trim() || '训练任务异常中断');
   const breaker = deps.store.recordFailureAndCheckBreaker(failReason, fresh.id);
   if (breaker.tripped) {
@@ -134,9 +153,11 @@ async function handleFailedRun(
     await deps.notifier.notify({ level: 'error', title: '自动化队列已熔断暂停', body: breaker.reason ?? failReason, eventType: 'circuit_breaker', timestamp: ts });
     return;
   }
-  if (await enforceBudgetPause(deps, fresh.batchId, settings)) {
+  const budgetNotice = pauseForBudget(deps, fresh.batchId, settings);
+  if (budgetNotice) {
     deps.store.mutateItem(fresh.id, (t) => { t.status = 'failed'; t.lastError = failReason; t.finishedAt = ts; });
     deps.emitQueueUpdated();
+    await budgetNotice;
     return;
   }
   const relayCap = Math.min(fresh.maxAutoRelays, MAX_AUTO_RELAYS);
@@ -171,6 +192,7 @@ export async function processRunUpdated(
   run: RunRecord,
   allowNextTick: boolean,
 ): Promise<void> {
+  if (deps.signal?.aborted) return;
   const idemKey = typeof run.config?._idempotencyKey === 'string' ? run.config._idempotencyKey.trim() : '';
   let item = deps.store.findItemByRunId(run.id) ?? (idemKey ? deps.store.findItemByDispatchKey(idemKey) : null);
   if (!item) {
@@ -190,6 +212,7 @@ export async function processRunUpdated(
   const isTerminal = isTerminalOrCancelledRunStatus(run.status);
   if (wasUnconfirmed && !isTerminal && (item.cancelRequested || item.userCancelled)) {
     await deps.cancelAdoptedRun?.(item.id, run.id, item.lastError || '已人工取消');
+    if (deps.signal?.aborted) return;
   }
   if (item.handledTerminalRunIds.includes(run.id)) {
     if (isTerminal && !item.settledRunIds.includes(run.id)) {

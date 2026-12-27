@@ -1,8 +1,9 @@
 import fs from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
-import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
+import type { ComputeSession } from '@nova/plugin-sdk';
 import {
   CoreCapabilityRegistry,
   EventBus,
@@ -12,7 +13,6 @@ import {
   PluginUpgradeRollbackError,
   RunOrchestrator,
 } from '@nova/core';
-import type { ComputeSession } from '@nova/plugin-sdk';
 import { registerControlApi } from './controlApi.js';
 import { registerCoreDiscoveryRoutes } from './coreDiscoveryRoutes.js';
 import { pluginCompatibilityMap, registerPluginDiagnosticsExport } from './pluginDiagnosticsExport.js';
@@ -20,6 +20,10 @@ import { getDashboardBusiness } from './coreDashboard.js';
 import { registerCoreSettingsRoutes } from './settingsRoutes.js';
 import { registerRunSearchRoute } from './spotlightRunRoute.js';
 import { registerPluginInstallRoutes } from './pluginInstallRoutes.js';
+import { registerLoopbackAccess } from './loopbackAccess.js';
+import { registerEventStream } from './eventStream.js';
+import { serverVersion } from './serverVersion.js';
+import { confirmReleaseTarget, readComputeSessions } from './computeSessionOverview.js';
 
 export interface NovaServerOptions {
   rootDir: string;
@@ -28,7 +32,10 @@ export interface NovaServerOptions {
   userPluginsDir?: string;
   webDistDir?: string;
   dbPath?: string;
+  deferReady?: boolean;
 }
+
+export interface KernelInstance { protocol: 1; pid: number; launchId: string; }
 
 export interface NovaServerContext {
   app: FastifyInstance;
@@ -39,6 +46,8 @@ export interface NovaServerContext {
   plugins: PluginManager;
   controlToken: string;
   controlTokenFile: string;
+  instance: Readonly<KernelInstance>;
+  getEventStreamSnapshot: ReturnType<typeof registerEventStream>['snapshot'];
   publishControlToken: (port: number) => void;
   close: () => Promise<void>;
 }
@@ -73,64 +82,11 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
 
   const app = Fastify({ logger: false, bodyLimit: 16 * 1024 * 1024 });
 
-  const allowedOrigins = new Set([
-    'http://localhost:5173',
-    'http://127.0.0.1:5173',
-    'http://localhost:8675',
-    'http://127.0.0.1:8675',
-    'http://[::1]:8675',
-    'http://tauri.localhost',
-    'https://tauri.localhost',
-    'tauri://localhost',
-  ]);
-  const isLoopbackHost = (host: string): boolean => /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(host);
-  const isTrustedOrigin = (origin: string | undefined, host?: string): boolean => {
-    if (!origin) return false;
-    const norm = origin.replace(/\/+$/, '');
-    if (allowedOrigins.has(norm)) return true;
-    if (host && isLoopbackHost(host) && norm.toLowerCase() === `http://${host.toLowerCase()}`) {
-      return true;
-    }
-    return false;
-  };
-  const isAllowedOrigin = (origin: string | undefined, host?: string): boolean => {
-    if (!origin) return true;
-    return isTrustedOrigin(origin, host);
-  };
-
-  // Security guard: block DNS rebinding (invalid Host) and untrusted cross-origin CSRF
-  // Registered BEFORE @fastify/cors so Host/Origin checks and PNA headers also run on OPTIONS preflight.
-  app.addHook('onRequest', async (req, reply) => {
-    const host = typeof req.headers.host === 'string' ? req.headers.host : '';
-    if (host && !isLoopbackHost(host)) {
-      return reply.code(403).send({ ok: false, error: { code: 'forbidden_host', message: '拒绝非本机 Host 访问' } });
-    }
-    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    if (origin && !isTrustedOrigin(origin, host)) {
-      return reply.code(403).send({ ok: false, error: { code: 'forbidden_origin', message: '拒绝跨站 Origin 访问' } });
-    }
-    // Support Chromium / WebView2 Private Network Access preflight for trusted app origins
-    if (
-      req.method === 'OPTIONS' &&
-      req.headers['access-control-request-private-network'] === 'true' &&
-      isTrustedOrigin(origin, host)
-    ) {
-      reply.header('Access-Control-Allow-Private-Network', 'true');
-    }
-    const fetchSite = typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'] : '';
-    const isSafeMethod = req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS';
-    const hasTrustedOrigin = isTrustedOrigin(origin, host);
-    if (!isSafeMethod && fetchSite === 'cross-site' && !hasTrustedOrigin && !req.headers.authorization) {
-      return reply.code(403).send({ ok: false, error: { code: 'csrf_blocked', message: '拒绝跨站写操作请求' } });
-    }
+  let ready = !opts.deferReady;
+  const instance: Readonly<KernelInstance> = Object.freeze({
+    protocol: 1, pid: process.pid, launchId: randomBytes(16).toString('hex'),
   });
-
-  await app.register(cors, {
-    origin: (origin, cb) => {
-      cb(null, isAllowedOrigin(origin));
-    },
-    methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  });
+  await registerLoopbackAccess(app, () => ready);
 
   // Accept raw octet-stream & zip MIME variants for plugin installs & archive streaming
   app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer' }, (_req, body, done) => {
@@ -149,7 +105,8 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
     return {
       ok: true,
       name: 'Nova Studio',
-      version: '2.0.0',
+      version: serverVersion,
+      instance,
       uptimeSec: Math.floor(process.uptime()),
       pluginsTotal: list.length,
       pluginsActive: list.filter((p) => p.status === 'active').length,
@@ -157,59 +114,10 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
     };
   });
 
-  // --- Unified SSE Event Bus ---
-  const activeSseCleanup = new Set<() => void>();
-  app.get('/api/core/events', (req, reply) => {
-    reply.hijack();
-    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    const host = typeof req.headers.host === 'string' ? req.headers.host : undefined;
-    const headers: Record<string, string> = {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-    };
-    if (origin && isTrustedOrigin(origin, host)) {
-      headers['Access-Control-Allow-Origin'] = origin;
-      headers['Vary'] = 'Origin';
-    }
-    reply.raw.writeHead(200, headers);
-    reply.raw.write(`event: connected\ndata: ${JSON.stringify({ ts: Date.now() })}\n\n`);
-
-    const sub = events.subscribeAll((ev) => {
-      try {
-        reply.raw.write(`event: nova\ndata: ${JSON.stringify(ev)}\n\n`);
-      } catch {
-        // client disconnected
-      }
-    });
-    const ping = setInterval(() => {
-      try {
-        reply.raw.write(`: heartbeat ${Date.now()}\n\n`);
-      } catch {
-        // ignore
-      }
-    }, 20_000);
-
-    let cleaned = false;
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      activeSseCleanup.delete(cleanup);
-      clearInterval(ping);
-      sub.dispose();
-      try {
-        if (!reply.raw.writableEnded) reply.raw.end();
-      } catch {
-        // ignore
-      }
-    };
-    activeSseCleanup.add(cleanup);
-    reply.raw.on('close', cleanup);
-    req.raw.on('close', cleanup);
-  });
+  const eventStream = registerEventStream(app, events);
 
   // --- Core Discovery API (/plugins, /capabilities, /diagnostics) ---
-  registerCoreDiscoveryRoutes({ app, plugins, registry, getCompatibility: () => pluginCompatibilityMap(plugins, db) });
+  registerCoreDiscoveryRoutes({ app, plugins, registry, serverVersion, getCompatibility: () => pluginCompatibilityMap(plugins, db) });
   registerPluginDiagnosticsExport(app, plugins, db);
   app.get('/api/core/dashboard', async () => getDashboardBusiness(registry));
 
@@ -277,51 +185,49 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
     }
   });
 
+  const isReusedSession = (session: ComputeSession): boolean => session.reused === true ||
+    runs.listActiveRunsForPlugin(session.providerId).some((run) => {
+      const attached = run.session;
+      if (!attached?.reused || attached.providerId !== session.providerId) return false;
+      if (attached.accountId && session.accountId && attached.accountId !== session.accountId) return false;
+      return attached.endpoint && session.endpoint ? attached.endpoint === session.endpoint : attached.id === session.id;
+    });
+
   // --- Provider-Agnostic Compute Aggregation (used by QuitGuard & multi-provider tooling) ---
   app.get('/api/core/compute/sessions', async (req) => {
     const q = req.query as { fresh?: string };
     const bypassCache = q.fresh === '1' || q.fresh === 'true';
-    const providers = registry.listComputeProviders();
-    const settled = await Promise.allSettled(
-      providers.map(async (p) => ({
-        providerId: p.id,
-        displayName: p.displayName,
-        overview: await p.getOverview({ bypassCache }),
-      })),
-    );
-    const sessions: ComputeSession[] = [];
-    const errors: { providerId: string; error: string }[] = [];
-    settled.forEach((res, idx) => {
-      const p = providers[idx]!;
-      if (res.status === 'fulfilled') {
-        for (const s of res.value.overview.sessions) {
-          sessions.push({ ...s, providerId: s.providerId || p.id });
-        }
-      } else {
-        errors.push({
-          providerId: p.id,
-          error: res.reason instanceof Error ? res.reason.message : String(res.reason),
-        });
-      }
-    });
-    return { providersCount: providers.length, sessions, errors };
+    const overview = await readComputeSessions(registry.listComputeProviders(), bypassCache);
+    return { ...overview, sessions: overview.sessions.map((session) =>
+      isReusedSession(session) ? { ...session, reused: true } : session) };
   });
 
   app.post('/api/core/compute/stop', async (req, reply) => {
-    const body = (req.body ?? {}) as { providerId?: string; session?: ComputeSession };
-    const providerId = body.providerId || body.session?.providerId;
-    if (!providerId || !body.session) {
+    const body = (req.body ?? {}) as { providerId?: unknown; session?: unknown };
+    if (typeof body.providerId !== 'string' || !body.providerId || body.session === undefined) {
       return reply.code(400).send({ ok: false, error: '缺少 providerId 或 session 参数' });
     }
-    const provider = registry.getComputeProvider(providerId);
-    if (!provider) {
-      return reply.code(404).send({ ok: false, error: `算力提供器未启用：${providerId}` });
-    }
+    const provider = registry.getComputeProvider(body.providerId);
+    const changed = () => reply.code(409).send({
+      ok: false, code: 'compute_session_changed', error: '云端会话无法核实或已变化，本次未发出停卡命令',
+    });
+    if (!provider?.releaseConfirmedSession) return changed();
+    const target = await confirmReleaseTarget(provider, body.session);
+    if (!target || isReusedSession(target.session) || registry.getComputeProvider(body.providerId) !== provider || reply.raw.destroyed) return changed();
+
+    const cancellation = new AbortController();
+    const abort = () => cancellation.abort();
+    reply.raw.once('close', abort);
     try {
-      await provider.release(body.session);
+      await provider.releaseConfirmedSession({
+        ...target, deadlineMs: Date.now() + 8_000, signal: cancellation.signal,
+      });
       return { ok: true };
-    } catch (err) {
-      return reply.code(500).send({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'compute_session_changed') return changed();
+      return reply.code(502).send({ ok: false, error: '停卡结果未能确认，请重新核查会话状态' });
+    } finally {
+      reply.raw.off('close', abort);
     }
   });
 
@@ -360,7 +266,7 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
   });
 
   // --- External CLI / MCP Control Plane (two-stage gated + Bearer token) ---
-  const controlApi = registerControlApi({ app, db, registry, plugins, dataDir });
+  const controlApi = registerControlApi({ app, db, registry, plugins, dataDir, launchId: instance.launchId });
 
   // --- Dynamic Plugin Route Dispatcher ---
   app.all('/api/plugins/:pluginId/*', { bodyLimit: 512 * 1024 * 1024 }, async (req, reply) => {
@@ -421,35 +327,35 @@ export async function createNovaServer(opts: NovaServerOptions): Promise<NovaSer
     });
   }
 
+  let closing: Promise<void> | undefined;
   return {
-    app,
-    db,
-    events,
-    registry,
-    runs,
-    plugins,
+    app, db, events, registry, runs, plugins, instance,
     controlToken: controlApi.token,
     controlTokenFile: controlApi.tokenFile,
+    getEventStreamSnapshot: eventStream.snapshot,
     publishControlToken: (port: number) => {
-      allowedOrigins.add(`http://127.0.0.1:${port}`);
-      allowedOrigins.add(`http://localhost:${port}`);
-      allowedOrigins.add(`http://[::1]:${port}`);
+      if (closing) throw new Error('微内核正在退出');
       controlApi.publishTokenFile(port);
+      ready = true;
     },
-    close: async () => {
-      try {
-        for (const cleanup of Array.from(activeSseCleanup)) {
-          cleanup();
+    close: () => {
+      if (closing) return closing;
+      ready = false;
+      closing = (async () => {
+        try {
+          await eventStream.close();
+          await plugins.shutdownAll();
+        } finally {
+          try {
+            app.server.closeAllConnections?.();
+            await app.close();
+          } finally {
+            controlApi.cleanup();
+            db.close();
+          }
         }
-        await plugins.shutdownAll();
-        if (typeof app.server?.closeAllConnections === 'function') {
-          app.server.closeAllConnections();
-        }
-        await app.close();
-      } finally {
-        controlApi.cleanup();
-        db.close();
-      }
+      })();
+      return closing;
     },
   };
 }

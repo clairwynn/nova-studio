@@ -9,13 +9,15 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4.svg)](https://github.com/clairwynn/nova-studio/releases/latest)
 [![Tauri 2](https://img.shields.io/badge/Tauri-2-24c8db.svg)](https://v2.tauri.app/)
 
-[简体中文](./README.md) · **English** · [Download Installer](https://github.com/clairwynn/nova-studio/releases/latest) · [Plugin Guide](./docs/PLUGIN_DEVELOPMENT.md) · [Contributing](./CONTRIBUTING.md)
+[简体中文](./README.md) · **English** · [Published Releases](https://github.com/clairwynn/nova-studio/releases/latest) · [Plugin Guide](./docs/PLUGIN_DEVELOPMENT.md) · [Contributing](./CONTRIBUTING.md)
 
 </div>
 
 ---
 
 ## Overview
+
+**3.0.0 offline release candidate.** The Windows 10/11 x64 candidate includes an unsigned NSIS installer and a runtime that can be verified separately. Installation, live cloud validation, and publication are separate milestones. [Changelog](./CHANGELOG.md)
 
 **Nova Studio** is a clean, extensible desktop client built with **Tauri 2 (thin Rust shell) + Node.js TypeScript microkernel + React UI**. It brings cloud GPU session management, dataset preparation, LoRA training monitoring, remote ComfyUI workflows, and model asset management into one calm, focused workspace.
 
@@ -54,21 +56,20 @@
 
 ## Quick Start
 
-### Option 1: Download the Installer (Recommended)
+### Desktop Releases and the 3.0.0 Candidate
 
-Grab the latest Windows installer from [GitHub Releases](https://github.com/clairwynn/nova-studio/releases/latest):
+[GitHub Releases](https://github.com/clairwynn/nova-studio/releases/latest) lists published versions. The 3.0.0 candidate is built locally and can be checked against its delivery SHA-256.
 
-- `NovaStudio-2.0.0-win-x64-setup.exe` (with `SHA256SUMS.txt` for checksum verification)
-
-**Requirements**
-- Windows 10 / 11 (x64, WebView2)
-- Node.js `>= 24.0.0`
-- For Google Colab cloud GPUs: WSL2 (`Ubuntu-24.04`) and `google-colab-cli >= 0.8.1`
+- Windows 10/11 x64 requires the Microsoft Edge WebView2 Runtime to be present. The candidate installer does not download it.
+- The candidate includes the Node.js 24.21.0 Windows x64 runtime and its license. The desktop runs its bundled Node without a global Node, Python, or editor installation.
+- Google Colab cloud GPUs require WSL2 (`Ubuntu-24.04`), `google-colab-cli >= 0.8.1`, and an authorized account.
 
 ### Option 2: Run from Source
 
+Use the delivered 3.0.0 source snapshot or matching commit. After synchronization, the `nova-p20-0042` branch provides the candidate shown below.
+
 ```powershell
-git clone https://github.com/clairwynn/nova-studio.git
+git clone --branch nova-p20-0042 https://github.com/clairwynn/nova-studio.git
 cd nova-studio
 pnpm install
 pnpm build
@@ -76,15 +77,18 @@ pnpm build
 # Web dev mode (no Rust required, http://localhost:5173)
 pnpm dev
 
-# Tauri 2 desktop dev mode (start pnpm dev:server in another terminal first)
+# Tauri 2 desktop development is an alternative to Web development.
+# Put the verified x64 WebView2Loader.dll in apps/desktop/src-tauri/resources/loader/.
+# Set NOVA_NODE_RUNTIME_DIR to the Node 24.21.0 x64 distribution with node.exe and LICENSE.
+pnpm stage:desktop -- --node-dir $env:NOVA_NODE_RUNTIME_DIR
+# Stop the Web dev process so the desktop can start its own kernel on 8675.
 pnpm dev:desktop
 
 # Run typecheck, tests, and build verification
 pnpm verify
-
-# Build Windows NSIS installer (requires Rust / Cargo)
-pnpm build:desktop
 ```
+
+For an offline Windows build, prepare the locked Cargo cache, NSIS tools, and the WebView2 Loader for the chosen target. Run `pnpm verify` and `node scripts/bench-runtime.mjs` to validate a candidate before packaging. [Locked offline build, WebView2Loader.dll placement, and verification](./ARCHITECTURE.md#5-桌面运行时与发布验证)
 
 ---
 

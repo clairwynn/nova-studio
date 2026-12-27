@@ -56,6 +56,8 @@ export interface ComputeOverview {
   providerId: string;
   connected: boolean;
   canMutate: boolean;
+  /** True only after a complete live read of every account in this overview. */
+  sessionsFresh?: boolean;
   activeAccountId?: string;
   activeAccountEmail?: string;
   accounts: ComputeAccount[];
@@ -133,6 +135,13 @@ export interface MountStorageResult {
   error?: string;
 }
 
+export interface ComputeConfirmedRelease {
+  session: ComputeSession & Required<Pick<ComputeSession, 'accountId' | 'endpoint' | 'startedAt'>>;
+  expectedActiveAccountId?: string;
+  deadlineMs: number;
+  signal: AbortSignal;
+}
+
 export interface ComputeProvider {
   readonly id: string;
   /** This provider enforces AcquireGpuRequest.expectedAccountId at its assignment boundary. */
@@ -144,6 +153,8 @@ export interface ComputeProvider {
   checkHealth?(): Promise<{ ok: boolean; checks: { id: string; label: string; ok: boolean; detail: string }[] }>;
   acquire(req: AcquireGpuRequest, onEvent: (e: ProvisionEvent) => void, signal: AbortSignal): Promise<ComputeSession>;
   release(session: ComputeSession): Promise<void>;
+  /** Recheck the concrete session under the provider mutation boundary, then release only that identity. */
+  releaseConfirmedSession?(request: ComputeConfirmedRelease): Promise<void>;
   extend(session: ComputeSession): Promise<{ ok: boolean; message?: string }>;
   exec(session: ComputeSession, script: string, opts?: ExecOptions): Promise<ExecResult>;
   uploadFile(session: ComputeSession, localPath: string, remotePath: string, opts?: TransferOptions): Promise<void>;

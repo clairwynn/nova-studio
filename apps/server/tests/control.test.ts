@@ -236,7 +236,7 @@ describe('Server security, CORS, DNS rebinding, 503 propagation, token lifecycle
         headers: { host: '127.0.0.1:8675' },
       });
       expect(zeroSessions.statusCode).toBe(200);
-      expect(zeroSessions.json()).toEqual({ providersCount: 0, sessions: [], errors: [] });
+      expect(zeroSessions.json()).toEqual({ providersCount: 0, sessions: [], errors: [], complete: true });
 
       for (const [method, ep] of [
         ['GET', '/api/control/accounts'],
@@ -263,14 +263,20 @@ describe('Server security, CORS, DNS rebinding, 503 propagation, token lifecycle
         getOverview: async () => ({
           providerId: id,
           connected: true,
+          canMutate: true,
+          sessionsFresh: true,
           accounts: [],
-          sessions: [{ id: sessName, name: sessName, providerId: id, hardware: 'L4' as const, status: 'running' as const }],
+          sessions: [{
+            id: sessName, name: sessName, providerId: id, hardware: 'L4' as const, status: 'running' as const,
+            accountId: 'offline-fixture', endpoint: 'endpoint-' + sessName, startedAt: '2026-12-27T06:10:00.000Z',
+          }],
           forwards: [],
         }),
         acquire: async () => {
           throw new Error('not used');
         },
-        release: async (s: { name: string }) => {
+        release: async () => { throw new Error('Expected the confirmed path'); },
+        releaseConfirmedSession: async ({ session: s }: { session: { name: string } }) => {
           released.push(`${id}:${s.name}`);
         },
         extend: async () => ({ ok: true }),

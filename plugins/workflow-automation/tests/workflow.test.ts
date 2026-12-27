@@ -15,6 +15,7 @@ import type {
   PluginHttpResponse,
   PluginManifest,
   PluginRouteDefinition,
+  PluginServerModule,
   RunEventRecord,
   RunRecord,
   StorageCloudProvider,
@@ -174,6 +175,7 @@ interface FakeHarness {
   getWorkflowPort(): WorkflowAutomationPort | null;
   getTrainingWorkload(): TrainingWorkloadPort | null;
   emit(event: NovaEvent): void;
+  activateWorkflow(plugin: PluginServerModule): Promise<void>;
   invoke(method: string, routePath: string, body?: unknown, params?: Record<string, string>): Promise<PluginHttpResponse>;
   disposeAll(): Promise<void>;
 }
@@ -182,7 +184,8 @@ function createFakeHarness(dataDir: string, initialSettings: Partial<WorkflowSet
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'nova.plugin.json'), 'utf8')) as PluginManifest;
   const settingsMap = new Map<string, unknown>(Object.entries(makeSettings(initialSettings)));
   const events: NovaEvent[] = [];
-  const listeners = new Map<string, Set<(ev: NovaEvent) => void>>();
+  const listeners = new Map<string, Set<(ev: NovaEvent) => void | Promise<void>>>();
+  const deliver = (event: NovaEvent) => Array.from(listeners.get(event.type) ?? [], (handle) => handle(event));
   const routes = new Map<string, PluginRouteDefinition>();
   const diagnostics: Array<() => Promise<PluginDiagnosticItem[]> | PluginDiagnosticItem[]> = [];
   const intervals: Array<{ fn: () => void | Promise<void>; ms: number }> = [];
@@ -211,8 +214,7 @@ function createFakeHarness(dataDir: string, initialSettings: Partial<WorkflowSet
     events: {
       emit(event) {
         events.push(event);
-        const set = listeners.get(event.type);
-        if (set) for (const fn of Array.from(set)) fn(event);
+        deliver(event);
       },
       on(type, handler) {
         let set = listeners.get(type);
@@ -319,6 +321,13 @@ function createFakeHarness(dataDir: string, initialSettings: Partial<WorkflowSet
     getWorkflowPort: () => workflowPort,
     getTrainingWorkload: () => trainingWorkloads[0] ?? null,
     emit: (ev) => ctx.events.emit(ev),
+    async activateWorkflow(plugin) {
+      await plugin.activate(ctx);
+      await Promise.all(deliver({ type: 'plugin.changed', plugins: [{
+        manifest, sourceType: 'builtin', sourcePath: PLUGIN_ROOT,
+        enabled: true, status: 'active', loadedAt: nowFn(), lastError: null,
+      }] }));
+    },
     async invoke(method, routePath, body, params = {}) {
       const route = routes.get(`${method} ${routePath}`);
       if (!route) throw new Error(`Route not registered: ${method} ${routePath}`);
@@ -1021,7 +1030,7 @@ describe('Plugin server integration, REST routes, WorkflowAutomationPort, hot re
       disableInterval: false,
       webhookTransport: async () => ({ ok: true, status: 200 }),
     });
-    await plugin.activate(harness.ctx);
+    await harness.activateWorkflow(plugin);
     expect(harness.intervals).toHaveLength(1);
     expect(harness.routes.size).toBe(11);
 
@@ -1067,7 +1076,7 @@ describe('Plugin server integration, REST routes, WorkflowAutomationPort, hot re
     expect(harness.getWorkflowPort()).toBeNull();
     expect(harness.intervals).toHaveLength(0);
     const harness2 = createFakeHarness(dataDir);
-    await createWorkflowPlugin({ disableInterval: true }).activate(harness2.ctx);
+    await harness2.activateWorkflow(createWorkflowPlugin({ disableInterval: true }));
     const q2 = await harness2.getWorkflowPort()!.listQueue();
     expect(q2.length).toBeGreaterThanOrEqual(3);
     await harness2.disposeAll();
@@ -1093,7 +1102,7 @@ describe('Plugin server integration, REST routes, WorkflowAutomationPort, hot re
       cancelTraining: async () => ({ accepted: true }),
       findRunByIdempotencyKey: async (key) => harness3.ctx.runs.listRuns({ limit: 50 }).find((r) => r.config._idempotencyKey === key) ?? null,
     }]);
-    await createWorkflowPlugin({ disableInterval: true }).activate(harness3.ctx);
+    await harness3.activateWorkflow(createWorkflowPlugin({ disableInterval: true }));
     const trainerManifest = {
       id: 'ext.trainer-mock', name: 'Trainer', version: '1.0.0', apiVersion: '2', category: 'workload',
       description: '', entry: {}, contributes: { group: 'training', navItems: [], topbarWidget: false, settings: [] }, permissions: [],
@@ -1209,7 +1218,7 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
     await trainerPlugin.activate(syncedCtx);
     expect(harness.getTrainingWorkload()?.id).toBe('nova.trainer-studio');
 
-    await createWorkflowPlugin({ disableInterval: true }).activate(harness.ctx);
+    await harness.activateWorkflow(createWorkflowPlugin({ disableInterval: true }));
     const aRes = await harness.invoke('POST', '/queue', { title: 'job-A', kind: 'train_single', payload: { engineId: 'nova.engine-mock', datasetId: 'ds-1' } });
     const bRes = await harness.invoke('POST', '/queue', { title: 'job-B', kind: 'train_single', payload: { engineId: 'nova.engine-mock', datasetId: 'ds-1' } });
     const aItem = (aRes.body as { item: WorkflowQueueItem }).item;
@@ -1280,7 +1289,7 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
           findRunByIdempotencyKey: async () => null,
         }]);
       }
-      await createWorkflowPlugin({ disableInterval: true }).activate(harness.ctx);
+      await harness.activateWorkflow(createWorkflowPlugin({ disableInterval: true }));
       const res = await harness.invoke('POST', '/queue', { title: tc.name, kind: 'train_single', payload: {} });
       const item = (res.body as { item: WorkflowQueueItem }).item;
       const isBudgetPaused = tc.name === 'zero-budget' || tc.name === 'negative-budget';
@@ -1315,7 +1324,7 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
         return hit ? harness.ctx.runs.getRun(hit.runId) : null;
       },
     };
-    await createWorkflowPlugin({ disableInterval: true, executor }).activate(harness.ctx);
+    await harness.activateWorkflow(createWorkflowPlugin({ disableInterval: true, executor }));
     const x = ((await harness.invoke('POST', '/queue', { title: 'X', kind: 'train_single', payload: {} })).body as { item: WorkflowQueueItem }).item;
     await harness.invoke('POST', '/queue', { title: 'Y', kind: 'train_single', payload: {} });
     const cancelX = ((await harness.invoke('POST', '/queue/:id/cancel', {}, { id: x.id })).body as { item: WorkflowQueueItem }).item;
@@ -1362,7 +1371,7 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
         return hit ? harness.ctx.runs.getRun(hit.runId) : null;
       },
     };
-    await createWorkflowPlugin({ disableInterval: true, executor }).activate(harness.ctx);
+    await harness.activateWorkflow(createWorkflowPlugin({ disableInterval: true, executor }));
     const created = ((await harness.invoke('POST', '/queue', { title: 'crash', kind: 'train_single', payload: {} })).body as { item: WorkflowQueueItem }).item;
     const midSnapshot = JSON.parse(fs.readFileSync(path.join(reopenFoundDir, 'workflow-queue.json'), 'utf8')) as { items: WorkflowQueueItem[] };
     expect(midSnapshot.items[0]!.status).toBe('dispatching');
@@ -1371,7 +1380,7 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
     // Found in receiver -> adopt, zero duplicate dispatch
     const foundHarness = createFakeHarness(reopenFoundDir, { maxTotalCuBudget: 100 });
     foundHarness.setComputeProviders([makeComputeProvider(async () => makeHealthyOverview(50))]);
-    await createWorkflowPlugin({ disableInterval: true, executor }).activate(foundHarness.ctx);
+    await foundHarness.activateWorkflow(createWorkflowPlugin({ disableInterval: true, executor }));
     const foundSnap = (await foundHarness.invoke('GET', '/state')).body as WorkflowStateSnapshot;
     expect(jobs).toHaveLength(1);
     expect(foundSnap.items[0]!.status).toBe('running');
@@ -1381,7 +1390,7 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
     // Missing / unconfirmed in receiver -> pause safely, zero duplicate dispatch
     const missHarness = createFakeHarness(reopenMissDir, { maxTotalCuBudget: 100 });
     missHarness.setComputeProviders([makeComputeProvider(async () => makeHealthyOverview(50))]);
-    await createWorkflowPlugin({ disableInterval: true, executor: { ...executor, findRunByIdempotencyKey: async () => null } }).activate(missHarness.ctx);
+    await missHarness.activateWorkflow(createWorkflowPlugin({ disableInterval: true, executor: { ...executor, findRunByIdempotencyKey: async () => null } }));
     const missSnap = (await missHarness.invoke('GET', '/state')).body as WorkflowStateSnapshot;
     expect(jobs).toHaveLength(1);
     expect(missSnap.items[0]!.status).toBe('paused');
@@ -1409,7 +1418,7 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
       },
       findRunByIdempotencyKey: () => hSpend.ctx.runs.getRun('run-m-0'),
     };
-    await createWorkflowPlugin({ disableInterval: true, executor: spendExec }).activate(hSpend.ctx);
+    await hSpend.activateWorkflow(createWorkflowPlugin({ disableInterval: true, executor: spendExec }));
     await hSpend.invoke('POST', '/queue', { title: 'late-metric-cu', kind: 'train_single', payload: {} });
     const runM = hSpend.runs.get('run-m-0')!;
     hSpend.emit({ type: 'run.updated', run: { ...runM, status: 'stopped', session: { ...runM.session!, estimatedSpendCu: 0 }, metrics: { spentCu: 0 } as unknown as RunRecord['metrics'] } });
@@ -1432,7 +1441,7 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
       },
       findRunByIdempotencyKey: async () => { throw new Error('registry temporarily unreachable'); },
     };
-    await createWorkflowPlugin({ disableInterval: true, executor: throwExec }).activate(hErr.ctx);
+    await hErr.activateWorkflow(createWorkflowPlugin({ disableInterval: true, executor: throwExec }));
     const xTimeout = ((await hErr.invoke('POST', '/queue', { title: 'X-timeout', kind: 'train_single', payload: {} })).body as { item: WorkflowQueueItem }).item;
     await hErr.invoke('POST', '/queue', { title: 'Y-must-wait', kind: 'train_single', payload: {} });
     const snapErr = (await hErr.invoke('GET', '/state')).body as WorkflowStateSnapshot;
@@ -1461,7 +1470,7 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
       },
       findRunByIdempotencyKey: async () => null,
     };
-    await createWorkflowPlugin({ disableInterval: true, executor: rejExec }).activate(hRej.ctx);
+    await hRej.activateWorkflow(createWorkflowPlugin({ disableInterval: true, executor: rejExec }));
     await hRej.invoke('POST', '/queue', { title: 'X-rejected', kind: 'train_single', payload: {} });
     await hRej.invoke('POST', '/queue', { title: 'Y-ok', kind: 'train_single', payload: {} });
     const snapRej = (await hRej.invoke('GET', '/state')).body as WorkflowStateSnapshot;
@@ -1572,7 +1581,7 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
       releaseCalls,
       activate: async () => {
         await trainerPlugin.activate(trainerCtx);
-        await createWorkflowPlugin({ disableInterval: true }).activate(harness.ctx);
+        await harness.activateWorkflow(createWorkflowPlugin({ disableInterval: true }));
       },
     };
   }
@@ -1799,13 +1808,13 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
       },
     });
 
-    await createWorkflowPlugin({ disableInterval: true, executor: makeExec(incidentHarness, true) }).activate(incidentHarness.ctx);
+    await incidentHarness.activateWorkflow(createWorkflowPlugin({ disableInterval: true, executor: makeExec(incidentHarness, true) }));
     const first = ((await incidentHarness.invoke('POST', '/queue', { title: 'unknown-orig', kind: 'train_single', payload: { datasetId: 'ds-1' } })).body as { item: WorkflowQueueItem }).item;
     await incidentHarness.disposeAll();
 
     const missHarness = createFakeHarness(reopenMissDir, { maxTotalCuBudget: 100 });
     missHarness.setComputeProviders([makeComputeProvider(async () => makeHealthyOverview(50))]);
-    await createWorkflowPlugin({ disableInterval: true, executor: makeExec(missHarness, false) }).activate(missHarness.ctx);
+    await missHarness.activateWorkflow(createWorkflowPlugin({ disableInterval: true, executor: makeExec(missHarness, false) }));
 
     await missHarness.invoke('POST', '/queue', { title: 'new-job', kind: 'train_single', payload: { datasetId: 'ds-1' } });
     await missHarness.invoke('POST', '/queue', { title: 'third-job', kind: 'train_single', payload: { datasetId: 'ds-1' } });
@@ -1992,7 +2001,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
       releaseCalls,
       activate: async () => {
         await trainerPlugin.activate(trainerCtx);
-        await createWorkflowPlugin({ disableInterval: true }).activate(harness.ctx);
+        await harness.activateWorkflow(createWorkflowPlugin({ disableInterval: true }));
         harness.emit({
           type: 'plugin.changed',
           plugins: [{
@@ -2053,7 +2062,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
       },
     };
 
-    await createWorkflowPlugin({ disableInterval: true, executor }).activate(h1.ctx);
+    await h1.activateWorkflow(createWorkflowPlugin({ disableInterval: true, executor }));
     const x = ((await h1.invoke('POST', '/queue', { title: 'X', kind: 'train_single', payload: { engineId: 'engine', datasetId: 'ds-1' } })).body as { item: WorkflowQueueItem }).item;
     const y = ((await h1.invoke('POST', '/queue', { title: 'Y', kind: 'train_single', payload: { engineId: 'engine', datasetId: 'ds-1' } })).body as { item: WorkflowQueueItem }).item;
     expect(x.status).toBe('running');
@@ -2071,7 +2080,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
     // Restart with empty local runs store while executor still reports train-0 running
     const h2 = createFakeHarness(wfDir, { maxTotalCuBudget: 100 });
     h2.setComputeProviders([provider]);
-    await createWorkflowPlugin({ disableInterval: true, executor }).activate(h2.ctx);
+    await h2.activateWorkflow(createWorkflowPlugin({ disableInterval: true, executor }));
 
     const snapAfterRestart = (await h2.invoke('GET', '/state')).body as WorkflowStateSnapshot;
     const xRestart = snapAfterRestart.items.find((i) => i.id === x.id)!;
@@ -2174,7 +2183,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
         },
       });
 
-      await createWorkflowPlugin({ disableInterval: true, executor: makeExec(h1, 'live') }).activate(h1.ctx);
+      await h1.activateWorkflow(createWorkflowPlugin({ disableInterval: true, executor: makeExec(h1, 'live') }));
       const x = ((await h1.invoke('POST', '/queue', { title: `${tc.name}-X`, kind: 'train_single', payload: {} })).body as { item: WorkflowQueueItem }).item;
       const y = ((await h1.invoke('POST', '/queue', { title: `${tc.name}-Y`, kind: 'train_single', payload: {} })).body as { item: WorkflowQueueItem }).item;
       if (tc.initialCancel) {
@@ -2184,7 +2193,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
 
       const h2 = createFakeHarness(wfDir, { maxTotalCuBudget: 100 });
       h2.setComputeProviders([provider]);
-      await createWorkflowPlugin({ disableInterval: true, executor: makeExec(h2, tc.lookupMode) }).activate(h2.ctx);
+      await h2.activateWorkflow(createWorkflowPlugin({ disableInterval: true, executor: makeExec(h2, tc.lookupMode) }));
 
       const snap = (await h2.invoke('GET', '/state')).body as WorkflowStateSnapshot;
       const xAfter = snap.items.find((i) => i.id === x.id)!;
@@ -2252,7 +2261,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
         return hit ? hInit.ctx.runs.getRun(hit.runId) : null;
       },
     };
-    await createWorkflowPlugin({ disableInterval: true, executor: termExec }).activate(hInit.ctx);
+    await hInit.activateWorkflow(createWorkflowPlugin({ disableInterval: true, executor: termExec }));
     const xTerm = ((await hInit.invoke('POST', '/queue', { title: 'term-X', kind: 'train_single', payload: {} })).body as { item: WorkflowQueueItem }).item;
     const yTerm = ((await hInit.invoke('POST', '/queue', { title: 'term-Y', kind: 'train_single', payload: {} })).body as { item: WorkflowQueueItem }).item;
     await hInit.disposeAll();
@@ -2263,7 +2272,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
     })!;
     const hRecover = createFakeHarness(termDir, { maxTotalCuBudget: 100 });
     hRecover.setComputeProviders([provider]);
-    await createWorkflowPlugin({ disableInterval: true, executor: termExec }).activate(hRecover.ctx);
+    await hRecover.activateWorkflow(createWorkflowPlugin({ disableInterval: true, executor: termExec }));
     await flushMicrotasks();
 
     const recSnap = (await hRecover.invoke('GET', '/state')).body as WorkflowStateSnapshot;

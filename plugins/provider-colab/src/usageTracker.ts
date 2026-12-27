@@ -133,13 +133,19 @@ export function advanceManagedSpend(opts: {
   };
 }
 
+interface UsageRefresh {
+  accounts: ComputeAccount[];
+  sessions: ComputeSession[];
+  sessionsFresh: boolean;
+}
+
 export class UsageTracker {
   private readonly usageByAccount = new Map<string, AccountUsageSnapshot>();
   private readonly assignmentsByAccount = new Map<string, RemoteAssignment[]>();
   private readonly cliSessionsByEndpoint = new Map<string, CliSessionEntry>();
   private readonly steadyMeasure = new Map<string, { rate: number; sinceMs: number }>();
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
-  private inflightRefresh: Promise<{ accounts: ComputeAccount[]; sessions: ComputeSession[] }> | null = null;
+  private inflightRefresh: Promise<UsageRefresh> | null = null;
   private disposed = false;
 
   constructor(
@@ -196,8 +202,11 @@ export class UsageTracker {
     return [...(this.assignmentsByAccount.get(accountId) ?? [])];
   }
 
-  async refreshAll(): Promise<{ accounts: ComputeAccount[]; sessions: ComputeSession[] }> {
-    if (this.inflightRefresh) return this.inflightRefresh;
+  async refreshAll(requireFresh = false): Promise<UsageRefresh> {
+    while (this.inflightRefresh) {
+      if (!requireFresh) return this.inflightRefresh;
+      await this.inflightRefresh.catch(() => {});
+    }
     const task = this.refreshAllImpl().finally(() => {
       if (this.inflightRefresh === task) this.inflightRefresh = null;
     });
@@ -205,18 +214,20 @@ export class UsageTracker {
     return task;
   }
 
-  private async refreshAllImpl(): Promise<{ accounts: ComputeAccount[]; sessions: ComputeSession[] }> {
+  private async refreshAllImpl(): Promise<UsageRefresh> {
     if (this.accounts.isOAuthInProgress()) {
       this.scheduleNext();
-      return this.buildAccountsAndSessions();
+      return { ...this.buildAccountsAndSessions(), sessionsFresh: false };
     }
     if (!this.accounts.getActiveAccountId() && this.accounts.listSaved().length > 0) {
       await this.accounts.syncSlotStatus().catch(() => {});
     }
     const saved = this.accounts.listSaved();
+    const activeAccountId = this.accounts.getActiveAccountId();
     if (saved.length === 0) {
       this.scheduleNext();
-      return { accounts: [], sessions: [] };
+      // The provider certifies a known empty setup after checking local account and ledger state.
+      return { accounts: [], sessions: [], sessionsFresh: false };
     }
     const ids = saved.map((a) => a.id);
     const queryStartMs = Date.now();
@@ -293,26 +304,28 @@ export class UsageTracker {
     }
 
     const liveEndpoints = new Set<string>();
-    if (assignRes.ok && Array.isArray(assignRes.data?.accounts)) {
-      for (const item of assignRes.data.accounts) {
-        if (!item.ok || !Array.isArray(item.assignments)) continue;
-        const mapped: RemoteAssignment[] = item.assignments.map((a) => ({
-          endpoint: a.endpoint,
-          accelerator: normalizeHardwareName(a.accelerator, a.variant),
-          variant: a.variant,
-          shape: a.shape,
-          proxyHost: a.proxy_host,
-        }));
-        this.assignmentsByAccount.set(item.id, mapped);
-        for (const m of mapped) liveEndpoints.add(`${item.id}:${m.endpoint}`);
-      }
+    const queriedOkAccounts = new Set<string>();
+    const assignmentRows = assignRes.ok && Array.isArray(assignRes.data?.accounts) ? assignRes.data.accounts : [];
+    for (const accountId of ids) {
+      const rows = assignmentRows.filter((item) => item.id === accountId);
+      const assignments = rows.length === 1 && rows[0]?.ok === true ? rows[0].assignments : undefined;
+      if (!Array.isArray(assignments) || assignments.some((item) =>
+        !item || typeof item.endpoint !== 'string' || !item.endpoint.trim() ||
+        typeof item.accelerator !== 'string' || typeof item.variant !== 'string' || typeof item.shape !== 'string') ||
+          new Set(assignments.map((item) => item.endpoint)).size !== assignments.length) continue;
+      queriedOkAccounts.add(accountId);
+      const mapped: RemoteAssignment[] = assignments.map((item) => ({
+        endpoint: item.endpoint,
+        accelerator: normalizeHardwareName(item.accelerator, item.variant),
+        variant: item.variant,
+        shape: item.shape,
+        proxyHost: item.proxy_host,
+      }));
+      this.assignmentsByAccount.set(accountId, mapped);
+      for (const item of mapped) liveEndpoints.add(`${accountId}:${item.endpoint}`);
     }
 
-    // Reconcile vanished ledger records only for accounts whose assignment query succeeded,
-    // ignoring brand-new sessions created concurrently with this poll.
-    const queriedOkAccounts = new Set(
-      (assignRes.data?.accounts ?? []).filter((a) => a.ok).map((a) => a.id),
-    );
+    // Reconcile only accounts with a valid list from this request.
     for (const m of this.ledger.listManaged()) {
       if (
         queriedOkAccounts.has(m.accountId) &&
@@ -325,11 +338,16 @@ export class UsageTracker {
 
     this.tickSpendAndRates(now);
     if (this.disposed) {
-      return this.buildAccountsAndSessions();
+      return { ...this.buildAccountsAndSessions(), sessionsFresh: false };
     }
     this.scheduleNext();
     await this.onRefreshed();
-    return this.buildAccountsAndSessions();
+    const currentIds = this.accounts.listSaved().map((account) => account.id);
+    const sessionsFresh = !this.disposed && !this.accounts.isOAuthInProgress() &&
+      this.accounts.getActiveAccountId() === activeAccountId && currentIds.length === ids.length &&
+      currentIds.every((id) => queriedOkAccounts.has(id)) && assignmentRows.length === ids.length &&
+      queriedOkAccounts.size === ids.length;
+    return { ...this.buildAccountsAndSessions(), sessionsFresh };
   }
 
   /**

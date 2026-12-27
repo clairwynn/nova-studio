@@ -71,11 +71,31 @@ export interface RunEventRow {
   created_at: number;
 }
 
-const SCHEMA_SQL = `
+function writeTransaction(db: NodeDatabaseSync, write: () => void): void {
+  const nested = db.isTransaction;
+  db.exec(nested ? 'SAVEPOINT nova_atomic_write' : 'BEGIN IMMEDIATE');
+  try {
+    write();
+    db.exec(nested ? 'RELEASE SAVEPOINT nova_atomic_write' : 'COMMIT');
+  } catch (error) {
+    if (db.isTransaction) {
+      try {
+        db.exec(nested ? 'ROLLBACK TO SAVEPOINT nova_atomic_write; RELEASE SAVEPOINT nova_atomic_write;' : 'ROLLBACK');
+      } catch (rollbackError) {
+        throw new AggregateError([error, rollbackError], 'SQLite write and rollback both failed');
+      }
+    }
+    throw error;
+  }
+}
+
+const CONNECTION_SQL = `
 PRAGMA journal_mode = WAL;
 PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
+`;
 
+const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS settings (
   scope TEXT NOT NULL,
   key TEXT NOT NULL,
@@ -149,7 +169,17 @@ export class NovaDatabase {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
-    this.db.exec(SCHEMA_SQL);
+    try {
+      this.db.exec(CONNECTION_SQL);
+      writeTransaction(this.db, () => this.db.exec(SCHEMA_SQL));
+    } catch (error) {
+      try {
+        this.db.close();
+      } catch (closeError) {
+        throw new AggregateError([error, closeError], 'SQLite initialization and connection close both failed');
+      }
+      throw error;
+    }
   }
 
   close(): void {
@@ -250,6 +280,17 @@ export class NovaDatabase {
   getPluginState(id: string): PluginStateRow | null {
     const row = this.db.prepare('SELECT * FROM plugins WHERE id = ?').get(id) as PluginStateRow | undefined;
     return row ?? null;
+  }
+
+  savePluginState(row: Omit<PluginStateRow, 'updated_at'>, references: readonly RunCapabilityReference[]): void {
+    if (references.length === 0) {
+      this.upsertPluginState(row);
+      return;
+    }
+    writeTransaction(this.db, () => {
+      this.upsertPluginState(row);
+      this.rememberPluginRunCapabilities(row.id, references);
+    });
   }
 
   upsertPluginState(row: Omit<PluginStateRow, 'updated_at'>): void {

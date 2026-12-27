@@ -1,0 +1,11 @@
+{
+  "bundle": {
+    "useLocalToolsDir": true,
+    "resources": {
+      "resources/loader/WebView2Loader.dll": "WebView2Loader.dll"
+    },
+    "windows": {
+      "webviewInstallMode": { "type": "skip" }
+    }
+  }
+}

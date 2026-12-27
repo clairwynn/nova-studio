@@ -49,8 +49,15 @@ export class EventBus {
     return {
       dispose: () => {
         bucket?.delete(wrapped);
+        if (bucket?.size === 0 && this.typedListeners.get(type) === bucket) this.typedListeners.delete(type);
       },
     };
+  }
+
+  listenerCounts(): { listeners: number; channels: number } {
+    let listeners = this.allListeners.size;
+    for (const bucket of this.typedListeners.values()) listeners += bucket.size;
+    return { listeners, channels: this.typedListeners.size };
   }
 
   createScoped(subscriptions: Disposable[]): ScopedEventBus {

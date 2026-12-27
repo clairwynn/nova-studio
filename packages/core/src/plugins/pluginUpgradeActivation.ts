@@ -14,6 +14,7 @@ import { SettingsMigrationConflictError } from './settingsMigration.js';
 export class PluginUpgradeActivation {
   private shadow: NovaDatabase | null;
   private registrations: Array<() => void> = [];
+  private startedRegistrations: Array<() => void | Promise<void>> = [];
   private buffered: NovaEvent[] = [];
   private settingsChanged = false;
   private publishing = false;
@@ -55,19 +56,29 @@ export class PluginUpgradeActivation {
     if (!this.pending) return start();
     let cancelled = false;
     let live: Disposable | undefined;
-    this.registrations.push(() => {
-      if (!cancelled) live = start();
-    });
-    return {
-      dispose: () => {
-        cancelled = true;
-        return live?.dispose();
-      },
+    const dispose = () => {
+      cancelled = true;
+      const resource = live;
+      live = undefined;
+      return resource?.dispose();
     };
+    this.registrations.push(() => {
+      if (cancelled) return;
+      live = start();
+      this.startedRegistrations.push(dispose);
+    });
+    return { dispose };
   }
 
   startRegistrations(): void {
     for (const start of this.registrations.splice(0)) start();
+  }
+
+  revokeRegistrations(): void {
+    for (const dispose of this.startedRegistrations.splice(0).reverse()) {
+      try { void Promise.resolve(dispose()).catch(() => {}); }
+      catch { /* continue revoking the other host resources */ }
+    }
   }
 
   protectRunWrites(): void {
@@ -88,6 +99,7 @@ export class PluginUpgradeActivation {
     this.shadow?.close();
     this.shadow = null;
     this.registrations.length = 0;
+    this.startedRegistrations.length = 0;
     if (publish) {
       this.publishing = true;
       try { publishRuntime?.(); } finally { this.publishing = false; }

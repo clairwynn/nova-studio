@@ -10,12 +10,15 @@
    cd nova-studio
    pnpm install
    ```
+   复现 3.0.0 候选时，使用交付快照、匹配提交或已同步的 `nova-p20-0042` 分支。离线检出使用已备齐依赖的 pnpm store，执行 `pnpm install --offline --frozen-lockfile`。
 2. 从 `main` 创建功能分支：
    ```powershell
    git checkout -b feat/my-improvement
    ```
 3. 开发并运行完整校验门禁（Windows PowerShell 5.1）：
    ```powershell
+   pnpm build
+   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
    pnpm verify
    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
    ```
@@ -43,6 +46,10 @@
 - **本机保护**：代码不得修改用户的 `Comfy Desktop\installations.json` 或其他第三方软件配置。
 - **漏洞反馈**：如发现涉及凭据泄露或远程执行的安全问题，请勿直接在公开 Issue 贴出可复现的攻击细节或真实敏感信息，建议通过 GitHub 私密安全公告（Security Advisory）联系维护者。
 
-## 4. 开源许可
+## 4. Windows 离线候选
+
+干净检出的第一次 `pnpm build` 会生成测试需要的 Core、SDK、UI 和八个官方插件产物。桌面打包使用核验过的 Node 24.21.0 Windows x64 与配套许可证。GNU x64 构建需要锁定依赖提供的 `WebView2Loader.dll`，并在封包时将其放在应用 EXE 同级。使用 Windows Tauri 配置的开发构建也先准备 Loader 并完成 staging。运行机器须预装 WebView2 Runtime。离线 staging 和锁定构建命令见[架构说明](./ARCHITECTURE.md#从缓存构建-windows-未签名候选)。
+
+## 5. 开源许可
 
 向本仓库提交贡献即表示你同意你的代码在项目的 [MIT License](./LICENSE) 下开源发布。

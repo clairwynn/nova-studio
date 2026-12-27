@@ -167,6 +167,16 @@ export class AccountStore {
     atomicWriteJson(this.accountsFile, { version: 1, accounts: this.accounts });
   }
 
+  hasConfirmedNoSavedAccounts(): boolean {
+    if (this.accounts.length || this.activeAccountId || this.isOAuthInProgress()) return false;
+    try {
+      const stored = JSON.parse(fs.readFileSync(this.accountsFile, 'utf8')) as { version?: number; accounts?: unknown[] };
+      return stored.version === 1 && Array.isArray(stored.accounts) && stored.accounts.length === 0;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ENOENT';
+    }
+  }
+
   listSaved(): SavedAccountMeta[] {
     return this.accounts.map((a) => ({ ...a }));
   }
@@ -203,8 +213,9 @@ export class AccountStore {
     args: string[] = [],
     inputBuf?: Buffer,
     timeoutMs = 45_000,
+    dispatchGuard?: { check: () => boolean; onDispatch: () => void },
   ): Promise<HelperResponse<T>> {
-    const task = this.helperQueue.then(() => this.execHelperOne<T>(op, args, inputBuf, timeoutMs));
+    const task = this.helperQueue.then(() => this.execHelperOne<T>(op, args, inputBuf, timeoutMs, dispatchGuard));
     this.helperQueue = task.catch(() => {});
     return task;
   }
@@ -276,8 +287,14 @@ exec "$NOVA_PY" -u ${shellQuote(scriptWsl)} serve`;
     args: string[],
     inputBuf?: Buffer,
     timeoutMs = 45_000,
+    dispatchGuard?: { check: () => boolean; onDispatch: () => void },
   ): Promise<HelperResponse<T>> {
+    const changed = (): HelperResponse<T> => ({
+      ok: false, error: { kind: 'compute_session_changed', detail: '已核准会话无法确认' },
+    });
+    if (dispatchGuard && !dispatchGuard.check()) return changed();
     const child = await this.ensureHelperProc();
+    if (dispatchGuard && !dispatchGuard.check()) return changed();
     return new Promise((resolve) => {
       let settled = false;
       const done = (res: HelperResponse<T>) => {
@@ -344,6 +361,7 @@ exec "$NOVA_PY" -u ${shellQuote(scriptWsl)} serve`;
         ...(inputBuf ? { input_b64: inputBuf.toString('base64') } : {}),
       });
       if (child.stdin && !child.stdin.destroyed && child.stdin.writable) {
+        dispatchGuard?.onDispatch();
         child.stdin.write(`${payload}\n`);
       } else {
         done({ ok: false, error: { kind: 'process_exited', detail: 'account helper stdin closed' } });

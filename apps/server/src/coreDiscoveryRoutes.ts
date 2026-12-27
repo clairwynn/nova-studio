@@ -7,6 +7,7 @@ export interface CoreDiscoveryRouteDeps {
   plugins: PluginManager;
   registry: CoreCapabilityRegistry;
   getCompatibility?: () => Readonly<Record<string, unknown>>;
+  serverVersion?: string;
 }
 
 interface TrainingEngineCapability {
@@ -166,7 +167,6 @@ function safeList<T>(fn: () => readonly T[], checks: PluginDiagnosticItem[], err
 
 const countListItems = (lists: readonly (readonly unknown[])[]): number =>
   lists.reduce((sum, items) => sum + (Array.isArray(items) ? items.length : 0), 0);
-
 function formatQueueSummary(lists: readonly (readonly AutomationQueueItem[])[]): string {
   let total = 0; let running = 0; let queued = 0;
   for (const items of lists) {
@@ -242,7 +242,7 @@ async function appendProviderSummary<T extends { id: string }, R>(cfg: ProviderS
 }
 
 /** Registers core read-only discovery endpoints: /plugins, /capabilities, /diagnostics. */
-export function registerCoreDiscoveryRoutes({ app, plugins, registry, getCompatibility }: CoreDiscoveryRouteDeps): void {
+export function registerCoreDiscoveryRoutes({ app, plugins, registry, getCompatibility, serverVersion }: CoreDiscoveryRouteDeps): void {
   app.get('/api/core/plugins', async () => ({ plugins: plugins.listPlugins(), groups: plugins.listPluginGroups(), navigation: plugins.listSidebarNavigation(), compatibility: getCompatibility?.() }));
 
   app.get('/api/core/capabilities', async () => {
@@ -271,7 +271,7 @@ export function registerCoreDiscoveryRoutes({ app, plugins, registry, getCompati
     const checks: PluginDiagnosticItem[] = [];
     const list = safeList(() => plugins.listPlugins(), checks, 'plugins:list:error', '插件列表读取异常');
     const activeCount = list.filter((p) => p.status === 'active').length;
-    checks.unshift({ id: 'core', label: 'Nova Studio 微内核服务', ok: true, severity: 'ok', detail: `v2.0.0 · ${activeCount} / ${list.length} 个插件活跃` });
+    checks.unshift({ id: 'core', label: 'Nova Studio 微内核服务', ok: true, severity: 'ok', detail: `${serverVersion ? 'v' + serverVersion + ' · ' : ''}${activeCount} / ${list.length} 个插件活跃` });
 
     await collectComputeDiagnostics(safeList(() => registry.listComputeProviders(), checks, 'compute:list:error', '算力提供器列表异常'), checks);
     const pluginDiags = await collectRegistryDiagnostics(registry, checks);

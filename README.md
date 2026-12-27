@@ -11,13 +11,15 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078d4.svg)](https://github.com/clairwynn/nova-studio/releases/latest)
 [![Tauri 2](https://img.shields.io/badge/Tauri-2-24c8db.svg)](https://v2.tauri.app/)
 
-**简体中文** · [English](./README_EN.md) · [下载安装包](https://github.com/clairwynn/nova-studio/releases/latest) · [插件开发指南](./docs/PLUGIN_DEVELOPMENT.md) · [贡献指南](./CONTRIBUTING.md)
+**简体中文** · [English](./README_EN.md) · [已发布版本](https://github.com/clairwynn/nova-studio/releases/latest) · [插件开发指南](./docs/PLUGIN_DEVELOPMENT.md) · [贡献指南](./CONTRIBUTING.md)
 
 </div>
 
 ---
 
 ## 简介
+
+**3.0.0 离线发布候选。** 本候选面向 Windows 10/11 x64，交付未签名的 NSIS 安装包和可独立核验的运行时。正式发布、安装验收与真实云端验收另行进行。[版本记录](./CHANGELOG.md)
 
 **星枢（Nova Studio）** 是一款面向个人创作者与 AI 开发者的桌面工作台。它采用 **Tauri 2（极薄 Rust 原生壳）+ Node.js TypeScript 插件微内核 + React 极简界面** 架构，将云端 GPU 管理、数据集准备、LoRA 训练监控、ComfyUI 远程跑图与模型资产管理收拢到一个清爽的客户端中。
 
@@ -59,22 +61,21 @@
 
 ## 快速使用
 
-### 方式一：下载桌面安装包（推荐）
+### 桌面发行版与 3.0.0 候选
 
-前往 [GitHub Releases](https://github.com/clairwynn/nova-studio/releases/latest) 下载最新的 Windows 安装包：
+[GitHub Releases](https://github.com/clairwynn/nova-studio/releases/latest) 提供已发布的版本。3.0.0 候选由本地构建产生，可用交付中的 SHA-256 核对文件。
 
-- `NovaStudio-2.0.0-win-x64-setup.exe`（附 `SHA256SUMS.txt` 可用于校验文件完整性）
-
-**运行环境要求**
-- Windows 10 / 11（x64，WebView2）
-- Node.js `>= 24.0.0`（用于运行内嵌微内核）
-- 如需连接 Google Colab 云端 GPU：WSL2（`Ubuntu-24.04`）及 `google-colab-cli >= 0.8.1`
+- Windows 10/11 x64，需预装 Microsoft Edge WebView2 Runtime。候选安装包不会下载 WebView2。
+- 候选已携带 Node.js 24.21.0 Windows x64 及其许可证，桌面版使用随包运行时。无需安装全局 Node、Python 或编辑器即可启动本地界面。
+- 连接 Google Colab 云 GPU 另需 WSL2（`Ubuntu-24.04`）、`google-colab-cli >= 0.8.1` 和用户授权的账号。
 
 ### 方式二：从源码启动（开发者）
 
+使用交付中的 3.0.0 源码快照或匹配提交。阶段分支同步后，可检出 `nova-p20-0042` 取得同一候选。
+
 ```powershell
 # 1. 克隆仓库并安装依赖
-git clone https://github.com/clairwynn/nova-studio.git
+git clone --branch nova-p20-0042 https://github.com/clairwynn/nova-studio.git
 cd nova-studio
 pnpm install
 
@@ -84,15 +85,18 @@ pnpm build
 # 3a. 纯 Web 开发模式（无需 Rust，访问 http://localhost:5173）
 pnpm dev
 
-# 3b. Tauri 2 桌面客户端开发模式（先运行 pnpm dev:server，再新开终端执行）
+# 3b. Tauri 2 开发模式，两种启动方式择一
+# 先将已核验的 x64 WebView2Loader.dll 放入 apps/desktop/src-tauri/resources/loader/
+# 将 NOVA_NODE_RUNTIME_DIR 指向含 node.exe 和 LICENSE 的 Node 24.21.0 Windows x64 目录
+pnpm stage:desktop -- --node-dir $env:NOVA_NODE_RUNTIME_DIR
+# 桌面壳启动自己的微内核。先退出纯 Web 开发进程，释放 8675 端口
 pnpm dev:desktop
 
 # 4. 运行类型检查、单元测试与构建验证
 pnpm verify
-
-# 5. 打包 Windows 安装包（需安装 Rust / Cargo）
-pnpm build:desktop
 ```
+
+Windows 离线构建还需备好与锁文件一致的 Cargo 缓存、NSIS 工具和对应目标的 WebView2 Loader。运行 `pnpm verify` 和 `node scripts/bench-runtime.mjs` 核验候选再封包。锁定离线构建命令、WebView2Loader.dll 的位置和验收边界见[系统架构说明](./ARCHITECTURE.md#5-桌面运行时与发布验证)。
 
 ---
 
@@ -112,7 +116,7 @@ pnpm build:desktop
 - [插件开发指南](./docs/PLUGIN_DEVELOPMENT.md) — 清单规范、SDK 接口、前端共享组件、独立打包与热安装教程，以及 Phase 14（0033–0034）免费预检、底模自动装配与 1 步云端冒烟实步数核验契约
 - [系统架构说明](./ARCHITECTURE.md) — 微内核、桌面壳、数据表与事件总线设计
 - [二十阶段路线图](./docs/roadmap/README.md) — 20 阶段远景开发路线图与全插件工程规格书（8 卷体系）
-- [Stelaxis 3.x 工程交接文档](./docs/stelaxis-3x/README.md) — 3.0 基线之上的下一阶段整体重构方案（9 份工程规格）与矢量图标 SVG 母版原稿（[`docs/stelaxis-3x/assets/`](./docs/stelaxis-3x/assets/)：`stelaxis_icon_master.svg` 1024×1024 透明底主稿、`stelaxis_icon_small.svg` 16/24/32px 光学修正版、`stelaxis_icon_tray.svg` 单色镂空托盘版；当前 2.x 基线仍保持「星枢 · Nova Studio」命名与现有图标，不提前改名或换图标）
+- [Stelaxis 3.x 工程交接文档](./docs/stelaxis-3x/README.md) — 3.0 基线之上的下一阶段整体重构方案（9 份工程规格）与矢量图标 SVG 母版原稿（[`docs/stelaxis-3x/assets/`](./docs/stelaxis-3x/assets/)：`stelaxis_icon_master.svg` 1024×1024 透明底主稿、`stelaxis_icon_small.svg` 16/24/32px 光学修正版、`stelaxis_icon_tray.svg` 单色镂空托盘版；当前 3.0.0 候选仍保持「星枢 · Nova Studio」命名与现有图标，不提前改名或换图标）
 - [AI 编程助手规范](./AGENTS.md) — 协作红线、插件边界、安全守卫与提交前 `pnpm verify` 门禁
 - [贡献与协作指南](./CONTRIBUTING.md) — Fork / PR 流程、插件协作规范与安全检查
 

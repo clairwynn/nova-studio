@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import threading
+import time
 import urllib.parse
 
 COLAB_SERVICE = "google-colab-cli"
@@ -527,6 +528,71 @@ def op_unassign(args):
             pass
 
 
+def _confirmed_hardware(assignment):
+    accelerator = getattr(assignment, "accelerator", None)
+    variant = getattr(assignment, "variant", None)
+    parts = re.findall(r"[A-Z0-9]+", ("%s %s" % (_name(accelerator), _name(variant))).upper())
+    tokens = set(parts)
+    joined = "".join(parts)
+    if "G4" in tokens or "RTXPRO6000" in joined:
+        return None
+    tiers = tokens & {"T4", "L4", "A100", "H100", "V5E1", "V6E1", "CPU"}
+    if accelerator is not None and _name(accelerator).upper() == "NONE" and not tiers:
+        return "CPU"
+    return next(iter(tiers)) if len(tiers) == 1 else None
+
+
+def op_unassign_confirmed(args):
+    if len(args) != 5:
+        raise Fail("invalid_input", "unassign-confirmed requires an account, endpoint, hardware, active account and deadline")
+    account_id, endpoint, hardware, active_id, raw_deadline = args
+    if (not ID_RE.fullmatch(account_id) or not ID_RE.fullmatch(active_id) or
+            not ENDPOINT_RE.fullmatch(endpoint) or hardware not in {"T4", "L4", "A100", "H100", "V5E1", "V6E1", "CPU"} or
+            not re.fullmatch(r"[0-9]{10,16}", raw_deadline)):
+        raise Fail("compute_session_changed", "approved runtime could not be confirmed")
+    deadline_ms = int(raw_deadline)
+
+    def verify_slot():
+        slot = read_slot()
+        if match_known(slot, [active_id]) != active_id or time.time() * 1000 >= deadline_ms:
+            raise Fail("compute_session_changed", "approved runtime could not be confirmed")
+        return slot
+
+    approved = read_account(account_id)
+    if not approved:
+        raise Fail("compute_session_changed", "approved runtime could not be confirmed")
+    client, session = colab_client(credential_for(account_id, verify_slot()))
+    try:
+        try:
+            listed = client.list_assignments()
+            matches = [item for item in listed
+                       if getattr(item, "endpoint", None) is not None and str(item.endpoint) == endpoint]
+        except Exception:
+            raise Fail("compute_session_changed", "approved runtime could not be confirmed")
+        if len(matches) != 1 or _confirmed_hardware(matches[0]) != hardware:
+            raise Fail("compute_session_changed", "approved runtime could not be confirmed")
+        unassign = getattr(client, "unassign", None)
+        if not callable(unassign):
+            raise Fail("compute_session_changed", "approved runtime could not be confirmed")
+        saved = read_account(account_id)
+        if not saved or (saved != approved and not same_identity(saved, approved)):
+            raise Fail("compute_session_changed", "approved runtime could not be confirmed")
+        verify_slot()
+        try:
+            unassign(endpoint)
+        except Exception as exc:
+            if _status_of(exc) == 404:
+                raise Fail("compute_session_changed", "approved runtime could not be confirmed")
+            raise Fail("http", "confirmed release result is unknown")
+        return {"endpoint": endpoint}
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
+
 def _replace_all(text, needles):
     for needle in needles:
         text = text.replace(needle, "***")
@@ -789,6 +855,7 @@ OPS = {
     "usage": op_usage,
     "assignments": op_assignments,
     "unassign": op_unassign,
+    "unassign-confirmed": op_unassign_confirmed,
     "history-redact": op_history_redact,
     "cli-sessions": op_cli_sessions,
     "clear-legacy": op_clear_legacy,

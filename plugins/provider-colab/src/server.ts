@@ -1,5 +1,6 @@
 import { defineServerPlugin, type ComputeProvider, type ComputeSession, type PluginContext } from '@nova/plugin-sdk';
 import { WslColabDriver, type ColabDriver } from './driver.js';
+import { ComputeSessionChangedError } from './costGuard.js';
 import { ColabLedgerStore, type ColabDefaults } from './ledger.js';
 import { formatPendingAllocationBlockError, listPendingAllocations, type PendingAllocationRecord } from './pendingAllocStore.js';
 import { isExplicitNonG4Hardware, isG4Tier } from './provisionerGuards.js';
@@ -72,7 +73,10 @@ export function createColabComputeProvider(
     id: ctx.pluginId,
     displayName: 'Google Colab（星枢原生引擎）',
     supportsAccountBoundAcquire: true,
-    getOverview: (o) => driver.getOverview(Boolean(o?.bypassCache)),
+    getOverview: async (o) => {
+      const knownEmpty = o?.bypassCache && driver.getKnownEmptySessionsOverview?.();
+      return knownEmpty || driver.getOverview(Boolean(o?.bypassCache));
+    },
     switchAccount: async (accountId) => {
       try {
         const acc = await driver.switchAccount(accountId);
@@ -83,6 +87,14 @@ export function createColabComputeProvider(
     },
     checkHealth: () => driver.checkHealth(),
     acquire: (req, onEvent, signal) => driver.acquire(req, onEvent, signal),
+    releaseConfirmedSession: driver.stopConfirmedSession ? async (request) => {
+      const { session } = request;
+      const persisted = inspectPersistedReleaseGuard(session, ctx.dataDir);
+      if (session.unmanaged || session.reused || isG4Tier(session.hardware, session.gpuName) || persisted.isG4 || persisted.pending) {
+        throw new ComputeSessionChangedError();
+      }
+      await driver.stopConfirmedSession!(request);
+    } : undefined,
     release: async (session) => {
       const persisted = inspectPersistedReleaseGuard(session, ctx.dataDir);
       if (isG4Tier(session.hardware, session.gpuName) || persisted.isG4) {

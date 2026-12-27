@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import {
   AutoRelayCheckpointSchema, defineServerPlugin,
   type PluginContext,
   type PluginDiagnosticItem,
+  type PluginRouteDefinition,
   type PluginServerModule,
 } from '@nova/plugin-sdk';
 import { createDefaultExecutor, listAvailableDatasets } from './computeGate.js';
@@ -62,12 +64,12 @@ const formatZodError = (issues: readonly { message: string }[]): string => issue
 
 export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginServerModule {
   return defineServerPlugin({
-    async activate(ctx: PluginContext) {
+    activate(ctx: PluginContext) {
       const now = opts.now ?? (() => Date.now());
       let sawTrainingWorkload = false;
       let trainingWorkloadActive: boolean | null = null;
 
-      const store = new WorkflowQueueStore(ctx.dataDir, now);
+      const store = new WorkflowQueueStore(ctx.dataDir, now, { deferRecovery: true });
       const notifier = createWorkflowNotifier({
         emitEvent: (ev) => ctx.events.emit(ev),
         getSettings: () => {
@@ -84,10 +86,32 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
         isTrainingWorkloadActive: () => trainingWorkloadActive, now,
       });
 
-      ctx.subscriptions.push({ dispose: () => scheduler.dispose() });
-      ctx.events.on('run.updated', (ev) => { void scheduler.handleRunUpdated(ev.run); });
-      ctx.events.on('train.checkpoint.saved', (ev) => { scheduler.handleCheckpointSaved(ev); });
-      ctx.events.on('train.sample.ready', (ev) => { scheduler.handleSampleReady(ev); });
+      let phase: 'unpublished' | 'reconciling' | 'ready' | 'failed' | 'disposed' = 'unpublished';
+      let startup: Promise<void> | undefined;
+      const startupError = () => phase === 'failed' ? '工作流启动核查失败，请重载插件后重试' : '工作流正在完成启动核查，请稍后重试';
+      const registerQueueMutation = (route: PluginRouteDefinition) => ctx.registerRoute({
+        ...route,
+        handler: async (req) => {
+          if (phase === 'reconciling') await startup;
+          return phase === 'ready'
+            ? route.handler(req)
+            : { status: 503, body: { ok: false, error: startupError() } };
+        },
+      });
+      const tick = () => phase === 'ready' ? scheduler.tick() : undefined;
+      const runEvent = (handle: () => void | Promise<void>) => {
+        const onError = () => ctx.logger.warn('工作流未能处理任务状态变化');
+        if (phase === 'ready') {
+          void Promise.resolve(handle()).catch(onError);
+        } else if (phase === 'reconciling') {
+          void startup?.then(() => { if (phase === 'ready') return handle(); }).catch(onError);
+        }
+      };
+
+      ctx.subscriptions.push({ dispose: () => { phase = 'disposed'; scheduler.dispose(); } });
+      ctx.events.on('run.updated', (ev) => { runEvent(() => scheduler.handleRunUpdated(ev.run)); });
+      ctx.events.on('train.checkpoint.saved', (ev) => { runEvent(() => scheduler.handleCheckpointSaved(ev)); });
+      ctx.events.on('train.sample.ready', (ev) => { runEvent(() => scheduler.handleSampleReady(ev)); });
       ctx.events.on('plugin.changed', (ev) => {
         const workloads = ev.plugins.filter((p) => p.manifest.category === 'workload' && p.manifest.contributes.group === 'training');
         if (workloads.length > 0) {
@@ -96,17 +120,36 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
         } else if (sawTrainingWorkload) {
           trainingWorkloadActive = false;
         }
-        void scheduler.tick();
+        if (phase === 'unpublished' && ev.plugins.some((plugin) =>
+          plugin.manifest.id === ctx.pluginId && plugin.enabled && plugin.status === 'active')) {
+          phase = 'reconciling';
+          // Let the host snapshot persisted active runs before dispatch can add a new one.
+          startup = nextTurn().then(() => {
+            if (phase !== 'reconciling') return;
+            store.reloadForActivation();
+            return scheduler.reconcileOnStartup();
+          }).then(() => {
+            if (phase === 'reconciling') phase = 'ready';
+          }).catch(() => {
+            if (phase !== 'reconciling') return;
+            phase = 'failed';
+            ctx.logger.warn(startupError());
+          });
+          return startup;
+        }
+        void tick();
       });
       ctx.events.on('settings.changed', (ev) => {
-        if (ev.scope === ctx.pluginId) void scheduler.tick();
+        if (ev.scope === ctx.pluginId) void tick();
       });
-      ctx.events.on('compute.changed', () => { void scheduler.tick(); });
-      ctx.events.on('dataset.changed', () => { void scheduler.tick(); });
+      ctx.events.on('compute.changed', () => { void tick(); });
+      ctx.events.on('dataset.changed', () => { void tick(); });
 
       ctx.registry.registerWorkflowPort({
         id: WORKFLOW_PLUGIN_ID,
         enqueue: async (req) => {
+          if (phase === 'reconciling') await startup;
+          if (phase !== 'ready') throw new Error(startupError());
           const parsed = EnqueueJobInputSchema.safeParse(req);
           if (!parsed.success) throw new Error(formatZodError(parsed.error.issues));
           const checkpoint = req.relayCheckpoint === undefined ? undefined : AutoRelayCheckpointSchema.parse(req.relayCheckpoint);
@@ -130,7 +173,7 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
           return { body: { ok: true, items: s.items, counts: s.counts, paused: s.paused, pauseReason: s.pauseReason } };
         },
       });
-      ctx.registerRoute({
+      registerQueueMutation({
         method: 'POST',
         path: '/queue',
         handler: async (req) => {
@@ -153,7 +196,7 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
           }
         },
       });
-      ctx.registerRoute({
+      registerQueueMutation({
         method: 'POST',
         path: '/grid-enqueue',
         handler: async (req) => {
@@ -174,7 +217,7 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
           }
         },
       });
-      ctx.registerRoute({
+      registerQueueMutation({
         method: 'POST',
         path: '/pause',
         handler: async (req) => {
@@ -183,7 +226,7 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
           return { body: { ok: true, state: await scheduler.pause(parsed.data.reason) } };
         },
       });
-      ctx.registerRoute({
+      registerQueueMutation({
         method: 'POST',
         path: '/resume',
         handler: async (req) => {
@@ -192,7 +235,7 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
           return { body: { ok: true, state: await scheduler.resume(parsed.data.resetCircuitBreaker ?? true) } };
         },
       });
-      ctx.registerRoute({
+      registerQueueMutation({
         method: 'POST',
         path: '/queue/:id/cancel',
         handler: async (req) => {
@@ -206,7 +249,7 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
           return { body: { ok: true, item } };
         },
       });
-      ctx.registerRoute({
+      registerQueueMutation({
         method: 'POST',
         path: '/queue/:id/prioritize',
         handler: async (req) => {
@@ -214,7 +257,7 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
           return res.ok ? { body: { ok: true, item: res.item } } : { status: res.status ?? 400, body: { ok: false, error: res.error } };
         },
       });
-      ctx.registerRoute({
+      registerQueueMutation({
         method: 'POST',
         path: '/notify-test',
         handler: async (req) => {
@@ -251,13 +294,14 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
       ctx.registerDiagnostic((): PluginDiagnosticItem[] => {
         const snap = scheduler.getSnapshot();
         const settings = readSettings(ctx);
+        const startupFailed = phase === 'failed';
         const items: PluginDiagnosticItem[] = [
           {
             id: `${WORKFLOW_PLUGIN_ID}:queue`,
             label: '工作流自动化调度队列',
-            ok: !snap.circuitBreaker.tripped,
-            severity: snap.circuitBreaker.tripped ? 'warning' : 'ok',
-            detail: snap.circuitBreaker.tripped
+            ok: !startupFailed && !snap.circuitBreaker.tripped,
+            severity: startupFailed ? 'error' : snap.circuitBreaker.tripped ? 'warning' : 'ok',
+            detail: startupFailed ? startupError() : snap.circuitBreaker.tripped
               ? notifier.redactSensitiveText(snap.circuitBreaker.reason || '已触发连续失败熔断')
               : `队列共 ${snap.counts.total} 项（运行中 ${snap.counts.running} / 排队中 ${snap.counts.queued} / 累计 ${snap.totalSpentCu.toFixed(1)}/${snap.maxTotalCuBudget} CU）`,
           },
@@ -285,8 +329,7 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
         return items;
       });
 
-      if (!opts.disableInterval) ctx.registerInterval(() => scheduler.tick(), opts.tickIntervalMs ?? 5_000);
-      await scheduler.reconcileOnStartup();
+      if (!opts.disableInterval) ctx.registerInterval(tick, opts.tickIntervalMs ?? 5_000);
     },
   });
 }

@@ -145,6 +145,17 @@ export class ColabLedgerStore {
     return { ...this.defaults };
   }
 
+  hasConfirmedNoBillableRecords(): boolean {
+    if (this.data.managed.length || this.data.pendingAllocations.length) return false;
+    try {
+      const stored = JSON.parse(fs.readFileSync(this.ledgerFile, 'utf8')) as Partial<LedgerDiskShape>;
+      return stored.version === 1 && Array.isArray(stored.managed) && stored.managed.length === 0 &&
+        (stored.pendingAllocations === undefined || (Array.isArray(stored.pendingAllocations) && stored.pendingAllocations.length === 0));
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ENOENT';
+    }
+  }
+
   listManaged(): ManagedSessionRecord[] {
     return this.data.managed.map((m) => ({ ...m, policy: { ...m.policy }, guardWarnings: [...m.guardWarnings] }));
   }

@@ -9,12 +9,14 @@ import { describe, expect, it } from 'vitest';
 import type { ComputeSession } from '@nova/plugin-sdk';
 import { QuitGuardModal } from '../src/components/QuitGuardModal.js';
 import { createQuitGuardController, runQuitGuardCheck } from '../src/components/quitGuardCheck.js';
+import { getQuitSessionProtection, recheckQuitStopTargets } from '../src/components/quitGuardSessions.js';
 import { EventStreamProvider } from '../src/lib/eventStream.js';
 import { ToastProvider } from '../src/lib/toast.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MODAL_PATH = path.resolve(HERE, '../src/components/QuitGuardModal.tsx');
 const CHECK_PATH = path.resolve(HERE, '../src/components/quitGuardCheck.ts');
+const SESSIONS_PATH = path.resolve(HERE, '../src/components/quitGuardSessions.ts');
 const FORBIDDEN_STATUS_LITERALS = new Set(['ACTIVE_RUN_STATUSES', 'preflight', 'downloading', 'starting', 'running', 'stopping']);
 const MODAL_JS = ts.transpileModule(fs.readFileSync(MODAL_PATH, 'utf8'), {
   fileName: 'QuitGuardModal.tsx', compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
@@ -50,15 +52,15 @@ const isTypeOnlyImport = (decl: ts.ImportDeclaration): boolean => {
 
 interface VNode { type: unknown; props?: Record<string, unknown> }
 interface Btn { disabled: boolean; onClick?: () => unknown }
-interface SessionsReply { sessions: ComputeSession[]; errors: { providerId: string; error: string }[] }
+interface SessionsReply { complete?: boolean; sessions: ComputeSession[]; errors: { providerId: string; error: string }[] }
 interface HarnessOpts {
   fetchSessions: (call: number) => Promise<SessionsReply> | SessionsReply;
   onStop?: (session: ComputeSession) => Promise<void> | void;
   confirmQuit?: () => Promise<void> | void;
 }
 
-const mkSession = (name: string): ComputeSession => ({ id: `id-${name}`, name, providerId: 'fixture', hardware: 'L4', status: 'running' });
-const OLD_A_REPLY: SessionsReply = { sessions: [mkSession('old-A')], errors: [{ providerId: 'other', error: 'offline' }] };
+const mkSession = (name: string): ComputeSession => ({ id: `id-${name}`, name, providerId: 'fixture', hardware: 'L4', status: 'running', accountId: 'test-account', endpoint: `test-${name}`, startedAt: '2026-12-26T12:00:00.000Z' });
+const OLD_A_REPLY: SessionsReply = { complete: true, sessions: [mkSession('old-A')], errors: [{ providerId: 'other', error: 'offline' }] };
 const deferred = <T = void>() => { let resolve!: (v: T) => void; return { promise: new Promise<T>((r) => { resolve = r; }), resolve }; };
 const tick = async (): Promise<void> => { for (let i = 0; i < 6; i += 1) await Promise.resolve(); await new Promise<void>((r) => setImmediate(r)); };
 const isVNode = (v: unknown): v is VNode => typeof v === 'object' && v !== null && 'type' in v;
@@ -70,7 +72,7 @@ function createModalHarness(opts: HarnessOpts) {
   const cleanups: ((() => void) | undefined)[] = [];
   const stops: string[] = [];
   const toasts: { level: string; title: string; detail?: string }[] = [];
-  let [ix, effectIx, confirmCalls, sessionCalls] = [0, 0, 0, 0];
+  let [ix, effectIx, confirmCalls, cancelCalls, sessionCalls] = [0, 0, 0, 0, 0];
   let pending: (() => void)[] = [];
   let quitHandler: (() => void) | null = null;
   const subscribe = () => () => {};
@@ -100,8 +102,12 @@ function createModalHarness(opts: HarnessOpts) {
     '../lib/eventStream.js': { useEventStream: () => ({ subscribe }) },
     '../lib/toast.js': { useToast: () => ({ toast }) },
     './quitGuardCheck.js': { createQuitGuardController },
+    './quitGuardSessions.js': { getQuitSessionProtection, recheckQuitStopTargets },
     '../lib/desktopBridge.js': {
       setCloseToTray: () => {},
+      cancelDesktopQuit: async () => { cancelCalls += 1; },
+      getDesktopQuitRequest: () => 'test-request',
+      validateDesktopQuitRequest: async () => true,
       onDesktopQuitRequested: async (fn: () => void) => { quitHandler = fn; return () => { if (quitHandler === fn) quitHandler = null; }; },
       confirmDesktopQuit: async () => { confirmCalls += 1; await opts.confirmQuit?.(); },
     },
@@ -141,7 +147,7 @@ function createModalHarness(opts: HarnessOpts) {
   return {
     render, triggerQuit: () => quitHandler?.(),
     unmount: () => { for (let i = 0; i < cleanups.length; i += 1) { cleanups[i]?.(); cleanups[i] = undefined; } },
-    stops, toasts, getConfirmCalls: () => confirmCalls,
+    stops, toasts, getConfirmCalls: () => confirmCalls, getCancelCalls: () => cancelCalls,
   };
 }
 
@@ -221,12 +227,12 @@ describe('QuitGuardModal React 19 render, 0012 bindings, interactive behavior, a
     expect([h1.stops, h1.getConfirmCalls()]).toEqual([[], 0]);
 
     pending.onClose(); await tick();
-    retryGate.resolve({ sessions: [mkSession('late-X')], errors: [] }); await tick();
-    expect([h1.render().open, h1.stops, h1.getConfirmCalls()]).toEqual([false, [], 0]);
+    retryGate.resolve({ complete: true, sessions: [mkSession('late-X')], errors: [] }); await tick();
+    expect([h1.render().open, h1.stops, h1.getConfirmCalls(), h1.getCancelCalls()]).toEqual([false, [], 0, 1]);
     h1.unmount();
 
     const confirmGate = deferred();
-    const h2 = await bootModal({ fetchSessions: (n) => (n === 1 ? OLD_A_REPLY : { sessions: [], errors: [] }), confirmQuit: () => confirmGate.promise });
+    const h2 = await bootModal({ fetchSessions: (n) => (n === 1 ? OLD_A_REPLY : { complete: true, sessions: [], errors: [] }), confirmQuit: () => confirmGate.promise });
     const before = h2.render();
     const oldStop2 = before.buttons['全部停卡并退出']!.onClick!;
     before.buttons['重试核查']!.onClick!(); await tick();
@@ -239,7 +245,7 @@ describe('QuitGuardModal React 19 render, 0012 bindings, interactive behavior, a
 
   it('binds fresh valid results strictly to latest session, handles explicit quit failure, and aborts stops on unmount', async () => {
     const stopGate = deferred();
-    const h1 = await bootModal({ fetchSessions: (n) => (n === 1 ? OLD_A_REPLY : { sessions: [mkSession('fresh-B')], errors: [] }), onStop: () => stopGate.promise });
+    const h1 = await bootModal({ fetchSessions: (n) => (n === 1 ? OLD_A_REPLY : { complete: true, sessions: [mkSession('fresh-B')], errors: [] }), onStop: () => stopGate.promise });
     const epoch1 = h1.render();
     const [staleStopA, staleExplicitA] = [epoch1.buttons['全部停卡并退出']!.onClick!, epoch1.buttons['保留会话并退出']!.onClick!];
     epoch1.buttons['重试核查']!.onClick!(); await tick();
@@ -257,7 +263,7 @@ describe('QuitGuardModal React 19 render, 0012 bindings, interactive behavior, a
 
     let attempt = 0;
     const h2 = await bootModal({
-      fetchSessions: (n) => (n === 1 ? OLD_A_REPLY : { sessions: [mkSession('fresh-B')], errors: [] }),
+      fetchSessions: (n) => (n === 1 ? OLD_A_REPLY : { complete: true, sessions: [mkSession('fresh-B')], errors: [] }),
       confirmQuit: async () => { if (++attempt === 1) throw new Error('ipc denied'); },
     });
     h2.render().buttons['重试核查']!.onClick!(); await tick();
@@ -268,18 +274,18 @@ describe('QuitGuardModal React 19 render, 0012 bindings, interactive behavior, a
     expect([errView.open, errView.title, h2.toasts[0]?.title, errView.bodyText.includes('fresh-B'), errView.buttons['全部停卡并退出']]).toEqual([true, '退出前无法核查运行与计费状态', '退出确认失败，请重试', false, undefined]);
     await staleStopB(); await tick();
     await errView.buttons['仍要退出']!.onClick!(); await tick();
-    expect([h2.getConfirmCalls(), h2.stops, h2.render().open]).toEqual([2, [], false]);
+    expect([h2.getConfirmCalls(), h2.getCancelCalls(), h2.stops, h2.render().open]).toEqual([2, 0, [], false]);
     h2.unmount();
 
     const midGate = deferred();
-    const h3 = await bootModal({ fetchSessions: () => ({ sessions: [mkSession('B1'), mkSession('B2')], errors: [] }), onStop: () => midGate.promise });
+    const h3 = await bootModal({ fetchSessions: () => ({ complete: true, sessions: [mkSession('B1'), mkSession('B2')], errors: [] }), onStop: () => midGate.promise });
     const midPromise = h3.render().buttons['全部停卡并退出']!.onClick!(); await tick();
     h3.unmount(); midGate.resolve(); await midPromise; await tick();
     expect([h3.stops, h3.getConfirmCalls()]).toEqual([['B1'], 0]);
   });
 
   it('enforces static redlines on quitGuardCheck.ts and QuitGuardModal.tsx', () => {
-    for (const [filePath, kind] of [[CHECK_PATH, ts.ScriptKind.TS], [MODAL_PATH, ts.ScriptKind.TSX]] as const) {
+    for (const [filePath, kind] of [[CHECK_PATH, ts.ScriptKind.TS], [SESSIONS_PATH, ts.ScriptKind.TS], [MODAL_PATH, ts.ScriptKind.TSX]] as const) {
       const sf = parseFile(filePath, kind);
       const imports = collect(sf, ts.isImportDeclaration);
       const sdkImports = imports.filter((d) => ts.isStringLiteral(d.moduleSpecifier) && isPkg(d.moduleSpecifier.text, '@nova/plugin-sdk'));
@@ -292,7 +298,12 @@ describe('QuitGuardModal React 19 render, 0012 bindings, interactive behavior, a
           expect(isPkg(arg.text, '@nova/plugin-sdk') || isPkg(arg.text, 'zod')).toBe(false);
       }
       const ids = collect(sf, ts.isIdentifier).map((id) => id.text);
-      expect([ids.includes('setInterval'), ids.includes('ACTIVE_RUN_STATUSES'), collect(sf, ts.isStringLiteralLike).some((l) => l.text.includes('setInterval') || l.text.includes('/api/core/runs') || FORBIDDEN_STATUS_LITERALS.has(l.text))]).toEqual([false, false, false]);
+      const computeStatusNames = new Set(['runningComputeSessionStatus', 'computeSessionStatuses']);
+      const hasForbiddenStatus = (literal: ts.StringLiteralLike): boolean =>
+        FORBIDDEN_STATUS_LITERALS.has(literal.text)
+        && !(filePath === SESSIONS_PATH && ['starting', 'running', 'stopping'].includes(literal.text)
+          && hasAncestor(literal, (n) => ts.isVariableDeclaration(n) && computeStatusNames.has(n.name.getText(sf))));
+      expect([ids.includes('setInterval'), ids.includes('ACTIVE_RUN_STATUSES'), collect(sf, ts.isStringLiteralLike).some((l) => l.text.includes('setInterval') || l.text.includes('/api/core/runs') || hasForbiddenStatus(l))]).toEqual([false, false, false]);
     }
     const modalReact = collect(parseFile(MODAL_PATH, ts.ScriptKind.TSX), ts.isImportDeclaration).find((d) => ts.isStringLiteral(d.moduleSpecifier) && d.moduleSpecifier.text === 'react');
     const hooks = modalReact?.importClause?.namedBindings && ts.isNamedImports(modalReact.importClause.namedBindings) ? modalReact.importClause.namedBindings.elements.map((e) => e.name.text).sort() : [];

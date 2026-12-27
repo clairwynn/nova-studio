@@ -50,6 +50,7 @@ export async function evaluateComputeGate(
   notifier: WorkflowNotifierPort,
   item: WorkflowQueueItem,
   settings: WorkflowSettings,
+  signal?: AbortSignal,
 ): Promise<ComputeGateResult> {
   const providerId = typeof item.payload.providerId === 'string' && item.payload.providerId.trim()
     ? item.payload.providerId.trim()
@@ -61,7 +62,7 @@ export async function evaluateComputeGate(
       blockReason: providerId ? `未找到指定的算力提供器：${providerId}` : '未启用算力池插件，禁止盲目发车',
     };
   }
-  return inspectProviderOverview(provider, notifier, item, settings);
+  return inspectProviderOverview(provider, notifier, item, settings, signal);
 }
 
 export type DispatchLookupResult =
@@ -145,12 +146,15 @@ export function createDefaultExecutor(
       return validateDatasetAvailability(ctx, item.payload);
     },
     verifyRelayCheckpoint: (item, checkpoint) => resolveWorkload(item)?.verifyRelayCheckpoint?.(checkpoint),
-    dispatchJob: async ({ item, attempt, idempotencyKey, resumeCheckpointPath, accountId }) => {
+    dispatchJob: async ({ item, attempt, idempotencyKey, resumeCheckpointPath, accountId, signal }) => {
+      const stopped = { accepted: false, runId: '', error: '工作流已停用，未提交本次训练' };
+      if (signal?.aborted) return stopped;
       const workload = resolveWorkload(item);
       if (!workload) return { accepted: false, runId: '', error: '等待炼丹插件启用（未注册训练工作负载服务）' };
       const engine = resolveEngine(item);
       if (!engine) return { accepted: false, runId: '', error: '等待炼丹插件启用（未检测到可用训练引擎）' };
       const dsCheck = await validateDatasetAvailability(ctx, item.payload);
+      if (signal?.aborted) return stopped;
       if (!dsCheck.available) return { accepted: false, runId: '', error: dsCheck.reason || '未选择有效数据集，请先选择可用数据集' };
       const reqProvider = typeof item.payload.providerId === 'string' && item.payload.providerId.trim()
         ? item.payload.providerId.trim()
@@ -170,6 +174,7 @@ export function createDefaultExecutor(
       if (!resolvedProfileId) {
         try {
           const profiles = typeof engine.listModelProfiles === 'function' ? await engine.listModelProfiles() : [];
+          if (signal?.aborted) return stopped;
           const firstProfile = profiles?.[0]?.id;
           if (typeof firstProfile === 'string' && firstProfile.trim()) {
             resolvedProfileId = firstProfile.trim();
@@ -199,6 +204,10 @@ export function createDefaultExecutor(
         accountId: approvedAccountId,
         expectedAccountId: approvedAccountId,
       };
+      if (signal?.aborted) return stopped;
+      if (isTrainingWorkloadActive() === false || resolveWorkload(item) !== workload) {
+        return { accepted: false, runId: '', error: '训练工作负载已变动，请重新核查' };
+      }
       const res = await workload.startTraining(payload, {
         idempotencyKey, expectedAccountId: approvedAccountId, ...(item.relayCheckpoint ? { relayCheckpoint: item.relayCheckpoint } : {}),
       });

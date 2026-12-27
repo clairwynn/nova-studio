@@ -1,4 +1,5 @@
 import type {
+  ComputeConfirmedRelease,
   ComputeOverview,
   ComputeSession,
   ExecOptions,
@@ -49,6 +50,7 @@ export interface ColabDriver {
   switchAccount(targetId: string): Promise<SavedAccountMeta>;
   removeAccount(targetId: string): Promise<void>;
   getOverview(bypassCache?: boolean): Promise<ComputeOverview>;
+  getKnownEmptySessionsOverview?(): ComputeOverview | null;
   getPoolSummary(fresh?: boolean): Promise<PoolSummary>;
   selectBestAccountForTier(tier: GpuTier, opts?: SelectBestAccountForTierOptions): AccountRoutingResult;
   autoSelectAccount(opts?: AutoSelectAccountOptions): Promise<AutoSelectAccountResult>;
@@ -59,6 +61,7 @@ export interface ColabDriver {
   listPendingAllocations?(): PendingAllocationRecord[];
   reconcilePendingAllocations?(accountId?: string): Promise<PendingReconcileReport>;
   cancelProvision(taskId: string): boolean;
+  stopConfirmedSession?(request: ComputeConfirmedRelease): Promise<void>;
   stopSession(
     target: Pick<ComputeSession, 'name' | 'endpoint' | 'accountId'>,
     reason?: 'user' | 'cli' | 'cost_guard',

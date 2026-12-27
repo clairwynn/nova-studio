@@ -16,13 +16,21 @@ export class WorkflowQueueStore {
   readonly filePath: string;
   private state: PersistedWorkflowState;
 
-  constructor(private readonly dataDir: string, private readonly now: () => number = () => Date.now()) {
-    fs.mkdirSync(dataDir, { recursive: true });
+  constructor(
+    private readonly dataDir: string,
+    private readonly now: () => number = () => Date.now(),
+    { deferRecovery = false }: { deferRecovery?: boolean } = {},
+  ) {
     this.filePath = path.join(dataDir, 'workflow-queue.json');
-    this.state = this.load();
+    this.state = this.load(!deferRecovery);
   }
 
-  private load(): PersistedWorkflowState {
+  reloadForActivation(): void {
+    this.state = this.load(true);
+  }
+
+  private load(recover: boolean): PersistedWorkflowState {
+    if (recover) fs.mkdirSync(this.dataDir, { recursive: true });
     if (!fs.existsSync(this.filePath)) return createInitialState(this.now());
     try {
       const parsed = PersistedStateSchema.safeParse(JSON.parse(fs.readFileSync(this.filePath, 'utf8')));
@@ -30,7 +38,9 @@ export class WorkflowQueueStore {
     } catch {
       // fall through to backup + clean state
     }
-    try { fs.renameSync(this.filePath, `${this.filePath}.corrupt.${this.now()}`); } catch { /* ignore */ }
+    if (recover) {
+      try { fs.renameSync(this.filePath, `${this.filePath}.corrupt.${this.now()}`); } catch { /* ignore */ }
+    }
     return createInitialState(this.now());
   }
 

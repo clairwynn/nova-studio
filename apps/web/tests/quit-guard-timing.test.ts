@@ -73,7 +73,7 @@ async function withProvider(
   const reg = ctx.registry.registerComputeProvider({
     id: providerId, displayName: 'Mock Compute Provider',
     getOverview: async (opts) => ({
-      providerId, connected: true, canMutate: true, accounts: [], forwards: [],
+      providerId, connected: true, canMutate: true, accounts: [], forwards: [], sessionsFresh: true,
       sessions: await onGetOverview(Boolean(opts?.bypassCache)),
     }),
     acquire: async () => { throw new Error('acquire unused'); },
@@ -258,7 +258,7 @@ describe('quit guard sessions-first timing against real createNovaServer', () =>
         seedRun(ctx, 'err-slow-downloading', 'downloading');
         throw new Error('wsl_unavailable');
       }, async (release) => withTrackedGuard(ctx, {}, async (h) => {
-        const expected = stateOf(2, { providerErrors: [{ providerId: 'ext.mock-compute', error: 'wsl_unavailable' }] });
+        const expected = stateOf(2, { sessionsIncomplete: true, providerErrors: [{ providerId: 'ext.mock-compute', error: '无法读取算力会话' }] });
         expectPromptBlocked(h, await h.controller.checkBeforeQuit(), expected);
         expect(release).toHaveBeenCalledTimes(0);
       }));
