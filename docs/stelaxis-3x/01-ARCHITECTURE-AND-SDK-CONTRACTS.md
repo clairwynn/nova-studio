@@ -8,10 +8,10 @@
 
 | 类别 | 旧标识（3.0 基线） | 新标识（Stelaxis 3.x） |
 | :--- | :--- | :--- |
-| 显示名称 / 窗口标题 | `星枢 Nova Studio` | `Stelaxis` |
+| 显示名称 / 窗口标题 | `星枢 Nova Studio`（`tauri.conf.json:3,15`） | `Stelaxis` |
 | Tauri 应用 ID | `studio.nova.desktop`（`tauri.conf.json:5`） | `app.stelaxis.desktop` |
-| Tauri 健康探测与托盘文案 | `main.rs` 第 `44/142/199` 行 `is_nova_kernel_healthy`、第 `61` 行 `"Nova Studio"`、第 `70` 行 `NovaStudio\data`、第 `239` 行 `nova://request-quit`、第 `287` 行 `显示星枢 Nova Studio`、第 `294` 行 `星枢 · Nova Studio`、第 `339` 行 `failed to build Nova Studio desktop shell` | 统一改为 `Stelaxis` / `stelaxis://request-quit` / `is_stelaxis_kernel_healthy`（同步服务端 `/api/core/health` 返回体） |
-| 外部 HTTP `User-Agent` | `Nova-Studio-2.0`（原 `engine-headless-lora/src/server.ts:99`） | `Stelaxis/3.0` |
+| Tauri 壳标识与文案（P20 已拆为 `main.rs` + `sidecar.rs`） | `main.rs` 第 `22/23/58/65/72/80-85/91/108/114-115/148/166/178/201/238/266/269/272/289` 行（含 `nova-main`、`nova://request-quit`、`NOVA_DESKTOP_NONINTERACTIVE`、`NovaStudio/logs`、`星枢 · Nova Studio`、`显示星枢 Nova Studio`、`nova-kernel-supervisor`）；`sidecar.rs` 第 `17/75/84/90/170/193/210-214/225/283/286/291` 行（含 `NOVA_KERNEL_READY`、`NovaStudio/data`、`NOVA_*`、`nova-kernel-stdout`、`"Nova Studio"`） | 统一改为 `Stelaxis` / `stelaxis-*` / `stelaxis://request-quit` / `STELAXIS_*`（同步 `/api/core/health` 与 `apps/server/src/serverVersion.ts:7` 的 `'nova-studio' \| 'nova-studio-runtime'`） |
+| 外部 HTTP `User-Agent` | `Nova-Studio-2.0`（原 `engine-headless-lora/src/server.ts:105`） | `Stelaxis/3.0` |
 | 安装包文件名 | `NovaStudio-<ver>-win-x64-setup.exe` | `Stelaxis-<ver>-win-x64-setup.exe` |
 | npm 作用域 | `@nova/plugin-sdk`、`@nova/ui`、`@nova/core` | `@stelaxis/plugin-sdk`、`@stelaxis/ui`、`@stelaxis/core` |
 | 官方插件 ID 前缀 | `nova.*` | `stelaxis.*` |
@@ -22,7 +22,7 @@
 | CSS 自定义属性前缀 | `--nova-*` | `--stelaxis-*` |
 | 遥测与下载行标记 | `__NOVA_TELEMETRY__`、`__NOVA_DL__` | `__STELAXIS_TELEMETRY__`、`__STELAXIS_DL__` |
 | 环境变量与协议标记 | `NOVA_*`（含 `NOVA_DRIVE_*`、`NOVA_POLL:`、`NOVA_GRACEFUL_STOP_STATUS=`、`nova_check_safetensors`、`nova_is_model_rel`） | `STELAXIS_*` / `stelaxis_*` |
-| 远端目录、日志与自有 XDG 状态路径 | `/content/.nova_graceful_stop`、`/root/.nova-studio/...`、`[nova-studio]`、`${XDG_DATA_HOME:-$HOME/.local/share}/nova-studio/accounts/...` | `/content/.stelaxis_graceful_stop`、`/root/.stelaxis/...`、`[stelaxis]`、`${XDG_DATA_HOME:-$HOME/.local/share}/stelaxis/accounts/...`（严禁修改外部 `google-colab-cli` 自有状态目录） |
+| 远端目录、日志与自有 XDG 状态路径 | `/content/.nova_graceful_stop`、`/root/.nova-studio/...`、`[nova-studio]`（含 `provisionerOps.ts:20`）、`${XDG_DATA_HOME:-$HOME/.local/share}/nova-studio/accounts/...` | `/content/.stelaxis_graceful_stop`、`/root/.stelaxis/...`、`[stelaxis]`、`${XDG_DATA_HOME:-$HOME/.local/share}/stelaxis/accounts/...`（严禁修改外部 `google-colab-cli` 自有状态目录） |
 | 清单与用户插件目录 | `nova.plugin.json`、`data/user-plugins` | `stelaxis.plugin.json`、`data/user-plugins` |
 
 > 说明：远端协议前缀更名时，`stelaxis_train` 与 `stelaxis.training-engine` 同步切换；自定义脚本模板同步输出 `__STELAXIS_TELEMETRY__` 与 `STELAXIS_*` 变量。
@@ -39,7 +39,7 @@
 | `engine-headless-lora/src/configCompiler.ts`、`configValidation.ts`、`quantizeConfig.ts` | `training-engine/src/config/` | 重写：改为 `StelaxisTrainConfig` v3 校验与编译 |
 | `engine-headless-lora/src/profile*.ts`、`profiles/*.json` | `training-engine/src/packs/` | 重写：升级为 `BaseModelPack` + 热导入清单 |
 | `engine-headless-lora/src/vramEstimator.ts` | `training-engine/src/config/vramEstimator.ts` | 保留并扩展：支持视频/修图/分布式/Offload |
-| `engine-headless-lora/src/diagnostics.ts`（`[P16 基线]`） | `training-engine/src/telemetry/diagnostics.ts` | 重写：删除全部修改建议字段，仅保留 `code`/`title`/`fact` |
+| `engine-headless-lora/src/diagnostics.ts`（3.0 基线） | `training-engine/src/telemetry/diagnostics.ts` | 重写：删除全部修改建议字段，仅保留 `code`/`title`/`fact` |
 | `engine-headless-lora/src/scriptBuilder.ts`、`security.ts`、`repoUrlGuard.ts` | `training-engine/src/runtime/` | 保留安全校验，启动目标切换至自研 `stelaxis_train` |
 | `engine-custom-script/src/builtinTemplates.ts`、`templates.ts`、`templateRunner.ts`、`templateScripts.ts` | `training-engine/src/scriptMode/` | 迁入并扩充：增加伴随配置文件上传与真实权重校验 |
 | `engine-custom-script/src/envBuilder.ts`、`launchWrapper.ts` | `training-engine/src/scriptMode/envBuilder.ts` | 迁入：变量前缀改 `STELAXIS_*`，支持脱敏占位符 |
@@ -52,8 +52,8 @@
 ### 2.2 `plugins/trainer-studio`（显示名：`训练`）
 
 - 删除：`Step1DatasetModel.tsx` 中模型与预设混排逻辑、旧 `AdvancedParamsDrawer.tsx`、`ProfileImportModal.tsx`（模型包管理移至 `设置 / 插件 → 训练引擎`）、旧 `yamlParser.ts` 与所有自动修复逻辑。
-- 重构：`ui/` 按 4 独立步骤与专注监控台重写（见 03 号文档）；拆瘦超 300 行文件 `trainRunner.ts`、`trainLaunch.ts`、`runIntervention.ts`（见 08 号文档）。
-- 保留并加固：`policy.ts`（`shouldAutoStopAfterFinish()`）、`sessionReleaseGuard.ts`、`safetensorsCheck.ts`、以及 `[P14–P15 基线]` 模块 `preflight.ts`、`assetPrep.ts`、`checkpointSync.ts`、`delivery.ts`（产物落盘清单与脱敏逻辑）。
+- 重构：`ui/` 按 4 独立步骤与专注监控台重写（见 03 号文档）；拆瘦 7 个超 300 行文件（详见 08 号文档 §4）。
+- 保留并加固：`policy.ts`（`shouldAutoStopAfterFinish()`）、`sessionReleaseGuard.ts`、`safetensorsCheck.ts`、以及 3.0 基线已有模块 `preflight.ts`、`assetPrep.ts`、`checkpointSync.ts`、`delivery.ts`（产物落盘清单与脱敏逻辑）。
 - 数据策略：不写旧版预设、自定义脚本模板、模型画像与设置的迁移代码；若本机同时存在旧库 `data/nova.db`，首次启动时**仅以只读方式导入 `runs` 与 `run_events` 表记录**进 `data/stelaxis.db`，凡 `engineId` 属于已退役 ID（`nova.engine-headless-lora`、`nova.engine-custom-script`、`nova.trainer-studio`）的记录标记 `legacyReadOnly: true`，仅在历史抽屉供只读查看日志与输出路径。
 
 ### 2.3 `dataset-studio` 物理拆分为 3 个插件
@@ -69,7 +69,7 @@
 - `plugins/workload-comfyui`（`ComfyUI`）：目录不变，扩充云端快照、磁盘保护、双向备份、隧道重连、依赖体检与运行中热装（04 号文档）。
 - `plugins/storage-cloud`（`模型与存储`）：目录不变，升级为 4 标签页、无云盘模式与产物库（05 号文档）。
 - `plugins/workflow-automation`（`任务队列`）：目录不变，升级为 3 标签页、多阶段流水线、网格实验与无云盘掉卡接力（07 号文档）。
-- `plugins/provider-colab`（`云端算力`）：目录不变，拆瘦 7 个超 300 行文件并适配独占锁与余额未知状态（07、08 号文档）。
+- `plugins/provider-colab`（`云端算力`）：目录不变，拆瘦 9 个超 300 行文件并适配独占锁与余额未知状态（07、08 号文档）。
 - `plugins/workload-workspace`（`云端应用`）：仅定义接口占位，暂不创建业务实现目录（07 号文档）。
 
 ## 3. SDK v3 契约（`packages/plugin-sdk`）

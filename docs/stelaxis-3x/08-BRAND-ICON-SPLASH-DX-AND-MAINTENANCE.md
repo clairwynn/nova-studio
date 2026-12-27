@@ -39,40 +39,33 @@
 6. **更新检查与回退**：检查发布页新版本与校验和；安装包保留独立安装路径与数据目录隔离；引擎与外部插件升级失败自动回滚至上一可用版本。
 7. **全站状态组件一致**：所有异步页统一使用骨架块加载态、简短客观空态、带 `重试` 按钮的错误态，以及断线/离线顶部细状态条（SSE 断连期间自动显示，重连成功后消除）。
 
-## 4. 已知大文件拆分清单（严守 `< 300` 行）
+## 4. 已知大文件拆分清单（严守 `< 300` 行 · 基于 P20 `ba1c6f5`）
 
-当前仓库共有 **16 个业务源码文件超过 300 行**（含 `plugins/` 10 个、`packages/` 3 个、`apps/` 3 个），重构过程中必须全部拆解完毕：
+P20 完成后 `apps/desktop/src-tauri/src/`（`main.rs` 297、`sidecar.rs` 294、`quit_authorization.rs` 85）与 `packages/ui/src/components.tsx` 已在 300 行内；当前仓库实测共有 **36 个业务源码文件超过 300 行**（`plugins/` 28 个、`packages/` 4 个、`apps/` 4 个），重构过程中必须全部拆解至 `< 300` 行：
 
-### `plugins/provider-colab/src/`（7 个）
+### `plugins/`（28 个）
 
-| 原文件 | 当前行数 | 拆分方案 |
-| :--- | :---: | :--- |
-| `accountStore.ts` | 739 | 拆为 `accountStore.ts`（索引读写）、`accountKeyring.ts`（凭据隔离）、`accountValidation.ts`（结构与字段校验） |
-| `usageTracker.ts` | 517 | 拆为 `usageTracker.ts`（状态缓存与过期判定）、`usageParser.ts`（输出解析）、`usagePoller.ts`（定时刷新与退避） |
-| `execRunner.ts` | 498 | 拆为 `execRunner.ts`（调度与取消）、`execScriptWrap.ts`（脚本封装）、`execResultParse.ts`（退出码与输出解析） |
-| `wslHost.ts` | 429 | 拆为 `wslHost.ts`（WSL 探测与分发版）、`wslPaths.ts`（路径与状态表达）、`wslCliProbe.ts`（`colab` CLI 探测） |
-| `tunnelManager.ts` | 421 | 拆为 `tunnelManager.ts`（会话与端口台账）、`tunnelProcess.ts`（SSH 子进程与保活重连）、`tunnelHealth.ts`（本地探活） |
-| `costGuard.ts` | 329 | 拆为 `costGuardEval.ts`（纯函数评估与续期计算）、`costGuard.ts`（执行停卡与通知） |
-| `wslTransfer.ts` | 321 | 拆为 `wslTransfer.ts`（分片调度）、`wslChunkHash.ts`（SHA-256 核验与临时清理） |
+| 目录 | 超限文件（当前行数） | 拆分方向 |
+| :--- | :--- | :--- |
+| `provider-colab/src/`（9） | `accountStore.ts`（757）、`usageTracker.ts`（535）、`execRunner.ts`（498）、`wslHost.ts`（429）、`tunnelManager.ts`（421）、`costGuard.ts`（387）、`wslTransfer.ts`（321）、`driver.ts`（311）、`server.ts`（302） | 按凭据/校验、解析/轮询、脚本封装/结果解析、WSL 探测/路径、SSH 保活/探活、纯函数评估/执行、分片/哈希、路由/驱动拆分 |
+| `trainer-studio/src/`（7） | `client.tsx`（331）、`runIntervention.ts`（322）、`delivery.ts`（321）、`ui/useTrainerWizard.ts`（309）、`trainRunner.ts`（308）、`preflight.ts`（307）、`deliveryChunked.ts`（303） | 随 4 步页重构拆离 UI 与 Hook；拆出 `trainStagePrep` / `trainStageExec`、`runResume`、分片传输与清单构建子模块 |
+| `workload-comfyui/src/`（5） | `ui/useComfyState.ts`（334）、`comfyRunner.ts`（318）、`ui/ComfyRunningPanel.tsx`（317）、`comfyScripts.ts`（301）、`ui/comfyActions.ts`（301） | 按会话状态、启动/备份脚本、运行面板视图、动作派发拆分 |
+| `workflow-automation/src/`（4） | `scheduler.ts`（341）、`server.ts`（337）、`runLifecycle.ts`（323）、`client.tsx`（301） | 按队列调度、熔断接力、路由注册与 3 标签 UI 拆分 |
+| `dataset-studio/src/`（2） | `client.tsx`（342）、`CaptionBatchModal.tsx`（304） | 随数据集 3 插件拆分与两级相册重写下沉子组件与批量操作模块 |
+| `storage-cloud/src/`（1） | `sources.ts`（301） | 拆出源站 URL 规范化/SSRF 校验辅助模块 |
 
-### `plugins/trainer-studio/src/`（3 个）
-
-| 原文件 | 当前行数 | 拆分方案 |
-| :--- | :---: | :--- |
-| `trainRunner.ts` | 440 | 拆为 `trainRunner.ts`（主状态机）、`trainStagePrep.ts`（预检/传数据/拉模型）、`trainStageExec.ts`（安装/启动/监控衔接） |
-| `trainLaunch.ts` | 331 | 拆为 `trainLaunch.ts`（请求受理与锁）、`trainSpecBuild.ts`（构造 `StelaxisTrainConfig` 与运行上下文） |
-| `runIntervention.ts` | 315 | 拆为 `runIntervention.ts`（控制指令下发）、`runResume.ts`（断点核验与续训重构） |
-
-### `packages/` 与 `apps/`（6 个）
+### `packages/` 与 `apps/`（8 个）
 
 | 原文件 | 当前行数 | 拆分方案 |
 | :--- | :---: | :--- |
-| `packages/core/src/plugins/pluginManager.ts` | 774 | 拆为 `pluginManager.ts`（生命周期调度）、`pluginLoader.ts`（清单校验与模块加载）、`pluginInstall.ts`（热装/卸载/回滚） |
-| `packages/core/src/registry/capabilityRegistry.ts` | 358 | 拆为 `capabilityRegistry.ts`（能力注册表）、`resourceRefGuard.ts`（资源引用保护聚合） |
-| `packages/ui/src/components.tsx` | 482 | 拆为 `components/Button.tsx`、`components/Card.tsx`、`components/Dialog.tsx`、`components/Feedback.tsx` 与 `components/index.ts` |
-| `apps/server/src/app.ts` | 441 | 拆为 `app.ts`（Fastify 实例与插件挂载）、`sseHub.ts`（单条 SSE 连接池与事件广播）、`staticWeb.ts`（静态资源与响应头） |
-| `apps/server/src/controlApi.ts` | 332 | 拆为 `controlApi.ts`（核心与健康路由）、`pluginApi.ts`（插件生命周期与能力路由） |
-| `apps/desktop/src-tauri/src/main.rs` | 347 | 维持极薄壳（严禁业务逻辑），拆为 `main.rs`（入口与窗口事件）、`tray.rs`（托盘菜单与图标）、`sidecar.rs`（Node 子进程守护与健康探测） |
+| `packages/core/src/plugins/pluginManager.ts` | 989 | 拆为 `pluginManager.ts`（生命周期调度）、`pluginLoader.ts`（清单校验与模块加载）、`pluginInstall.ts`（热装/卸载/回滚） |
+| `packages/core/src/registry/capabilityRegistry.ts` | 371 | 拆为 `capabilityRegistry.ts`（能力注册表）、`resourceRefGuard.ts`（资源引用保护聚合） |
+| `packages/core/src/db/database.ts` | 327 | 拆出建表/迁移 SQL 定义至 `schema.ts` |
+| `packages/core/src/db/settingsStore.ts` | 316 | 拆出脱敏与版本冲突校验至 `settingsGuard.ts` |
+| `apps/server/src/app.ts` | 361 | 拆出静态资源响应与 SSE 广播辅助模块 |
+| `apps/server/src/controlApi.ts` | 355 | 拆为 `controlApi.ts`（核心与健康路由）、`pluginApi.ts`（插件生命周期与能力路由） |
+| `apps/web/src/components/QuitGuardModal.tsx` | 314 | 拆出活跃任务/会话列表渲染子组件 |
+| `apps/web/src/pages/PluginsPage.tsx` | 301 | 拆出插件详情/诊断操作区子组件 |
 
 ## 5. 已知问题清理与性能目标
 
@@ -93,14 +86,13 @@
 
 1. **SDK v3 稳定承诺**：公开 API 只限 `@stelaxis/plugin-sdk` 与 `@stelaxis/ui` 顶层导出；主版本不删除稳定接口，废弃字段至少保留 1 个次版本周期并给出迁移说明。
 2. **崩溃隔离与资源回收**：插件激活、路由handler、定时器与事件监听统一经 `PluginContext` 托管并设超时（激活 15s、停用 5s）；单个插件抛错仅将该插件标为 `error`，不影响宿主与其他插件运行；停用或热重载时自动释放全部路由、监听、定时器与注册能力。
-3. **开发工具链**（在根 `package.json` 现有脚本之外新增 7 个 `pnpm` 脚本）：
-   - `pnpm build:icons`（`node scripts/build-icons.mjs`）：从 `docs/stelaxis-3x/assets/` SVG 原稿生成全尺寸桌面图标与托盘图标。
-   - `pnpm plugin:create --id <vendor>.<name> --category <cat>`：生成标准 `stelaxis.plugin.json`、前后端入口、`esbuild.config.mjs`（自动将宿主共享库映射至 `globalThis.__STELAXIS_HOST__`）与 Vitest 测试模板。
-   - `pnpm plugin:verify <dir>`：离线检查清单 Schema、禁止 `stelaxis.*` 前缀、禁止跨插件或 `@stelaxis/core` 导入、禁止重复打包 `react/@stelaxis/ui`、禁止符号链接、包体上限、热启停泄漏。
-   - `pnpm plugin:pack <dir>`：打成可分发 `.zip` 包（过滤 `.map` 与 `node_modules`）。
-   - `pnpm audit:copy`（`node scripts/audit-ui-copy.mjs`）：执行文案、禁用词与静态约束扫描。
-   - `pnpm bench`（`node scripts/bench-runtime.mjs`）：运行冷启动、EOF 退出、RSS 与热重载泄漏基准。
-   - `pnpm release`：按顺序执行 `build:icons` → `verify` → `audit:copy` → `bench` → `stage:desktop` → NSIS Release 构建与校验和生成。
+3. **开发工具链**：
+   - P19–P20 已在根 `package.json` 内置：`pnpm plugin:create`（含兼容别名 `create-plugin`）、`pnpm plugin:verify`、`pnpm plugin:pack`；`scripts/` 已有 `audit-ui-copy.mjs`、`audit-ui-source.mjs`、`bench-runtime.mjs`。
+   - 3.x 需在根 `package.json` 补齐 4 个脚本，并将 `audit-ui-copy.mjs` 扩充 `09` 号文档规则 6–7：
+     - `pnpm build:icons`（`node scripts/build-icons.mjs`）：从 `docs/stelaxis-3x/assets/` SVG 原稿生成全尺寸桌面图标与托盘图标。
+     - `pnpm audit:copy`（`node scripts/audit-ui-copy.mjs`）：执行文案、禁用词与静态约束扫描。
+     - `pnpm bench`（`node scripts/bench-runtime.mjs`）：运行冷启动、EOF 退出、RSS 与热重载泄漏基准。
+     - `pnpm release`：按顺序执行 `build:icons` → `verify` → `audit:copy` → `bench` → `stage:desktop` → NSIS Release 构建与校验和生成。
    - **脚本 Shell 约束**：新增脚本优先写成跨平台 `.mjs`；Windows PowerShell 5.1 终端命令与 `.ps1` 脚本严禁使用 `&&` 或 `||`（多步改用 `;` 并检查 `$LASTEXITCODE`）。
 4. **清晰报错**：所有插件加载、清单校验与配置解析错误必须输出中文客观定位（包含具体文件名、字段路径、行号或期望类型）。
 5. **最小示例插件**：随仓库提供 1 个可直接运行与热装的外部示例插件目录（位于 `examples/hello-plugin/`），不混入正式打包产物。

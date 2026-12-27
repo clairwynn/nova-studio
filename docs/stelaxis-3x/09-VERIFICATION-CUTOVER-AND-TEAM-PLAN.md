@@ -75,15 +75,15 @@ CI 强制运行 `node scripts/audit-ui-copy.mjs`（退出码 `0` 才可合入）
 
 执行代码重构时，按以下清单一次性完成清理：
 
-- [ ] 全局替换旧命名空间：`@nova/*` → `@stelaxis/*`、`nova.*` → `stelaxis.*`、`__NOVA_*__` → `__STELAXIS_*__`、`--nova-*` → `--stelaxis-*`、`NOVA_*` → `STELAXIS_*`（含 `NOVA_DRIVE_*`、`NOVA_POLL:`、`NOVA_GRACEFUL_STOP_STATUS=`、`nova_check_safetensors`、`nova_is_model_rel`）、`data/nova.db` → `data/stelaxis.db`、`studio.nova.desktop` → `app.stelaxis.desktop`（`tauri.conf.json:5`）、`nova.plugin.json` → `stelaxis.plugin.json`、`User-Agent: Nova-Studio-2.0` → `Stelaxis/3.0`（原 `engine-headless-lora/src/server.ts:99`）。
-- [ ] 切换远端与本地状态路径：`/content/.nova_graceful_stop` → `/content/.stelaxis_graceful_stop`、`/root/.nova-studio/...` → `/root/.stelaxis/...`、`[nova-studio]` 日志前缀 → `[stelaxis]`、Stelaxis 自有 XDG 目录 `${XDG_DATA_HOME:-$HOME/.local/share}/nova-studio/accounts/...` → `stelaxis/accounts/...`（严禁改动外部 `google-colab-cli` 自有状态目录如 `~/.local/share/colab-playground/`）。
+- [ ] 全局替换旧命名空间：`@nova/*` → `@stelaxis/*`、`nova.*` → `stelaxis.*`、`__NOVA_*__` → `__STELAXIS_*__`、`--nova-*` → `--stelaxis-*`、`NOVA_*` → `STELAXIS_*`（含 `NOVA_KERNEL_READY`、`NOVA_DESKTOP_NONINTERACTIVE`、`NOVA_DRIVE_*`、`NOVA_POLL:`、`NOVA_GRACEFUL_STOP_STATUS=`、`nova_check_safetensors`、`nova_is_model_rel`）、`data/nova.db` → `data/stelaxis.db`、`studio.nova.desktop` → `app.stelaxis.desktop`（`tauri.conf.json:5`）、`nova.plugin.json` → `stelaxis.plugin.json`、`User-Agent: Nova-Studio-2.0` → `Stelaxis/3.0`（原 `engine-headless-lora/src/server.ts:105`）、`apps/server/src/serverVersion.ts:7` 的 `'nova-studio' | 'nova-studio-runtime'`。
+- [ ] 切换远端与本地状态路径：`/content/.nova_graceful_stop` → `/content/.stelaxis_graceful_stop`、`/root/.nova-studio/...` → `/root/.stelaxis/...`、`[nova-studio]` 日志前缀（含 `provisionerOps.ts:20`）→ `[stelaxis]`、Stelaxis 自有 XDG 目录 `${XDG_DATA_HOME:-$HOME/.local/share}/nova-studio/accounts/...` → `stelaxis/accounts/...`（严禁改动外部 `google-colab-cli` 自有状态目录如 `~/.local/share/colab-playground/`）。
 - [ ] 删除目录：`plugins/engine-headless-lora`、`plugins/engine-custom-script`。
-- [ ] 更新 `pnpm-workspace.yaml`、`package.json`（补齐 `build:icons` / `plugin:*` / `audit:copy` / `bench` / `release`）、`scripts/stage-desktop-resources.mjs`（确保 9 实装插件的 `dist/*.mjs`、`runtime/stelaxis_train/` 与内置模型包全部随包打包，缺关键脚本立即报错退出）。
-- [ ] 更新 `apps/desktop/src-tauri/tauri.conf.json` 与 `main.rs`（含第 `44/142/199` 行 `is_nova_kernel_healthy`、第 `61` 行健康体 `"Nova Studio"`、第 `70` 行 `NovaStudio\data`、第 `77/151-153/174/177` 行 `NOVA_*`、第 `239` 行 `nova://request-quit`、第 `287` 行 `显示星枢 Nova Studio`、第 `294` 行 `星枢 · Nova Studio`、第 `339` 行 `failed to build Nova Studio desktop shell`），窗口与托盘辅助拆分遵守极薄壳原则。
+- [ ] 更新 `pnpm-workspace.yaml`、`package.json`（保留 P19 已有 `plugin:create` / `plugin:verify` / `plugin:pack`，补齐 `build:icons` / `audit:copy` / `bench` / `release`）、`scripts/stage-desktop-resources.mjs`（确保 9 实装插件的 `dist/*.mjs`、`runtime/stelaxis_train/` 与内置模型包全部随包打包，缺关键脚本立即报错退出）。
+- [ ] 更新 `apps/desktop/src-tauri/tauri.conf.json`（第 `3/5/15` 行）、`main.rs`（第 `22/23/58/65/72/80-85/91/108/114-115/148/166/178/201/238/266/269/272/289` 行）与 `sidecar.rs`（第 `17/75/84/90/170/193/210-214/225/283/286/291` 行），维持极薄壳原则。
 - [ ] 核对 9 实装插件清单：`apiVersion` 全部为 `"3"`，`dataset-tagger` 与 `dataset-collector` 的 `category` 为 `"dataset"`（与 `01` §3.1、`06` §1 一致）。
 - [ ] 更新 `ARCHITECTURE.md`、`README.md`、`README_EN.md`、`CONTRIBUTING.md`、`DISCLAIMER.md`、`docs/PLUGIN_DEVELOPMENT.md`（同步去除 AI 套话与说教词）；将 `docs/roadmap/` 下 8 份 3.0 阶段文档标记为「历史基线参考」，与 `docs/stelaxis-3x/` 明确隔离。
 - [ ] 确认代码库中无旧预设/旧模板/旧画像/旧设置迁移代码；仅保留首次启动若存在 `data/nova.db` 时只读导入 `runs` 与 `run_events`（退役 `engineId` 标记 `legacyReadOnly: true`）。
-- [ ] 确认 08 号文档 §4 所列全部 **16 个**超 300 行文件（`plugins/` 10 个 + `packages/` 3 个 + `apps/` 3 个）均已拆至 `< 300` 行，全仓 0 个业务源码文件超限。
+- [ ] 确认 08 号文档 §4 所列全部 **36 个**超 300 行文件（`plugins/` 28 个 + `packages/` 4 个 + `apps/` 4 个）均已拆至 `< 300` 行，全仓 0 个业务源码文件超限。
 
 ## 5. 多开发者并行分工排期
 
@@ -95,7 +95,7 @@ CI 强制运行 `node scripts/audit-ui-copy.mjs`（退出码 `0` 才可合入）
 | **M2** | B（训练内核） | `plugins/training-engine/`（TS 宿主 + `runtime/stelaxis_train/`） | 完成配置 schema、自定义脚本模式、钩子、遥测与控制协议、模型包热导入及 **W1** 模型包 |
 | **M2** | C（数据集 3 拆分） | `plugins/dataset-studio`、`dataset-tagger`、`dataset-collector` | 依赖 M1 契约，三插件可并行开发并验证停用降级 |
 | **M2** | D（存储与 ComfyUI） | `plugins/storage-cloud`、`plugins/workload-comfyui` | 依赖 M1 契约，完成无云盘模式、产物库、ComfyUI 4 项运行机制与热装 |
-| **M2** | E（算力与大文件拆分） | `plugins/provider-colab`、`plugins/workflow-automation` | 依赖 M1 契约，拆瘦 7 个大文件，完成任务队列 3 标签与熔断接力 |
-| **M3** | F（训练工作台前端） | `plugins/trainer-studio/` | 依赖 M2-B 引擎契约，拆瘦 3 个大文件，落地 4 步页、专注监控台与只读历史 |
+| **M2** | E（算力与大文件拆分） | `plugins/provider-colab`、`plugins/workflow-automation` | 依赖 M1 契约，拆瘦 `provider-colab` 9 个与 `workflow-automation` 4 个大文件，完成任务队列 3 标签与熔断接力 |
+| **M3** | F（训练工作台前端） | `plugins/trainer-studio/` | 依赖 M2-B 引擎契约，拆瘦 7 个大文件，落地 4 步页、专注监控台与只读历史 |
 | **M3** | B-扩展（模型包队列） | `runtime/stelaxis_train/model_packs/builtin/` | 并行交付 **W2 → W3 → W4 → W5** 全部模型包 |
 | **M4** | G（工具链与验收） | `examples/hello-plugin/`、测试套件、文案/性能脚本、发布打包 | 执行本文件第 1–4 节全部验收与 `pnpm release` 正式构建 |
