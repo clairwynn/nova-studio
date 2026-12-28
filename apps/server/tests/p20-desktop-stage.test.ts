@@ -10,7 +10,9 @@ import { atomicRuntime, checkedOutput, inspectStage, stagePackageMarker, writeRu
 
 const project = fileURLToPath(new URL('../../..', import.meta.url));
 const { buildPluginEntry } = createRequire(import.meta.url)('../../../scripts/build-plugins.mjs');
+import { trainingRoot, trainingFiles, codecs } from '../../../scripts/lib/desktop-plugin-resources.mjs';
 const names = [
+  'dataset-collector', 'dataset-tagger', 'training-engine',
   'dataset-studio', 'engine-custom-script', 'engine-headless-lora', 'provider-colab',
   'storage-cloud', 'trainer-studio', 'workflow-automation', 'workload-comfyui',
 ];
@@ -34,6 +36,13 @@ function write(relative: string, contents: string) {
 }
 
 function fixture() {
+  for (const file of trainingFiles) write(trainingRoot + '/' + file, 'fixture source');
+  const dep = 'plugins/dataset-studio/node_modules/@jsquash/webp/';
+  for (const file of ['package.json', ...Object.keys(codecs)]) {
+    const full = path.join(root, dep, file);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.copyFileSync(path.join(project, dep, file), full);
+  }
   for (const name of names) {
     const rel = 'plugins/' + name + '/stelaxis.plugin.json';
     const json = fs.readFileSync(path.join(project, rel), 'utf8');
@@ -68,7 +77,7 @@ function fixture() {
 }
 
 describe('P20 desktop runtime staging boundary', () => {
-  it('requires eight exact manifests, all fourteen entries, seven scripts and all five profiles', () => {
+  it('requires all official manifests, bundles, model packs and verified WebP codecs', () => {
     fixture();
     write('plugins/provider-colab/dist/server.mjs.map', 'fixture debug map');
     write('plugins/provider-colab/.env', 'synthetic marker');
@@ -77,17 +86,20 @@ describe('P20 desktop runtime staging boundary', () => {
     write('apps/web/dist/fixture.sqlite', 'unpublished test data');
     const { assets, pluginEntries } = planDesktopAssets(root, sdk);
     const files = [...assets.keys()];
-    expect(files.filter((name) => name.endsWith('/stelaxis.plugin.json'))).toHaveLength(8);
+    expect(files.filter((name) => name.endsWith('/stelaxis.plugin.json'))).toHaveLength(names.length);
     expect(files.filter((name) => /\/dist\/(client|server)\.mjs$/.test(name))).toEqual([]);
-    expect(pluginEntries.filter(({ role }) => role === 'server')).toHaveLength(8);
-    expect(pluginEntries.filter(({ role }) => role === 'client')).toHaveLength(6);
+    expect(pluginEntries.filter(({ role }) => role === 'server')).toHaveLength(names.length);
+    expect(pluginEntries.filter(({ role }) => role === 'client')).toHaveLength(names.length - 2);
     for (const { file, id, manifestFile, role, source, version } of pluginEntries) {
       const manifest = JSON.parse(fs.readFileSync(path.join(root, manifestFile), 'utf8'));
       expect({ id, version }).toEqual({ id: manifest.id, version: manifest.version });
       expect(file).toBe(path.posix.join(path.posix.dirname(manifestFile), manifest.entry[role]));
       expect(source).toMatch(new RegExp('/src/' + role + '\\.tsx?$'));
     }
-    expect(files.filter((name) => name.endsWith('.py'))).toHaveLength(7);
+    expect(files.filter((name) => name.includes('provider-colab/scripts/') && name.endsWith('.py'))).toHaveLength(7);
+    expect(files.filter((name) => name.endsWith('/pack.json'))).toHaveLength(3);
+    expect(files.filter((name) => name.endsWith('.wasm'))).toHaveLength(3);
+    expect(files.filter((name) => name.startsWith(trainingRoot+'/'))).toHaveLength(trainingFiles.length);
     expect(files.filter((name) => name.includes('/profiles/'))).toHaveLength(5);
     expect(files.some((name) => /\.map|\.env|node_modules|debug-Fixture|\.sqlite/.test(name))).toBe(false);
   });
@@ -97,6 +109,9 @@ describe('P20 desktop runtime staging boundary', () => {
     for (const rel of [
       'plugins/engine-custom-script/stelaxis.plugin.json',
       'plugins/dataset-studio/src/client.tsx',
+      trainingRoot + '/data/cache.py',
+      trainingRoot + '/model_packs/builtin/anima/adapter.py',
+      'plugins/dataset-studio/node_modules/@jsquash/webp/codec/dec/webp_dec.wasm',
       'plugins/engine-custom-script/src/server.ts',
       'plugins/provider-colab/scripts/stelaxis_bound_alloc.py',
       'plugins/engine-headless-lora/src/profiles/dit_generic.json',
@@ -209,6 +224,19 @@ describe('P20 desktop runtime staging boundary', () => {
 
     const undeclared = await buildWith('../../../modules/other.mjs');
     expect(() => verifyDesktopBundle(root, stage, file, undeclared, options)).toThrow(/未登记/);
+  });
+
+  it('ships only the named training data modules and refuses substituted codecs', () => {
+    fixture();
+    const stage = path.join(root,'candidate');
+    const safe = trainingRoot+'/data/cache.py';
+    write('candidate/'+safe,'# cache implementation');
+    expect(inspectStage(stage,new Set([safe]),[])).toEqual([safe]);
+    const leaked = trainingRoot+'/data/example.py';
+    write('candidate/'+leaked,'private');
+    expect(()=>inspectStage(stage,new Set([safe,leaked]),[])).toThrow(/不允许/);
+    write('plugins/dataset-studio/node_modules/@jsquash/webp/codec/dec/webp_dec.wasm','wrong bytes');
+    expect(()=>planDesktopAssets(root,sdk)).toThrow(/指纹/);
   });
 
   it('rejects a node executable or license outside the pinned distribution', async () => {

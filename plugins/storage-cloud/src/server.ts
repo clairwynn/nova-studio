@@ -5,10 +5,14 @@ import {
   type StorageCloudProvider,
 } from '@stelaxis/plugin-sdk';
 import { archiveArtifacts } from './artifactArchiver.js';
-import { evictCacheEntry, listCachedModels } from './cacheIndex.js';
+import { listCachedModels } from './cacheIndex.js';
 import { buildStorageFavorite } from './favoriteIdentity.js';
 import { createModelLibrary, toModelAssetSource } from './modelLibrary.js';
-import { executeRemoteDownload } from './remoteDownloader.js';
+import {artifactCatalog} from './artifacts.js';
+import {registerArtifacts} from './artifactRoutes.js';
+import {createTransfers} from './transfers.js';
+import {cacheOperations} from './cacheOperations.js';
+import {registerTransfers} from './storageRoutesV3.js';
 import { registerStorageRoutes } from './routes.js';
 import {
   buildCacheStatusResponse,
@@ -46,55 +50,40 @@ export default defineServerPlugin({
       finally { activeControllers.delete(ctrl); signal?.removeEventListener('abort', abort); }
     };
 
+    const transfers=createTransfers(ctx,library);
+    const catalog=artifactCatalog(ctx);
+    const cache=cacheOperations(ctx,library,transfers);
     const provider: StorageCloudProvider = {
       id: STORAGE_PLUGIN_ID,
       displayName: STORAGE_DISPLAY_NAME,
+      listSessionCache:cache.forSession,evictSessionCache:cache.evictForSession,
+      listArtifacts:catalog.list,readArtifactManifest:async id=>catalog.read(id),deleteArtifact:catalog.remove,
+      listModelSources:async()=>{
+        if(!active)return [];
+        const endpoint=readStorageSettings(ctx).hfEndpoint;
+        return library.list().flatMap(s=>{
+          const favorite=buildStorageFavorite(s,toModelAssetSource(s),endpoint);
+          return favorite?[favorite]:[];
+        });
+      },
       resolveStorageFavorite: async (id) => {
         if (!active) return null;
         const entry = library.get(id);
         return entry ? buildStorageFavorite(entry, toModelAssetSource(entry), readStorageSettings(ctx).hfEndpoint) : null;
       },
-      ensureAssetsOnSession: (req) => withActiveRequest(req.signal, async (signal) => {
-        const settings = readStorageSettings(ctx);
-        const computeProvider = ctx.registry.getComputeProvider(req.session?.providerId);
-        const result = await executeRemoteDownload({
-          computeProvider,
-          request: {
-            ...req,
-            signal,
-            onProgress: (progress) => { if (active && !signal.aborted) req.onProgress?.(progress); },
-            hfToken: req.hfToken ?? (readCoreHfToken(ctx) || undefined),
-            civitaiToken: req.civitaiToken ?? (settings.civitaiToken || undefined),
-          },
-          hfEndpoint: settings.hfEndpoint,
-          modelscopeToken: settings.modelscopeToken || undefined,
-          concurrency: settings.downloadConcurrency,
-          remoteCacheEnabled: settings.remoteCacheEnabled,
-          remoteCacheDir: settings.remoteCacheDir,
-          remoteCacheWriteBack: settings.remoteCacheWriteBack,
-          onEmitEvent: (ev) => { if (active && !signal.aborted) ctx.events.emit(ev); },
-          logger: ctx.logger,
-        });
-        if (
-          active && result.ok &&
-          (result.cacheHits > 0 ||
-            (settings.remoteCacheEnabled && settings.remoteCacheWriteBack && req.useRemoteCache !== false))
-        ) {
-          ctx.events.emit({ type: 'storage.cache.changed' });
-        }
-        return result;
-      }),
+      ensureAssetsOnSession: transfers.ensureAssetsOnSession,
+      enqueueDownloads:transfers.enqueueDownloads,
+      controlDownloadTask:transfers.controlDownloadTask,
+      uploadLocalToSession:transfers.uploadLocalToSession,
+      returnFile:transfers.returnFile,
+      getCacheMode:()=>readStorageSettings(ctx).cacheMode??'ephemeral',
+      getLocalCacheDirectory:()=>readStorageSettings(ctx).localCacheVolumeDir||undefined,
+      getRemoteCacheDirectory:()=>readStorageSettings(ctx).remoteCacheDir,
       listCachedModels: async () => {
         const { cacheDir, shouldInspect } = resolveManageableCacheRoot(readStorageSettings(ctx));
         return shouldInspect ? listCachedModels(cacheDir) : [];
       },
-      evictCacheEntry: async (key) => {
-        const { cacheDir, shouldInspect } = resolveManageableCacheRoot(readStorageSettings(ctx));
-        if (!shouldInspect) return false;
-        const evicted = evictCacheEntry(cacheDir, key);
-        if (evicted) ctx.events.emit({ type: 'storage.cache.changed' });
-        return evicted;
-      },
+      evictCacheEntry:(key)=>cache.evict(key),
       archiveArtifacts: async (req) => {
         const settings = readStorageSettings(ctx);
         return archiveArtifacts(req, {
@@ -137,7 +126,7 @@ export default defineServerPlugin({
         },
         {
           id: `${STORAGE_PLUGIN_ID}:cache`,
-          label: '云端持久化缓存',
+          label: '模型缓存',
           ok: true,
           severity:
             cacheState.invalidCount && cacheState.invalidCount > 0
@@ -145,7 +134,8 @@ export default defineServerPlugin({
               : cacheState.mounted
                 ? 'ok'
                 : 'info',
-          detail: `缓存${cacheState.enabled ? '已启用' : '已关闭'} · 写回${cacheState.writeBack ? '开启' : '关闭'} · 卷${cacheState.mounted ? '已挂载' : '未挂载'} · ${cacheState.entryCount} 项（${formatByteSummary(cacheState.totalBytes)}）${invalidNote}`,
+          detail: settings.cacheMode!=='remote_drive'?(settings.cacheMode==='local'?'使用本机缓存':'仅使用会话临时盘'):
+          `缓存${cacheState.enabled ? '已启用' : '已关闭'} · 写回${cacheState.writeBack ? '开启' : '关闭'} · 卷${cacheState.mounted ? '已挂载' : '未挂载'} · ${cacheState.entryCount} 项（${formatByteSummary(cacheState.totalBytes)}）${invalidNote}`,
         },
         {
           id: `${STORAGE_PLUGIN_ID}:compute`,
@@ -160,7 +150,9 @@ export default defineServerPlugin({
       ];
     });
 
-    registerStorageRoutes(ctx, library, activeControllers);
+    registerStorageRoutes(ctx,library,activeControllers,cache,transfers);
+    registerTransfers(ctx,library,transfers,provider,cache);
+    registerArtifacts(ctx,catalog);
   },
   deactivate() {
     for (const cleanup of Array.from(activeAbortCleanups)) {

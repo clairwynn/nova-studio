@@ -37,9 +37,11 @@ export function WorkflowCancelDialog({ item, busy, onClose, onConfirm }: {
         <p className="break-words text-sm [overflow-wrap:anywhere]">{['running', 'dispatching', 'cancelling'].includes(item.status)
           ? <>停止「{item.title}」的训练。云卡会保留，可能继续计费。未保存的进度可能丢失。</>
           : <>「{item.title}」将退出队列。若训练已开始，进程会停止，云卡可能继续计费。</>}</p>
+        {item.pendingDispatchKey&&item.status==='paused'&&<p className="text-sm">
+          请先在训练页核实任务未被受理，再确认取消。已受理的任务需要从训练页停止。</p>}
         <div className="flex flex-wrap justify-end gap-2">
           <Button type="button" data-stelaxis-cancel variant="secondary" disabled={busy} onClick={onClose}>取消</Button>
-          <Button type="button" data-stelaxis-confirm data-testid="workflow-confirm-cancel" variant="danger" disabled={busy} onClick={() => void onConfirm(item)}>确认取消任务</Button>
+          <Button type="button" data-stelaxis-confirm data-testid="workflow-confirm-cancel" variant="danger" disabled={busy} onClick={() => void onConfirm(item)}>{item.pendingDispatchKey&&item.status==='paused'?'已核实，取消任务':'确认取消任务'}</Button>
         </div>
       </div>}
     </Modal>

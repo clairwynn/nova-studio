@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type {
   AcquireGpuRequest,
-  CapabilityRegistry,
+  CapabilityRegistry, ResourceRefProvider,
   ComputeProvider,
   ComputeSession,
   DatasetProvider,
@@ -129,6 +129,11 @@ function makeMiniSafetensors(): Buffer {
   lenBuf.writeBigUInt64LE(BigInt(headerBuf.length));
   return Buffer.concat([lenBuf, headerBuf, Buffer.alloc(dataBytes, 0x5a)]);
 }
+
+// The storage probe pins its HTTPS connection. Substitute that exact boundary, not the global network stack.
+vi.mock('../../storage-cloud/src/publicProbe.js', () => ({
+  head: (url: string, init?: RequestInit) => globalThis.fetch(url, init),
+}));
 
 async function loadRealSiblingPlugin(dirName: string): Promise<{
   rootDir: string;
@@ -401,7 +406,16 @@ async function createTestWorld(opts: TestWorldOptions = {}): Promise<TestWorld> 
   const storageProviders = new Map<string, StorageCloudProvider>();
   const workflowPorts = new Map<string, WorkflowAutomationPort>();
 
+  const referenceProviders = new Set<ResourceRefProvider>();
   const registry: CapabilityRegistry = {
+    registerResourceRefProvider(provider) {
+      referenceProviders.add(provider);
+      return { dispose: () => { referenceProviders.delete(provider); } };
+    },
+    async listResourceRefs(type, id) {
+      const rows = await Promise.all(Array.from(referenceProviders, provider => provider()));
+      return rows.flat().filter(item => item.resourceType === type && item.resourceId === id);
+    },
     registerComputeProvider(p) {
       computeProviders.set(p.id, p);
       return { dispose: () => { computeProviders.delete(p.id); } };
@@ -881,6 +895,11 @@ describe('P17 storage favorite into actual trainer and headless compiler', () =>
       expect(terminal.config.storageFavorite).toBe(source.id);
       expect(JSON.stringify([preview.body, previewReport.body, terminal, world.runs.listLogs(started.body.run.id)])).not.toContain(token);
 
+      const reserved = world.registry.registerResourceRefProvider!(() => [
+        { resourceType:'model_source', resourceId:source.id, refLabel:'queued training' },
+      ]);
+      expect((await world.invokeTrainer('DELETE', '/sources/:id', { params:{ id:source.id } })).status).toBe(409);
+      reserved.dispose();
       const deleted = await world.invokeTrainer('DELETE', '/sources/:id', { params: { id: source.id } });
       expect(deleted.status).toBe(200);
       expect((await world.invokeTrainer('POST', '/storage-favorite', { body })).body).toMatchObject({ ok: false });

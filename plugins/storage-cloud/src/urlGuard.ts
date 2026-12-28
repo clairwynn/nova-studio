@@ -122,7 +122,7 @@ function parseIpv6(host: string): number[] | null {
   return all.map((s) => Number.parseInt(s, 16));
 }
 
-function isBlockedHostname(rawHost: string): boolean {
+export function isBlockedHostname(rawHost: string): boolean {
   const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!host || BLOCKED_HOSTS.has(host) || NUMERIC_HOST_RE.test(host)) return true;
   if (host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
@@ -202,7 +202,7 @@ function assertSafeUrlChars(clean: string, label: string): void {
   }
 }
 
-export function validateHttpUrl(rawUrl: string, label = 'URL'): URL {
+export function validateHttpUrl(rawUrl: string, label = 'URL', signedRedirect = false): URL {
   const clean = rawUrl.trim();
   assertSafeUrlChars(clean, label);
   let url: URL;
@@ -211,9 +211,11 @@ export function validateHttpUrl(rawUrl: string, label = 'URL'): URL {
   } catch {
     throw new SourceValidationError(`${label} 格式无效`);
   }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw new SourceValidationError(`${label} 仅允许 http:// 或 https:// 协议`);
-  }
+  if (url.protocol !== 'https:') throw new SourceValidationError(label+' 仅允许 HTTPS');
+  if(!signedRedirect&&([...url.searchParams.keys()].some(key=>
+    /^(?:token|api_?key|auth(?:orization)?|access_token|accesskey|secret|sig|signature|key|policy|x-(?:amz|goog)-(?:signature|credential|security-token))$/i.test(key))||
+    /(?:hf_|ghp_|github_pat_)[a-z0-9_-]{6,}/i.test(decodeURIComponent(url.href))))
+    throw new SourceValidationError('禁止在 URL 中携带 token 或密钥');
   if (url.username || url.password) {
     throw new SourceValidationError(`${label} 禁止内嵌用户名或密码凭据`);
   }
@@ -246,7 +248,7 @@ export function validateRedirectLocation(rawLocation: string, baseUrl: URL): URL
   } catch {
     throw new SourceValidationError('重定向目标格式无效');
   }
-  return validateHttpUrl(resolved.toString(), '重定向目标');
+  return validateHttpUrl(resolved.toString(), '重定向目标', true);
 }
 
 export function resolveHfEndpoint(hfEndpoint?: string, preferMirror?: boolean): string {

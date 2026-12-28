@@ -62,10 +62,11 @@ export function buildDeliveryRequirements(opts: {
   excludeWeightFingerprints?: readonly ExcludedWeightFingerprint[];
 }): DeliveryRequirements {
   const { run, ctrl } = opts;
+  const native = run.engineId === 'stelaxis.training-engine';
   const expectedSamplePaths = Array.from(new Set([
     ...Array.from(ctrl.sampleDedupeSet ?? []),
     ...(run.metrics?.samples ?? []).map((sample) => sample.remotePath),
-  ])).filter(isPathString);
+  ])).filter(isPathString).filter(file => !native || file.startsWith(opts.remoteOutputDir + '/'));
   return {
     version: 1,
     requireCompleteDelivery: opts.requireCompleteDelivery !== false,
@@ -73,7 +74,7 @@ export function buildDeliveryRequirements(opts: {
     remoteRunDir: opts.remoteRunDir ?? run.remoteRunDir ?? undefined,
     localOutputDir: path.resolve(opts.localOutputDir),
     driveOutputDir: opts.driveOutputDir,
-    completedStep: positiveStep(run.metrics?.step) || positiveStep(run.config?.steps),
+    completedStep: positiveStep(run.metrics?.step) || (native ? 0 : positiveStep(run.config?.steps)),
     gracefulWeightPolicy: opts.gracefulWeightPolicy ?? buildGracefulWeightPolicy(run, run, ctrl),
     expectedSamplePaths,
     resumeInputFingerprint: opts.resumeInputFingerprint !== undefined

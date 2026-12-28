@@ -169,7 +169,8 @@ describe('P02 activation error boundaries for secret history, getCore, and non-s
     const saveV1 = await ctx.app.inject({ method: 'PUT', url: `/api/core/settings/${id}`, headers: HOST, payload: { legacyCred: histSecret, note: 'v1-plain' } });
     expect(saveV1.statusCode).toBe(200);
     expect(saveV1.body).not.toContain(histSecret);
-    expect(rawSetting(ctx, id, 'legacyCred')).toMatchObject({ value_json: JSON.stringify(histSecret), is_secret: 1 });
+    expect(rawSetting(ctx, id, 'legacyCred')).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});
+    expect(JSON.stringify(ctx.db.getSetting(id,'legacyCred'))).toBe(JSON.stringify(histSecret));
     await assertSettingMasked(ctx, id, 'legacyCred', histSecret);
     await closeServer(ctx);
 
@@ -180,7 +181,8 @@ describe('P02 activation error boundaries for secret history, getCore, and non-s
     const cursorA = sse.count();
     await ctx.plugins.discoverAndLoadAll();
     const frameA = await sse.nextFrame(cursorA, (f) => f.plugins.some((p) => p.manifest.id === id && p.status === 'error'));
-    expect(rawSetting(ctx, id, 'legacyCred')).toMatchObject({ value_json: JSON.stringify(histSecret), is_secret: 1 });
+    expect(rawSetting(ctx, id, 'legacyCred')).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});
+    expect(JSON.stringify(ctx.db.getSetting(id,'legacyCred'))).toBe(JSON.stringify(histSecret));
     expect(ctx.db.getScopeSecretKeys(id).has('legacyCred')).toBe(true);
     await assertSafeActivationSummary(ctx, id, frameA, 'Error', [histSecret, 'hist-err-raw-marker', 'at activate', 'server-v2a.mjs', 'file://']);
     await assertSettingMasked(ctx, id, 'legacyCred', histSecret);
@@ -221,7 +223,8 @@ describe('P02 activation error boundaries for secret history, getCore, and non-s
     const putCore = await ctx.app.inject({ method: 'PUT', url: '/api/core/settings/core', headers: HOST, payload: { hfToken: coreHfSecret } });
     expect(putCore.statusCode).toBe(200);
     expect(putCore.body).not.toContain(coreHfSecret);
-    expect(rawSetting(ctx, 'core', 'hfToken')).toMatchObject({ value_json: JSON.stringify(coreHfSecret), is_secret: 1 });
+    expect(rawSetting(ctx, 'core', 'hfToken')).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});
+    expect(JSON.stringify(ctx.db.getSetting('core','hfToken'))).toBe(JSON.stringify(coreHfSecret));
 
     const sse = await openPluginSse(await ctx.app.listen({ port: 0, host: '127.0.0.1' }));
     const cursor = sse.count();

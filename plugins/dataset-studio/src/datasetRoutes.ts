@@ -90,7 +90,7 @@ export function createDatasetStoreHelpers(ctx: PluginContext): DatasetStoreHelpe
   const listAll = async (root = getRoot(), includeDeleteTag = false): Promise<DatasetRecordWithImages[]> => {
     const out: DatasetRecordWithImages[] = [];
     for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
-      if (ent.name.startsWith('.')) continue;
+      if (ent.name.startsWith('.') || ent.name.startsWith('_')) continue;
       const rec = readDatasetRecord(root, ent.name, includeDeleteTag);
       if (rec) out.push(rec);
     }

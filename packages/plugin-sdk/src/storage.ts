@@ -110,6 +110,7 @@ export type CacheMode = 'ephemeral' | 'local' | 'remote_drive';
 export type DownloadTaskAction = 'pause' | 'resume' | 'cancel' | 'retry';
 
 export interface UploadLocalToSessionRequest {
+  useVerifiedCache?: boolean;
   session: ComputeSession;
   localPath: string;
   remoteTargetPath: string;
@@ -146,7 +147,17 @@ export interface ArtifactFilter {
   query?: string;
 }
 
+export interface ReturnFileRequest {
+  session: ComputeSession;
+  remotePath: string;
+  localPath: string;
+  expected: {bytes:number;sha256:string};
+  signal?: AbortSignal;
+}
+export interface ReturnedFile { path:string;bytes:number;sha256:string; }
 export interface StorageCloudV3Extensions {
+  listModelSources():Promise<StorageFavorite[]>;
+  returnFile(req:ReturnFileRequest):Promise<ReturnedFile>;
   uploadLocalToSession(req: UploadLocalToSessionRequest): Promise<UploadLocalToSessionResult>;
   enqueueDownloads(req: EnsureAssetsRequest): Promise<{ taskIds: string[] }>;
   controlDownloadTask(taskId: string, action: DownloadTaskAction): Promise<boolean>;
@@ -154,6 +165,10 @@ export interface StorageCloudV3Extensions {
   readArtifactManifest(artifactId: string): Promise<Record<string, unknown> | null>;
   deleteArtifact(artifactId: string): Promise<boolean>;
   getCacheMode(): CacheMode;
+  listSessionCache(session:ComputeSession,signal?:AbortSignal):Promise<CachedModelEntry[]>;
+  evictSessionCache(session:ComputeSession,key:string,signal?:AbortSignal):Promise<boolean>;
+  getLocalCacheDirectory():string|undefined;
+  getRemoteCacheDirectory():string|undefined;
 }
 
 export interface StorageCloudProvider extends Partial<StorageCloudV3Extensions> {

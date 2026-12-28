@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import {sameSession,checkedForward} from './sessionIdentity.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,7 +10,7 @@ import { resolveLocalLoraFile, resolveWorkflowFiles } from './localDesktopReader
 
 export async function defaultProbeComfyLocal(localPort: number): Promise<boolean> {
   try {
-    const resp = await fetch(`http://127.0.0.1:${localPort}/system_stats`, { signal: AbortSignal.timeout(2_500) });
+    const resp = await fetch(`http://127.0.0.1:${localPort}/system_stats`, { signal: AbortSignal.timeout(2_500),redirect:'error' });
     return resp.ok;
   } catch {
     return false;
@@ -26,66 +27,7 @@ export function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> 
   });
 }
 
-export function buildInstallScript(
-  comfyRef: string,
-  nodes: ComfyCustomNodeSpec[],
-  extraPip: string[],
-  driveOutDir?: string,
-): string {
-  const lines = [
-    'set -euo pipefail',
-    'if [ ! -d /content/ComfyUI/.git ]; then',
-    '  git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git /content/ComfyUI',
-    'fi',
-    'cd /content/ComfyUI',
-    `git fetch --depth 1 -- origin ${shQuote(comfyRef)}`,
-    'git checkout FETCH_HEAD',
-    'pip install -q -r requirements.txt',
-    `mkdir -p /content/ComfyUI/user/default/workflows /content/ComfyUI/models/loras/stelaxis /content/ComfyUI/models /content/ComfyUI/custom_nodes${driveOutDir ? ` ${shQuote(driveOutDir)}` : ''}`,
-  ];
-  for (const node of nodes) {
-    const dir = shQuote(`/content/ComfyUI/custom_nodes/${node.name}`);
-    const repo = shQuote(node.repoUrl);
-    const ref = shQuote(node.ref);
-    lines.push(
-      `if [ ! -d ${dir}/.git ]; then git clone --depth 1 -- ${repo} ${dir}; fi`,
-      `git -C ${dir} fetch --depth 1 -- origin ${ref}`,
-      `git -C ${dir} checkout FETCH_HEAD`,
-    );
-    if (node.installRequirements !== false) {
-      lines.push(`if [ -f ${dir}/requirements.txt ]; then pip install -q -r ${dir}/requirements.txt; fi`);
-    }
-  }
-  if (extraPip.length > 0) lines.push(`pip install -q -- ${extraPip.map(shQuote).join(' ')}`);
-  return lines.join('\n');
-}
-
-export function buildStartComfyScript(driveOutDir?: string): string {
-  const outputArg = driveOutDir ? `--output-directory ${shQuote(driveOutDir)}` : '';
-  return `set -euo pipefail
-if [ -f /content/comfyui.pid ]; then kill "$(cat /content/comfyui.pid)" 2>/dev/null || true; rm -f /content/comfyui.pid; fi
-pkill -f 'main\\.py.*--port 8188' 2>/dev/null || true
-cat <<'SH' > /content/_start_comfy.sh
-#!/usr/bin/env bash
-trap 'rm -f /content/comfy_secrets.env' EXIT
-if [ -f /content/comfy_secrets.env ]; then
-  chmod 600 /content/comfy_secrets.env
-  set -a; source /content/comfy_secrets.env; set +a
-  rm -f /content/comfy_secrets.env
-fi
-cd /content/ComfyUI
-exec python3 main.py --listen 127.0.0.1 --port 8188 ${outputArg}
-SH
-chmod +x /content/_start_comfy.sh
-setsid bash /content/_start_comfy.sh > /content/comfyui.log 2>&1 < /dev/null &
-echo $! > /content/comfyui.pid
-for i in $(seq 1 60); do
-  if curl -fsS http://127.0.0.1:8188/system_stats >/dev/null 2>&1; then echo "COMFY_READY"; exit 0; fi
-  sleep 2
-done
-echo "COMFY_TIMEOUT" >&2
-exit 1`;
-}
+export {buildInstallScript,buildStartComfyScript} from './processScripts.js';
 
 export async function uploadComfySecrets(
   provider: ComputeProvider,
@@ -281,19 +223,22 @@ export async function verifyAndReattachSession(
   const provider = ctx.registry.getComputeProvider(run.providerId);
   if (!provider || !run.session) throw new Error('无可用算力提供器或会话');
   const ov = await provider.getOverview({ bypassCache: true });
-  const live = ov.sessions.find((s) => s.name === run.session?.name);
+  const live=ov.sessions.find(s=>s.status==='running'&&sameSession(run.session!,s));
   if (!live) throw new Error(`云端会话 ${run.session.name} 已停止`);
   if (live.accountId && ov.activeAccountId && live.accountId !== ov.activeAccountId) {
     throw new Error(`云端会话 ${live.name} 属于其他账号`);
   }
   const localPort = run.metrics.localPort || opts.defaultPort;
   const managedFwd = ov.forwards.find((f) => f.localPort === localPort && f.remotePort === 8188 && f.sessionName === live.name);
+  if(managedFwd)checkedForward(managedFwd,live,localPort);
   let alive = managedFwd ? await opts.probeLocal(localPort) : false;
   if (!alive) {
     if (!managedFwd && (await opts.checkOccupied(localPort))) {
       throw new Error(`本机端口 :${localPort} 已被占用，无法重建 ComfyUI 隧道`);
     }
-    await provider.openPortForward(live, 8188, localPort, '/system_stats').catch(() => {});
+    const opened=await provider.openPortForward(live,8188,localPort,'/system_stats').catch(()=>null);
+    if(!opened)throw new Error('本机隧道重建失败，无法探活');
+    checkedForward(opened,live,localPort);
     alive = await opts.waitForLocalStats(localPort);
   }
   if (!alive) throw new Error(`ComfyUI 本地隧道 :${localPort} /system_stats 探活失败`);

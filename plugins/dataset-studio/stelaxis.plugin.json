@@ -1,10 +1,10 @@
 {
   "id": "stelaxis.dataset-studio",
   "name": "数据集",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "apiVersion": "3",
   "category": "dataset",
-  "description": "管理本机素材、标注、重复图片与数据质量",
+  "description": "整理本机图片、视频与配对素材，编辑标注并检查数据质量",
   "author": "Stelaxis",
   "entry": {
     "server": "./dist/server.mjs",

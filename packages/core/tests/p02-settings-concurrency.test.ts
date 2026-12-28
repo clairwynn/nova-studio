@@ -105,10 +105,14 @@ describe('P02 settings secret promotion, CAS concurrency & empty-object guards',
       .toEqual({ migrated: true, previousVersion: 1, currentVersion: 2 });
 
     const r1 = rawRowMap(h.db, 'ext.null-mod');
-    expect(r1.apiPass).toMatchObject({ value_json: '"demo-null-pw"', is_secret: 1 });
-    expect(r1.apiKey).toMatchObject({ value_json: '"demo-null-key"', is_secret: 1 });
-    expect(r1.emptySec).toMatchObject({ value_json: '""', is_secret: 1 });
-    expect(r1.legacySec).toMatchObject({ value_json: '"demo-null-leg"', is_secret: 1 });
+    expect(r1.apiPass).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});
+    expect(JSON.stringify(h.db.getSetting('ext.null-mod','apiPass'))).toBe('"demo-null-pw"');
+    expect(r1.apiKey).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});
+    expect(JSON.stringify(h.db.getSetting('ext.null-mod','apiKey'))).toBe('"demo-null-key"');
+    expect(r1.emptySec).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});
+    expect(JSON.stringify(h.db.getSetting('ext.null-mod','emptySec'))).toBe('""');
+    expect(r1.legacySec).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});
+    expect(JSON.stringify(h.db.getSetting('ext.null-mod','legacySec'))).toBe('"demo-null-leg"');
     expect(r1.plain).toMatchObject({ value_json: '"keep-me"', is_secret: 0 });
     expect(h.db.getScopeSettings('ext.null-mod', true)).toEqual({
       apiPass: REDACTED_SECRET_PLACEHOLDER, apiKey: REDACTED_SECRET_PLACEHOLDER, emptySec: '', legacySec: REDACTED_SECRET_PLACEHOLDER, plain: 'keep-me',
@@ -141,7 +145,7 @@ describe('P02 settings secret promotion, CAS concurrency & empty-object guards',
       { name: 'modify', reason: 'settings_changed', ver: 1, mutate: (db, s) => db.setSetting(s, 'pref', 'concurrent-edit'), verify: (db, s) => expect(db.getScopeSettings(s, false)).toEqual({ pref: 'concurrent-edit', dropMe: 'orig' }) },
       { name: 'insert', reason: 'settings_changed', ver: 1, mutate: (db, s) => db.setSetting(s, 'added', true), verify: (db, s) => expect(db.getScopeSettings(s, false)).toEqual({ pref: 'v1', dropMe: 'orig', added: true }) },
       { name: 'delete', reason: 'settings_changed', ver: 1, mutate: (db, s) => db.deleteSetting(s, 'dropMe'), verify: (db, s) => expect(db.getScopeSettings(s, false)).toEqual({ pref: 'v1' }) },
-      { name: 'secret-flip', reason: 'settings_changed', ver: 1, mutate: (db, s) => db.setSetting(s, 'pref', 'v1', true), verify: (db, s) => expect(rawRowMap(db, s).pref).toMatchObject({ value_json: '"v1"', is_secret: 1 }) },
+      { name: 'secret-flip', reason: 'settings_changed', ver: 1, mutate: (db, s) => db.setSetting(s, 'pref', 'v1', true), verify: (db,s)=>{expect(rawRowMap(db,s).pref).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});expect(db.getSetting(s,'pref')).toBe('v1');} },
       { name: 'version-bump', reason: 'version_changed', ver: 2, mutate: (db, s) => { db.setSetting(s, 'pref', 'other-v2'); db.commitMigratedSettings(s, { targetVersion: 2 }); }, verify: (db, s) => expect(db.getScopeSettings(s, false)).toEqual({ pref: 'other-v2', dropMe: 'orig' }) },
     ];
 

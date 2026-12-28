@@ -45,7 +45,10 @@ function writePluginDir(parentDir: string, manifest: PluginManifest, serverCode 
   }
 }
 
-const stubServer = (category: PluginManifest['category']): string => {
+const stubServer = (category: PluginManifest['category'],id?:string): string => {
+  if (id === 'stelaxis.dataset-tagger') return "export default { activate(ctx) { ctx.registry.registerDatasetTaggerProvider({id:ctx.pluginId}); } };";
+  if (id === 'stelaxis.dataset-collector') return "export default { activate(ctx) { ctx.registry.registerDatasetCollectorProvider({id:ctx.pluginId}); } };";
+  if (id === 'stelaxis.workload-comfyui') return "export default { activate(ctx) { ctx.registry.registerComfyWorkload({id:ctx.pluginId}); } };";
   if (category === 'compute-provider') return "export default { activate(ctx) { ctx.registry.registerComputeProvider({ id: ctx.pluginId, displayName: ctx.manifest.name, getOverview: async () => ({ providerId: ctx.pluginId, connected: false, canMutate: false, accounts: [], sessions: [], forwards: [] }), acquire: async () => { throw new Error('unused'); }, release: async () => {}, extend: async () => ({ ok: true }), exec: async () => ({ ok: true, exitCode: 0, stdout: '', stderr: '' }), uploadFile: async () => {}, downloadFile: async () => {}, openPortForward: async () => { throw new Error('unused'); }, closePortForward: async () => {} }); } };\n";
   if (category === 'dataset') return "export default { activate(ctx) { ctx.registry.registerDatasetProvider({ id: ctx.pluginId, listDatasets: async () => [], getDataset: async () => null }); } };\n";
   if (category === 'training-engine') return "export default { activate(ctx) { ctx.registry.registerTrainingEngine({ id: ctx.pluginId, displayName: ctx.manifest.name, description: ctx.manifest.description, getVersionInfo: async () => ({ pinnedRef: 'stub', mode: 'pinned' }), listRecipes: async () => [], importRecipe: async (r) => r, buildInstallScript: () => '', buildJobFiles: () => [], buildLaunchScript: () => '', parseLogLine: () => null }); } };\n";
@@ -118,10 +121,10 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
     }
   });
 
-  it('loads all 8 official plugins with accurate group separation, navigation, and capabilities', async () => {
+  it('loads all official plugins with accurate group separation, navigation, and capabilities', async () => {
     const entries = readBuiltinManifests();
     const manifests = entries.map((e) => e.manifest);
-    expect(manifests).toHaveLength(8);
+    expect(manifests).toHaveLength(11);
     expect(manifests.every((m) => m.apiVersion === '3')).toBe(true);
     expect(manifests.find((m) => m.id === 'stelaxis.storage-cloud')).toMatchObject({
       apiVersion: '3',
@@ -135,7 +138,7 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
     });
     const stageRoot = mkTmp('stelaxis-p02-official-');
     const builtinPluginsDir = path.join(stageRoot, 'plugins');
-    for (const e of entries) writePluginDir(builtinPluginsDir, e.manifest, stubServer(e.manifest.category), e.raw);
+    for (const e of entries) writePluginDir(builtinPluginsDir, e.manifest, stubServer(e.manifest.category,e.manifest.id), e.raw);
     const ctx = await createStelaxisServer({ rootDir: stageRoot, dataDir: path.join(stageRoot, 'data'), builtinPluginsDir });
     try {
       await ctx.plugins.discoverAndLoadAll();
@@ -168,6 +171,9 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
         hasDatasetProvider: true, hasStorageProvider: true, hasWorkflowPort: true,
         storageProviders: [{ id: 'stelaxis.storage-cloud', displayName: '模型与存储' }],
         workflowPorts: [{ id: 'stelaxis.workflow-automation' }],
+        datasetTaggers:[{id:'stelaxis.dataset-tagger'}],
+        datasetCollectors:[{id:'stelaxis.dataset-collector'}],
+        comfyWorkloads:[{id:'stelaxis.workload-comfyui'}],
       });
       const caps = capRes.json() as {
         computeProviders: { id: string }[];
@@ -176,7 +182,8 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
       };
       expect(caps.computeProviders).toHaveLength(1);
       expect(caps.datasetProviders).toHaveLength(1);
-      expect(caps.trainingEngines).toHaveLength(2);
+      expect(caps.trainingEngines).toHaveLength(3);
+      expect(caps.trainingEngines.map(e=>e.id)).toContain('stelaxis.training-engine');
       expect(caps.trainingEngines.every((e) => e.supportsModelProfiles === false)).toBe(true);
     } finally {
       await ctx.close();
@@ -289,7 +296,7 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
 
   it('keeps zero hardcoded official plugin IDs across web, server, and pluginGrouping (HOST_PLUGIN_ID_HARDCODES=0)', () => {
     const officialIds = readBuiltinManifests().map((e) => e.manifest.id);
-    expect(officialIds).toHaveLength(8);
+    expect(officialIds).toHaveLength(11);
     expect(officialIds).toContain('stelaxis.storage-cloud');
     expect(officialIds).toContain('stelaxis.workflow-automation');
     const files = [

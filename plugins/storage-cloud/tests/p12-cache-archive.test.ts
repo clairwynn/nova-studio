@@ -179,6 +179,7 @@ function createHarness(opts: {
       getCore: <T = unknown>(k: string, fb?: T) => (coreSettings.has(k) ? (coreSettings.get(k) as T) : (fb as T)),
     },
     registry: {
+      listResourceRefs:async()=>[],
       registerComputeProvider: (p) => { computeMap.set(p.id, p); return { dispose: () => { computeMap.delete(p.id); } }; },
       getComputeProvider: (id) => (id ? (computeMap.get(id) ?? null) : (Array.from(computeMap.values())[0] ?? null)),
       listComputeProviders: () => Array.from(computeMap.values()),
@@ -355,7 +356,7 @@ async function runRemoteCacheSandbox(opts: {
       const rawCacheDirEnv = parseEnvVarFromScript(script, 'STELAXIS_DL_CACHE_DIR') ?? '';
       const mappedCacheDir = rawCacheDirEnv === remoteCacheDir ? opts.localCacheDir : rawCacheDirEnv;
 
-      const r = await spawnPythonAsync(pyBin, cwd, `${opts.pyHeader}\n${pyMatch![1]!}`, {
+      const r = await spawnPythonAsync(pyBin, cwd, `import sys\ndef _offline(event,args):\n    if event in ("socket.connect","socket.getaddrinfo"): raise AssertionError("network blocked in local fixture")\nsys.addaudithook(_offline)\n${opts.pyHeader}\n${pyMatch![1]!}`, {
         PATH: process.env.PATH,
         SystemRoot: process.env.SystemRoot,
         HOME: cwd,
@@ -445,7 +446,7 @@ function makeFakeRepoSnapHeader(repoFiles: Record<string, string>, forbidNetwork
     'urllib.request.urlopen = _boom_url',
     `_REPO_FILES = json.loads(${JSON.stringify(filesJson)})`,
     'm = types.ModuleType("huggingface_hub")',
-    'def _snap(repo_id, revision, local_dir, token=None):',
+    'def _snap(repo_id, revision, local_dir, token=None, max_workers=8):',
     '    print("__SNAP_CALL__ " + repo_id, flush=True)',
     ...(forbidNetwork ? ['    raise AssertionError("repo cache hit must not call snapshot_download")'] : []),
     '    os.makedirs(local_dir, exist_ok=True)',

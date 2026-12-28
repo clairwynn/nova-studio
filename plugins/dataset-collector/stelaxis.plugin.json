@@ -1,0 +1,30 @@
+{
+  "id": "stelaxis.dataset-collector",
+  "name": "采集",
+  "version": "3.0.0",
+  "category": "dataset",
+  "apiVersion": "3",
+  "description": "双语标签词典与 Danbooru 素材筛选",
+  "author": "Stelaxis",
+  "entry": {
+    "server": "./dist/server.mjs",
+    "client": "./dist/client.mjs"
+  },
+  "contributes": {
+    "group": "training",
+    "navItems": [
+      {
+        "id": "collector",
+        "label": "采集",
+        "path": "/p/stelaxis.dataset-collector",
+        "icon": "Download",
+        "hiddenInSidebar": true,
+        "section": "assets"
+      }
+    ]
+  },
+  "permissions": [
+    "network.remote",
+    "fs.datasets"
+  ]
+}

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Clock, Database, HardDrive, Loader2, RefreshCw, Trash2 } from 'lucide-react';
 import type { PluginClientHost } from '@stelaxis/plugin-sdk';
+import {CacheControls} from './CacheControls.js';
 import { Badge, Button, Card, CardContent, EmptyState, Modal } from '@stelaxis/ui';
 import type { CacheEntryItem, CacheStatusResponse, CloudSourceType, EvictCacheResponse } from './types.js';
 
@@ -47,7 +48,7 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
   const loadCache = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await host.fetchJson<CacheStatusResponse>(`/api/plugins/${pluginId}/cache`);
+      const res = await host.fetchJson<CacheStatusResponse>(`/api/plugins/${pluginId}/cache?live=1`);
       setCache(res);
       setLoadError(null);
     } catch (err) {
@@ -86,6 +87,7 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
 
   return (
     <div className="space-y-4" data-testid="cache-tab-panel">
+      {cache&&<CacheControls host={host} pluginId={pluginId} cache={cache} refresh={loadCache}/>}
       <Card elevated>
         <CardContent className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -97,12 +99,10 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
               <Badge tone={cache?.enabled ? 'success' : 'neutral'}>
                 {cache?.enabled ? '缓存已启用' : '缓存未启用'}
               </Badge>
-              <Badge tone={cache?.mounted ? 'success' : (cache?.enabled ? 'warning' : 'neutral')}>
-                {cache?.mounted ? '卷已挂载' : '卷未挂载'}
-              </Badge>
-              <Badge tone={cache?.writeBack ? 'accent' : 'neutral'}>
-                {cache?.writeBack ? '显式写回已开启' : '写回已关闭'}
-              </Badge>
+              {cache?.mode==='remote_drive'&&<>
+                <Badge tone={cache.mounted?'success':'warning'}>{cache.mounted?'云盘已挂载':'云盘未挂载'}</Badge>
+                <Badge>{cache.writeBack?'已开启写回':'写回已关闭'}</Badge>
+              </>}
               {(cache?.invalidCount ?? 0) > 0 ? (
                 <Badge tone="warning">已隔离 {cache?.invalidCount} 条损坏项</Badge>
               ) : null}
@@ -139,7 +139,7 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
         <Card elevated>
           <CardContent className="flex items-center justify-between gap-3">
             <span className="text-xs" style={{ color: 'var(--stelaxis-red)' }}>
-              读取云端缓存失败：{loadError}
+              缓存读取失败 · {loadError}
             </span>
             <Button variant="secondary" size="sm" disabled={isBusy} onClick={() => void loadCache()}>
               重试
@@ -160,20 +160,9 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
       {cache && cache.entries.length === 0 ? (
         <Card elevated>
           <EmptyState
-            title={
-              !cache.mounted
-                ? (cache.enabled ? '缓存卷未挂载' : '云端缓存未启用')
-                : '暂无已缓存模型'
-            }
-            description={
-              !cache.mounted
-                ? (cache.enabled
-                  ? `未检测到目录 ${cache.cacheDir}，未挂载时将自动回退常规直下，绝不自动挂载 Google Drive。`
-                  : '默认关闭以保护云盘空间；可在插件设置中手动开启云端缓存或指定离线缓存卷目录。')
-                : (cache.writeBack
-                  ? '持久化卷已挂载且写回已开启，下次云端下载校验完成后将原子写入缓存索引。'
-                  : '持久化卷已挂载但当前为空；如需下载后自动沉淀缓存，请在设置中显式开启「写回缓存」。')
-            }
+            title="暂无已缓存模型"
+            description={cache.mode==='ephemeral'?'这里只显示活跃会话的临时缓存。':
+              cache.mode==='local'?'文件校验完成后会存入所选本机目录。':'请选择已挂载云盘的会话，按需开启写回。'}
           />
         </Card>
       ) : null}
@@ -209,6 +198,7 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
 
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Badge tone="neutral">{SOURCE_LABELS[entry.sourceType] ?? entry.sourceType}</Badge>
+                    <Badge tone={entry.valid?'success':'danger'}>{entry.valid?'有效':'损坏'}</Badge>
                     <Badge tone="neutral">{entry.mode === 'repo' ? '完整仓库' : '单文件'}</Badge>
                     <Badge tone="neutral">{entry.revision || 'main'}</Badge>
                     {entry.fileCount > 1 ? <Badge tone="neutral">{entry.fileCount} 个文件</Badge> : null}
@@ -258,7 +248,7 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
         {confirmTarget ? (
           <div className="space-y-4">
             <p className="text-xs" style={{ color: 'var(--stelaxis-text-secondary)' }}>
-              确认从持久化缓存卷中清理「{confirmTarget.name || confirmTarget.repoOrUrl}」（{fmtBytes(confirmTarget.sizeBytes)}）？清理后下次下载将重新回源拉取。
+              确认清理缓存中的「{confirmTarget.name || confirmTarget.repoOrUrl}」（{fmtBytes(confirmTarget.sizeBytes)}）？清理后下次下载将重新回源拉取。
             </p>
             <div className="flex justify-end gap-2">
               <Button type="button" data-stelaxis-cancel variant="secondary" disabled={evictingKey !== null} onClick={() => { if (!evictLockRef.current) setConfirmTarget(null); }}>

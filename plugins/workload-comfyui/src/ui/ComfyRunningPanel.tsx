@@ -3,35 +3,14 @@ import {
   AlertTriangle, Check, CheckCircle2, ChevronDown, Copy, ExternalLink,
   Loader2, Monitor, RotateCcw, RotateCw, Sparkles, Square, Terminal, UploadCloud, X,
 } from 'lucide-react';
-import type { RunEventRecord, RunRecord } from '@stelaxis/plugin-sdk';
 import { Badge, Button, Card, CardContent, InfoTooltip, StatusDot, TerminalLog } from '@stelaxis/ui';
 import type { DeliverySelection } from '../comfySelectionTypes.js';
 import { ComfySyncStopModals, type SyncLoraCandidate } from './ComfySyncStopModals.js';
 import { collectMetaPendingCount, isPendingOutcomeMessage } from './comfyPayload.js';
-import { isTunnelClosePendingRun, STAGE_LABELS, type ComfyMetaResponse, type RecentTrainedLora } from './comfyTypes.js';
+import { isTunnelClosePendingRun, STAGE_LABELS, type RecentTrainedLora } from './comfyTypes.js';
 
-export interface ComfyRunningPanelProps {
-  run: RunRecord;
-  meta: ComfyMetaResponse | null;
-  logs: RunEventRecord[];
-  readyUrl: string | null;
-  recentTrainedLoras: RecentTrainedLora[];
-  dismissedBanner: boolean;
-  onDismissBanner: () => void;
-  onOpenExternal: (url: string) => void;
-  onSyncLoras: (loraPaths: string[], deliveries?: DeliverySelection[]) => Promise<boolean>;
-  onRestartService: () => Promise<void | boolean>;
-  onStop: (stopSession: boolean) => Promise<void | boolean>;
-  onConfirmDrive: () => Promise<void>;
-  onLaunchDesktop: () => Promise<void>;
-  onRetry: () => void;
-  onBackToLauncher: () => void;
-  busy: boolean;
-  restarting: boolean;
-  syncing: boolean;
-  confirmingDrive: boolean;
-  launchingDesktop: boolean;
-}
+import type { ComfyRunningPanelProps } from './runningPanelProps.js';
+export type { ComfyRunningPanelProps } from './runningPanelProps.js';
 
 const loraChoiceKey = (item: RecentTrainedLora): string => item.index === undefined
   ? item.relPath : `delivery:${item.runId}:${item.index}`;

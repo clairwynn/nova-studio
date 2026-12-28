@@ -1399,7 +1399,7 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
 
     const compute = createMockComputeProvider({
       onExec: async (_session, script) => {
-        if (failStartExec && script.includes('_start_comfy.sh')) {
+        if (failStartExec && (script.includes('_start_comfy.sh')||script.startsWith('curl -fsS --max-time 4 '))) {
           return { ok: false, exitCode: 1, stdout: '', stderr: 'COMFY_TIMEOUT', error: 'COMFY_TIMEOUT' };
         }
         return { ok: true, exitCode: 0, stdout: 'COMFY_READY', stderr: '' };
@@ -1849,7 +1849,7 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
         if (failChmod && script.includes('chmod 600 /content/comfy_secrets.env')) {
           return Promise.reject(new Error('chmod failed'));
         }
-        if (releaseRestartExec && script.includes('_start_comfy.sh')) {
+        if (releaseRestartExec && (script.includes('_start_comfy.sh')||script.startsWith('curl -fsS --max-time 4 '))) {
           await new Promise<void>((resolve) => {
             const prev = releaseRestartExec;
             releaseRestartExec = () => {
@@ -2538,25 +2538,14 @@ describe('P10 0027 real P04+P10 integration: retry key preservation, refresh rec
 
     const stopCall409 = [...bridge.httpCalls].reverse().find((c) => c.url.endsWith('/stop'));
     expect(stopCall409?.status).toBe(409);
-    expect(stopCall409?.responseBody).toMatchObject({
-      ok: false,
-      stopSession: true,
-      released: false,
-      tunnelClosed: true,
-      sessionPreserved: true,
-      sessionName: 'protected-g4',
-    });
-    const afterG4Reject = h.getRun(runId)!;
-    expect(afterG4Reject.status).toBe('failed');
-    expect(afterG4Reject.metrics.forwardUrl).toBeUndefined();
-    expect(afterG4Reject.metrics.autoStopped).toBe(false);
+    expect(stopCall409?.responseBody).toMatchObject({ok:false,stopSession:true,released:false,
+      tunnelClosed:false,sessionPreserved:true,sessionName:'protected-g4'});
+    expect(p04.state.releaseCalls).toBe(0);
+    const afterG4Reject=h.getRun(runId)!;
+    expect(afterG4Reject.status).toBe('running');
+    expect(afterG4Reject.metrics.forwardUrl).toBe('http://127.0.0.1:8188');
     expect(afterG4Reject.session?.name).toBe('protected-g4');
-    expect(afterG4Reject.metrics.message).toMatch(/云卡释放失败/);
-    expect(afterG4Reject.metrics.message).toMatch(/会话已保留/);
-    expect(afterG4Reject.metrics.message).not.toMatch(/已释放云卡/);
-    expect(ui.render().readyUrl).toBeNull();
-    expect(bridge.toasts.some((t) => t.title.includes('已关闭并停卡') || t.title.includes('已释放云卡'))).toBe(false);
-    expect(bridge.toasts.some((t) => t.level === 'error' && t.title.includes('云卡未释放'))).toBe(true);
+    expect(bridge.toasts.some(t=>t.title.includes('已释放云卡'))).toBe(false);
 
     // 2. Preserved session recovers cleanly via handleRestartService()
     const readyCountBefore = h.emittedEvents.filter((e) => e.type === 'comfyui.ready').length;
@@ -2570,6 +2559,9 @@ describe('P10 0027 real P04+P10 integration: retry key preservation, refresh rec
     expect(h.emittedEvents.filter((e) => e.type === 'comfyui.ready').length).toBe(readyCountBefore + 1);
 
     // 3. General network failure on release -> 502, ok: false, released: false, sessionPreserved: true
+    // The failure injector is exercised on a separate, explicitly owned L4.
+    const testL4:ComputeSession={...recovered.session!,reused:false,hardware:'L4',gpuName:'L4',name:'owned-l4',endpoint:'l4-owned'};
+    h.ctx.runs.updateRun(runId,{session:testL4});
     releaseMode = 'network-error';
     bridge.toasts.length = 0;
     await ui.render().handleStop(true);
@@ -2582,10 +2574,10 @@ describe('P10 0027 real P04+P10 integration: retry key preservation, refresh rec
       released: false,
       tunnelClosed: true,
       sessionPreserved: true,
-      sessionName: 'protected-g4',
+      sessionName: 'owned-l4',
     });
     expect(ui.render().readyUrl).toBeNull();
-    expect(h.getRun(runId)?.session?.name).toBe('protected-g4');
+    expect(h.getRun(runId)?.session?.name).toBe('owned-l4');
     expect(bridge.toasts.some((t) => t.title.includes('已关闭并停卡'))).toBe(false);
     expect(bridge.toasts.some((t) => t.level === 'error' && t.title.includes('云卡未释放'))).toBe(true);
 
@@ -2609,6 +2601,7 @@ describe('P10 0027 real P04+P10 integration: retry key preservation, refresh rec
     expect(h.getRun(reusedRunId)?.session?.name).toBe('protected-g4');
     expect(bridge.toasts.some((t) => t.level === 'info' && t.title.includes('保留云卡'))).toBe(true);
 
+    h.ctx.runs.updateRun(reusedRunId,{session:testL4});
     releaseMode = 'allow';
     bridge.toasts.length = 0;
     await ui.render().handleStop(true);
@@ -3001,7 +2994,7 @@ describe('P10 0028 concurrency, stale-op preemption, tunnel close errors, and UI
 
       const compute = createRaceComputeProvider({
         onExec: async (_session, script) => {
-          if (execGate && script.includes('_start_comfy.sh')) {
+          if (execGate && (script.includes('_start_comfy.sh')||script.startsWith('curl -fsS --max-time 4 '))) {
             return execGate.promise;
           }
           return { ok: true, exitCode: 0, stdout: 'OK', stderr: '' };
@@ -3034,7 +3027,7 @@ describe('P10 0028 concurrency, stale-op preemption, tunnel close errors, and UI
       });
 
       const startRes = await h.call('POST', '/start', {
-        body: { hardware: 'G4', presetId: 'standard-image', localPort: 8188 },
+        body: { hardware: 'L4', presetId: 'standard-image', localPort: 8188 },
       });
       expect(startRes.status).toBe(200);
       const runId = (startRes.body.run as RunRecord).id;
@@ -3182,7 +3175,7 @@ describe('P10 0028 concurrency, stale-op preemption, tunnel close errors, and UI
     });
 
     const started = await h.call('POST', '/start', {
-      body: { hardware: 'G4', presetId: 'standard-image', localPort: 8188 },
+      body: { hardware: 'L4', presetId: 'standard-image', localPort: 8188 },
     });
     expect(started.status).toBe(200);
     const runId = (started.body.run as RunRecord).id;
@@ -3267,7 +3260,7 @@ describe('P10 0028 concurrency, stale-op preemption, tunnel close errors, and UI
 
     const compute = createRaceComputeProvider({
       onExec: async (_session, script) => {
-        if (script.includes('_start_comfy.sh') && execGates.length > 0) {
+        if ((script.includes('_start_comfy.sh')||script.startsWith('curl -fsS --max-time 4 ')) && execGates.length > 0) {
           return execGates.shift()!.promise;
         }
         return { ok: true, exitCode: 0, stdout: 'OK', stderr: '' };
@@ -3395,7 +3388,7 @@ describe('P10 0028 concurrency, stale-op preemption, tunnel close errors, and UI
     });
 
     const started = await h.call('POST', '/start', {
-      body: { hardware: 'G4', presetId: 'standard-image', localPort: 8188 },
+      body: { hardware: 'L4', presetId: 'standard-image', localPort: 8188 },
     });
     const runId = (started.body.run as RunRecord).id;
     await h.waitForRun(runId, (r) => r.status === 'running');
@@ -3736,7 +3729,7 @@ describe('P10 0028 concurrency, stale-op preemption, tunnel close errors, and UI
     });
 
     const start1 = await h1.call('POST', '/start', {
-      body: { hardware: 'G4', presetId: 'standard-image', localPort: 8188 },
+      body: { hardware: 'L4', presetId: 'standard-image', localPort: 8188 },
     });
     expect(start1.status).toBe(200);
     const run1Id = (start1.body.run as RunRecord).id;
@@ -3773,7 +3766,7 @@ describe('P10 0028 concurrency, stale-op preemption, tunnel close errors, and UI
     let execGate: Deferred<ExecResult> | null = null;
     const compute2 = createRaceComputeProvider({
       onExec: async (_session, script) => {
-        if (execGate && script.includes('_start_comfy.sh')) return execGate.promise;
+        if (execGate && (script.includes('_start_comfy.sh')||script.startsWith('curl -fsS --max-time 4 '))) return execGate.promise;
         return { ok: true, exitCode: 0, stdout: 'OK', stderr: '' };
       },
     });
@@ -4113,7 +4106,7 @@ describe('P10 0029 cross-run ownership guard, stale request isolation, and front
           installSignalB = opts?.signal;
           return installGate.promise;
         }
-        if (restartGate && script.includes('_start_comfy.sh')) {
+        if (restartGate && (script.includes('_start_comfy.sh')||script.startsWith('curl -fsS --max-time 4 '))) {
           restartSignalB = opts?.signal;
           return restartGate.promise;
         }
@@ -4328,7 +4321,7 @@ describe('P10 0029 cross-run ownership guard, stale request isolation, and front
     expect(compute.releaseCalls).toBe(0);
     expect(compute.closeForwardCalls).toBe(closesWhenIdle);
 
-    // Latest C itself can still repeat stop(false) harmlessly (0 closePortForward), recover via restartService(C), and finally release via stop(true)
+    // Latest C itself can still repeat stop(false) harmlessly (0 closePortForward), recover via restartService(C), and reject release of a reused session
     const repeatStopC = await h.call('POST', '/stop', { body: { runId: runCId, stopSession: false } });
     expect(repeatStopC.status).toBe(200);
     expect(repeatStopC.body).toEqual({ ok: true, stopSession: false, released: false });
@@ -4339,11 +4332,11 @@ describe('P10 0029 cross-run ownership guard, stale request isolation, and front
     expect(h.getRun(runCId)?.status).toBe('running');
 
     const releaseC = await h.call('POST', '/stop', { body: { runId: runCId, stopSession: true } });
-    expect(releaseC.status).toBe(200);
-    expect(releaseC.body).toEqual({ ok: true, stopSession: true, released: true });
-    expect(compute.releaseCalls).toBe(1);
-    expect(compute.releasedSessions).toEqual(['card-A']);
-    expect(h.getRun(runCId)?.session).toBeNull();
+    expect(releaseC.status).toBe(409);
+    expect(releaseC.body).toMatchObject({ok:false,stopSession:true,released:false,sessionPreserved:true});
+    expect(compute.releaseCalls).toBe(0);
+    expect(compute.releasedSessions).toEqual([]);
+    expect(h.getRun(runCId)?.session?.name).toBe('card-A');
   });
 
   it('preserves same-key retry (allocCalls === 1), self-task 502 tunnel close recovery (retry stop & restartService), and frontend readyUrl green light against stale 409/404 and refresh/continuous ops', async () => {

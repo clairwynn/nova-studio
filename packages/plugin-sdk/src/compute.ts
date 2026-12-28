@@ -125,6 +125,10 @@ export interface ExecResult {
 }
 
 export interface TransferOptions {
+  /** Transfer only visible dataset media and annotations. */
+  datasetOnly?: boolean;
+  captionExt?: string;
+  maxMBps?: number;
   signal?: AbortSignal;
   onProgress?: (info: { transferredBytes: number; totalBytes: number; chunkIndex?: number; totalChunks?: number }) => void;
 }

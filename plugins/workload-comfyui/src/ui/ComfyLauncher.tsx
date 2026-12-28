@@ -44,6 +44,9 @@ export interface ComfyLauncherProps {
   selectedCloudAssetIds: string[];
   storageAvailable?: boolean;
   onChangeSelectedCloudAssetIds: (next: string[]) => void;
+  inspection?: React.ReactNode;
+  environmentInfo?: React.ReactNode;
+  computeInfo?: React.ReactNode;
   starting: boolean;
   linkedSelectionBlocked?: boolean;
   onStart: (cloudAssets: ModelAssetSource[]) => void;
@@ -80,7 +83,7 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
   const pendingCount = collectMetaPendingCount(p.meta);
   const hasPendingNotice = pendingCount > 0 || Boolean(p.meta?.latestRetryableRun?.pendingVerification) || isPendingOutcomeMessage(p.dismissedFailedRun?.metrics.message);
 
-  const disabledHint = !hasCompute ? '请先启用算力插件' : portInvalid ? '请填写有效本地端口' : portConflict ? '本地端口冲突，请切换端口' : p.presetId === 'custom' && !customJsonValid ? '自定义节点 JSON 有误' : null;
+  const disabledHint = !hasCompute ? '请先启用算力插件' : portInvalid ? '请填写有效本地端口' : p.presetId === 'custom' && !customJsonValid ? '自定义节点 JSON 有误' : null;
   const canStart = !missingAssets && !missingReuseSession && !p.linkedSelectionBlocked && !p.starting && !p.checkingPort && !disabledHint && Boolean(p.meta);
 
   const handleLaunch = () => {
@@ -122,7 +125,7 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
           {/* 1. Environment Preset */}
           <div className="space-y-2.5">
             <div className="flex items-center gap-1.5">
-              <span className="text-xs font-semibold">环境预设</span>
+              <span className="text-[14px] font-semibold">环境预设</span>
               <InfoTooltip content="选择云端 ComfyUI 预装节点环境，或自定义 JSON 节点清单" />
             </div>
             <ComfyPresetPicker presets={p.presets} presetId={p.presetId} customNodeCount={p.customNodes.length} onSelect={p.onSelectPreset} onDelete={p.onDeletePreset} />
@@ -137,6 +140,54 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
             ) : null}
           </div>
 
+          {p.environmentInfo}
+        </CardContent>
+      </Card>
+      <Card elevated>
+        <CardContent className="space-y-4">
+          <h2 className="text-[14px] font-semibold">工作流与资产</h2>
+          <ComfyLocalAssetsDrawer
+            workflows={p.meta?.workflows ?? []}
+            loras={p.meta?.loras ?? []}
+            selectedWorkflows={p.selectedWorkflows}
+            onChangeSelectedWorkflows={p.onChangeSelectedWorkflows}
+            selectedLoras={p.selectedLoras}
+            onChangeSelectedLoras={p.onChangeSelectedLoras}
+            supportsStorageMount={Boolean(!p.computeInfo && curProv?.supportsStorageMount)}
+            useDrive={p.useDrive}
+            onChangeUseDrive={p.onChangeUseDrive}
+            driveSubdir={p.driveSubdir}
+            onChangeDriveSubdir={p.onChangeDriveSubdir}
+            hasStorageCloud={hasStorage}
+            cloudOptions={cloudOptions}
+            selectedCloudAssetIds={p.selectedCloudAssetIds}
+            onChangeSelectedCloudAssetIds={p.onChangeSelectedCloudAssetIds}
+          />
+
+          {missingAssets ? (
+            <div className="space-y-1.5 text-xs" data-testid="comfy-missing-assets" style={{ color: 'var(--stelaxis-amber)' }}>
+              <p>已选资产当前不可用，请恢复后刷新，或移除后重新选择。</p>
+              {missingLoras.map((file) => (
+                <div key={file} className="flex flex-wrap items-center gap-2">
+                  <span className="break-all">本机 LoRA · {file}</span>
+                  <Button size="sm" variant="ghost" onClick={() => p.onChangeSelectedLoras(p.selectedLoras.filter((item) => item !== file))}>移除</Button>
+                </div>
+              ))}
+              {missingCloud.map((id) => (
+                <div key={id} className="flex flex-wrap items-center gap-2">
+                  <span className="break-all">云端模型 · {cloudLabels.current.get(id) ?? '已选模型'}</span>
+                  <Button size="sm" variant="ghost" onClick={() => p.onChangeSelectedCloudAssetIds(p.selectedCloudAssetIds.filter((item) => item !== id))}>移除</Button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          {p.inspection}
+        </CardContent>
+      </Card>
+      <Card elevated>
+        <CardContent className="space-y-4">
+          <h2 className="text-[14px] font-semibold">算力与端口</h2>
           {/* 2. Compute, Reuse Session & Local Port */}
           <div className="space-y-3">
             {providers.length > 1 ? (
@@ -200,7 +251,7 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
               >
                 <span className="flex items-center gap-1.5 min-w-0">
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                  <span className="tabular-nums">{portErrorText || `端口 :${p.localPort} 不可用`}</span>
+                  <span className="tabular-nums">{portErrorText || `端口 :${p.localPort} 被占用，启动时自动更换`}</span>
                 </span>
                 {p.portCheck?.suggestedPort ? (
                   <Button type="button" variant="secondary" size="sm" className="tabular-nums" onClick={() => p.onUseSuggestedPort(p.portCheck!.suggestedPort!)}>
@@ -215,49 +266,14 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
             ) : null}
           </div>
 
-          <ComfyLocalAssetsDrawer
-            workflows={p.meta?.workflows ?? []}
-            loras={p.meta?.loras ?? []}
-            selectedWorkflows={p.selectedWorkflows}
-            onChangeSelectedWorkflows={p.onChangeSelectedWorkflows}
-            selectedLoras={p.selectedLoras}
-            onChangeSelectedLoras={p.onChangeSelectedLoras}
-            supportsStorageMount={Boolean(curProv?.supportsStorageMount)}
-            useDrive={p.useDrive}
-            onChangeUseDrive={p.onChangeUseDrive}
-            driveSubdir={p.driveSubdir}
-            onChangeDriveSubdir={p.onChangeDriveSubdir}
-            hasStorageCloud={hasStorage}
-            cloudOptions={cloudOptions}
-            selectedCloudAssetIds={p.selectedCloudAssetIds}
-            onChangeSelectedCloudAssetIds={p.onChangeSelectedCloudAssetIds}
-          />
-
-          {missingAssets ? (
-            <div className="space-y-1.5 text-xs" data-testid="comfy-missing-assets" style={{ color: 'var(--stelaxis-amber)' }}>
-              <p>已选资产当前不可用，请恢复后刷新，或移除后重新选择。</p>
-              {missingLoras.map((file) => (
-                <div key={file} className="flex flex-wrap items-center gap-2">
-                  <span className="break-all">本机 LoRA · {file}</span>
-                  <Button size="sm" variant="ghost" onClick={() => p.onChangeSelectedLoras(p.selectedLoras.filter((item) => item !== file))}>移除</Button>
-                </div>
-              ))}
-              {missingCloud.map((id) => (
-                <div key={id} className="flex flex-wrap items-center gap-2">
-                  <span className="break-all">云端模型 · {cloudLabels.current.get(id) ?? '已选模型'}</span>
-                  <Button size="sm" variant="ghost" onClick={() => p.onChangeSelectedCloudAssetIds(p.selectedCloudAssetIds.filter((item) => item !== id))}>移除</Button>
-                </div>
-              ))}
-            </div>
-          ) : null}
-
+          {p.computeInfo}
           <div style={{ borderColor: 'var(--stelaxis-border)' }} className="pt-3 border-t flex flex-wrap items-center justify-between gap-3">
             <span className="text-xs tabular-nums" style={{ color: disabledHint ? 'var(--stelaxis-amber)' : 'var(--stelaxis-text-muted)' }}>
               {disabledHint ?? (p.reuseSession ? `复用 ${p.reuseSession} · :${p.localPort}` : `${p.hardware} · :${p.localPort}`)}
             </span>
             <Button type="button" variant="primary" size="lg" data-testid="btn-comfy-start" disabled={!canStart} onClick={handleLaunch}>
               {p.starting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
-              {p.starting ? '启动中…' : '启动云端'}
+              {p.starting ? '启动中…' : '启动 ComfyUI'}
             </Button>
           </div>
         </CardContent>

@@ -1,3 +1,4 @@
+import type { TrainTelemetryEventV3 } from './trainProtocol.js';
 import type { ComputeProvider, ComputeSession } from './compute.js';
 import type { DatasetCollectorProvider, DatasetProvider, DatasetTaggerProvider } from './dataset.js';
 import type { ComfyWorkloadPort, ResourceReference, ResourceRefProvider, SessionLockOwner } from './resources.js';
@@ -6,7 +7,7 @@ import type { PluginCategory, PluginDescriptor, PluginGroup, PluginManifest, Plu
 import type { CloudDownloadProgress, StorageCloudProvider } from './storage.js';
 import type { SampleImageEvent, TrainingEngine } from './training.js';
 import type { TrainingDiagnostic, TrainingLossState } from './trainingDiagnostics.js';
-import type { TrainingWorkloadPort, WorkflowAutomationPort } from './workflow.js';
+import type { TrainingWorkloadPort, WorkflowAutomationPort, VerifiedHandoff } from './workflow.js';
 
 export type { StelaxisEvent, StelaxisEventV1, StelaxisEventV2Additions } from './events.js';
 
@@ -98,6 +99,22 @@ export interface RunRecord {
     driveOutputPath?: string;
     autoStopped?: boolean;
     lossHistory?: LossHistoryPoint[];
+    verifiedHandoff?: VerifiedHandoff;
+    lastSyncedCheckpoint?: {
+      /** Historical v2 rows may have no owner. Never use those rows for an automatic relay. */
+      runId?: string; localPath: string; remotePath: string; fileName: string; bytes: number;
+      sha256: string; step: number; syncedAt: number; verified: true;
+    };
+    failureKind?: string;
+    relayEligible?: boolean;
+    telemetry?: TrainTelemetryEventV3;
+    controls?: NonNullable<TrainTelemetryEventV3['controlAck']>[];
+    delivered?: boolean;
+    archivedAllRequiredTargets?: boolean;
+    spentCu?: number;
+    /** Provider meter difference for this run only. Never a billing receipt. */
+    estimatedRunCu?: number;
+    diagnostics?: {code:string;fact:string};
     trainingLossState?: TrainingLossState;
     trainingDiagnostic?: TrainingDiagnostic | null;
     samples?: SampleImageEvent[];

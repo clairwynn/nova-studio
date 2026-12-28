@@ -93,7 +93,9 @@ function resolveDelivery(ctx: PluginContext, outputRoot: string, selection: Deli
     const manifestBytes = fs.readFileSync(manifestPath);
     if (sha256(manifestBytes) !== state.manifestSha256.toLowerCase()) throw new Error();
     const manifest = JSON.parse(manifestBytes.toString('utf8')) as unknown;
-    if (!isRecord(manifest) || manifest.schemaVersion !== 2 || manifest.runId !== run.id || !Array.isArray(manifest.artifacts)) throw new Error();
+    if (!isRecord(manifest) || (manifest.schemaVersion !== 2 &&
+        !(manifest.schemaVersion===3&&manifest.engineId==='stelaxis.training-engine'&&run.engineId===manifest.engineId))
+        || manifest.runId !== run.id || !Array.isArray(manifest.artifacts)) throw new Error();
     const expectedFile = posixRel(path.relative(out, lexical));
     const matching = manifest.artifacts.filter((item) => {
       const file = valueOf(item, 'file');

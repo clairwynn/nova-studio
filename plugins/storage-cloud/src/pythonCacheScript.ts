@@ -10,6 +10,7 @@ export const PYTHON_CACHE_SCRIPT_LINES: readonly string[] = [
   'cache_enabled = os.environ.get("STELAXIS_DL_CACHE_ENABLED", "0").strip() == "1"',
   'cache_dir = os.environ.get("STELAXIS_DL_CACHE_DIR", "").strip()',
   'cache_writeback = cache_enabled and os.environ.get("STELAXIS_DL_CACHE_WRITEBACK", "0").strip() == "1"',
+  'if cache_enabled and cache_dir=="/content/.stelaxis/model-cache" and os.path.realpath(cache_dir)==cache_dir: os.makedirs(cache_dir,mode=0o700,exist_ok=True)',
   'def _is_int(v): return isinstance(v, int) and not isinstance(v, bool)',
   'def _has_ctrl(s): return next((1 for c in s if ord(c) < 32 or ord(c) == 127), 0) != 0',
   'def is_cache_mounted(root_dir):',

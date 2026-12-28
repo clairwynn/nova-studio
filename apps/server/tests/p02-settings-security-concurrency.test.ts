@@ -100,8 +100,10 @@ describe('P02 HTTP settings dual-masking, redacted writeback guard & concurrency
     expect(ctx.db.getScopeSchemaVersion('ext.disabled-old')).toBe(1);
     expect(ctx.db.getScopeSchemaVersion('ext.error-old')).toBe(1);
     expect(ctx.db.getScopeSchemaVersion('ext.nohook-up')).toBe(2);
-    expect(rawRowMap(ctx, 'ext.nohook-up').pw).toMatchObject({ value_json: '"demo-nohook-pw-val"', is_secret: 1 });
-    expect(rawRowMap(ctx, 'ext.nohook-up').tok).toMatchObject({ value_json: '"demo-nohook-tok-val"', is_secret: 1 });
+    expect(rawRowMap(ctx, 'ext.nohook-up').pw).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});
+    expect(JSON.stringify(ctx.db.getSetting('ext.nohook-up','pw'))).toBe('"demo-nohook-pw-val"');
+    expect(rawRowMap(ctx, 'ext.nohook-up').tok).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});
+    expect(JSON.stringify(ctx.db.getSetting('ext.nohook-up','tok'))).toBe('"demo-nohook-tok-val"');
 
     const getRes = await ctx.app.inject({ method: 'GET', url: '/api/core/settings', headers: HOST });
     expect(getRes.statusCode).toBe(200);
@@ -158,9 +160,12 @@ describe('P02 HTTP settings dual-masking, redacted writeback guard & concurrency
     const putRes = await ctx.app.inject({ method: 'PUT', url: `/api/core/settings/${scope}`, headers: HOST, payload: redacted });
     expect(putRes.statusCode).toBe(200);
     expect(putRes.json()).toEqual({ ok: true, values: redacted });
-    expect(rawRowMap(ctx, scope).secretKey).toMatchObject({ value_json: '"demo-sec-orig"', is_secret: 1 });
-    expect(rawRowMap(ctx, scope).legacyDbSecret).toMatchObject({ value_json: '"demo-leg-orig"', is_secret: 1 });
-    expect(rawRowMap(ctx, scope).upgradedSecret).toMatchObject({ value_json: '"demo-upg-orig"', is_secret: 1 });
+    expect(rawRowMap(ctx, scope).secretKey).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});
+    expect(JSON.stringify(ctx.db.getSetting(scope,'secretKey'))).toBe('"demo-sec-orig"');
+    expect(rawRowMap(ctx, scope).legacyDbSecret).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});
+    expect(JSON.stringify(ctx.db.getSetting(scope,'legacyDbSecret'))).toBe('"demo-leg-orig"');
+    expect(rawRowMap(ctx, scope).upgradedSecret).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});
+    expect(JSON.stringify(ctx.db.getSetting(scope,'upgradedSecret'))).toBe('"demo-upg-orig"');
     expect(rawRowMap(ctx, scope).plain).toMatchObject({ value_json: '"updated"', is_secret: 0 });
 
     const routeRes = await ctx.app.inject({ method: 'GET', url: `/api/plugins/${scope}/raw`, headers: HOST });
@@ -172,7 +177,8 @@ describe('P02 HTTP settings dual-masking, redacted writeback guard & concurrency
 
     const corePut = await ctx.app.inject({ method: 'PUT', url: '/api/core/settings/core', headers: HOST, payload: { hfToken: REDACTED_SECRET_PLACEHOLDER, theme: 'dark' } });
     expect(corePut.statusCode).toBe(200);
-    expect(rawRowMap(ctx, 'core').hfToken).toMatchObject({ value_json: '"demo-core-keep"', is_secret: 1 });
+    expect(rawRowMap(ctx, 'core').hfToken).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});
+    expect(JSON.stringify(ctx.db.getSetting('core','hfToken'))).toBe('"demo-core-keep"');
 
     expect((await ctx.app.inject({ method: 'PUT', url: '/api/core/settings/core', headers: HOST, payload: ['bad'] })).statusCode).toBe(400);
     expect((await ctx.app.inject({ method: 'PUT', url: '/api/core/settings/core', headers: HOST, payload: { _schemaVersion: 9 } })).statusCode).toBe(400);

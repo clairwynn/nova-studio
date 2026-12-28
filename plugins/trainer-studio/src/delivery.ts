@@ -1,13 +1,16 @@
+import { readRunDeliveryState, resolveOutputRoot, toDeliveredLoraPaths, safeDeliveryRequirements } from './deliveryState.js';
+export { readRunDeliveryState } from './deliveryState.js';
+import { adapterMetadata, adapterRoot, verifyAdapterSet } from './v3/adapterDelivery.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import type { ComputeProvider, ComputeSession, PluginContext, RunRecord, StorageCloudProvider, TrainingEngine } from '@stelaxis/plugin-sdk';
-import { classifyArtifactPath, computeFileSha256, normalizeArtifactRelPath, type WeightFingerprint } from './artifactPolicy.js';
+import { classifyArtifactPath, computeFileSha256, type WeightFingerprint } from './artifactPolicy.js';
 import { downloadAndVerifyDeliveryStaging, type DeliveryProgressInfo, type DeliveryStagingErrorCode, type ExcludedWeightFingerprint } from './deliveryChunked.js';
-import { commitStagingAtomically, realOrRes, rmSafe, snapshotPreExistingWeights, verifyFrozenDelivery } from './deliveryFiles.js';
-import { buildDeliveryRequirements, isDeliveryRequirements, selectDeliveryWeights, type DeliveryRequirements, type GracefulWeightPolicy } from './deliveryRequirements.js';
+import { commitStagingAtomically, rmSafe, snapshotPreExistingWeights, verifyFrozenDelivery } from './deliveryFiles.js';
+import { buildDeliveryRequirements, selectDeliveryWeights, type DeliveryRequirements, type GracefulWeightPolicy } from './deliveryRequirements.js';
 import { resolveExternalTargets, runExternalTargets } from './deliveryTargets.js';
-import { buildAndSerializeRunManifest, isSafeArtifactPathForRecord, readTrainingSecrets, redactManifestText, type RunManifestArtifactEntry } from './manifestRedaction.js';
+import { serializeDelivery, isSafeArtifactPathForRecord, readTrainingSecrets, redactManifestText, type RunManifestArtifactEntry } from './manifestRedaction.js';
 import type { ActiveRunControl, TrainerRunMetrics } from './monitor.js';
 import { sanitizeJobName } from './policy.js';
 
@@ -46,57 +49,12 @@ export interface RetryDeliveryArchiveResult {
   ok: boolean; status: number; runId: string; alreadyDelivered: boolean;
   retriedTargets: DeliveryTargetId[]; deliveryState?: RunDeliveryState; error?: string;
 }
-const VALID_TARGETS: ReadonlySet<string> = new Set<DeliveryTargetId>(['local', 'remote_drive', 'storage_local', 'comfy_lora', 'cloud_drive']);
 const ACTIVE_STATUSES: ReadonlySet<string> = new Set(['preflight', 'downloading', 'grabbing', 'mounting', 'awaiting_auth', 'uploading', 'installing', 'running', 'finishing', 'cancelling']);
 const [emittedByRuns, retryLocksByRuns] = [new WeakMap<object, Set<string>>(), new WeakMap<object, Map<string, Promise<RetryDeliveryArchiveResult>>>()];
 const isRec = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const errMsg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 const scoped = <V>(wm: WeakMap<object, V>, ctx: PluginContext, make: () => V): V => { const k = (ctx.runs as object | undefined) ?? (ctx as object); let v = wm.get(k); if (!v) { v = make(); wm.set(k, v); } return v; };
 
-export function readRunDeliveryState(run: RunRecord | null | undefined): RunDeliveryState | null {
-  const raw = (run?.metrics as (TrainerRunMetrics & { deliveryState?: unknown }) | undefined)?.deliveryState;
-  if (!isRec(raw) || typeof raw.deliveryVerified !== 'boolean' || typeof raw.archivedAllRequiredTargets !== 'boolean') return null;
-  const toT = (v: unknown): DeliveryTargetId[] => Array.isArray(v) ? v.filter((x): x is DeliveryTargetId => typeof x === 'string' && VALID_TARGETS.has(x)) : [];
-  const failed = Array.isArray(raw.failedTargets) ? raw.failedTargets.filter((x): x is DeliveryTargetFailure => isRec(x) && typeof x.target === 'string' && VALID_TARGETS.has(x.target) && typeof x.error === 'string') : [];
-  const pw = isRec(raw.primaryWeight) && typeof raw.primaryWeight.file === 'string' && typeof raw.primaryWeight.bytes === 'number' && typeof raw.primaryWeight.sha256 === 'string' ? { file: raw.primaryWeight.file, bytes: raw.primaryWeight.bytes, sha256: raw.primaryWeight.sha256 } : undefined;
-  return {
-    deliveryVerified: raw.deliveryVerified, archivedAllRequiredTargets: raw.archivedAllRequiredTargets,
-    requiredTargets: toT(raw.requiredTargets), completedTargets: toT(raw.completedTargets), failedTargets: failed,
-    ...(typeof raw.manifestPath === 'string' ? { manifestPath: raw.manifestPath } : {}), ...(pw ? { primaryWeight: pw } : {}),
-    ...(typeof raw.totalWeightBytes === 'number' ? { totalWeightBytes: raw.totalWeightBytes } : {}),
-    loraFiles: Array.isArray(raw.loraFiles) ? raw.loraFiles.filter((x): x is string => typeof x === 'string') : [],
-    comfyImported: Boolean(raw.comfyImported), deliveredEventEmitted: Boolean(raw.deliveredEventEmitted), retryable: Boolean(raw.retryable),
-    ...(typeof raw.deliveredAt === 'string' ? { deliveredAt: raw.deliveredAt } : {}),
-    ...(isDeliveryRequirements(raw.requirements) ? { requirements: raw.requirements } : {}),
-    ...(typeof raw.manifestSha256 === 'string' && /^[0-9a-f]{64}$/.test(raw.manifestSha256) ? { manifestSha256: raw.manifestSha256 } : {}),
-  };
-}
-
-function resolveOutputRoot(ctx: PluginContext, explicitRoot?: string): string {
-  if (typeof explicitRoot === 'string' && explicitRoot.trim()) return path.resolve(explicitRoot.trim());
-  try { const c = typeof ctx.settings?.getCore === 'function' ? ctx.settings.getCore<string>('outputDir', '') : ''; if (typeof c === 'string' && c.trim()) return path.resolve(c.trim()); } catch { /* ignore */ }
-  return typeof ctx.appDataRoot === 'string' && ctx.appDataRoot.trim() ? path.resolve(ctx.appDataRoot, 'output') : '';
-}
-function toDeliveredLoraPaths(relWeights: readonly string[], localOutputDir: string, outputRoot: string): string[] {
-  const relDir = outputRoot ? path.relative(realOrRes(outputRoot), realOrRes(localOutputDir)).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') : '';
-  const inside = Boolean(relDir) && !relDir.startsWith('..') && !path.isAbsolute(relDir);
-  return relWeights.map((raw) => { const c = normalizeArtifactRelPath(raw); return !c ? '' : inside ? `${relDir}/${c}` : c; }).filter(Boolean);
-}
-function safeDeliveryRequirements(requirements: DeliveryRequirements, safePath: (value: string) => boolean): DeliveryRequirements | undefined {
-  const { remoteOutputDir, remoteRunDir, localOutputDir, driveOutputDir, gracefulWeightPolicy } = requirements;
-  if ([remoteOutputDir, remoteRunDir, localOutputDir, driveOutputDir].some((p) => p && !safePath(p))) return undefined;
-  const resume = requirements.resumeInputFingerprint;
-  if (resume && (!safePath(resume.baseName) || (resume.remoteRelPath && !safePath(resume.remoteRelPath)))) return undefined;
-  return {
-    ...requirements,
-    expectedSamplePaths: requirements.expectedSamplePaths.filter(safePath),
-    excludeWeightFingerprints: requirements.excludeWeightFingerprints.filter((entry) => !entry.relPath || safePath(entry.relPath)),
-    ...(gracefulWeightPolicy ? { gracefulWeightPolicy: {
-      ...gracefulWeightPolicy, knownBeforeStop: gracefulWeightPolicy.knownBeforeStop.filter(safePath),
-      expectedCheckpoint: safePath(gracefulWeightPolicy.expectedCheckpoint) ? gracefulWeightPolicy.expectedCheckpoint : '',
-    } } : {}),
-  };
-}
 function persistAndMaybeEmit(ctx: PluginContext, runId: string, jobName: string, state: RunDeliveryState, opts: { status?: RunRecord['status']; localOut?: string; driveOut?: string; message?: string }): void {
   const emitted = scoped(emittedByRuns, ctx, () => new Set<string>());
   const shouldEmit = state.deliveryVerified && state.archivedAllRequiredTargets && !state.deliveredEventEmitted && !emitted.has(runId);
@@ -162,7 +120,7 @@ export async function executeDeliveryTransaction(opts: ExecuteDeliveryTransactio
     provider, session, remoteOutputDir, remoteRunDir, localOutputDir, runId: run.id, resumeInputFingerprint,
     excludeWeightFingerprints: requirements.excludeWeightFingerprints, signal: ctrl.abort.signal,
     chunkBytes: opts.chunkBytes, minFreeDiskBytes: opts.minFreeDiskBytes, getFreeDiskBytes: opts.getFreeDiskBytes, filterVerifiedWeights,
-    canRecordArtifactPath, requireCompleteDelivery, expectedSamplePaths: requirements.expectedSamplePaths,
+    adapterRoot: adapterRoot(run), canRecordArtifactPath, requireCompleteDelivery, expectedSamplePaths: requirements.expectedSamplePaths,
     requireVerifiedWeights: strictRecovery || requireCompleteDelivery, onProgress: opts.onProgress, onLog: (lvl, msg) => ctx.runs.appendLog(run.id, lvl, redact(msg)),
   });
   if (!staged.ok || !staged.deliveryVerified || ctrl.cancelled || ctrl.abort.signal.aborted) { if (staged.stagingDir) rmSafe(staged.stagingDir); return failLocal(ctrl.cancelled || ctrl.abort.signal.aborted ? '交付已取消' : (staged.error || '产物分片下载或完整性校验失败'), !ctrl.cancelled && !ctrl.abort.signal.aborted, staged.errorCode); }
@@ -173,6 +131,15 @@ export async function executeDeliveryTransaction(opts: ExecuteDeliveryTransactio
     try {
       const engine = opts.engine ?? (run.engineId ? ctx.registry?.getTrainingEngine?.(run.engineId) : null);
       const engineRef = opts.engineRef?.trim() || (await engine?.getVersionInfo?.().catch(() => null))?.pinnedRef || (typeof cfg.engineRef === 'string' && cfg.engineRef.trim() ? cfg.engineRef.trim() : 'unknown');
+      verifyAdapterSet(run, staged.files, secrets);
+      if (run.engineId === 'stelaxis.training-engine') {
+        const terminal = run.metrics.telemetry;
+        const key = terminal?.checkpointPath?.slice(remoteOutputDir.length + 1);
+        if (!key || !terminal?.checkpointPath?.startsWith(remoteOutputDir + '/') ||
+            !staged.files.some(f => f.kind === 'weight' && f.relPath === key && f.sha256 === terminal.checkpointSha256)) {
+          throw new Error('终步权重与实际交付清单不匹配，保留原会话');
+        }
+      }
       for (const file of staged.files) {
         if (file.kind !== 'log') continue;
         const stream = fs.createReadStream(file.stagingPath, { encoding: 'utf8' });
@@ -182,14 +149,14 @@ export async function executeDeliveryTransaction(opts: ExecuteDeliveryTransactio
           }
         } finally { stream.destroy(); }
       }
-      const { json } = buildAndSerializeRunManifest({
-        runId: run.id, jobName, engineId: run.engineId || String(cfg.engineId || 'unknown'), engineRef, profileId: String(cfg.profileId || cfg.recipeId || 'unknown'),
+      const { json } = serializeDelivery({
+        runId: run.id, jobName, engineId: run.engineId || String(cfg.engineId || 'unknown'), engineRef, profileId: String(cfg.modelPackId || cfg.profileId || cfg.recipeId || 'unknown'),
         datasetName: String(cfg.datasetName || cfg.datasetId || 'unknown'), completedSteps: requirements.gracefulWeightPolicy?.step ?? requirements.completedStep,
         finalLoss: typeof run.metrics?.loss === 'number' ? run.metrics.loss : null, config: cfg,
         artifacts: verifiedFiles, deliveredAt, secrets,
       });
       const stagedManifest = path.join(staged.stagingDir, 'run_manifest.json');
-      fs.writeFileSync(stagedManifest, json, 'utf8');
+      fs.writeFileSync(stagedManifest,json,{encoding:'utf8',flush:true});
       manifestSha256 = computeFileSha256(stagedManifest);
       if (ctrl.cancelled || ctrl.abort.signal.aborted) throw new Error('交付已取消');
       commitStagingAtomically(staged.stagingDir, localOutputDir);
@@ -201,7 +168,7 @@ export async function executeDeliveryTransaction(opts: ExecuteDeliveryTransactio
   const extRes = await runExternalTargets(externalTargets, {
     ctx, run, ctrl, jobName, safeJobName, localOutputDir, remoteOutputDir, driveOutputDir, provider, session, storageProvider,
     extTargets, resumeFp: resumeInputFingerprint, filterVerifiedWeights, manifestSha256, verifiedFiles, secrets,
-    expectedWeights: requireCompleteDelivery ? verifiedFiles.filter((file) => classifyArtifactPath(file.file).ok) : undefined,
+    expectedWeights: requireCompleteDelivery ? verifiedFiles.filter(file => classifyArtifactPath(file.file).ok || adapterMetadata(file.file)) : undefined,
   });
   if (ctrl.cancelled || ctrl.abort.signal.aborted) return failLocal('交付已取消', false);
   const localError = externalTargets.length > 0 ? checkCommittedLocal(localOutputDir, run.id, manifestSha256) : undefined;
@@ -299,7 +266,7 @@ export async function retryDeliveryArchive(opts: RetryDeliveryArchiveOptions): P
       extTargets: resolveExternalTargets(run, localOutputDir, safeJobName, opts.archiveTargets), resumeFp: resumeInputFingerprint,
       filterVerifiedWeights: (candidates) => selectDeliveryWeights(candidates, requirements),
       manifestSha256: prev.manifestSha256, verifiedFiles, secrets,
-      expectedWeights: requirements.requireCompleteDelivery ? verifiedFiles.filter((f) => classifyArtifactPath(f.file).ok) : undefined,
+      expectedWeights: requirements.requireCompleteDelivery ? verifiedFiles.filter(f => classifyArtifactPath(f.file).ok || adapterMetadata(f.file)) : undefined,
     });
     for (const target of extRes.completed) completedSet.add(target);
     const localError = pending.length > 0 ? checkCommittedLocal(localOutputDir, run.id, prev.manifestSha256) : undefined;

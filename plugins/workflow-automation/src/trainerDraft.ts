@@ -5,7 +5,7 @@ type TrainerConfig = Record<string, unknown> & {
   datasetId: string; datasetProviderId: string; engineId: string; jobName: string;
   learningRate: number; loraRank: number; steps: number;
 };
-export interface TrainerDraft { mode: 'queue' | 'grid'; draft: TrainerConfig; estimatedCu: number | null; autoRelayOnDisconnect: boolean; engineLabel?: string; profileLabel?: string }
+export interface TrainerDraft { mode: 'queue' | 'grid' | 'pipeline'; draft: TrainerConfig; estimatedCu: number | null; autoRelayOnDisconnect: boolean; engineLabel?: string; profileLabel?: string }
 
 const hasText = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
 const positive = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0;
@@ -25,7 +25,7 @@ function isTransferable(value: unknown, depth = 0): boolean {
 export function readTrainerDraft(handoff?: PluginClientHost['handoff']): TrainerDraft | null {
   if (handoff?.kind !== 'trainer.workflow-draft') return null;
   const { draft: raw, mode, estimatedCu, autoRelayOnDisconnect, engineLabel, profileLabel } = handoff.payload;
-  if ((mode !== 'queue' && mode !== 'grid') || !raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if ((mode !== 'queue' && mode !== 'grid' && mode!=='pipeline') || !raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const draft = raw as Record<string, unknown>;
   if (!hasText(draft.datasetId) || !hasText(draft.datasetProviderId) || !hasText(draft.engineId) || !hasText(draft.jobName)
       || !(hasText(draft.profileId) || hasText(draft.recipeId)) || draft.localDatasetPath

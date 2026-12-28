@@ -1,3 +1,4 @@
+import { officialPluginCount } from './desktop-runtime-assets.mjs';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fetchJson, spawnRuntime, waitFor } from './runtime-bench-process.mjs';
@@ -164,7 +165,7 @@ export function statsDelta(before, after) {
 export async function cyclePlugins(baseUrl) {
   const catalog = await fetchJson(baseUrl + '/api/core/plugins', undefined, false);
   const list = catalog.plugins.filter((plugin) => plugin.sourceType === 'builtin' && plugin.status === 'active');
-  requireState(list.length === 8, 'Expected eight enabled official plugins before lifecycle stress');
+  requireState(list.length === officialPluginCount, 'Expected all enabled official plugins before lifecycle stress');
   const history = [];
   for (let index = 0; index < roundTarget; index++) {
     const id = list[index % list.length].manifest.id;
@@ -247,8 +248,8 @@ export async function stressSample(options, data, { trace = false } = {}) {
       before: baseline.settled, after: measured.settled, delta, rounds, health,
       early: { before: baseline.early, after: measured.early, delta: earlyDelta, afterMs: earlyLifecycleSnapshotMs },
       settledAfterMs: settledLifecycleSnapshotMs,
-      passed: rounds.length === roundTarget && new Set(rounds.map((round) => round.id)).size === 8 &&
-        delta.zeroGrowth && health.pluginsActive === 8 && health.runsActive === 0,
+      passed: rounds.length === roundTarget && new Set(rounds.map((round) => round.id)).size === officialPluginCount &&
+        delta.zeroGrowth && health.pluginsActive === officialPluginCount && health.runsActive === 0,
     };
 
     const resume = stream.pause();

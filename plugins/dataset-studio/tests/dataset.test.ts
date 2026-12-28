@@ -380,6 +380,7 @@ describe('dataset-studio server routes & DatasetProvider.getDatasetHealth', () =
       events: { emit: (ev: StelaxisEvent) => { emitted.push(ev); }, on: () => ({ dispose: () => {} }) },
       settings: { getAll: () => ({}), get: <T,>(_k: string, fb?: T) => fb as T, set: () => {}, getCore: <T,>(_k: string, fb?: T) => fb as T },
       registry: {
+        listResourceRefs: async () => [],
         registerDatasetProvider: (p: { getDatasetHealth?: (id: string) => Promise<DatasetHealthReport | null> }) => {
           getHealth = p.getDatasetHealth ?? null;
           return { dispose: () => {} };
@@ -441,7 +442,7 @@ function createRouteTestCtx(appData: string, getDatasetRoot?: () => string) {
       getAll: () => ({}), get: <T,>(key: string, fb?: T) => (key === 'datasetsDir' ? getDatasetRoot?.() ?? fb : fb) as T,
       set: () => {}, getCore: <T,>(_k: string, fb?: T) => fb as T,
     },
-    registry: { registerDatasetProvider: () => ({ dispose: () => {} }) } as unknown as PluginContext['registry'],
+    registry: { listResourceRefs: async () => [], registerDatasetProvider: () => ({ dispose: () => {} }) } as unknown as PluginContext['registry'],
     runs: {} as PluginContext['runs'],
     subscriptions: [],
     registerRoute: (r: PluginRouteDefinition) => { routes.set(`${r.method} ${r.path}`, r); return { dispose: () => {} }; },

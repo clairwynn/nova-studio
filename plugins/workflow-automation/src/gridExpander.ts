@@ -10,6 +10,9 @@ import {
   type GridSweepRequest,
 } from './types.js';
 
+import {configFor,guardQueueData} from './queuePolicy.js';
+import {cartesian,experiment} from './experiment.js';
+
 export class GridValidationError extends Error {
   readonly status = 400;
 
@@ -128,6 +131,9 @@ export function validateGridSweepRequest(input: unknown): GridSweepRequest {
     throw new GridValidationError(formatZodError(result.error.issues));
   }
   const parsed = result.data;
+  parsed.baseJobSpec=cloneSafeRecord(parsed.baseJobSpec);
+  guardQueueData(parsed);
+  if(parsed.axes.dimensions||configFor(parsed.baseJobSpec).mode){cartesian(parsed);return parsed;}
   if (parsed.maxCombinations > MAX_GRID_COMBINATIONS) {
     throw new GridValidationError(
       `网格实验组合数硬上限为 ${MAX_GRID_COMBINATIONS}，拒绝 maxCombinations=${parsed.maxCombinations}`,
@@ -157,6 +163,7 @@ export function expandGridSweep(input: unknown, opts: ExpandGridOptions = {}): G
   const batchId = opts.batchId && opts.batchId.trim()
     ? sanitizeSlug(opts.batchId, 48)
     : computeDeterministicBatchId(batchName, parsed);
+  if(parsed.axes.dimensions||configFor(parsed.baseJobSpec).mode)return experiment(parsed,batchName,batchId,opts.maxTotalCuBudget);
   const batchTag = batchId.slice(-6);
   const effectiveMaxCombinations = Math.min(parsed.maxCombinations, MAX_GRID_COMBINATIONS);
   const perJobCu = parsed.estimatedCuPerJob !== undefined
@@ -193,7 +200,7 @@ export function expandGridSweep(input: unknown, opts: ExpandGridOptions = {}): G
   }
 
   const estimatedTotalCu = Number((items.length * perJobCu).toFixed(4));
-  const rawBudget = parsed.maxTotalCuBudget ?? opts.maxTotalCuBudget ?? null;
+  const rawBudget = Math.min(parsed.maxTotalCuBudget??Infinity,opts.maxTotalCuBudget??Infinity);
   const maxTotalCuBudget = typeof rawBudget === 'number' && Number.isFinite(rawBudget) && rawBudget >= 0
     ? rawBudget
     : null;

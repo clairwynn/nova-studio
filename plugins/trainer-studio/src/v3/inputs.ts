@@ -1,0 +1,100 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import type { PluginContext, TrainingPlanV3, VerifiedModelInventory } from '@stelaxis/plugin-sdk';
+import { resolveTrainingDataset } from '../trainingDataset.js';
+import { record, text } from './compute.js';
+
+const image = /\.(?:png|jpe?g|webp|bmp)$/i;
+const video = /\.(?:mp4|mkv|avi|mov|webm|gif|m4v)$/i;
+export interface TrainingSource {
+  id: string; name: string; path: string; captionExt: string; count: number; bytes: number;
+  missing: number; repeats: number; isReg: boolean;
+}
+
+/** Match the Python index and the provider's dataset-only archive. */
+async function inspectFolder(dir: string, ext: string, signal: AbortSignal) {
+  const root = await fs.realpath(dir);
+  if (path.parse(root).root === root || !path.isAbsolute(dir) || /^[\\/]{2}/.test(dir)) throw new Error('请选择本机素材子目录');
+  const stack = [root];
+  let count = 0, missing = 0, bytes = 0;
+  while (stack.length) {
+    signal.throwIfAborted();
+    const current = stack.pop()!;
+    const entries = await fs.readdir(current, { withFileTypes: true });
+    const members = new Set(entries.map(entry => entry.name));
+    const bases = new Set<string>();
+    for (const item of entries) {
+      signal.throwIfAborted();
+      if (item.name.startsWith('.') || item.isDirectory() && item.name.startsWith('_')) continue;
+      if (item.isSymbolicLink()) throw new Error('素材包含链接，请选择常规文件');
+      const local = path.join(current, item.name);
+      if (item.isDirectory()) { stack.push(local); continue; }
+      if (video.test(item.name)) throw new Error('当前家族仅接受静态图片，请将视频抽帧后单独导入');
+      if (!image.test(item.name)) continue;
+      const st = await fs.lstat(local);
+      if (!st.isFile() || !st.size || st.nlink > 1) throw new Error('素材文件为空或包含链接');
+      const base = path.parse(item.name).name;
+      if (bases.has(base.toLowerCase())) throw new Error('多张图片使用了同一个标注名');
+      bases.add(base.toLowerCase());
+      const caption = base + '.' + ext;
+      if (members.has(caption)) {
+        const side = await fs.lstat(path.join(current, caption));
+        if (!side.isFile() || side.isSymbolicLink() || side.nlink > 1 || side.size > 1024 ** 2) throw new Error('标注文件无效或过大');
+        if (!side.size) missing++;
+        bytes += side.size;
+      } else missing++;
+      count++;
+      bytes += st.size;
+    }
+  }
+  if (!count) throw new Error('数据集含 0 张有效图片');
+  return { path: root, count, missing, bytes };
+}
+
+export async function datasetsFor(ctx: PluginContext, plan: TrainingPlanV3, provider: string, signal: AbortSignal) {
+  const sources: TrainingSource[] = [];
+  for (const item of plan.datasets) {
+    if (item.id && item.localPath) throw new Error('数据来源冲突，请使用相册或本机目录其中之一');
+    if (/^(?:jpg|jpeg|png|bmp|webp|gif|mp4|exe|dll|bat|ps1|cmd|py|safetensors|key|pem|env)$/i.test(item.captionExt)) {
+      throw new Error('请使用标注文本扩展名');
+    }
+    const result = await resolveTrainingDataset(ctx, item.id
+      ? { datasetId: item.id, datasetProviderId: provider } : { localDatasetPath: item.localPath });
+    if ('error' in result) throw new Error(result.error);
+    const { dataset, provider: connection, health } = result;
+    if (item.id && dataset.id !== item.id) throw new Error('数据集标识已变化，请重新选择');
+    if (health?.corruptedCount || health?.captionReadErrorCount) throw new Error('相册含损坏图片或无法读取的标注');
+    if (connection?.listMedia) {
+      const media = await connection.listMedia(dataset.id);
+      if (media.some(m => m.kind !== 'image' || m.corrupted || m.unpaired)) {
+        throw new Error('当前三家族需要单张静态图片，相册含视频、配对或损坏素材');
+      }
+    }
+    const folder = await inspectFolder(dataset.localPath, item.captionExt, signal);
+    if (sources.some(s => s.path === folder.path)) throw new Error('同一素材目录不能重复选择，请使用重复次数字段');
+    sources.push({ id: dataset.id, name: dataset.name, captionExt: item.captionExt, repeats: item.repeats,
+      isReg: item.isReg, ...folder });
+  }
+  return sources;
+}
+
+export function checkOverrides(plan: TrainingPlanV3, model: VerifiedModelInventory) {
+  const config = plan.config;
+  const primary = ['repo', 'transformer', 'unet'].find(key => model.roots[key]);
+  if (!primary) throw new Error('缺少已核实的主干文件');
+  const match = (role: string, file: string, digest?: string) => {
+    const base = model.roots[role];
+    const paths = model.files.filter(f => f.relative === base || f.relative.startsWith(base + '/'));
+    if (!file || !base || !paths.length || !path.isAbsolute(file) || !paths.every(f => {
+      const p = path.relative(path.resolve(file), path.resolve(f.localPath));
+      return !p || !p.startsWith('..') && !path.isAbsolute(p);
+    }) || digest && !paths.some(f => f.sha256 === digest.toLowerCase())) {
+      throw new Error('覆盖来源与已复验的模型不匹配，请重新选择并核实配套文件');
+    }
+  };
+  if (text(config.modelOverridePath)) match(primary, text(config.modelOverridePath));
+  for (const override of Array.isArray(config.assets) ? config.assets : []) {
+    const entry = record(override);
+    match(text(entry.role), text(entry.path), text(entry.sha256));
+  }
+}

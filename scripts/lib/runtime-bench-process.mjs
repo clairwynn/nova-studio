@@ -1,3 +1,4 @@
+import { officialPluginCount } from './desktop-runtime-assets.mjs';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -135,9 +136,9 @@ export function spawnRuntime(options, data, { stress = false, port = 0, prepare,
       const tokenOwner = fs.existsSync(tokenFile) ? JSON.parse(fs.readFileSync(tokenFile, 'utf8')) : null;
       if (body.instance?.protocol !== marker.protocol || body.instance.pid !== marker.pid ||
           body.instance.launchId !== marker.launchId || body.version !== options.version ||
-          body.pluginsTotal !== 8 || body.pluginsActive !== 8 || body.runsActive !== 0 ||
+          body.pluginsTotal !== officialPluginCount || body.pluginsActive !== officialPluginCount || body.runsActive !== 0 ||
           tokenOwner?.pid !== marker.pid || tokenOwner.launchId !== marker.launchId || tokenOwner.port !== marker.port) {
-        throw new Error('Readiness must match the owned health identity, token and eight active plugins');
+        throw new Error('Readiness must match the owned health identity, token and all active official plugins');
       }
       return { baseUrl, coldMs, marker, health: body, ...(trace && { trace: { phases, spawnMs } }) };
     },

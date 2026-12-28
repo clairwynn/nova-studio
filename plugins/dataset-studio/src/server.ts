@@ -1,3 +1,4 @@
+import { registerAlbum, guardDatasetRoutes } from './albumRoutes.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -49,7 +50,10 @@ export default defineServerPlugin({
       },
     });
 
+    const media = registerAlbum(ctx,store,undoStore);
+    ctx = guardDatasetRoutes(ctx);
     const provider: DatasetStudioProvider = {
+      ...media,
       id: ctx.pluginId,
       listDatasets: () => store.listAll(),
       getDataset: async (idOrName) => {

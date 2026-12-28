@@ -132,17 +132,21 @@ export const ArchiveArtifactRequestSchema = z.object({
 export type ArchiveArtifactHttpRequest = z.infer<typeof ArchiveArtifactRequestSchema>;
 
 export interface CacheEntryItem {
+  sourceKey?:string;
   key: string; sourceType: CloudSourceType; repoOrUrl: string; revision: string; filename: string;
   mode: 'file' | 'repo'; name: string; sizeBytes: number; location: string; fileCount: number;
   valid: boolean; totalBytes: number; sha256?: string; updatedAt: number; lastHitAt?: number;
 }
 export interface CacheStatusResponse {
+  mode?:import('@stelaxis/plugin-sdk').CacheMode; maxMBps?:number;
   ok: true; enabled: boolean; mounted: boolean; cacheDir: string; writeBack: boolean;
   totalBytes: number; entryCount: number; invalidCount?: number; lastHitAt: number | null; entries: CacheEntryItem[];
 }
 export interface EvictCacheResponse { ok: true; key: string; evicted: boolean; }
 
 export interface StorageCloudSettings {
+  cacheMode?: import('@stelaxis/plugin-sdk').CacheMode;
+  maxMBps?: number;
   hfEndpoint: string; civitaiToken: string; modelscopeToken: string; downloadConcurrency: number;
   remoteCacheEnabled: boolean; remoteCacheDir: string; remoteCacheWriteBack: boolean;
   localCacheVolumeDir: string; cloudArchiveRootDir: string; comfyLoraDir: string;
@@ -154,7 +158,7 @@ export interface SourceProviderStatus {
   trainFavoritesAvailable?: boolean;
   remoteCacheEnabled?: boolean; remoteCacheWriteBack?: boolean;
 }
-export type ListedModelSource = ModelSourceEntry & { identity?: string };
+export type ListedModelSource = ModelSourceEntry & { identity?: string;place?:'仅链接'|'本机'|'云盘' };
 export interface ListSourcesResponse { ok: true; sources: ListedModelSource[]; status: SourceProviderStatus; }
 export interface CreateSourceResponse { ok: true; source: ModelSourceEntry; }
 export interface DeleteSourceResponse { ok: true; id: string; }
@@ -215,6 +219,7 @@ export interface RemoteDownloadScriptResult {
 }
 
 export interface RemoteDownloadOptions {
+  maxMBps?: number;
   computeProvider: ComputeProvider | null;
   request: EnsureAssetsRequest;
   hfEndpoint?: string;

@@ -1,3 +1,4 @@
+import type { TrainingDiagnosticV3 } from './trainingDiagnostics.js';
 import type { GpuTier } from './compute.js';
 import type { ModelAssetRole, ModelAssetSourceType } from './modelProfile.js';
 import type { RemoteTrainContext } from './training.js';
@@ -57,7 +58,61 @@ export interface ModelPackUpdate {
   hasUpdate: boolean;
 }
 
+export interface VerifiedModelInventory {
+  modelPackId:string;
+  family:string;
+  variant:string;
+  derivative:'original'|'finetune'|'merge';
+  artifactSha256:string;
+  packSha256:string;
+  roots:Record<string,string>;
+  files:Array<{localPath:string;relative:string;bytes:number;sha256:string}>;
+}
+
+export interface TrainingPlanOptions {
+  hardware?: GpuTier;
+  availableVramGb?: number;
+  batchesPerEpoch?: number;
+  pauseEnabled?: boolean;
+  relayEnabled?: boolean;
+}
+
+/** The engine owns interpretation of locked documents, defaults and execution approvals. */
+export interface TrainingPlanV3 {
+  config: Record<string, unknown>;
+  mode: 'engine' | 'script';
+  jobName: string;
+  modelPackId: string;
+  datasets: Array<{
+    id?: string; localPath?: string; repeats: number; resolution: number[]; isReg: boolean; captionExt: string;
+  }>;
+  triggerWord: string;
+  steps: number;
+  epochs: number;
+  horizonMode: 'steps' | 'epochs';
+  learningRate: number;
+  loraRank: number;
+  batchSize: number;
+  gradAccum: number;
+  saveEvery: number;
+  saveState: boolean;
+  disableSampling: boolean;
+  cacheTextEmbeddings: boolean;
+  initWeightsPath: string;
+  resumeStatePath: string;
+  risks: Array<{field: string; code: string; fact: string}>;
+  estimate: {
+    estimatedGb: number | null; headroomGb: number | null; estimatedSteps: number | null;
+    estimatedSeconds: number | null; worldSize: number; effectiveBatchSize: number;
+    precision: string; uncalibrated: string[];
+  };
+}
+
 export interface TrainingEngineV3Extensions {
+  createTelemetryParser?(patterns?: { stepRegex?: string; lossRegex?: string }): (line: string) => TrainTelemetryEventV3 | null;
+  trainingDiagnostic?(event: TrainTelemetryEventV3): TrainingDiagnosticV3 | null;
+  prepareTraining?(config: unknown, options?: TrainingPlanOptions): TrainingPlanV3;
+  verifiedModel?(proofId:string,modelPackId:string,signal:AbortSignal):Promise<VerifiedModelInventory>;
   listModelPacks(): Promise<ModelPackMeta[]>;
   importModelPack(source: ModelPackSource): Promise<ModelPackMeta>;
   deleteModelPack(packId: string): Promise<boolean>;

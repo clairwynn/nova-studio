@@ -17,6 +17,9 @@ cookies.txt
 
 # 本地运行数据、SQLite 数据库、数据集、权重与用户外部插件
 data/
+!/plugins/training-engine/runtime/stelaxis_train/data/
+/plugins/training-engine/runtime/stelaxis_train/data/*
+!/plugins/training-engine/runtime/stelaxis_train/data/*.py
 *.db
 *.db-shm
 *.db-wal

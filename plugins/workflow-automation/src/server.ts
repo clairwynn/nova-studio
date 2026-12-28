@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import {z} from 'zod';
+import {readSettings,registerWorkflowOptions} from './workflowOptions.js';
+import {queueReferences,guardQueueData} from './queuePolicy.js';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import {
   AutoRelayCheckpointSchema, defineServerPlugin,
@@ -14,18 +17,13 @@ import { WorkflowQueueStore } from './queueStore.js';
 import { WorkflowScheduler } from './scheduler.js';
 import {
   CancelQueueItemInputSchema,
-  DEFAULT_MAX_TOTAL_CU_BUDGET,
-  DEFAULT_MIN_BALANCE_CU,
   EnqueueJobInputSchema,
   GridSweepRequestSchema,
-  NotifyTestRequestSchema,
   PauseQueueInputSchema,
   ResumeQueueInputSchema,
-  WebhookFormatSchema,
   WORKFLOW_PLUGIN_ID,
   type WebhookTransport,
   type WorkflowJobExecutor,
-  type WorkflowSettings,
 } from './types.js';
 
 export interface WorkflowPluginOptions {
@@ -35,29 +33,6 @@ export interface WorkflowPluginOptions {
   now?: () => number;
   tickIntervalMs?: number;
   disableInterval?: boolean;
-}
-
-function readBudgetSetting(val: unknown, fallback: number): number {
-  if (val === undefined || val === null || val === '') return fallback;
-  const num = Number(val);
-  return Number.isFinite(num) ? num : Number.NaN;
-}
-
-function readFiniteNonNegative(val: unknown, fallback: number): number {
-  const num = Number(val);
-  return Number.isFinite(num) && num >= 0 ? num : fallback;
-}
-
-function readSettings(ctx: PluginContext): WorkflowSettings {
-  const parsedFormat = WebhookFormatSchema.safeParse(ctx.settings.get<string>('webhookFormat', 'auto'));
-  return {
-    webhookUrl: String(ctx.settings.get<string>('webhookUrl', '') ?? '').trim(),
-    webhookSecret: String(ctx.settings.get<string>('webhookSecret', '') ?? ''),
-    webhookFormat: parsedFormat.success ? parsedFormat.data : 'auto',
-    maxTotalCuBudget: readBudgetSetting(ctx.settings.get<number>('maxTotalCuBudget', DEFAULT_MAX_TOTAL_CU_BUDGET), DEFAULT_MAX_TOTAL_CU_BUDGET),
-    minBalanceCu: readFiniteNonNegative(ctx.settings.get<number>('minBalanceCu', DEFAULT_MIN_BALANCE_CU), DEFAULT_MIN_BALANCE_CU),
-    defaultAutoRelay: Boolean(ctx.settings.get<boolean>('defaultAutoRelay', false)),
-  };
 }
 
 const formatZodError = (issues: readonly { message: string }[]): string => issues[0]?.message || '请求参数校验失败';
@@ -74,10 +49,11 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
         emitEvent: (ev) => ctx.events.emit(ev),
         getSettings: () => {
           const s = readSettings(ctx);
-          return { webhookUrl: s.webhookUrl, webhookSecret: s.webhookSecret, webhookFormat: s.webhookFormat };
+          return {webhookUrl:s.webhookUrl,webhookSecret:s.webhookSecret,webhookFormat:s.webhookFormat,
+            desktopNotify:s.desktopNotify,webhookEnabled:!!opts.webhookTransport||s.webhookEnabled};
         },
         transport: opts.webhookTransport,
-        allowDefaultFetch: opts.allowDefaultWebhookFetch ?? false,
+        allowDefaultFetch: opts.allowDefaultWebhookFetch ?? true,
       });
 
       const executor = opts.executor ?? createDefaultExecutor(ctx, () => trainingWorkloadActive);
@@ -93,9 +69,14 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
         ...route,
         handler: async (req) => {
           if (phase === 'reconciling') await startup;
-          return phase === 'ready'
-            ? route.handler(req)
-            : { status: 503, body: { ok: false, error: startupError() } };
+          if(phase!=='ready')return {status:503,body:{ok:false,error:startupError()}};
+          try{
+            if(route.path!=='/notify-test'&&route.path!=='/options')guardQueueData(req.body);
+            return await route.handler(req);
+          }catch(e){
+            const message=e instanceof z.ZodError?'请核对任务配置':e instanceof Error?notifier.redactSensitiveText(e.message):'请求未完成';
+            return {status:409,body:{ok:false,error:message}};
+          }
         },
       });
       const tick = () => phase === 'ready' ? scheduler.tick() : undefined;
@@ -145,7 +126,15 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
       ctx.events.on('compute.changed', () => { void tick(); });
       ctx.events.on('dataset.changed', () => { void tick(); });
 
+      ctx.registry.registerResourceRefProvider?.(()=>queueReferences(store.listItems()));
+      const pipeline=async(input:unknown,id?:string)=>{
+        if(phase==='reconciling')await startup;
+        if(phase!=='ready')throw new Error(startupError());
+        return scheduler.pipeline(input,id);
+      };
       ctx.registry.registerWorkflowPort({
+        enqueuePipeline:req=>pipeline(req),
+        appendPipelineStage:(id,stage)=>pipeline(stage,z.string().min(1).parse(id)),
         id: WORKFLOW_PLUGIN_ID,
         enqueue: async (req) => {
           if (phase === 'reconciling') await startup;
@@ -190,7 +179,7 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
           const parsed = GridSweepRequestSchema.safeParse(req.body ?? {});
           if (!parsed.success) return { status: 400, body: { ok: false, error: formatZodError(parsed.error.issues) } };
           try {
-            return { body: { ok: true, preview: expandGridSweep(parsed.data, { maxTotalCuBudget: readSettings(ctx).maxTotalCuBudget }) } };
+            return { body: { ok: true, preview: expandGridSweep(parsed.data, { maxTotalCuBudget: Math.max(0,readSettings(ctx).maxTotalCuBudget-store.getState().totalSpentCu) }) } };
           } catch (err) {
             return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
           }
@@ -203,10 +192,10 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
           const parsed = GridSweepRequestSchema.safeParse(req.body ?? {});
           if (!parsed.success) return { status: 400, body: { ok: false, error: formatZodError(parsed.error.issues) } };
           try {
-            let preview = expandGridSweep(parsed.data, { maxTotalCuBudget: readSettings(ctx).maxTotalCuBudget });
+            let preview = expandGridSweep(parsed.data, { maxTotalCuBudget: Math.max(0,readSettings(ctx).maxTotalCuBudget-store.getState().totalSpentCu) });
             if (store.getBatch(preview.batchId)) {
               preview = expandGridSweep(parsed.data, {
-                maxTotalCuBudget: readSettings(ctx).maxTotalCuBudget,
+                maxTotalCuBudget: Math.max(0,readSettings(ctx).maxTotalCuBudget-store.getState().totalSpentCu),
                 batchId: `${preview.batchId}-${crypto.randomBytes(3).toString('hex')}`,
               });
             }
@@ -232,7 +221,7 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
         handler: async (req) => {
           const parsed = ResumeQueueInputSchema.safeParse(req.body ?? {});
           if (!parsed.success) return { status: 400, body: { ok: false, error: formatZodError(parsed.error.issues) } };
-          return { body: { ok: true, state: await scheduler.resume(parsed.data.resetCircuitBreaker ?? true) } };
+          return { body: { ok: true, state: await scheduler.resume(parsed.data.resetCircuitBreaker===true) } };
         },
       });
       registerQueueMutation({
@@ -257,40 +246,7 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
           return res.ok ? { body: { ok: true, item: res.item } } : { status: res.status ?? 400, body: { ok: false, error: res.error } };
         },
       });
-      registerQueueMutation({
-        method: 'POST',
-        path: '/notify-test',
-        handler: async (req) => {
-          const parsed = NotifyTestRequestSchema.safeParse(req.body ?? {});
-          if (!parsed.success) return { status: 400, body: { ok: false, error: formatZodError(parsed.error.issues) } };
-          const settings = readSettings(ctx);
-          const candidateUrl = (parsed.data.webhookUrl ?? settings.webhookUrl).trim();
-          const secrets = [settings.webhookSecret, parsed.data.webhookSecret ?? '', candidateUrl].filter(Boolean);
-          if (candidateUrl) {
-            const check = notifier.validateWebhookUrl(candidateUrl);
-            if (!check.ok) {
-              return { status: 400, body: { ok: false, error: notifier.redactSensitiveText(check.error ?? 'Webhook 地址不合法', secrets) } };
-            }
-          }
-          const result = await notifier.notify(
-            {
-              level: 'info',
-              title: parsed.data.title ?? 'Stelaxis 自动化测试通知',
-              body: parsed.data.body ?? '这是一条来自任务队列插件的连通性测试消息。',
-              eventType: 'test',
-              timestamp: now(),
-            },
-            {
-              ...(parsed.data.webhookUrl !== undefined ? { webhookUrl: parsed.data.webhookUrl } : {}),
-              ...(parsed.data.webhookSecret !== undefined ? { webhookSecret: parsed.data.webhookSecret } : {}),
-              ...(parsed.data.webhookFormat !== undefined ? { webhookFormat: parsed.data.webhookFormat } : {}),
-            },
-          );
-          const ok = result.webhookAttempted ? result.webhookOk : result.desktopEmitted;
-          return { body: { ok, result, ...(result.error ? { error: result.error } : {}) } };
-        },
-      });
-
+      registerWorkflowOptions(ctx,scheduler,notifier,registerQueueMutation,now);
       ctx.registerDiagnostic((): PluginDiagnosticItem[] => {
         const snap = scheduler.getSnapshot();
         const settings = readSettings(ctx);

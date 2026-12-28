@@ -1,13 +1,14 @@
 import type { ComputeAccount, ComputeOverview, ComputeProvider } from '@stelaxis/plugin-sdk';
 import type { WorkflowNotifierPort, WorkflowQueueItem, WorkflowSettings } from './types.js';
 
-export interface ComputeGateResult { ok: boolean; accountId?: string; blockReason?: string }
+export interface ComputeGateResult { ok: boolean; accountId?: string; blockReason?: string; lowBalance?:boolean }
 
 const pendingSwitch = new WeakMap<ComputeProvider, string>();
 const deny = (blockReason: string): ComputeGateResult => ({ ok: false, blockReason });
+const low=(reason:string):ComputeGateResult=>({ok:false,blockReason:reason,lowBalance:true});
 const accountId = (value: unknown): string => typeof value === 'string' ? value.trim() : '';
 const usableBalance = (account: ComputeAccount): account is ComputeAccount & { balanceCu: number } =>
-  typeof account.balanceCu === 'number' && Number.isFinite(account.balanceCu) && account.balanceCu >= 0 && account.usageStale !== true;
+  typeof account.balanceCu === 'number' && Number.isFinite(account.balanceCu) && account.balanceCu >= 0 && account.usageStale !== true && account.stale !== true;
 
 function inspectOverview(overview: ComputeOverview, notifier: WorkflowNotifierPort):
   { accounts: ComputeAccount[]; active: ComputeAccount & { balanceCu: number }; overview: ComputeOverview } | { blockReason: string } {
@@ -23,6 +24,7 @@ function inspectOverview(overview: ComputeOverview, notifier: WorkflowNotifierPo
     : accounts.length === 1 && accounts[0]?.active === true && accountId(accounts[0].id) ? accounts[0] : undefined;
   if (!active) return { blockReason: declared ? '当前活跃算力账号状态不明，禁止盲目发车' : '算力池当前活跃账号身份不明，禁止盲目发车' };
 
+  if(active.stale===true||active.usageStale===true)return {blockReason:'余额已过期，请刷新算力账号'};
   const total = overview.totalBalanceCu;
   if ((total !== undefined && (typeof total !== 'number' || !Number.isFinite(total) || total < 0)) || !usableBalance(active)) {
     return { blockReason: '算力账号余额未知或状态不明，禁止盲目发车' };
@@ -55,35 +57,38 @@ export async function inspectProviderOverview(
     if (current !== pending) return deny('上次自动切号尚未核实，请在算力池确认账号后重试');
     pendingSwitch.delete(provider);
   }
-  if (available.active.balanceCu >= settings.minBalanceCu || settings.minBalanceCu <= 0) return { ok: true, accountId: current };
+  if (available.active.balanceCu>0&&available.active.balanceCu>=settings.minBalanceCu) return { ok: true, accountId: current };
   if (expected || !item.autoSwitchAccountOnLowCu || typeof provider.switchAccount !== 'function') {
-    return deny('当前账号余额低于安全阈值，禁止发车');
+    return low(available.active.balanceCu===0?'当前账号余额为零':'当前账号余额低于设置的下限');
   }
 
   const { sessions, forwards } = available.overview;
-  if (!Array.isArray(sessions) || !Array.isArray(forwards)) return deny('会话或端口转发状态未知，禁止自动切号');
-  if (forwards.length) return deny('有现存的端口转发，禁止自动切号');
+  if (!Array.isArray(sessions) || !Array.isArray(forwards)) return low('余额低于下限，会话或端口转发状态未知，禁止自动切号');
+  if (forwards.length) return low('余额低于下限，有现存的端口转发，禁止自动切号');
   const protectedGpu = /(?:^|[^a-z0-9])(?:g4|rtx[\s_-]*pro[\s_-]*6000)(?:$|[^a-z0-9])/i;
   if (sessions.some((session) => session.status !== 'stopped' && (protectedGpu.test(session.hardware) || protectedGpu.test(session.gpuName ?? '')))) {
-    return deny('有受保护的 G4 会话，禁止自动切号');
+    return low('余额低于下限，有受保护的 G4 会话，禁止自动切号');
   }
 
+  if(sessions.some(s=>s.status!=='stopped'&&s.lockOwner))return low('余额低于下限，会话被其他任务占用，禁止自动切号');
+  if(sessions.some(s=>s.status!=='stopped'&&s.reused))return low('当前账号余额过低，复用会话仍在运行');
   const target = available.accounts.filter((account) => {
     const id = accountId(account.id);
-    return id && id !== current && usableBalance(account) && account.balanceCu >= settings.minBalanceCu;
+    return id && id !== current && usableBalance(account) && account.balanceCu>0 && account.balanceCu >= settings.minBalanceCu;
   }).sort((a, b) => (b.balanceCu ?? 0) - (a.balanceCu ?? 0))[0];
-  if (!target) return deny('算力池可用账号余额均低于安全阈值，禁止发车');
+  if (!target) return low('算力池可用账号余额均低于安全阈值，禁止发车');
   const targetId = accountId(target.id);
   pendingSwitch.set(provider, targetId);
   try {
     const switched = await provider.switchAccount(targetId);
     if (signal?.aborted) return stopped();
     if (!switched.ok) {
-      return deny('低余额自动切号失败：' + notifier.redactSensitiveText(switched.message));
+      pendingSwitch.delete(provider);
+      return low('低余额自动切号失败 · ' + notifier.redactSensitiveText(switched.message));
     }
     const confirmed = await fetchOverview();
     if (signal?.aborted) return stopped();
-    if ('blockReason' in confirmed || accountId(confirmed.active.id) !== targetId || confirmed.active.balanceCu < settings.minBalanceCu) {
+    if ('blockReason' in confirmed || accountId(confirmed.active.id) !== targetId || confirmed.active.balanceCu<=0||confirmed.active.balanceCu < settings.minBalanceCu) {
       return deny('自动切号结果未核实，已暂停派发');
     }
     pendingSwitch.delete(provider);

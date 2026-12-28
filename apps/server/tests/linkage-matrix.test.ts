@@ -66,7 +66,13 @@ afterAll(() => {
   syncBuiltinESMExports();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
-  if (temporary) fs.rmSync(temporary, { recursive: true, force: true });
+  if (temporary) {
+    if (path.dirname(temporary)!==path.resolve(os.tmpdir()) || !path.basename(temporary).startsWith('stelaxis-p17-real-linkage-') ||
+        fs.realpathSync.native(temporary)!==path.join(fs.realpathSync.native(os.tmpdir()),path.basename(temporary))) {
+      throw new Error('unexpected linkage test directory');
+    }
+    fs.rmSync(temporary, { recursive:true, force:true, maxRetries:5, retryDelay:150 });
+  }
 });
 
 function linkRuntimeFiles(from: string, to: string): void {
@@ -216,9 +222,23 @@ describe('P17 real plugin artifact linkage and lifecycle', () => {
     } finally { listener.dispose(); await ctx.close(); }
   }, 40_000);
 
-  it('does not reload or deactivate an active training workload or its selected storage provider', async () => {
-    const { ctx, call } = await boot('running-task', [...related, 'storage-cloud']);
-    try {
+  describe('active training references', () => {
+    let fixture: Awaited<ReturnType<typeof boot>>;
+    let booting: ReturnType<typeof boot> | undefined;
+    beforeAll(async () => {
+      const started = performance.now();
+      booting = boot('running-task', [...related, 'storage-cloud']);
+      fixture = await booting;
+      console.info('[P17 topology] active references: boot=' + Math.round(performance.now()-started) + 'ms');
+    }, 20_000);
+    afterAll(async () => {
+      const owner = await booting?.catch(() => undefined);
+      await owner?.ctx.close();
+    });
+
+    it('does not reload or deactivate an active training workload or its selected storage provider', async () => {
+      const { ctx, call } = fixture;
+      const started = performance.now();
       const trainer = fq('trainer-studio');
       const activeRevision = ctx.plugins.listPlugins().find((plugin) => plugin.manifest.id === trainer)?.loadedAt;
       ctx.runs.createRun({
@@ -235,6 +255,7 @@ describe('P17 real plugin artifact linkage and lifecycle', () => {
       }
       expect(ctx.plugins.listPlugins().find((plugin) => plugin.manifest.id === trainer)?.loadedAt).toBe(activeRevision);
       expect(ctx.runs.getRun('p17-active-run')?.status).toBe('running');
-    } finally { await ctx.close(); }
+      console.info('[P17 active references] guarded routes=' + Math.round(performance.now()-started) + 'ms');
+    });
   });
 });

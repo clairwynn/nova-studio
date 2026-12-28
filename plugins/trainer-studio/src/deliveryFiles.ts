@@ -179,7 +179,7 @@ export function verifyFrozenDelivery(localOutputDir: string, runId: string, mani
   const actualDigest = crypto.createHash('sha256').update(raw).digest('hex');
   if (actualDigest !== manifestSha256) throw new Error('run_manifest.json 与原始摘要不符');
   const data = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
-  if (data.schemaVersion !== 2 || data.runId !== runId || !data.config || typeof data.config !== 'object'
+  if ((data.schemaVersion !== 2 && data.schemaVersion !== 3) || data.runId !== runId || !data.config || typeof data.config !== 'object'
     || Array.isArray(data.config) || !Array.isArray(data.artifacts)) throw new Error('冻结清单缺少任务、配置或产物证据');
   const entries = data.artifacts.map(readFrozenArtifact);
   const names = new Set<string>();

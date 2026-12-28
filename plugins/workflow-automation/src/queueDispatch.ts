@@ -5,6 +5,7 @@ import type { WorkflowJobExecutor, WorkflowQueueItem } from './types.js';
 export function checkQueuedRelay(executor: WorkflowJobExecutor, item: WorkflowQueueItem): RelayCheckpointValidation {
   const checkpoint = item.relayCheckpoint;
   if (!checkpoint) {
+    if(item.handoff?.handoffMode==='resumeStatePath')return {state:'ready'};
     return item.relayCount > 0 || item.status === 'relay_pending'
       ? { state: 'invalid', reason: '接力任务缺少关联训练轮次的已核验检查点，请手动恢复' }
       : { state: 'ready' };

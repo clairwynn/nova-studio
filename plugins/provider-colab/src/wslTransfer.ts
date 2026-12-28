@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import {setTimeout as sleep} from 'node:timers/promises';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -145,6 +146,14 @@ fi`,
   const partsMatch = out.match(/STELAXIS_PARTS:(\d+)/);
   if (!metaMatch || !partsMatch) throw new Error('无法解析远端文件元信息');
 
+  const pace=async(bytes:number,since:number)=>{
+    const mbps=opts.transfer?.maxMBps;
+    if(mbps&&Number.isFinite(mbps)&&mbps>0){
+      const delay=bytes*1000/(mbps*1024**2)-(Date.now()-since);
+      if(delay>0)await sleep(delay,undefined,{signal:opts.transfer?.signal});
+    }
+    opts.transfer?.signal?.throwIfAborted();
+  };
   const totalBytes = Number(metaMatch[1]);
   const expectedSha = metaMatch[2]!.toLowerCase();
   const totalParts = Number(partsMatch[1]);
@@ -153,6 +162,7 @@ fi`,
     if (opts.transfer?.signal?.aborted) throw new Error('下载已取消');
     const tmpSingle = `${opts.localPath}.part-${transferId}`;
     try {
+      const since=Date.now();
       const dl = await wrapSlot(() =>
         runWslScript(
           opts.distro,
@@ -163,6 +173,7 @@ fi`,
       if (!dl.ok) throw new Error(dl.stderr || dl.stdout || '文件下载失败');
       const actualSha = await sha256File(tmpSingle);
       if (actualSha !== expectedSha) throw new Error('下载文件 SHA-256 校验不匹配');
+      await pace(totalBytes,since);
       renameWithRetrySync(tmpSingle, opts.localPath);
       opts.transfer?.onProgress?.({ transferredBytes: totalBytes, totalBytes, chunkIndex: 1, totalChunks: 1 });
       return;
@@ -187,6 +198,7 @@ fi`,
   try {
     let written = 0;
     for (let i = 0; i < totalParts; i++) {
+      const since=Date.now();
       if (opts.transfer?.signal?.aborted) throw new Error('下载已取消');
       if (streamErr) throw streamErr;
       const remotePart = `/content/_dl_${transferId}_${String(i).padStart(4, '0')}`;
@@ -210,7 +222,9 @@ fi`,
       }
       if (lastErr) throw new Error(`分片 ${i + 1}/${totalParts} 下载失败：${lastErr}`);
       await appendFileToStream(localPart, outStream, () => streamErr);
-      written += fs.statSync(localPart).size;
+      const partBytes=fs.statSync(localPart).size;
+      written += partBytes;
+      await pace(partBytes,since);
       fs.rmSync(localPart, { force: true });
       opts.transfer?.onProgress?.({ transferredBytes: written, totalBytes, chunkIndex: i + 1, totalChunks: totalParts });
     }

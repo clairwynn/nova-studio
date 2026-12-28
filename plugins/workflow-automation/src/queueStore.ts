@@ -1,10 +1,10 @@
-import crypto from 'node:crypto';
-import fs from 'node:fs';
+import {commitQueue,restoreQueue} from './queuePersistence.js';
+import {byPriority} from './queueChanges.js';
 import path from 'node:path';
 import type { AutomationQueueItem } from '@stelaxis/plugin-sdk';
-import { buildQueueItem, createInitialState, normalizeFailureReason, PersistedStateSchema } from './queueSchema.js';
+import { buildQueueItem, normalizeFailureReason } from './queueSchema.js';
 import {
-  CONSECUTIVE_FAILURE_LIMIT, CONSECUTIVE_FAILURE_WINDOW_MS, toSdkQueueStatus,
+  CONSECUTIVE_FAILURE_LIMIT, toSdkQueueStatus,
   type CircuitBreakerState, type EnqueueJobInput, type GridComparisonRow, type GridExperimentBatch,
   type GridPreviewResult, type GridSweepRequest, type PersistedWorkflowState,
   type WorkflowQueueCounts, type WorkflowQueueItem,
@@ -15,6 +15,7 @@ export { normalizeFailureReason };
 export class WorkflowQueueStore {
   readonly filePath: string;
   private state: PersistedWorkflowState;
+  private committed:string;
 
   constructor(
     private readonly dataDir: string,
@@ -22,39 +23,33 @@ export class WorkflowQueueStore {
     { deferRecovery = false }: { deferRecovery?: boolean } = {},
   ) {
     this.filePath = path.join(dataDir, 'workflow-queue.json');
-    this.state = this.load(!deferRecovery);
+    this.state=restoreQueue(this.filePath,this.now(),!deferRecovery);
+    this.committed=JSON.stringify(this.state);
   }
 
   reloadForActivation(): void {
-    this.state = this.load(true);
-  }
-
-  private load(recover: boolean): PersistedWorkflowState {
-    if (recover) fs.mkdirSync(this.dataDir, { recursive: true });
-    if (!fs.existsSync(this.filePath)) return createInitialState(this.now());
-    try {
-      const parsed = PersistedStateSchema.safeParse(JSON.parse(fs.readFileSync(this.filePath, 'utf8')));
-      if (parsed.success) return parsed.data;
-    } catch {
-      // fall through to backup + clean state
-    }
-    if (recover) {
-      try { fs.renameSync(this.filePath, `${this.filePath}.corrupt.${this.now()}`); } catch { /* ignore */ }
-    }
-    return createInitialState(this.now());
+    this.state=restoreQueue(this.filePath,this.now(),true);
+    this.committed=JSON.stringify(this.state);
   }
 
   persist(): void {
-    this.state.updatedAt = this.now();
-    fs.mkdirSync(this.dataDir, { recursive: true });
-    const tmp = `${this.filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-    try {
-      fs.writeFileSync(tmp, `${JSON.stringify(this.state, null, 2)}\n`, 'utf8');
-      fs.renameSync(tmp, this.filePath);
-    } catch (err) {
-      try { if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
-      throw err;
+    try{
+      this.state.updatedAt=this.now();
+      this.committed=commitQueue(this.filePath,this.state);
+    }catch(e){
+      this.state=JSON.parse(this.committed);
+      throw e;
     }
+  }
+  change<T>(apply:(draft:PersistedWorkflowState)=>T):T{
+    const draft=this.getState();
+    const result=apply(draft);
+    this.state=draft;this.persist();
+    return result;
+  }
+  trip(reason:string):void{
+    this.state.circuitBreaker={...this.state.circuitBreaker,tripped:true,reason,trippedAt:this.now()};
+    this.pauseAll(reason);
   }
 
   getState(): PersistedWorkflowState { return structuredClone(this.state); }
@@ -82,7 +77,7 @@ export class WorkflowQueueStore {
 
   listInFlightItems(): WorkflowQueueItem[] {
     return this.state.items
-      .filter((item) => item.status === 'running' || item.status === 'dispatching' || item.status === 'cancelling')
+      .filter(item=>!!item.activeRunId||['running','dispatching','cancelling'].includes(item.status))
       .map((item) => structuredClone(item));
   }
 
@@ -133,6 +128,7 @@ export class WorkflowQueueStore {
         steps: item.gridParams?.steps ?? null, finalLoss: item.metrics.finalLoss ?? null,
         durationSec: item.metrics.durationSec ?? null, samplePreviewUrl: item.metrics.samplePreviewUrl ?? null,
         runId: item.activeRunId ?? item.runHistoryIds[item.runHistoryIds.length - 1] ?? null, spentCu: item.spentCu,
+        reportedCu:item.metrics.reportedCu,fact:item.metrics.fact,values:item.gridParams?.values,
         ...(item.metrics.diagnosticCode ? { diagnosticCode: item.metrics.diagnosticCode } : {}),
       }));
   }
@@ -158,11 +154,10 @@ export class WorkflowQueueStore {
           scheduleAt: req.scheduleAt ?? null, autoRelayOnDisconnect: req.autoRelayOnDisconnect,
           autoSwitchAccountOnLowCu: req.autoSwitchAccountOnLowCu, notifyOnFinish: req.notifyOnFinish,
           estimatedCu: exp.estimatedCu, batchId: preview.batchId,
-          gridParams: { learningRate: exp.learningRate, loraRank: exp.loraRank, steps: exp.steps },
+          gridParams: { learningRate: exp.learningRate, loraRank: exp.loraRank, steps: exp.steps, values:exp.values },
         },
         { paused: this.state.paused, defaultAutoRelay, now: ts },
       );
-      this.state.items.push(item);
       created.push(item);
     }
     const batch: GridExperimentBatch = {
@@ -170,15 +165,16 @@ export class WorkflowQueueStore {
       totalCombinations: preview.totalCombinations, maxTotalCuBudget: preview.maxTotalCuBudget,
       estimatedTotalCu: preview.estimatedTotalCu,
     };
-    this.state.batches.push(batch);
+    this.state.items.push(...created);this.state.batches.push(batch);
     this.persist();
     return { batch: structuredClone(batch), items: created.map((i) => structuredClone(i)) };
   }
 
   mutateItem(id: string, updater: (item: WorkflowQueueItem) => void): WorkflowQueueItem | null {
-    const target = this.state.items.find((item) => item.id === id);
-    if (!target) return null;
-    updater(target);
+    const index=this.state.items.findIndex(item=>item.id===id);
+    if(index<0)return null;
+    const target=structuredClone(this.state.items[index]!);
+    updater(target);this.state.items[index]=target;
     target.updatedAt = this.now();
     this.persist();
     return structuredClone(target);
@@ -197,7 +193,8 @@ export class WorkflowQueueStore {
     this.persist();
   }
 
-  resumeAll(resetCircuitBreaker = true): void {
+  resumeAll(resetCircuitBreaker = false): void {
+    if(this.state.circuitBreaker.tripped&&!resetCircuitBreaker)throw new Error('请明确重置熔断并恢复');
     const ts = this.now();
     this.state.paused = false;
     this.state.pauseReason = null;
@@ -205,7 +202,7 @@ export class WorkflowQueueStore {
       this.state.circuitBreaker = { tripped: false, reason: null, trippedAt: null, recentFailures: [] };
     }
     for (const item of this.state.items) {
-      if (item.status === 'paused' && item.pendingDispatchKey === null) {
+      if (item.status==='paused'&&!item.pendingDispatchKey&&!item.activeRunId&&!item.manualPause) {
         item.status = item.scheduleAt !== null && item.scheduleAt > ts ? 'waiting_schedule' : 'queued';
         item.blockedReason = null;
         item.updatedAt = ts;
@@ -223,9 +220,24 @@ export class WorkflowQueueStore {
     return structuredClone(target);
   }
 
+  heldCu(batchId?:string):number {
+    return Number((this.state.holds??[]).reduce((sum,h)=>!batchId||batchId===h.batchId?sum+h.amount:sum,0).toFixed(4));
+  }
+
+  reserveCu(item:WorkflowQueueItem,runId:string,cu:number):boolean {
+    const holds=this.state.holds??=[];
+    const prev=holds.find(h=>h.runId===runId);
+    if(!Number.isFinite(cu)||cu<0||!cu&&!prev||prev?.amount===cu)return false;
+    this.state.holds=holds.filter(h=>h.runId!==runId);
+    if(cu>0)this.state.holds.push({runId,itemId:item.id,batchId:item.batchId,amount:cu});
+    this.persist();
+    return true;
+  }
+
   settleRunSpend(queueId: string, runId: string, delta: number): boolean {
     const target = this.state.items.find((i) => i.id === queueId);
     if (!target || target.settledRunIds.includes(runId) || !Number.isFinite(delta) || delta <= 0) return false;
+    if(this.state.holds)this.state.holds=this.state.holds.filter(h=>h.runId!==runId);
     target.settledRunIds.push(runId);
     this.state.totalSpentCu = Number((this.state.totalSpentCu + delta).toFixed(4));
     target.spentCu = Number((target.spentCu + delta).toFixed(4));
@@ -256,27 +268,15 @@ export class WorkflowQueueStore {
     this.persist();
   }
 
-  recordFailureAndCheckBreaker(reason: string, queueId: string): CircuitBreakerState {
-    const ts = this.now();
-    const norm = normalizeFailureReason(reason || 'unknown error');
-    const list = this.state.circuitBreaker.recentFailures;
-    const prev = list[list.length - 1];
-    const nextRecord = { reason, normalizedReason: norm, at: ts, queueId };
-    if (prev && prev.normalizedReason === norm && ts - prev.at <= CONSECUTIVE_FAILURE_WINDOW_MS) {
-      const kept = [
-        ...list.filter((r) => r.normalizedReason === norm && ts - r.at <= CONSECUTIVE_FAILURE_WINDOW_MS),
-        nextRecord,
-      ];
-      this.state.circuitBreaker.recentFailures = kept;
-      if (kept.length >= CONSECUTIVE_FAILURE_LIMIT) {
-        this.state.circuitBreaker.tripped = true;
-        this.state.circuitBreaker.trippedAt = ts;
-        this.state.circuitBreaker.reason = `5 分钟内连续 ${kept.length} 次同原因失败（${reason}），已自动熔断暂停队列`;
-      }
-    } else {
-      this.state.circuitBreaker.recentFailures = [nextRecord];
-    }
-    this.persist();
+  recordFailureAndCheckBreaker(reason: string, queueId: string, limit=CONSECUTIVE_FAILURE_LIMIT): CircuitBreakerState {
+    const ts=this.now(),norm=normalizeFailureReason(reason||'unknown');
+    const records=this.state.circuitBreaker.recentFailures;
+    const consecutive=records.at(-1)?.normalizedReason===norm?records.slice(-49):[];
+    consecutive.push({reason,normalizedReason:norm,at:ts,queueId});
+    this.state.circuitBreaker.recentFailures=consecutive;
+    if(consecutive.length>=limit){
+      this.trip('同类错误已连续发生 '+consecutive.length+' 次 · '+reason);
+    }else this.persist();
     return structuredClone(this.state.circuitBreaker);
   }
 
@@ -287,12 +287,7 @@ export class WorkflowQueueStore {
       return item.status === 'waiting_schedule' && (item.scheduleAt === null || item.scheduleAt <= now);
     });
     if (eligible.length === 0) return null;
-    eligible.sort((a, b) =>
-      b.priority - a.priority ||
-      (b.status === 'relay_pending' ? 1 : 0) - (a.status === 'relay_pending' ? 1 : 0) ||
-      a.createdAt - b.createdAt ||
-      a.id.localeCompare(b.id),
-    );
+    eligible.sort(byPriority);
     return structuredClone(eligible[0]!);
   }
 }

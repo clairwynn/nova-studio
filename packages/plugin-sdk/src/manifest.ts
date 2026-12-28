@@ -101,6 +101,7 @@ export const PluginManifestSchema = z
     contributes: z
       .object({
         group: PluginGroupSchema.optional(),
+        privateSettings: z.boolean().optional(),
         navItems: z.array(PluginNavItemSchema).default([]),
         topbarWidget: z.boolean().default(false),
         spotlight: SpotlightContributionsSchema.optional(),

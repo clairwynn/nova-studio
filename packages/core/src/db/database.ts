@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { bindSettingsCipher, reveal } from './settingCipher.js';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync as NodeDatabaseSync } from 'node:sqlite';
@@ -87,7 +88,10 @@ export class StelaxisDatabase {
     this.db = new DatabaseSync(dbPath);
     try {
       this.db.exec(CONNECTION_SQL);
-      writeTransaction(this.db, () => this.db.exec(SCHEMA_SQL));
+      writeTransaction(this.db, () => {
+        this.db.exec(SCHEMA_SQL);
+        bindSettingsCipher(this.db,dbPath);
+      });
     } catch (error) {
       try {
         this.db.close();
@@ -116,8 +120,9 @@ export class StelaxisDatabase {
       .prepare('SELECT value_json FROM settings WHERE scope = ? AND key = ?')
       .get(scope, key) as { value_json: string } | undefined;
     if (!row) return fallback as T;
+    const json=reveal(this.db,scope,key,row.value_json);
     try {
-      return JSON.parse(row.value_json) as T;
+      return JSON.parse(json) as T;
     } catch {
       return fallback as T;
     }

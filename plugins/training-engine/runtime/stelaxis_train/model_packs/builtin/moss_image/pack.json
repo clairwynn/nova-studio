@@ -1,0 +1,75 @@
+{
+  "id": "moss_image",
+  "name": "MOSS Image",
+  "family": "moss_image",
+  "modality": "image",
+  "version": "3.0.0",
+  "defaultHardware": "A100",
+  "dominantResolution": 1024,
+  "vram": {
+    "baseModelGb": 25.4,
+    "quantizedModelGb": 18.8,
+    "teOffloadSavingGb": 16.6,
+    "perBatch1024Gb": 3.1,
+    "rank32OverheadGb": 0.8,
+    "minVramGb": 24,
+    "targetVramGb": 40
+  },
+  "assets": [
+    {
+      "role": "repo",
+      "sourceType": "huggingface",
+      "repoOrUrl": "OpenMOSS-Team/MOSS-Image-Base",
+      "requiresAuth": false
+    }
+  ],
+  "defaults": {
+    "network": {
+      "type": "lora",
+      "linearDim": 32,
+      "linearAlpha": 32,
+      "trainMain": true,
+      "trainTextEncoder": false
+    },
+    "diffusion": {
+      "noiseScheduler": "flowmatch",
+      "timestepSampling": "uniform"
+    },
+    "optimizer": {
+      "type": "adamw",
+      "lr": 0.0001
+    },
+    "runtime": {
+      "mixedPrecision": "bf16",
+      "savePrecision": "bf16",
+      "quantizeMode": "none",
+      "gradientCheckpointing": true
+    },
+    "sampling": {
+      "sampler": "euler",
+      "guidanceScale": 3
+    }
+  },
+  "optionsSchema": {
+    "type": "object",
+    "properties": {
+      "maxTextLength": {
+        "type": "integer",
+        "minimum": 8,
+        "maximum": 4096,
+        "default": 4096
+      },
+      "vaeLatentMode": {
+        "type": "string",
+        "enum": [
+          "mode",
+          "sample"
+        ],
+        "default": "mode"
+      }
+    },
+    "additionalProperties": false
+  },
+  "estimatedSecPerStepL4": null,
+  "entryModule": "adapter.py"
+}

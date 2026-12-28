@@ -53,7 +53,7 @@ function writeJsonAtomic(filePath: string, payload: { version: 1; sources: Model
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
   try {
-    fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    fs.writeFileSync(tmpPath, JSON.stringify(payload,null,2)+'\n', {encoding:'utf8',flag:'wx',mode:0o600,flush:true});
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
     try {

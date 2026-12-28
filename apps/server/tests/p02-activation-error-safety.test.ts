@@ -206,7 +206,8 @@ describe('P02 activation & load error safety boundary with recovery', () => {
       const cursor = sse.count();
       await ctx.plugins.discoverAndLoadAll();
       const frame = await sse.nextFrame(cursor, (f) => f.plugins.some((p) => p.manifest.id === id && p.status === 'error'));
-      expect(rawSettingRow(ctx, id, 'cred')).toMatchObject({ value_json: JSON.stringify(step.secret), is_secret: 1 });
+      expect(rawSettingRow(ctx, id, 'cred')).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});
+      expect(JSON.stringify(ctx.db.getSetting(id,'cred'))).toBe(JSON.stringify(step.secret));
       await assertSafeErrorAllSurfaces({ ctx, id, frame, expectedStage: '激活', expectedCategory: 'SyntaxError', secretKey: 'cred', forbidden, expectedNote: step.note });
       if (step.next !== null) {
         const putNext = await ctx.app.inject({ method: 'PUT', url: `/api/core/settings/${id}`, headers: HOST, payload: { cred: step.next, note: step.nextNote } });
@@ -230,7 +231,8 @@ describe('P02 activation & load error safety boundary with recovery', () => {
       expect((enRes.json() as { plugin: PluginBrief }).plugin).toMatchObject({ status: 'active', lastError: null });
       expect(activeFrame.plugins.find((p) => p.manifest.id === id)).toMatchObject({ status: 'active', lastError: null });
       expect(rawPluginRow(ctx, id)).toMatchObject({ status: 'active', last_error: null });
-      expect(rawSettingRow(ctx, id, 'cred')).toMatchObject({ value_json: JSON.stringify(validJson), is_secret: 1 });
+      expect(rawSettingRow(ctx, id, 'cred')).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});
+      expect(JSON.stringify(ctx.db.getSetting(id,'cred'))).toBe(JSON.stringify(validJson));
       await assertSettingsMasked(ctx, id, 'cred', forbidden, 'rot-fixed');
       const pluginsRes = await ctx.app.inject({ method: 'GET', url: '/api/core/plugins', headers: HOST });
       expect((pluginsRes.json() as { plugins: PluginBrief[] }).plugins.find((p) => p.manifest.id === id)).toMatchObject({ status: 'active', lastError: null });

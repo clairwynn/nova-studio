@@ -1,0 +1,19 @@
+{
+  "name": "@stelaxis/plugin-dataset-collector",
+  "version": "3.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@stelaxis/plugin-sdk": "workspace:*",
+    "@stelaxis/ui": "workspace:*",
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.2",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0"
+  }
+}

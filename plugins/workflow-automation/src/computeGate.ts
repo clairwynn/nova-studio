@@ -30,13 +30,14 @@ export function findBudgetExceededReason(
     return '累计 CU 预算配置不明，禁止盲目发车';
   }
   const state = store.getState();
-  if (state.totalSpentCu >= settings.maxTotalCuBudget) {
-    return `已达累计 CU 预算上限（${state.totalSpentCu.toFixed(1)} / ${settings.maxTotalCuBudget} CU），已自动暂停剩余队列`;
+  const used=state.totalSpentCu+store.heldCu();
+  if (used >= settings.maxTotalCuBudget) {
+    return `已达累计 CU 预算上限（${used.toFixed(1)} / ${settings.maxTotalCuBudget} CU），已自动暂停剩余队列`;
   }
   if (batchId) {
     const batch = store.getBatch(batchId);
     if (batch && batch.maxTotalCuBudget !== null && batch.maxTotalCuBudget >= 0) {
-      const spent = store.getBatchSpentCu(batchId);
+      const spent = store.getBatchSpentCu(batchId)+store.heldCu(batchId);
       if (spent >= batch.maxTotalCuBudget) {
         return `批次「${batch.name}」已达 CU 预算上限（${spent.toFixed(1)} / ${batch.maxTotalCuBudget} CU），已自动暂停剩余队列`;
       }
@@ -218,6 +219,13 @@ export function createDefaultExecutor(
         throw new Error(res?.error || '训练服务返回无效受理回执');
       }
       return { accepted: true, runId: res.runId, deduplicated: res.deduplicated };
+    },
+    controlJob:async(runId,op)=>{
+      const run=ctx.runs.getRun(runId);
+      const workload=run&&ctx.registry.getTrainingWorkload?.(run.pluginId);
+      if(!workload||run.legacyReadOnly)return {accepted:false,error:'原训练服务不可用'};
+      const result=op==='pause'?await workload.pauseTraining?.(runId):await workload.resumeTraining?.(runId);
+      return result??{accepted:false,error:'训练服务不支持此控制操作'};
     },
     cancelJob: async (runId, opts) => {
       const workloads = listWorkloads();

@@ -31,7 +31,7 @@ export {
   type CaptionUndoStore,
 } from './captionUndo.js';
 
-export type CaptionBatchAction = 'prepend_trigger' | 'append_trigger' | 'replace' | 'create_missing';
+export type CaptionBatchAction = 'prepend_trigger' | 'append_trigger' | 'replace' | 'replace_text' | 'create_missing';
 
 export interface CaptionBatchPayload {
   action: CaptionBatchAction;
@@ -71,7 +71,7 @@ export interface CaptionBatchResult {
   snapshotId?: string;
 }
 
-const ALLOWED_ACTIONS = new Set<CaptionBatchAction>(['prepend_trigger', 'append_trigger', 'replace', 'create_missing']);
+const ALLOWED_ACTIONS = new Set<CaptionBatchAction>(['prepend_trigger', 'append_trigger', 'replace', 'replace_text', 'create_missing']);
 const ALLOWED_PAYLOAD_KEYS = new Set(['action', 'triggerWord', 'find', 'replaceWith', 'dryRun']);
 const MAX_TEXT_FIELD_LEN = 500;
 const MAX_PREVIEW_ITEMS = 5;
@@ -127,7 +127,7 @@ export const CaptionBatchPayloadSchema = {
     }
     const rawAction = rec.action;
     if (typeof rawAction !== 'string' || !ALLOWED_ACTIONS.has(rawAction as CaptionBatchAction)) {
-      issues.push({ path: ['action'], message: 'action 必须为 prepend_trigger / append_trigger / replace / create_missing' });
+      issues.push({ path: ['action'], message: 'action 必须为 prepend_trigger / append_trigger / replace / replace_text / create_missing' });
     }
     const triggerWord = validateOptionalText(rec, 'triggerWord', issues);
     const find = validateOptionalText(rec, 'find', issues);
@@ -143,7 +143,7 @@ export const CaptionBatchPayloadSchema = {
       const msg = '前置或后置操作必须提供非空触发词';
       return { success: false, error: { message: msg, issues: [{ path: ['triggerWord'], message: msg }] } };
     }
-    if (action === 'replace' && !(find ?? '').trim()) {
+    if ((action === 'replace' || action === 'replace_text') && !(find ?? '').trim()) {
       const msg = '查找替换操作必须提供非空查找词 find';
       return { success: false, error: { message: msg, issues: [{ path: ['find'], message: msg }] } };
     }
@@ -163,6 +163,10 @@ export function transformCaptionTokens(
     const tokens = payload.action === 'prepend_trigger' ? [...triggerTokens, ...baseTokens] : [...baseTokens, ...triggerTokens];
     const text = tokens.join(', ');
     return { tokens, text, changed: rawCaption === null || rawCaption !== text };
+  }
+  if (payload.action === 'replace_text' && payload.find) {
+    const text = existing.split(payload.find).join(payload.replaceWith ?? '');
+    return { tokens: tokenizeCaption(text), text, changed: text !== existing };
   }
   if (payload.action === 'replace') {
     const findKey = (payload.find ?? '').trim().toLowerCase();

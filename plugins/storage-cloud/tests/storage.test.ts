@@ -1,3 +1,4 @@
+import {validateRedirectLocation} from '../src/urlGuard.js';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -198,6 +199,7 @@ function createHarness(opts: {
       getCore: <T = unknown>(k: string, fb?: T) => (coreSettings.has(k) ? (coreSettings.get(k) as T) : (fb as T)),
     },
     registry: {
+      listResourceRefs:async()=>[],
       registerComputeProvider: (p) => { computeMap.set(p.id, p); return { dispose: () => { computeMap.delete(p.id); } }; },
       getComputeProvider: (id) => (id ? (computeMap.get(id) ?? null) : (Array.from(computeMap.values())[0] ?? null)),
       listComputeProviders: () => Array.from(computeMap.values()),
@@ -355,6 +357,22 @@ describe('P11 sources: 4 providers, injection, traversal & SSRF defense', () => 
 });
 
 describe('P11 credential isolation, secret temp file trap, SHA-256 & abort cleanup', () => {
+  it('keeps private probes on the official origin and anonymous probes on the mirror', async () => {
+    const calls: Array<[string, boolean]> = [];
+    for (const token of [FAKE_HF, undefined]) {
+      const response = await checkSourceAccess({sourceType:'huggingface',repoOrUrl:'demo/repo',preferMirror:true,
+        filename:'toy.safetensors',token,fetchImpl: async (url,options) => {
+          calls.push([new URL(url).origin, new Headers(options?.headers).has('authorization')]);
+          return makeFakeResponse(200);
+        }});
+      expect(response.ok).toBe(true);
+    }
+    expect(calls).toEqual([['https://huggingface.co',true],['https://hf-mirror.com',false]]);
+    for (const url of ['https://hf-mirror.com/path','https://huggingface.co:8443/path','https://example.test/']) {
+      expect(()=>buildSourceAuthHeaders({authKind:'hf',probeUrl:url},{hfToken:FAKE_HF})).toThrow('官方源站');
+    }
+  });
+
   it('isolates auth headers per source kind and blocks CRLF header injection', () => {
     const creds = { hfToken: FAKE_HF, modelscopeToken: FAKE_MS, civitaiToken: FAKE_CIV };
     expect(buildSourceAuthHeaders({ authKind: 'hf' }, creds)).toEqual({ Authorization: `Bearer ${FAKE_HF}` });
@@ -391,11 +409,11 @@ describe('P11 credential isolation, secret temp file trap, SHA-256 & abort clean
     assertNoSecrets(decodedTasks);
     expect(decodedTasks).toContain(sha);
 
-    // SHA-256 verification & atomic swap MUST reject/remove damaged .part BEFORE replacing final path
+    // Quarantine a failed part before replacing the destination.
     expect(built.script).not.toContain('rm -rf "$final_path"');
     const fnStart = built.script.indexOf('def verify_and_publish(t, idx):');
-    const shaIdx = built.script.indexOf('sha256_file(part) != expected_sha', fnStart);
-    const rmIdx = built.script.indexOf('rm_path(part)', shaIdx);
+    const shaIdx = built.script.indexOf('expected_sha and actual != expected_sha', fnStart);
+    const rmIdx = built.script.indexOf('os.rename(part,failed)', shaIdx);
     const failIdx = built.script.indexOf('raise RuntimeError', rmIdx);
     const replaceIdx = built.script.indexOf('os.replace(part, final_path)', fnStart);
     expect(fnStart).toBeGreaterThan(-1);
@@ -405,11 +423,14 @@ describe('P11 credential isolation, secret temp file trap, SHA-256 & abort clean
     expect(replaceIdx).toBeGreaterThan(failIdx);
     expect(built.script).toContain('atomic_swap_dir(part, final_path, backup_path)');
     expect(built.script).toContain('os.rename(backup_path, final_path)');
-    expect(built.script).toContain('if shutil.which("aria2c") and not tok:');
+    expect(built.script).toContain('ThreadPoolExecutor(max_workers=conc)');
+    expect(built.script).toContain('class Redirect(urllib.request.HTTPRedirectHandler)');
+    expect(built.script).not.toContain('subprocess.run(cmd + [url]');
     expect(built.script).not.toContain('header=Authorization');
     expect(built.script).toContain('add_unredirected_header("Authorization"');
     expect(built.script).toContain('except BaseException:');
-    expect(built.script).toContain('written != expected_len');
+    expect(built.script).toContain('got!=expected');
+    expect(built.script).toContain('os.path.getsize(out_path)!=abs(length)');
     expect(built.script).toContain('emit(role, 0, 0, 0, "failed")');
     expect(built.script).toContain('HubApi().login(tok)');
     expect(buildCleanupScript(['/tmp/.stelaxis_dl_secrets_t1'])).not.toContain('|| true');
@@ -730,7 +751,7 @@ describe('P11 modelLibrary, checkSourceAccess, plugin lifecycle & client invaria
     assertNoSecrets(sanitizeSecretText(`url?token=${FAKE_HF} ${FAKE_MS}`, ALL_SECRETS));
   });
 
-  it('registers manifest, provider, 8 routes, diagnostics, supports hot reload, and validates client constraints', async () => {
+  it('registers manifest, provider, V3 routes, diagnostics, supports hot reload, and validates client constraints', async () => {
     const dataDir = makeTmp('stelaxis-p11-srv-');
     const fake = makeFakeCompute();
     const h = createHarness({
@@ -756,7 +777,12 @@ describe('P11 modelLibrary, checkSourceAccess, plugin lifecycle & client invaria
       'POST /check-access',
       'POST /download-to-session',
       'POST /sources',
-    ]);
+      'GET /queue','POST /queue/:id/pause','POST /queue/:id/resume','POST /queue/:id/cancel','POST /queue/:id/retry',
+      'POST /upload-to-session','POST /sources/:id/probe','POST /sources/:id/enqueue',
+      'PATCH /cache/mode','POST /cache/purge-corrupt','GET /artifacts','GET /artifacts/:id/manifest',
+      'PATCH /artifacts/:id/meta','GET /artifacts/:id/preview','DELETE /artifacts/:id',
+      'POST /artifacts/:id/open-folder','POST /artifacts/:id/push-comfy',
+    ].sort());
 
     const diagItems = await h.diagnostics[0]!();
     expect(diagItems.length).toBeGreaterThanOrEqual(2);
@@ -918,7 +944,7 @@ function runPythonDownloadSandbox(opts: {
   const tasksJson = Buffer.from(b64Match![1]!, 'base64').toString('utf8').replaceAll('/content/models', './models');
   const pyMatch = /python3 - <<'__STELAXIS_PY_EOF__'\n([\s\S]*?)\n__STELAXIS_PY_EOF__/.exec(built.script);
   expect(pyMatch).not.toBeNull();
-  const pyCode = `${opts.pyHeader}\n${pyMatch![1]!}`;
+  const pyCode = `import sys\ndef _offline(event,args):\n    if event in ("socket.connect","socket.getaddrinfo"): raise AssertionError("network blocked in local fixture")\nsys.addaudithook(_offline)\n${opts.pyHeader}\n${pyMatch![1]!}`;
 
   const r = spawnSync(pyBin, ['-I', '-S', '-'], {
     cwd,
@@ -957,9 +983,12 @@ describe('P11 0021 targeted repair regressions', () => {
     expect(msRepo.probeUrl).toBe('https://modelscope.cn/api/v1/models/demo/ms');
     expect(msRepo.downloadUrl).toBeUndefined();
 
-    const signed = validateHttpUrl('https://cdn.example.org/file.bin?Expires=1&Signature=fake&X-Amz-Algorithm=AWS4-HMAC-SHA256');
-    expect(signed.searchParams.get('Expires')).toBe('1');
-    expect(signed.searchParams.get('Signature')).toBe('fake');
+    const normal=validateHttpUrl('https://cdn.example.org/file.bin?version=1&download=true');
+    expect(normal.searchParams.get('version')).toBe('1');
+    expect(normal.searchParams.get('download')).toBe('true');
+    const signed='https://cdn.example.org/file.bin?Expires=1&Signature=fake&X-Amz-Algorithm=AWS4-HMAC-SHA256';
+    expect(()=>validateHttpUrl(signed)).toThrow(/密钥/);
+    expect(validateRedirectLocation(signed,normal).searchParams.get('Signature')).toBe('fake');
   });
 
   it('enforces valid SHA, bad SHA preservation, Content-Length truncation, and 0-byte rejection', () => {
@@ -1072,7 +1101,7 @@ describe('P11 0021 targeted repair regressions', () => {
       'import os, sys, types, shutil',
       'shutil.which = lambda x: None',
       'm = types.ModuleType("huggingface_hub")',
-      'def _snap(repo_id, revision, local_dir, token=None):',
+      'def _snap(repo_id, revision, local_dir, token=None, max_workers=8):',
       '    os.makedirs(local_dir, exist_ok=True)',
       '    open(os.path.join(local_dir, "metadata.json"), "w", encoding="utf-8").write("{\\"metadata\\":true}")',
       'm.snapshot_download = _snap',
@@ -1092,7 +1121,7 @@ describe('P11 0021 targeted repair regressions', () => {
       'import os, sys, types, shutil',
       'shutil.which = lambda x: None',
       'm = types.ModuleType("huggingface_hub")',
-      'def _snap(repo_id, revision, local_dir, token=None):',
+      'def _snap(repo_id, revision, local_dir, token=None, max_workers=8):',
       '    os.makedirs(local_dir, exist_ok=True)',
       '    open(os.path.join(local_dir, "model.bin"), "wb").write(b"new-weights")',
       'm.snapshot_download = _snap',
@@ -1317,7 +1346,7 @@ describe('P11 0022 targeted repair regressions', () => {
     'import os, sys, types, shutil',
     'shutil.which = lambda x: None',
     'm = types.ModuleType("huggingface_hub")',
-    'def _snap(repo_id, revision, local_dir, token=None):',
+    'def _snap(repo_id, revision, local_dir, token=None, max_workers=8):',
     '    os.makedirs(local_dir, exist_ok=True)',
     '    open(os.path.join(local_dir, "model.bin"), "wb").write(b"new-weights")',
     'm.snapshot_download = _snap',
@@ -1378,15 +1407,12 @@ describe('P11 0022 targeted repair regressions', () => {
     expect(noCl.stderr).toMatch(/空|0|empty|zero/i);
 
     const pyHfZero = [
-      'import os, sys, tempfile, types, shutil',
-      'shutil.which = lambda x: None',
-      'm = types.ModuleType("huggingface_hub")',
-      'def _dl(repo_id, filename, revision, token=None):',
-      '    fd, fp = tempfile.mkstemp(prefix="zero_")',
-      '    os.close(fd)',
-      '    return fp',
-      'm.hf_hub_download = _dl',
-      'sys.modules["huggingface_hub"] = m',
+      'import io, urllib.request',
+      'def _zero(req, **kwargs):',
+      '    data=io.BytesIO(b"")',
+      '    data.headers={"Content-Length":"0"}',
+      '    return data',
+      'urllib.request.urlopen = _zero',
     ].join('\n');
     const hfZero = runPythonDownloadSandbox({
       asset: makeAsset({ sourceType: 'huggingface', repoOrUrl: 'demo/zero', filename: 'zero.bin' }),
@@ -1403,7 +1429,7 @@ describe('P11 0022 targeted repair regressions', () => {
       'import os, sys, types, shutil',
       'shutil.which = lambda x: None',
       'm = types.ModuleType("huggingface_hub")',
-      'def _snap(repo_id, revision, local_dir, token=None):',
+      'def _snap(repo_id, revision, local_dir, token=None, max_workers=8):',
       '    os.makedirs(local_dir, exist_ok=True)',
       'm.snapshot_download = _snap',
       'sys.modules["huggingface_hub"] = m',
@@ -1422,7 +1448,7 @@ describe('P11 0022 targeted repair regressions', () => {
       'import os, sys, types, shutil',
       'shutil.which = lambda x: None',
       'm = types.ModuleType("huggingface_hub")',
-      'def _snap(repo_id, revision, local_dir, token=None):',
+      'def _snap(repo_id, revision, local_dir, token=None, max_workers=8):',
       '    os.makedirs(local_dir, exist_ok=True)',
       '    open(os.path.join(local_dir, "model.bin"), "wb").write(b"")',
       'm.snapshot_download = _snap',
@@ -1594,7 +1620,7 @@ async function runExecuteDownloadSandbox(opts: {
       const parsedTasks = JSON.parse(decoded) as Record<string, unknown>[];
       const finalTasks = opts.transformTasks ? opts.transformTasks(parsedTasks) : parsedTasks;
       const tasksB64 = Buffer.from(JSON.stringify(finalTasks), 'utf8').toString('base64');
-      const r = await spawnPythonAsync(pyBin, cwd, `${opts.pyHeader}\n${pyMatch![1]!}`, {
+      const r = await spawnPythonAsync(pyBin, cwd, `import sys\ndef _offline(event,args):\n    if event in ("socket.connect","socket.getaddrinfo"): raise AssertionError("network blocked in local fixture")\nsys.addaudithook(_offline)\n${opts.pyHeader}\n${pyMatch![1]!}`, {
         PATH: process.env.PATH,
         SystemRoot: process.env.SystemRoot,
         HOME: cwd,
@@ -1794,7 +1820,7 @@ describe('P11 0023 targeted repair regressions', () => {
       'import os, sys, types, shutil',
       'shutil.which = lambda x: None',
       'm = types.ModuleType("huggingface_hub")',
-      'def _snap(repo_id, revision, local_dir, token=None):',
+      'def _snap(repo_id, revision, local_dir, token=None, max_workers=8):',
       '    os.makedirs(local_dir, exist_ok=True)',
       '    if repo_id == "demo/readme":',
       '        open(os.path.join(local_dir, "README.md"), "wb").write(b"Model card")',

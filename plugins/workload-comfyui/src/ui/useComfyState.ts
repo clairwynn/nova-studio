@@ -1,11 +1,12 @@
+import { useComfyTools } from './useComfyTools.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { GpuTier, ModelAssetSource, PluginClientHost, RunEventRecord, RunRecord } from '@stelaxis/plugin-sdk';
 import type { ComfyLinkedSelection, DeliverySelection } from '../comfySelectionTypes.js';
 import { canUseComfyLinks, isComfyPluginAvailable } from './useComfyLinkedSelection.js';
 import {
-  confirmComfyDrive, deleteComfyPreset, extractControlError, fetchLatestComfyRun, isCrossTaskControlResponse,
-  isInvalidOrStaleControlError, launchComfyDesktop, normalizeOptionalRunId, resolveRestartFeedback, resolveStopFeedback,
-  restartComfyService, saveComfyPreset, shouldAcceptRunSnapshot, STALE_RUN_FEEDBACK_TITLE, startComfyRun, stopComfyRun,
+  extractControlError, fetchLatestComfyRun, isCrossTaskControlResponse,
+  isInvalidOrStaleControlError, normalizeOptionalRunId, resolveRestartFeedback, resolveStopFeedback,
+  restartComfyService, shouldAcceptRunSnapshot, STALE_RUN_FEEDBACK_TITLE, startComfyRun, stopComfyRun,
   syncComfyLoras, type ControlOutcomeFeedback,
 } from './comfyActions.js';
 import {
@@ -38,7 +39,6 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
   const [dismissedBanner, setDismissedBanner] = useState(false); const [dismissedFailedRunId, setDismissedFailedRunId] = useState<string | null>(null);
   const [lastPayload, setLastPayload] = useState<ComfyLaunchPayload | null>(null);
   const [busy, setBusy] = useState(false); const [syncing, setSyncing] = useState(false); const [restarting, setRestarting] = useState(false);
-  const [savingPreset, setSavingPreset] = useState(false); const [confirmingDrive, setConfirmingDrive] = useState(false); const [launchingDesktop, setLaunchingDesktop] = useState(false);
 
   const activeRunRef = useRef<RunRecord | null>(null); activeRunRef.current = activeRun;
   const supersededRunIdsRef = useRef<Set<string>>(new Set());
@@ -55,6 +55,7 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
   };
 
   const applyRunSnapshot = useCallback((run: RunRecord, hydrateForm: boolean): boolean => {
+    if (run.config?.__comfyInstance) return false;
     const cur = activeRunRef.current;
     if (!shouldAcceptRunSnapshot(cur, run, supersededRunIdsRef.current)) return false;
     const switchedRun = Boolean(cur && cur.id !== run.id);
@@ -104,7 +105,7 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
       setMeta(m); setMetaError(false); setPresets(p.presets ?? []);
       setRecentTrainedLoras(isComfyPluginAvailable(host, 'stelaxis.trainer-studio') ? m.recentTrainedLoras ?? [] : []);
       const wfSet = new Set((m.workflows ?? []).map((w) => w.relPath));
-      if (!initAssetsRef.current) { initAssetsRef.current = true; setSelectedWorkflows((m.workflows ?? []).map((w) => w.relPath)); }
+      if (!initAssetsRef.current) { initAssetsRef.current = true; setSelectedWorkflows([]); }
       else setSelectedWorkflows((prev) => prev.filter((x) => wfSet.has(x)));
       const provs = m.providers ?? [];
       setProviderId((prev) => (prev && provs.some((x) => x.id === prev) ? prev : provs[0]?.id ?? ''));
@@ -215,23 +216,6 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
     host.toast(fb.stale ? 'warning' : 'error', fb.title, fb.detail); void loadMetaAndPresets(); void refreshLatestRun();
   };
 
-  const handleSavePreset = async (input: { id: string; name: string; customNodes: ComfyCustomNodeSpec[] }) => {
-    if (!isComfyPluginAvailable(host, pluginId)) return false;
-    setSavingPreset(true);
-    try { const res = await saveComfyPreset(host, pluginId, { ...input, hardware }); setPresets(res.presets ?? []); setPresetId(res.preset.id); host.toast('success', '已保存预设', res.preset.name); return true; }
-    catch (err) { host.toast('error', '保存预设失败', errMsg(err)); return false; }
-    finally { setSavingPreset(false); }
-  };
-
-  const handleDeletePreset = async (id: string) => {
-    if (!isComfyPluginAvailable(host, pluginId)) return false;
-    try {
-      setPresets(await deleteComfyPreset(host, pluginId, id));
-      setPresetId((selected) => selected === id ? 'standard-image' : selected);
-      host.toast('info', '已删除自定义预设'); return true;
-    } catch (err) { host.toast('error', '删除预设失败', errMsg(err)); return false; }
-  };
-
   const handleSyncLoras = async (loraPaths: string[], deliveries: DeliverySelection[] = []) => {
     const targetRunId = normalizeOptionalRunId((activeRunRef.current ?? activeRun)?.id);
     if (!targetRunId || syncing || isControlLocked() || (!loraPaths.length && !deliveries.length)) return false;
@@ -297,27 +281,8 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
     } finally { busyRef.current = false; setBusy(false); }
   };
 
-  const handleConfirmDrive = async () => {
-    if (confirmingDrive || !isComfyPluginAvailable(host, pluginId)) return;
-    const targetRunId = resolveControlRunId().runId; setConfirmingDrive(true);
-    try {
-      await confirmComfyDrive(host, pluginId, targetRunId);
-      if (!isCrossTaskControlResponse(targetRunId, activeRunRef.current?.id)) host.toast('info', '已确认授权');
-    } catch (err) {
-      const info = extractControlError<StopComfyResponse>(err);
-      const stale = isCrossTaskControlResponse(targetRunId, activeRunRef.current?.id, info.payload?.runId) || isInvalidOrStaleControlError(info.payload, info.status, info.message);
-      host.toast(stale ? 'warning' : 'error', stale ? STALE_RUN_FEEDBACK_TITLE : '确认授权失败', info.message);
-    } finally { setConfirmingDrive(false); }
-  };
-
-  const handleLaunchDesktop = async () => {
-    if (launchingDesktop || !isComfyPluginAvailable(host, pluginId)) return;
-    setLaunchingDesktop(true);
-    try { await launchComfyDesktop(host, pluginId); host.toast('success', '已启动 Comfy Desktop'); }
-    catch (err) { host.toast('error', '启动失败', errMsg(err)); }
-    finally { setTimeout(() => setLaunchingDesktop(false), 1200); }
-  };
-
+  const {handleSavePreset,handleDeletePreset,handleConfirmDrive,handleLaunchDesktop,savingPreset,confirmingDrive,launchingDesktop}
+    = useComfyTools(host,pluginId,hardware,activeRunRef,resolveControlRunId,setPresets,setPresetId);
   const effectiveReadyUrl = activeRun?.status === 'running' ? (readyUrl || resolveRunReadyUrl(activeRun)) : null;
   const dismissedFailedRun = activeRun?.status === 'failed' && dismissedFailedRunId === activeRun.id ? activeRun : null;
   const showRunningPanel = Boolean(activeRun && (isActiveComfyStatus(activeRun.status) || (activeRun.status === 'failed' && dismissedFailedRunId !== activeRun.id)));

@@ -1,8 +1,8 @@
-:root { --launch-bg: #f5f7fa; --launch-label: #222a3a; }
-:root.dark { --launch-bg: #0d1117; --launch-label: #eff3ff; }
+:root { --stelaxis-launch-bg: #f5f7fa; --stelaxis-launch-label: #222a3a; }
+:root.dark { --stelaxis-launch-bg: #0d1117; --stelaxis-launch-label: #eff3ff; }
 #launch {
   position: fixed; inset: 0; z-index: 99999; display: grid; place-content: center;
-  justify-items: center; background: var(--launch-bg); color: var(--launch-label);
+  justify-items: center; background: var(--stelaxis-launch-bg); color: var(--stelaxis-launch-label);
   transition: opacity 190ms ease; font-family: system-ui, sans-serif; user-select: none;
 }
 #launch[data-ready] { opacity: 0; pointer-events: none; }

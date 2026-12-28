@@ -1,3 +1,4 @@
+import path from 'node:path';
 import type { ComputeSession, ModelAssetSource, PluginContext } from '@stelaxis/plugin-sdk';
 import { inspectCacheVolume } from './cacheIndex.js';
 import { clampConcurrency } from './remoteDownloader.js';
@@ -25,15 +26,21 @@ export function readStorageSettings(ctx: PluginContext): StorageCloudSettings {
   }
   const rawConc = Number(ctx.settings.get<number>('downloadConcurrency', DEFAULT_DOWNLOAD_CONCURRENCY));
   const rawCacheDir = String(ctx.settings.get<string>('remoteCacheDir', DEFAULT_REMOTE_CACHE_DIR) ?? '').trim();
+  const mode=ctx.settings.get<string>('cacheMode','');
+  const cacheMode=mode==='ephemeral'||mode==='local'||mode==='remote_drive'?mode:
+    ctx.settings.get<boolean>('remoteCacheEnabled',false)===true?'remote_drive':'ephemeral';
+  const local=String(ctx.settings.get<string>('localCacheVolumeDir','')??'').trim();
+  const rate=Number(ctx.settings.get<number>('maxMBps',0));
   return {
+    cacheMode,maxMBps:Number.isFinite(rate)&&rate>0?Math.max(0.01,Math.min(100000,rate)):0,
     hfEndpoint,
     civitaiToken: String(ctx.settings.get<string>('civitaiToken', '') ?? '').trim(),
     modelscopeToken: String(ctx.settings.get<string>('modelscopeToken', '') ?? '').trim(),
     downloadConcurrency: clampConcurrency(rawConc),
-    remoteCacheEnabled: ctx.settings.get<boolean>('remoteCacheEnabled', false) === true,
+    remoteCacheEnabled: cacheMode==='remote_drive',
     remoteCacheDir: rawCacheDir || DEFAULT_REMOTE_CACHE_DIR,
     remoteCacheWriteBack: ctx.settings.get<boolean>('remoteCacheWriteBack', false) === true,
-    localCacheVolumeDir: String(ctx.settings.get<string>('localCacheVolumeDir', '') ?? '').trim(),
+    localCacheVolumeDir: cacheMode==='local'?local||path.join(ctx.appDataRoot,'model-cache'):mode?'':local,
     cloudArchiveRootDir: String(ctx.settings.get<string>('cloudArchiveRootDir', '') ?? '').trim(),
     comfyLoraDir: String(ctx.settings.get<string>('comfyLoraDir', '') ?? '').trim(),
   };
@@ -57,6 +64,7 @@ export function buildCacheStatusResponse(ctx: PluginContext): CacheStatusRespons
   const { cacheDir, shouldInspect } = resolveManageableCacheRoot(settings);
   if (!shouldInspect) {
     return {
+      mode:settings.cacheMode,maxMBps:settings.maxMBps,
       ok: true,
       enabled: settings.remoteCacheEnabled,
       mounted: false,
@@ -71,6 +79,7 @@ export function buildCacheStatusResponse(ctx: PluginContext): CacheStatusRespons
   }
   const summary = inspectCacheVolume(cacheDir);
   return {
+    mode:settings.cacheMode,maxMBps:settings.maxMBps,
     ok: true,
     enabled: settings.remoteCacheEnabled,
     mounted: summary.mounted,

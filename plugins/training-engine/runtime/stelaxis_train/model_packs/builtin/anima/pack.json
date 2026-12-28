@@ -1,0 +1,75 @@
+{
+  "id": "anima",
+  "name": "Anima",
+  "family": "anima",
+  "modality": "image",
+  "version": "3.0.0",
+  "defaultHardware": "L4",
+  "dominantResolution": 1024,
+  "vram": {
+    "baseModelGb": 5.25,
+    "quantizedModelGb": 4.2,
+    "teOffloadSavingGb": 1.13,
+    "perBatch1024Gb": 2.5,
+    "rank32OverheadGb": 0.6,
+    "minVramGb": 12,
+    "targetVramGb": 24
+  },
+  "assets": [
+    {
+      "role": "repo",
+      "sourceType": "huggingface",
+      "repoOrUrl": "circlestone-labs/Anima-Base-v1.0-Diffusers",
+      "requiresAuth": false
+    }
+  ],
+  "defaults": {
+    "network": {
+      "type": "lora",
+      "linearDim": 32,
+      "linearAlpha": 32,
+      "trainMain": true,
+      "trainTextEncoder": false
+    },
+    "diffusion": {
+      "noiseScheduler": "flowmatch",
+      "timestepSampling": "uniform"
+    },
+    "optimizer": {
+      "type": "adamw",
+      "lr": 0.0001
+    },
+    "runtime": {
+      "mixedPrecision": "bf16",
+      "savePrecision": "bf16",
+      "quantizeMode": "none",
+      "gradientCheckpointing": true
+    },
+    "sampling": {
+      "sampler": "euler",
+      "guidanceScale": 4
+    }
+  },
+  "optionsSchema": {
+    "type": "object",
+    "properties": {
+      "maxTextLength": {
+        "type": "integer",
+        "minimum": 8,
+        "maximum": 512,
+        "default": 512
+      },
+      "vaeLatentMode": {
+        "type": "string",
+        "enum": [
+          "mode",
+          "sample"
+        ],
+        "default": "mode"
+      }
+    },
+    "additionalProperties": false
+  },
+  "estimatedSecPerStepL4": null,
+  "entryModule": "adapter.py"
+}

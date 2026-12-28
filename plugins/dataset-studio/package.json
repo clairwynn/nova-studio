@@ -1,6 +1,6 @@
 {
   "name": "@stelaxis/plugin-dataset-studio",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,12 +9,18 @@
   "dependencies": {
     "@stelaxis/plugin-sdk": "workspace:*",
     "@stelaxis/ui": "workspace:*",
-    "adm-zip": "^0.5.16"
+    "adm-zip": "^0.5.16",
+    "@jsquash/webp": "1.5.0",
+    "wasm-feature-detect": "1.10.1",
+    "pngjs": "7.0.0",
+    "mediabunny": "1.66.8",
+    "zod": "3.25.76"
   },
   "devDependencies": {
     "@types/adm-zip": "^0.5.7",
     "@types/react": "^19.1.2",
     "lucide-react": "^0.511.0",
-    "react": "^19.1.0"
+    "react": "^19.1.0",
+    "@types/pngjs": "6.0.5"
   }
 }

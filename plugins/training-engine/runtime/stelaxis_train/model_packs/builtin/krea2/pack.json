@@ -1,0 +1,75 @@
+{
+  "id": "krea2",
+  "name": "Krea 2",
+  "family": "krea2",
+  "modality": "image",
+  "version": "3.0.0",
+  "defaultHardware": "A100",
+  "dominantResolution": 1024,
+  "vram": {
+    "baseModelGb": 33.23,
+    "quantizedModelGb": 21.4,
+    "teOffloadSavingGb": 8.27,
+    "perBatch1024Gb": 3.8,
+    "rank32OverheadGb": 1.2,
+    "minVramGb": 24,
+    "targetVramGb": 40
+  },
+  "assets": [
+    {
+      "role": "repo",
+      "sourceType": "huggingface",
+      "repoOrUrl": "krea/Krea-2-Raw",
+      "requiresAuth": true
+    }
+  ],
+  "defaults": {
+    "network": {
+      "type": "lora",
+      "linearDim": 32,
+      "linearAlpha": 32,
+      "trainMain": true,
+      "trainTextEncoder": false
+    },
+    "diffusion": {
+      "noiseScheduler": "flowmatch",
+      "timestepSampling": "uniform"
+    },
+    "optimizer": {
+      "type": "adamw",
+      "lr": 0.0001
+    },
+    "runtime": {
+      "mixedPrecision": "bf16",
+      "savePrecision": "bf16",
+      "quantizeMode": "none",
+      "gradientCheckpointing": true
+    },
+    "sampling": {
+      "sampler": "euler",
+      "guidanceScale": 4.5
+    }
+  },
+  "optionsSchema": {
+    "type": "object",
+    "properties": {
+      "maxTextLength": {
+        "type": "integer",
+        "minimum": 8,
+        "maximum": 512,
+        "default": 512
+      },
+      "vaeLatentMode": {
+        "type": "string",
+        "enum": [
+          "mode",
+          "sample"
+        ],
+        "default": "mode"
+      }
+    },
+    "additionalProperties": false
+  },
+  "estimatedSecPerStepL4": null,
+  "entryModule": "adapter.py"
+}

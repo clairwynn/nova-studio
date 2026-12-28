@@ -55,6 +55,7 @@ async function inspectLocalDataset(rawPath: string): Promise<TrainingDatasetReso
       const entries = await fs.readdir(dir, { withFileTypes: true });
       const byName = new Map(entries.filter((entry) => entry.isFile()).map((entry) => [entry.name.toLowerCase(), entry.name]));
       for (const entry of entries) {
+        if (entry.name.startsWith('.') || (entry.isDirectory() && entry.name.startsWith('_'))) continue;
         const full = path.join(dir, entry.name);
         const stat = await fs.lstat(full);
         if (stat.isSymbolicLink() || (!stat.isFile() && !stat.isDirectory())) {

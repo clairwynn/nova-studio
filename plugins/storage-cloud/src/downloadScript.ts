@@ -176,6 +176,7 @@ export function buildRemoteDownloadScript(params: {
   plans: ResolvedSourcePlan[];
   remoteTargetDir: string;
   concurrency?: number;
+  maxMBps?: number;
   credentials?: SourceCredentials;
   remoteCacheEnabled?: boolean;
   remoteCacheDir?: string;
@@ -248,6 +249,7 @@ export function buildRemoteDownloadScript(params: {
     ? `rm -f ${secretCleanup}; rm -rf ${partCleanup}`
     : `rm -f ${secretCleanup}`;
   const tasksB64 = Buffer.from(JSON.stringify(tasks), 'utf8').toString('base64');
+  const limit=Number.isFinite(params.maxMBps)?Math.max(0,Math.min(1e5,params.maxMBps!)):0;
   const cacheEnv = `STELAXIS_DL_CACHE_ENABLED=${shellSingleQuote(remoteCacheEnabled ? '1' : '0')} STELAXIS_DL_CACHE_DIR=${shellSingleQuote(remoteCacheDir)} STELAXIS_DL_CACHE_WRITEBACK=${shellSingleQuote(remoteCacheWriteBack ? '1' : '0')}`;
 
   const scriptLines = [
@@ -259,7 +261,7 @@ export function buildRemoteDownloadScript(params: {
     'umask 077',
     'if [ -f "$SECRET_FILE" ]; then chmod 0600 "$SECRET_FILE"; fi',
     `mkdir -p ${shellSingleQuote(targetDir)}`,
-    `STELAXIS_DL_TASK_ID=${shellSingleQuote(taskId)} STELAXIS_DL_TASKS_B64=${shellSingleQuote(tasksB64)} STELAXIS_DL_CONCURRENCY=${concurrency} STELAXIS_DL_SECRET_FILE="$SECRET_FILE" STELAXIS_DL_ARIA_CONF="$ARIA_CONF" ${cacheEnv} python3 - <<'__STELAXIS_PY_EOF__'`,
+    `STELAXIS_DL_TASK_ID=${shellSingleQuote(taskId)} STELAXIS_DL_TASKS_B64=${shellSingleQuote(tasksB64)} STELAXIS_DL_CONCURRENCY=${concurrency} STELAXIS_MAX_MBPS=${limit} STELAXIS_DL_SECRET_FILE="$SECRET_FILE" STELAXIS_DL_ARIA_CONF="$ARIA_CONF" ${cacheEnv} python3 - <<'__STELAXIS_PY_EOF__'`,
     ...PYTHON_DOWNLOADER_LINES,
     '__STELAXIS_PY_EOF__',
   ];

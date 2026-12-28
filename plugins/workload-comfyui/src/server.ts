@@ -1,3 +1,5 @@
+import {registerFleet} from './fleetRoutes.js';
+import {scoped,v3} from './fleet.js';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -29,7 +31,8 @@ export function createComfyServerPlugin(deps: ComfyServerDeps = {}): PluginServe
   return defineServerPlugin({
     activate(ctx: PluginContext) {
       const presetStore = new ComfyPresetStore(ctx.dataDir);
-      const runner = createComfyRunner(ctx, presetStore, deps);
+      const fleet=registerFleet(ctx,presetStore,deps);
+      const runner=createComfyRunner(scoped(ctx),presetStore,deps);
       const recent = createRecentLoraReader(ctx, runner.getOutputRoot);
       ctx.subscriptions.push({ dispose: () => runner.dispose() });
 
@@ -38,7 +41,7 @@ export function createComfyServerPlugin(deps: ComfyServerDeps = {}): PluginServe
         workflowsDir: runner.getWorkflowsDir(),
         outputDir: runner.getOutputRoot(),
         localLorasDir: runner.getLocalLorasDir(),
-        installationsJsonPath: deps.installationsJsonPath,
+        installationsJsonPath: deps.installationsJsonPath||ctx.settings.get<string>('comfyInstallationsFile','').trim()||undefined,
       });
 
       const buildMeta = async () => {
@@ -115,7 +118,7 @@ export function createComfyServerPlugin(deps: ComfyServerDeps = {}): PluginServe
         }];
       });
 
-      ctx.runs.registerReattachHandler(ctx.pluginId, (run) => runner.reattach(run));
+      ctx.runs.registerReattachHandler(ctx.pluginId, (run) => v3(run)?fleet.reattach(run):runner.reattach(run));
 
       ctx.registerRoute({ method: 'GET', path: '/meta', handler: async () => ({ body: await buildMeta() }) });
       ctx.registerRoute({ method: 'GET', path: '/presets', handler: () => ({ body: { ok: true, presets: presetStore.list() } }) });

@@ -1,0 +1,32 @@
+{
+  "id": "stelaxis.dataset-tagger",
+  "name": "打标",
+  "version": "3.0.0",
+  "category": "dataset",
+  "apiVersion": "3",
+  "description": "在本机或已确认的视觉接口上为素材生成标注",
+  "author": "Stelaxis",
+  "entry": {
+    "server": "./dist/server.mjs",
+    "client": "./dist/client.mjs"
+  },
+  "contributes": {
+    "group": "training",
+    "privateSettings": true,
+    "navItems": [
+      {
+        "id": "tagger",
+        "label": "打标",
+        "path": "/p/stelaxis.dataset-tagger",
+        "icon": "Sparkles",
+        "hiddenInSidebar": true,
+        "section": "assets"
+      }
+    ]
+  },
+  "permissions": [
+    "process.exec",
+    "network.local",
+    "network.remote"
+  ]
+}

@@ -1,3 +1,4 @@
+import { registerNative } from './v3/controller.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { defineServerPlugin, type PluginContext } from '@stelaxis/plugin-sdk';
@@ -54,7 +55,8 @@ export default defineServerPlugin({
       return dir;
     };
 
-    const startController = createTrainStartController(ctx, controls, cleanupControl, getLocalOutputRoot);
+    const native = registerNative(ctx, getLocalOutputRoot, createTrainStartController(ctx, controls, cleanupControl, getLocalOutputRoot));
+    const startController = native.controller;
     const cancelTrainingInternal = createCancelTrainingInternal(ctx, controls);
 
     ctx.subscriptions.push({
@@ -70,9 +72,10 @@ export default defineServerPlugin({
       },
     });
 
+    const reattachPrevious = createReattachHandler(ctx, controls, cleanupControl, getLocalOutputRoot);
     ctx.runs.registerReattachHandler(
       ctx.pluginId,
-      createReattachHandler(ctx, controls, cleanupControl, getLocalOutputRoot),
+      run => native.owns(run) ? native.attach(run) : reattachPrevious(run),
     );
 
     const workloadDisposable = ctx.registry.registerTrainingWorkload?.({
@@ -90,7 +93,10 @@ export default defineServerPlugin({
           status: res.status,
         };
       },
+      pauseTraining: native.pause,
+      resumeTraining: native.resume,
       cancelTraining: async (runId, opts) => {
+        if (native.owns(ctx.runs.getRun(runId))) return native.stop(runId);
         const res = cancelTrainingInternal(runId, opts);
         return res.ok
           ? { accepted: true, status: res.status }
@@ -117,8 +123,8 @@ export default defineServerPlugin({
       handler: (req) => {
         const body = (req.body ?? {}) as { runId?: string };
         const ctrl = body.runId
-          ? controls.get(body.runId)
-          : Array.from(controls.values()).find((c) => c.confirmDriveAuth);
+          ? controls.get(body.runId) ?? native.active.get(body.runId)
+          : [...controls.values(), ...native.active.values()].find((c) => c.confirmDriveAuth);
         if (!ctrl?.confirmDriveAuth) {
           return { status: 400, body: { ok: false, error: '当前无等待 Drive 授权的训练任务' } };
         }

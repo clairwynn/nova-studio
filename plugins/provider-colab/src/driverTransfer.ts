@@ -99,7 +99,7 @@ export async function runPackAndUploadDir(
   const remoteTar = `/content/_dir_${id}.tar`;
   let uploaded = false;
   try {
-    await packDirToPaxTar(deps.getDistro(), localDir, tmpTar, transfer?.signal);
+    await packDirToPaxTar(deps.getDistro(), localDir, tmpTar, transfer?.signal, transfer?.datasetOnly, transfer?.captionExt);
     const archiveBytes = fs.statSync(tmpTar).size;
     await runUploadFile(deps, session, accountId, tmpTar, remoteTar, transfer);
     uploaded = true;

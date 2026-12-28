@@ -13,6 +13,31 @@ export interface DatasetProvider {
   readonly id: string;
   listDatasets(): Promise<DatasetRecord[]>;
   getDataset(idOrName: string): Promise<DatasetRecord | null>;
+  listMedia?(id: string): Promise<DatasetMedia[]>;
+  readMedia?(id: string, file: string, revision?: string): Promise<{bytes: Uint8Array; mime: string}>;
+  videoSource?(id: string, file: string, revision: string): Promise<string>;
+  saveCaption?(id: string, file: string, text: string, revision: string, signal?: AbortSignal): Promise<void>;
+  collectMedia?(id: string, imageName: string, image: Uint8Array, caption: string, signal?: AbortSignal, expected?: {width:number;height:number}): Promise<void>;
+}
+
+export interface DatasetMedia {
+  filename: string;
+  captionFile: string;
+  caption: string;
+  revision: string;
+  captionStatus: 'ok' | 'empty' | 'missing' | 'read_error';
+  captionEditable: boolean;
+  kind: 'image' | 'video' | 'pair';
+  size: number;
+  width: number | null;
+  height: number | null;
+  duration?: number;
+  range?: {start: number; end: number};
+  peer?: string;
+  unpaired?: boolean;
+  lowRes: boolean;
+  corrupted: boolean;
+  transparent: boolean;
 }
 
 export interface TaggerBackend {
@@ -31,6 +56,7 @@ export interface TagJobRequest {
   selectedFiles?: string[];
   overwriteMode: 'skip' | 'append' | 'overwrite';
   triggerPrefix?: string;
+  confirmedEndpoint?: string;
 }
 
 export interface RewriteCaptionRequest {
@@ -38,6 +64,7 @@ export interface RewriteCaptionRequest {
   text: string;
   maxLength?: number;
   stylePrompt?: string;
+  confirmedEndpoint?: string;
 }
 
 export interface DatasetTaggerProvider {

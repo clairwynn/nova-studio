@@ -1,0 +1,18 @@
+{
+  "id": "stelaxis.training-engine",
+  "name": "训练引擎",
+  "version": "3.0.0",
+  "apiVersion": "3",
+  "category": "training-engine",
+  "description": "管理训练模型包、自定义脚本和运行环境",
+  "author": "Stelaxis",
+  "entry": { "server": "./dist/server.mjs", "client": "./dist/client.mjs" },
+  "contributes": {
+    "group": "training",
+    "navItems": [
+      { "id": "model-packs", "label": "训练引擎", "path": "/p/stelaxis.training-engine", "icon": "Package", "hiddenInSidebar": true }
+    ],
+    "settings": []
+  },
+  "permissions": ["fs.external", "network.remote", "process.exec"]
+}

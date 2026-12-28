@@ -1,7 +1,7 @@
 {
   "id": "stelaxis.storage-cloud",
   "name": "模型与存储",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "apiVersion": "3",
   "category": "storage",
   "description": "管理模型来源、传输与本机缓存",
@@ -25,6 +25,26 @@
     ],
     "topbarWidget": false,
     "settings": [
+      {
+        "key": "cacheMode",
+        "label": "缓存位置",
+        "type": "select",
+        "defaultValue": "ephemeral",
+        "options": [
+          {
+            "label": "仅临时盘",
+            "value": "ephemeral"
+          },
+          {
+            "label": "本机目录缓存",
+            "value": "local"
+          },
+          {
+            "label": "云盘缓存",
+            "value": "remote_drive"
+          }
+        ]
+      },
       {
         "key": "hfEndpoint",
         "label": "HuggingFace 端点",
@@ -56,13 +76,6 @@
         "type": "number",
         "defaultValue": 8,
         "placeholder": "8"
-      },
-      {
-        "key": "remoteCacheEnabled",
-        "label": "启用云端持久化缓存",
-        "description": "默认关闭；仅在用户已手动挂载持久化卷时启用缓存复用，绝不自动挂载 Google Drive",
-        "type": "boolean",
-        "defaultValue": false
       },
       {
         "key": "remoteCacheDir",
@@ -105,5 +118,9 @@
       }
     ]
   },
-  "permissions": ["network.remote", "fs.output"]
+  "permissions": [
+    "network.remote",
+    "fs.output",
+    "fs.external"
+  ]
 }

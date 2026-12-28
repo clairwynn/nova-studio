@@ -1,0 +1,189 @@
+"""Bind local component choices and an explicit variant decision to exact file content."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+
+from .inspection import classify_artifact
+from .inspection.inventory import SLOTS, ALIASES
+from ..data.index import digest, is_link, hash_stream
+
+FAMILIES = ("moss_image", "krea2", "anima")
+_ACCEPTED = {"moss_image": ("base", "sft", "fp16_healed"), "krea2": ("raw",),
+             "anima": ("base", "aesthetic", "preview")}
+
+
+_CONFIG = {"config.json", "tokenizer_config.json", "tokenizer.json", "special_tokens_map.json",
+           "scheduler_config.json", "generation_config.json", "added_tokens.json", "chat_template.jinja",
+           "merges.txt", "spiece.model", "tokenizer.model", "vocab.json", "vocab.txt", "model_index.json",
+           "modular_model_index.json", "preprocessor_config.json", "processor_config.json"}
+
+
+def deployable(path):
+    return not path.name.startswith(".") and (path.name in _CONFIG or
+           path.name.endswith((".safetensors", ".index.json")))
+
+
+def absolute(value):
+    if not isinstance(value, (str, Path)) or not str(value).strip():
+        raise ValueError("missing component location")
+    path = Path(value)
+    if (not path.is_absolute() or ".." in path.parts or
+            any(is_link(p) for p in (path, *path.parents)) or path == Path(path.anchor)):
+        raise ValueError("a local, non-linked asset path is required")
+    return path.resolve(strict=True)
+
+
+@dataclass(frozen=True)
+class Source:
+    family: str
+    root: Path
+    slots: dict[str, Path]
+
+    def location(self, name):
+        if name in self.slots:
+            return self.slots[name]
+        if name == "transformer" and self.root.is_file():
+            return self.root
+        folder = self.root / name
+        if name == "transformer" and not folder.exists():
+            return self.root
+        return absolute(folder)
+
+    def parts(self):
+        if self.root.is_dir() and (self.root / "transformer").is_dir():
+            for name in ("model_index.json", "modular_model_index.json"):
+                if (self.root / name).exists():
+                    yield name, self.root / name
+            for slot in sorted(SLOTS):
+                if slot in self.slots or (self.root / slot).exists():
+                    yield slot, self.location(slot)
+        else:
+            yield "transformer", self.root
+            yield from sorted(self.slots.items())
+
+    def inventory(self):
+        for label, path in self.parts():
+            if path.is_dir():
+                for item in sorted(path.rglob("*")):
+                    if is_link(item):
+                        raise ValueError("linked files cannot be used in a training pack")
+                    if item.is_file() and deployable(item) and not any(p.startswith('.') for p in item.relative_to(path).parts):
+                        yield label + "/" + item.relative_to(path).as_posix(), item
+            else:
+                yield label, path
+                # A standalone shard/index binds all referenced files, not just the selected name.
+                index = path if path.name.endswith(".index.json") else None
+                if index is None and path.suffix == ".safetensors":
+                    for other in path.parent.glob("*.index.json"):
+                        if is_link(other) or other.stat().st_size > 16 * 1024**2:
+                            raise ValueError("invalid shard index")
+                        mapping = json.loads(other.read_text("utf-8")).get("weight_map", {})
+                        if path.name in mapping.values():
+                            if index:
+                                raise ValueError("ambiguous shard index")
+                            index = other
+                if index:
+                    if index != path:
+                        yield label + "/index", index
+                    names = json.loads(index.read_text("utf-8"))["weight_map"].values()
+                    for member in sorted(set(names)):
+                        if Path(member).name != member or "/" in member or "\\" in member or ":" in member:
+                            raise ValueError("invalid shard reference")
+                        yield label + "/" + member, absolute(index.parent / member)
+
+    def fingerprint(self, verified_files=None):
+        entries = []
+        for label, path in self.inventory():
+            if is_link(path) or not path.is_file():
+                raise ValueError("invalid model component")
+            before = path.stat()
+            with path.open("rb") as stream:
+                sha = hash_stream(stream)
+            after = path.stat()
+            if (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino):
+                raise ValueError("model component changed during verification")
+            if verified_files is not None:
+                if not deployable(path) or before.st_nlink != 1:
+                    raise ValueError("model transport requires standalone files")
+                verified_files[path] = (before.st_size, sha)
+            entries.append((label, before.st_size, sha))
+        return digest([self.family, entries])
+
+
+def resolve_source(family: str, choices: dict[str, str]) -> Source:
+    if family not in FAMILIES:
+        raise ValueError("unknown built-in model family")
+    allowed = SLOTS | set(ALIASES) | {"repo", "pipeline", "model"}
+    if not isinstance(choices, dict) or set(choices) - allowed:
+        raise ValueError("unsupported model component role")
+    paths = {}
+    for role, value in choices.items():
+        canonical = ALIASES.get(role, role)
+        if canonical in ("pipeline", "model"):
+            canonical = "repo"
+        if canonical in paths:
+            raise ValueError("duplicate component role")
+        paths[canonical] = absolute(value)
+    repo = paths.pop("repo", None)
+    primary = paths.pop("transformer", None)
+    if primary is None and repo is None:
+        raise ValueError("missing model location")
+    if repo and primary:
+        for slot in SLOTS - {"transformer"}:
+            if slot not in paths and (repo / slot).exists():
+                paths[slot] = absolute(repo / slot)
+    return Source(family, primary or repo, paths)
+
+
+def inspect(source: Source, decision: dict | None = None, *, verified_files=None):
+    unverified = classify_artifact(source.root, asset_slots=source.slots, expected_family=source.family)
+    if unverified["train_gate"].startswith("block_") or unverified["completeness"] != "complete":
+        return unverified
+    key = source.fingerprint(verified_files)
+    if decision is None:
+        return {**unverified, "artifactSha256": key}
+    if (not isinstance(decision, dict) or type(decision.get("schemaVersion")) is not int
+            or decision["schemaVersion"] != 1 or decision.get("accepted") is not True
+            or decision.get("family") != source.family or decision.get("artifactSha256") != key
+            or decision.get("variant") not in _ACCEPTED[source.family]
+            or not isinstance(decision.get("source"), str) or not decision["source"].strip()):
+        raise ValueError("variant decision is missing or no longer matches the artifact")
+    check = classify_artifact(source.root, asset_slots=source.slots, expected_family=source.family,
+                              verified_variant=decision["variant"])
+    return {**check, "artifactSha256": key, "confirmed": True}
+
+
+def authorize(source: Source, decision: dict):
+    result = inspect(source, decision)
+    if not result.get("confirmed") or not (result["can_train"] or result["train_gate"] == "allow_with_warning"):
+        raise ValueError("cannot train this artifact: " + ",".join(result.get("reason_codes", [])))
+    return result
+
+
+def transfer_plan(source, choices, decision):
+    """Recheck the proof and return only files bound by the same content digest."""
+    seen = {}
+    report = inspect(source, decision, verified_files=seen)
+    if not report.get("confirmed") or report.get("train_gate") not in ("allow_auto", "allow_with_warning"):
+        raise ValueError("not authorized for training")
+    files, roots = [], {}
+    slots = {k: absolute(v) for k, v in choices.items()}
+    for role, member in slots.items():
+        roots[role] = role if member.is_dir() else role + "/" + member.name
+    for item, (size, sha) in seen.items():
+        # Explicit component choices take precedence over a parent repository.
+        candidates = [(m == item, len(m.parts), k, m) for k, m in slots.items()
+                      if (item.is_relative_to(m) if m.is_dir() else item.parent == m.parent)]
+        if not candidates:
+            raise ValueError("unbound model component")
+        _, _, key, selected = max(candidates)
+        relative = item.relative_to(selected if selected.is_dir() else selected.parent)
+        if not size or len(relative.parts) > 16 or any(p.startswith('.') for p in relative.parts):
+            raise ValueError("invalid component path")
+        files.append(dict(localPath=str(item), relative=key + "/" + relative.as_posix(), bytes=size, sha256=sha))
+    if not files or len(files) > 4096:
+        raise ValueError("invalid model inventory size")
+    report["transfer"] = {"roots": roots, "files": files}
+    return report

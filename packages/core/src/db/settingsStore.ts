@@ -1,4 +1,5 @@
 import type { DatabaseSync as NodeDatabaseSync } from 'node:sqlite';
+import { protect, reveal } from './settingCipher.js';
 
 import {
   assertValidScope, assertWritableSettingKey, isPlainObject, parseSchemaVersionJson,
@@ -23,14 +24,14 @@ export interface CommitMigratedSettingsResult {
 
 interface RawSettingRow { key: string; value_json: string; is_secret: number; }
 interface SettingWriteStatements {
+  db: NodeDatabaseSync;
   selectSecret: ReturnType<NodeDatabaseSync['prepare']>;
   upsert: ReturnType<NodeDatabaseSync['prepare']>;
   del: ReturnType<NodeDatabaseSync['prepare']>;
-  upgradeSecret: ReturnType<NodeDatabaseSync['prepare']>;
 }
 
 const SELECT_SCOPE_ROWS_SQL = 'SELECT key, value_json, is_secret FROM settings WHERE scope = ? ORDER BY key';
-const SELECT_SETTING_SECRET_SQL = 'SELECT is_secret FROM settings WHERE scope = ? AND key = ?';
+const SELECT_SETTING_SECRET_SQL = 'SELECT is_secret, value_json FROM settings WHERE scope = ? AND key = ?';
 const DELETE_SETTING_SQL = 'DELETE FROM settings WHERE scope = ? AND key = ?';
 const UPSERT_SETTING_SQL = `INSERT INTO settings (scope, key, value_json, is_secret, updated_at)
  VALUES (?, ?, ?, ?, ?)
@@ -38,11 +39,11 @@ const UPSERT_SETTING_SQL = `INSERT INTO settings (scope, key, value_json, is_sec
    value_json = excluded.value_json,
    is_secret = MAX(settings.is_secret, excluded.is_secret),
    updated_at = excluded.updated_at`;
-const UPGRADE_SECRET_SQL =
-  'UPDATE settings SET is_secret = 1, updated_at = ? WHERE scope = ? AND key = ? AND is_secret = 0';
 
 function readScopeRows(db: NodeDatabaseSync, scope: string): RawSettingRow[] {
-  return db.prepare(SELECT_SCOPE_ROWS_SQL).all(scope) as unknown as RawSettingRow[];
+  const rows=db.prepare(SELECT_SCOPE_ROWS_SQL).all(scope) as unknown as RawSettingRow[];
+  for(const row of rows)row.value_json=reveal(db,scope,row.key,row.value_json);
+  return rows;
 }
 
 function areBaselineEntriesEqual(
@@ -81,7 +82,7 @@ function prepareSettingWriteStatements(db: NodeDatabaseSync): SettingWriteStatem
     selectSecret: db.prepare(SELECT_SETTING_SECRET_SQL),
     upsert: db.prepare(UPSERT_SETTING_SQL),
     del: db.prepare(DELETE_SETTING_SQL),
-    upgradeSecret: db.prepare(UPGRADE_SECRET_SQL),
+    db,
   };
 }
 
@@ -90,13 +91,16 @@ function upsertSettingRowInTx(
 ): boolean {
   assertWritableSettingKey(key);
   if (value === undefined) { stmts.del.run(scope, key); return true; }
-  const existing = stmts.selectSecret.get(scope, key) as { is_secret: number } | undefined;
+  const existing = stmts.selectSecret.get(scope, key) as { is_secret: number; value_json: string } | undefined;
   const effectiveSecret = isSecret || existing?.is_secret === 1 ? 1 : 0;
   if (value === REDACTED_SECRET_PLACEHOLDER && effectiveSecret === 1) {
-    if (existing && existing.is_secret === 0 && isSecret) { stmts.upgradeSecret.run(now, scope, key); return true; }
+    if (existing && existing.is_secret === 0 && isSecret) {
+      stmts.upsert.run(scope,key,protect(stmts.db,scope,key,existing.value_json,1),1,now);
+      return true;
+    }
     return false;
   }
-  stmts.upsert.run(scope, key, serializeSettingValue(key, value), effectiveSecret, now);
+  stmts.upsert.run(scope, key, protect(stmts.db,scope,key,serializeSettingValue(key,value),effectiveSecret), effectiveSecret, now);
   return true;
 }
 
@@ -138,7 +142,7 @@ export function replaceScopeSettingsBaseline(
     const now = Date.now();
     for (const entry of next.entries) {
       assertWritableSettingKey(entry.key);
-      insert.run(scope, entry.key, entry.valueJson, entry.isSecret, now);
+      insert.run(scope, entry.key, protect(db,scope,entry.key,entry.valueJson,entry.isSecret), entry.isSecret, now);
     }
     if (next.version > 0) insert.run(scope, SETTINGS_SCHEMA_VERSION_KEY, JSON.stringify(next.version), 0, now);
     persist?.();
@@ -254,11 +258,11 @@ export function commitMigratedSettings(
         throw new Error('设置迁移结果不能为空对象，已拒绝清空存量设置');
       }
       db.prepare('DELETE FROM settings WHERE scope = ? AND key != ?').run(scope, SETTINGS_SCHEMA_VERSION_KEY);
-      for (const row of preparedRows) upsertStmt.run(scope, row.key, row.valueJson, row.isSecret, now);
+      for (const row of preparedRows) upsertStmt.run(scope, row.key, protect(db,scope,row.key,row.valueJson,row.isSecret), row.isSecret, now);
     } else if (params.secretKeys && params.secretKeys.size > 0) {
-      const upgradeSecretStmt = db.prepare(UPGRADE_SECRET_SQL);
-      for (const secretKey of params.secretKeys) {
-        if (secretKey && secretKey !== SETTINGS_SCHEMA_VERSION_KEY) upgradeSecretStmt.run(now, scope, secretKey);
+      for(const row of currentEntries){
+        if(row.isSecret===0&&params.secretKeys.has(row.key))
+          upsertStmt.run(scope,row.key,protect(db,scope,row.key,row.valueJson,1),1,now);
       }
     }
     upsertStmt.run(scope, SETTINGS_SCHEMA_VERSION_KEY, JSON.stringify(params.targetVersion), 0, now);

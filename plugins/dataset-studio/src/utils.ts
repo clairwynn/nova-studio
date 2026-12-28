@@ -55,6 +55,7 @@ export interface WalkedImageFile {
 
 export interface WalkDatasetResult {
   images: WalkedImageFile[];
+  videos: WalkedImageFile[];
   totalFiles: number;
   totalBytes: number;
   truncatedByDepth: boolean;
@@ -124,11 +125,11 @@ export function walkDatasetFiles(dirPath: string, maxDepth = MAX_SCAN_DEPTH): Wa
   try {
     realRoot = fs.realpathSync(dirPath);
   } catch {
-    return { images: [], totalFiles: 0, totalBytes: 0, truncatedByDepth: false, maxDepthReached: 0, signature: '' };
+    return { images: [], videos: [], totalFiles: 0, totalBytes: 0, truncatedByDepth: false, maxDepthReached: 0, signature: '' };
   }
   const rootPrefix = withTrailingSep(normalizePathForCmp(realRoot));
   const visitedDirs = new Set<string>([normalizePathForCmp(realRoot)]);
-  const images: WalkedImageFile[] = [];
+  const images: WalkedImageFile[] = [], videos: WalkedImageFile[] = [];
   const sigParts: string[] = [];
   let totalFiles = 0;
   let totalBytes = 0;
@@ -148,7 +149,7 @@ export function walkDatasetFiles(dirPath: string, maxDepth = MAX_SCAN_DEPTH): Wa
     sigParts.push(`D:${relPrefix}:${dirStat.mtimeNs.toString()}`);
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const ent of entries) {
-      if (ent.name.startsWith('.') || ent.isSymbolicLink()) continue;
+      if (ent.name.startsWith('.') || (ent.isDirectory() && ent.name.startsWith('_')) || ent.isSymbolicLink()) continue;
       const full = path.join(cur, ent.name);
       const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
       if (ent.isDirectory()) {
@@ -178,7 +179,9 @@ export function walkDatasetFiles(dirPath: string, maxDepth = MAX_SCAN_DEPTH): Wa
         totalFiles++;
         totalBytes += sizeNum;
         const ext = path.extname(ent.name).toLowerCase();
-        if (IMAGE_EXTS.has(ext) || ext === '.txt') {
+        const video = ['.mp4','.webm','.mov'].includes(ext);
+        if (video) videos.push({ filename:rel, fullPath:full, dirPath:cur, ext, size:sizeNum, mtimeMs:Number(st.mtimeMs) });
+        if (IMAGE_EXTS.has(ext) || video || ext === '.txt' || ext === '.json') {
           sigParts.push(`F:${rel}:${sizeNum}:${st.mtimeNs.toString()}:${st.ctimeNs.toString()}`);
         }
         if (IMAGE_EXTS.has(ext)) {
@@ -191,7 +194,7 @@ export function walkDatasetFiles(dirPath: string, maxDepth = MAX_SCAN_DEPTH): Wa
   walk(dirPath, '', 0);
   images.sort((a, b) => a.filename.localeCompare(b.filename));
   const signature = crypto.createHash('sha256').update(sigParts.join('\n')).digest('hex');
-  return { images, totalFiles, totalBytes, truncatedByDepth, maxDepthReached, signature };
+  return { images, videos, totalFiles, totalBytes, truncatedByDepth, maxDepthReached, signature };
 }
 
 export function scanDatasetStats(dirPath: string): { fileCount: number; imageCount: number; totalBytes: number } {

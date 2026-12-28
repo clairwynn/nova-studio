@@ -1,0 +1,109 @@
+import { expect, it } from 'vitest';
+import type { PluginContext, StelaxisEvent } from '@stelaxis/plugin-sdk';
+import { collector } from '../src/job.js';
+import { allowed, Filter, network, pageUrl, Throttled, type Post } from '../src/danbooru.js';
+import { canonical, search } from '../src/dictionary.js';
+
+const input=Filter.parse({targetDatasetDir:'演示',tags:['猫耳','blue eyes'],preset:'character',sort:'favcount',
+  minResolution:512,maxCount:3});
+const post=(id:number,more:Partial<Post>={}):Post=>({id,file_ext:'png',file_size:4,tag_string:'solo cat_ears blue_eyes',
+  rating:'g',image_width:640,image_height:900,file_url:'https://cdn.donmai.us/original/'+id+'.png',...more});
+const reply=(data='test',mime='image/png')=>new Response(data,{headers:{'content-type':mime}});
+it('normalizes aliases, offers spelling corrections and respects limits',()=>{
+  expect(canonical('ネコ')).toBe('ネコ');
+  expect(canonical('猫耳朵')).toBe('cat_ears');
+  expect(canonical('nekomimi')).toBe('cat_ears');
+  expect(search('blue eeys')[0]?.tag).toBe('blue_eyes');
+  expect(search('长头发')[0]?.tag).toBe('long_hair');
+  expect(search('裙',3)).toHaveLength(3);
+  expect(pageUrl(input,2).searchParams.get('tags')).toBe('cat_ears blue_eyes order:favcount');
+  expect(()=>Filter.parse({...input,tags:['rating:e']})).toThrow();
+  expect(()=>Filter.parse({...input,targetDatasetDir:'../other'})).toThrow();
+});
+it('applies rating, dimension, file size and preset filters before download',()=>{
+  expect(allowed(post(1),input)).toBe(true);
+  for(const values of [{rating:'e' as const},{image_width:320},{file_size:40*1024**2},{is_banned:true},
+    {tag_string:'solo multiple_girls'},{tag_string:'no_humans'},{tag_string:'solo lowres'}])
+    expect(allowed(post(1,values),input)).toBe(false);
+  expect(allowed(post(2,{tag_string:'solo sketch'}),{...input,preset:'style'})).toBe(false);
+  expect(allowed(post(2,{tag_string:'solo watermark'}),{...input,preset:'denoise'})).toBe(false);
+});
+it('rejects foreign URLs, redirects, oversized streams, counterfeits and wrong lengths',async()=>{
+  let calls=0;
+  const client:typeof fetch=async(_u,opts)=>{
+    expect(opts?.redirect).toBe('error');
+    calls++;
+    return [reply('fake','text/html'),reply('short'),new Response('more',{headers:{
+      'content-type':'image/png','content-length':String(33*1024**2)}}),new Response(null,{status:302}),
+      new Response(null,{status:429})][calls-1]!;
+  };
+  const api=network(client,0),signal=new AbortController().signal;
+  await expect(api.image(post(2,{file_url:'https://unauthorized.example/data/a.png'}),signal)).rejects.toThrow('站点');
+  expect(calls).toBe(0);
+  for(const reason of ['类型','不一致','过大','302'])await expect(api.image(post(1),signal)).rejects.toThrow(reason);
+  await expect(api.image(post(1),signal)).rejects.toBeInstanceOf(Throttled);
+});
+it('serializes retrieval and honors cancellation during the rate window',async()=>{
+  let calls=0;
+  const api=network(async()=>{calls++;return reply();},10000);
+  const controller=new AbortController();
+  await api.image(post(3),controller.signal);
+  const waiting=api.image(post(4),controller.signal);
+  controller.abort();
+  await expect(waiting).rejects.toThrow();
+  expect(calls).toBe(1);
+});
+
+function testHost(client:typeof fetch,hasRefs=false){
+  const writes:string[][]=[],events:StelaxisEvent[]=[];
+  const album={
+    getDataset:async()=>({id:'演示'}),listMedia:async()=>[{filename:'danbooru_1.png',kind:'image',size:4}],
+    readMedia:async()=>({bytes:Buffer.from('same')}),
+    collectMedia:async(_id:string,name:string,bytes:Uint8Array,caption:string)=>writes.push([name,caption,Buffer.from(bytes).toString()]),
+  };
+  let end!:()=>void;
+  const done=new Promise<void>(ok=>{end=ok;});
+  const ctx={
+    subscriptions:[],registry:{getDatasetProvider:()=>album,listResourceRefs:async()=>hasRefs?[{}]:[]},
+    events:{emit:(e:StelaxisEvent)=>{events.push(e);if(e.type==='dataset.collector.progress'&&e.stage!=='running')end();}},
+  } as unknown as PluginContext;
+  const jobs=collector(ctx,network(client,0));
+  return {jobs,writes,events,done,dispose:()=>ctx.subscriptions[0]!.dispose()};
+}
+it('deduplicates existing ids, existing bytes, a repeated page entry and newly stored bytes',async()=>{
+  const seen:string[]=[];
+  const {jobs,writes,done}=testHost(async url=>{
+    const addr=String(url);
+    if(addr.includes('posts.json'))return Response.json([1,2,3,3,4,5].map(n=>post(n)));
+    seen.push(addr);
+    return reply(addr.endsWith('2.png')?'same':addr.endsWith('5.png')?'next':'data');
+  });
+  const {jobId}=await jobs.start(input);
+  await done;
+  expect(writes).toEqual([['danbooru_3.png','solo, cat_ears, blue_eyes','data'],
+    ['danbooru_5.png','solo, cat_ears, blue_eyes','next']]);
+  expect(seen).toHaveLength(4);
+  expect(jobs.get(jobId)).toMatchObject({stage:'completed',duplicates:4,done:2,errors:[]});
+  expect(jobs.search('猫耳')[0]?.count).toBe(2);
+});
+it('sends no request for a dataset already in use',async()=>{
+  let calls=0;
+  const {jobs,writes,done}=testHost(async()=>{calls++;return reply();},true);
+  const {jobId}=await jobs.start(input);
+  await done;
+  expect(jobs.get(jobId)?.stage).toBe('failed');
+  expect(writes).toEqual([]);expect(calls).toBe(0);
+});
+it('cancels an in-flight image on disable and skips the pair write',async()=>{
+  let begin!:()=>void;
+  const started=new Promise<void>(ok=>{begin=ok;});
+  const {jobs,dispose,writes,events}=testHost(async (url,init)=>{
+    if(String(url).includes('posts.json'))return Response.json([post(3)]);
+    begin();
+    return new Promise((_resolve,reject)=>init?.signal?.addEventListener('abort',()=>reject(new Error('cancel'))));
+  });
+  await jobs.start(input);
+  await started;
+  await dispose();
+  expect(events.at(-1)).toMatchObject({stage:'cancelled',done:0});expect(writes).toEqual([]);
+});

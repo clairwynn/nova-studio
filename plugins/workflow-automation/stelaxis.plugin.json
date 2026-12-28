@@ -1,7 +1,7 @@
 {
   "id": "stelaxis.workflow-automation",
   "name": "任务队列",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "apiVersion": "3",
   "category": "automation",
   "description": "安排任务、查看排队进度与失败记录",
@@ -15,7 +15,7 @@
     "navItems": [
       {
         "id": "workflow-automation",
-        "label": "自动化",
+        "label": "任务队列",
         "description": "串行排队续训、参数网格实验与完成通知",
         "path": "/p/stelaxis.workflow-automation",
         "icon": "Zap",
@@ -29,9 +29,10 @@
         "key": "webhookUrl",
         "label": "Webhook 通知地址",
         "description": "仅允许公网 https:// 地址，留空则仅发送桌面通知",
-        "type": "text",
+        "type": "password",
         "defaultValue": "",
-        "placeholder": "https://hooks.example.com/notify"
+        "placeholder": "https://hooks.example.com/notify",
+        "secret": true
       },
       {
         "key": "webhookSecret",
@@ -49,11 +50,26 @@
         "type": "select",
         "defaultValue": "auto",
         "options": [
-          { "label": "自动识别", "value": "auto" },
-          { "label": "通用 JSON", "value": "generic" },
-          { "label": "飞书", "value": "feishu" },
-          { "label": "钉钉", "value": "dingtalk" },
-          { "label": "Discord", "value": "discord" }
+          {
+            "label": "自动识别",
+            "value": "auto"
+          },
+          {
+            "label": "通用 JSON",
+            "value": "generic"
+          },
+          {
+            "label": "飞书",
+            "value": "feishu"
+          },
+          {
+            "label": "钉钉",
+            "value": "dingtalk"
+          },
+          {
+            "label": "Discord",
+            "value": "discord"
+          }
         ]
       },
       {
@@ -76,8 +92,29 @@
         "description": "仅在非人工中断且已有检查点时生效，单任务硬上限 3 次",
         "type": "boolean",
         "defaultValue": false
+      },
+      {
+        "key": "desktopNotify",
+        "label": "桌面通知",
+        "type": "boolean",
+        "defaultValue": true
+      },
+      {
+        "key": "webhookEnabled",
+        "label": "启用外部通知",
+        "type": "boolean",
+        "defaultValue": false
+      },
+      {
+        "key": "failureThreshold",
+        "label": "同类连续失败次数",
+        "type": "number",
+        "defaultValue": 3
       }
     ]
   },
-  "permissions": ["network.local", "network.remote"]
+  "permissions": [
+    "network.local",
+    "network.remote"
+  ]
 }

@@ -72,6 +72,7 @@ export const TrainControlAckSchema = z.object({
 export type TrainControlAck = z.infer<typeof TrainControlAckSchema>;
 
 export const TrainLayerHealthSchema = z.object({
+  sampled: z.boolean().optional(),
   status: z.enum(['normal', 'zero_grad', 'grad_explode', 'overfit']),
   maxUpdateRatio: nonNegative,
   minUpdateRatio: nonNegative,
@@ -101,6 +102,9 @@ export const TrainTelemetryEventV3Schema = z.object({
   layerHealth: TrainLayerHealthSchema.optional(),
   checkpointPath: remotePath.optional(),
   checkpointSha256: sha256.optional(),
+  checkpointBytes: count.min(1).optional(),
+  adapterManifestSha256: sha256.optional(),
+  saveReason: z.enum(['manual', 'periodic', 'pause', 'graceful_stop', 'completed']).optional(),
   statePath: remotePath.optional(),
   stateManifestSha256: sha256.optional(),
   samplePath: remotePath.optional(),
@@ -119,7 +123,7 @@ export const TrainTelemetryEventV3Schema = z.object({
   !(event.requestId && event.controlAck?.requestId && event.requestId !== event.controlAck.requestId) &&
   !(event.paused && event.resumed) &&
   !(event.status && event.paused !== undefined && (event.status === 'paused') !== event.paused) &&
-  (!event.checkpointSha256 || event.checkpointPath !== undefined) &&
+  (!(event.checkpointSha256 || event.adapterManifestSha256 || event.saveReason || event.checkpointBytes) || event.checkpointPath !== undefined) &&
   (!event.stateManifestSha256 || event.statePath !== undefined));
 export type TrainTelemetryEventV3 = z.infer<typeof TrainTelemetryEventV3Schema>;
 

@@ -3,7 +3,12 @@ import fs from 'node:fs';
 import { isBuiltin } from 'node:module';
 import path from 'node:path';
 
+import { pluginResources } from './desktop-plugin-resources.mjs';
+
 const PLUGINS = Object.freeze({
+  'dataset-collector': true,
+  'dataset-tagger': true,
+  'training-engine': true,
   'dataset-studio': true,
   'engine-custom-script': false,
   'engine-headless-lora': false,
@@ -13,6 +18,7 @@ const PLUGINS = Object.freeze({
   'workflow-automation': true,
   'workload-comfyui': true,
 });
+export const officialPluginCount = Object.keys(PLUGINS).length;
 const PYTHON = Object.freeze([
   'stelaxis_account_helper.py', 'stelaxis_bound_alloc.py', 'stelaxis_drive_mount.py',
   'stelaxis_proxy_guard.py', 'stelaxis_watchdog.py', 'stelaxis_wsl_proxy_bridge.py', 'patch_colab_cli.py',
@@ -232,6 +238,7 @@ export function planDesktopAssets(projectRoot, sdk) {
     const result = sdk.ModelProfileSchema.safeParse(readJsonFile(assets.get(key), key));
     if (!result.success) throw new Error('无效的内置模型画像 ' + name);
   }
+  pluginResources(projectRoot, assets, requireAsset);
   webAssets(projectRoot, assets);
   return { assets, pluginEntries };
 }

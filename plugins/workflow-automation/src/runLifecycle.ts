@@ -8,11 +8,14 @@ import type { WorkflowQueueStore } from './queueStore.js';
 import {
   isTerminalOrCancelledRunStatus, reconcileActiveInFlightItems, UNKNOWN_ACTIVE_RUN_MSG,
 } from './runLookup.js';
-import { MAX_AUTO_RELAYS, type WorkflowJobExecutor, type WorkflowNotifierPort, type WorkflowQueueItem, type WorkflowSettings } from './types.js';
+import {handleFailedRun} from './runFailure.js';
+import {completeStage} from './pipelineRunner.js';
+import { type WorkflowJobExecutor, type WorkflowNotifierPort, type WorkflowQueueItem, type WorkflowSettings } from './types.js';
 
 export const UNCONFIRMED_DISPATCH_MSG = '上次派发中断状态未确认，暂停防重发';
 
 export interface RunLifecycleDeps {
+  ctx?: PluginContext;
   store: WorkflowQueueStore;
   notifier: WorkflowNotifierPort;
   getSettings: () => WorkflowSettings;
@@ -67,7 +70,7 @@ export async function reconcileInFlightItems(
   await reconcileActiveInFlightItems(ctx, executor, deps.store, (run) => processRunUpdated(deps, run, false), handledIds, deps.signal);
 }
 
-function pauseForBudget(
+export function pauseForBudget(
   deps: RunLifecycleDeps,
   batchId: string | null,
   settings: WorkflowSettings,
@@ -75,7 +78,7 @@ function pauseForBudget(
   if (deps.signal?.aborted) return;
   const reason = findBudgetExceededReason(deps.store, batchId, settings);
   if (!reason) return;
-  deps.store.pauseAll(reason);
+  deps.store.trip(reason);
   deps.emitQueueUpdated();
   return deps.notifier.notify({
     level: 'warning',
@@ -112,7 +115,7 @@ export async function handleDispatchError(
 ): Promise<void> {
   if (deps.signal?.aborted) return;
   const safeErr = deps.notifier.redactSensitiveText(err instanceof Error ? err.message : String(err));
-  const breaker = deps.store.recordFailureAndCheckBreaker(safeErr, item.id);
+  const breaker = deps.store.recordFailureAndCheckBreaker(safeErr, item.id,deps.getSettings().failureThreshold);
   deps.store.mutateItem(item.id, (t) => {
     t.status = 'failed';
     t.activeDispatchKey = null;
@@ -133,58 +136,6 @@ export async function handleDispatchError(
   if (deps.signal?.aborted) return;
   deps.emitQueueUpdated();
   if (!breaker.tripped && !deps.store.getState().paused) await deps.tickNext();
-}
-
-async function handleFailedRun(
-  deps: RunLifecycleDeps,
-  fresh: WorkflowQueueItem,
-  run: RunRecord,
-  settings: WorkflowSettings,
-  ts: number,
-  allowNextTick: boolean,
-): Promise<void> {
-  if (deps.signal?.aborted) return;
-  const failReason = deps.notifier.redactSensitiveText(run.metrics.message?.trim() || '训练任务异常中断');
-  const breaker = deps.store.recordFailureAndCheckBreaker(failReason, fresh.id);
-  if (breaker.tripped) {
-    deps.store.mutateItem(fresh.id, (t) => { t.status = 'failed'; t.lastError = failReason; t.finishedAt = ts; });
-    deps.store.pauseAll(breaker.reason ?? '连续同原因失败触发熔断暂停');
-    deps.emitQueueUpdated();
-    await deps.notifier.notify({ level: 'error', title: '自动化队列已熔断暂停', body: breaker.reason ?? failReason, eventType: 'circuit_breaker', timestamp: ts });
-    return;
-  }
-  const budgetNotice = pauseForBudget(deps, fresh.batchId, settings);
-  if (budgetNotice) {
-    deps.store.mutateItem(fresh.id, (t) => { t.status = 'failed'; t.lastError = failReason; t.finishedAt = ts; });
-    deps.emitQueueUpdated();
-    await budgetNotice;
-    return;
-  }
-  const relayCap = Math.min(fresh.maxAutoRelays, MAX_AUTO_RELAYS);
-  const checkpoint = extractAutoRelayCheckpoint(run);
-  if (checkpoint && fresh.autoRelayOnDisconnect && !fresh.userCancelled && fresh.relayCount < relayCap) {
-    const nextRelay = fresh.relayCount + 1;
-    const isPaused = deps.store.getState().paused;
-    deps.store.mutateItem(fresh.id, (t) => {
-      t.relayCount = nextRelay; t.pendingDispatchKey = null; t.cancelRequested = false; t.lastError = failReason;
-      t.relayCheckpoint = checkpoint;
-      t.status = isPaused ? 'paused' : 'relay_pending';
-    });
-    deps.emitQueueUpdated();
-    await deps.notifier.notify({
-      level: 'warning', title: `自动接力续训：${fresh.title}`,
-      body: `检测到异常掉卡，已使用最新检查点排队第 ${nextRelay}/${relayCap} 次续训`, eventType: 'job_relayed', timestamp: ts,
-    });
-    if (allowNextTick && !isPaused) await deps.tickNext();
-    return;
-  }
-  const finalErr = checkpoint && fresh.autoRelayOnDisconnect && fresh.relayCount >= relayCap ? `${failReason}（已达自动接力上限 ${relayCap} 次）` : failReason;
-  deps.store.mutateItem(fresh.id, (t) => { t.status = 'failed'; t.lastError = finalErr; t.finishedAt = ts; });
-  deps.emitQueueUpdated();
-  if (fresh.notifyOnFinish) {
-    await deps.notifier.notify({ level: 'error', title: `任务失败：${fresh.title}`, body: finalErr, eventType: 'job_failed', timestamp: ts });
-  }
-  if (allowNextTick) await deps.tickNext();
 }
 
 export async function processRunUpdated(
@@ -214,10 +165,19 @@ export async function processRunUpdated(
     await deps.cancelAdoptedRun?.(item.id, run.id, item.lastError || '已人工取消');
     if (deps.signal?.aborted) return;
   }
+  if (isTerminal && run.engineId==='stelaxis.training-engine' && !item.settledRunIds.includes(run.id)) {
+    const actual=run.metrics.spentCu, estimate=run.metrics.estimatedRunCu;
+    const known=typeof actual==='number'&&Number.isFinite(actual)&&actual>=0;
+    const first=!item.handledTerminalRunIds.includes(run.id);
+    const reservation=known?0:typeof estimate==='number'&&Number.isFinite(estimate)&&estimate>0?estimate:
+      first&&run.session?item.estimatedCu:undefined;
+    if(reservation!==undefined&&deps.store.reserveCu(item,run.id,reservation))deps.emitQueueUpdated();
+  }
   if (item.handledTerminalRunIds.includes(run.id)) {
     if (isTerminal && !item.settledRunIds.includes(run.id)) {
       const lateDelta = resolveRunSpentCu(run, item);
       if (lateDelta > 0 && deps.store.settleRunSpend(item.id, run.id, lateDelta)) {
+        if(run.metrics.spentCu!==undefined)deps.store.mutateItem(item.id,t=>{t.metrics.reportedCu=t.spentCu;});
         deps.emitQueueUpdated();
         await enforceBudgetPause(deps, item.batchId, deps.getSettings());
       }
@@ -229,11 +189,18 @@ export async function processRunUpdated(
   const loss = extractFinalLoss(run, item.metrics.finalLoss);
   const sample = extractSamplePreview(run, item.metrics.samplePreviewUrl);
   const runCkpt = extractCheckpointFromRun(run);
-  const code = run.metrics.trainingDiagnostic?.code;
+  const code = run.metrics.diagnostics?.code??run.metrics.trainingDiagnostic?.code;
+  const rawFact=run.metrics.diagnostics?.fact;
+  const fact=rawFact?deps.notifier.redactSensitiveText(rawFact).slice(0,600):undefined;
   const diagnosticCode = item.kind === 'train_grid_sweep' && isTrainingDiagnosticCode(code) ? code : undefined;
   if (!isTerminal) {
     deps.store.mutateItem(item.id, (t) => {
       if (runCkpt) t.latestCheckpointPath = runCkpt;
+      if(!t.cancelRequested){
+        if(run.status==='paused'){t.status='paused';t.manualPause=true;}
+        else if(t.status==='paused'&&isActiveRunStatus(run.status)){t.status='running';t.manualPause=false;}
+      }
+      if(fact)t.metrics.fact=fact;
       if (t.blockedReason === UNKNOWN_ACTIVE_RUN_MSG && isActiveRunStatus(run.status)) t.blockedReason = null;
       t.metrics.finalLoss = loss;
       t.metrics.samplePreviewUrl = sample;
@@ -241,7 +208,8 @@ export async function processRunUpdated(
       if (run.metrics.step !== undefined) t.metrics.finalStep = run.metrics.step;
       if (run.metrics.totalSteps !== undefined) t.metrics.totalSteps = run.metrics.totalSteps;
     });
-    if (diagnosticCode && diagnosticCode !== item.metrics.diagnosticCode) deps.emitQueueUpdated();
+    if((diagnosticCode && diagnosticCode !== item.metrics.diagnosticCode)||run.status==='paused'||item.status==='paused'||
+      runCkpt&&runCkpt!==item.latestCheckpointPath)deps.emitQueueUpdated();
     return;
   }
 
@@ -255,12 +223,13 @@ export async function processRunUpdated(
         ? Math.max(0, Math.round((ts - item.startedAt) / 1000))
         : null;
 
-  deps.store.mutateItem(item.id, (t) => {
+  const finish=(t:WorkflowQueueItem)=>{
+    t.finishedAt=ts;t.manualPause=false;
     if (!t.handledTerminalRunIds.includes(run.id)) t.handledTerminalRunIds.push(run.id);
     if (t.activeRunId === run.id) { t.activeRunId = null; t.activeDispatchKey = null; }
     t.pendingDispatchKey = null;
     t.blockedReason = null;
-    t.latestCheckpointPath = runCkpt;
+    t.latestCheckpointPath = runCkpt??run.metrics.verifiedHandoff?.state?.path??t.latestCheckpointPath;
     t.relayCheckpoint = null;
     t.metrics = {
       ...t.metrics,
@@ -272,19 +241,24 @@ export async function processRunUpdated(
       localOutputPath: run.metrics.localOutputPath ?? t.metrics.localOutputPath ?? null,
       driveOutputPath: run.metrics.driveOutputPath ?? t.metrics.driveOutputPath ?? null,
       ...(diagnosticCode ? { diagnosticCode } : {}),
+      ...(fact?{fact}:{}),
+      ...(typeof run.metrics.spentCu==='number'&&Number.isFinite(run.metrics.spentCu)&&run.metrics.spentCu>=0?
+        {reportedCu:run.metrics.spentCu}:{}),
     };
+  };
+  if(run.status==='completed'&&item.pipeline&&!item.cancelRequested&&!item.userCancelled){
+    await completeStage(deps,item,run,finish);
+    if(await enforceBudgetPause(deps,item.batchId,deps.getSettings()))return;
+    if(allowNextTick)await deps.tickNext();
+    return;
+  }
+  const fresh=deps.store.mutateItem(item.id,t=>{
+    finish(t);
+    t.status=t.cancelRequested||t.userCancelled||run.status==='stopped'?'cancelled':run.status==='completed'?'completed':'failed';
   });
-
-  const fresh = deps.store.getItem(item.id);
   if (!fresh) return;
   const settings = deps.getSettings();
-  if (run.status === 'completed') {
-    deps.store.mutateItem(fresh.id, (t) => {
-      t.status = 'completed';
-      t.lastError = null;
-      t.blockedReason = null;
-      t.finishedAt = ts;
-    });
+  if (fresh.status === 'completed') {
     deps.store.resetRecentFailures();
     deps.emitQueueUpdated();
     if (fresh.notifyOnFinish) {

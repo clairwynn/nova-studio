@@ -90,7 +90,7 @@ export function registerCoreSettingsRoutes({ app, db, events, plugins }: CoreSet
       },
       ...plugins
         .listPlugins()
-        .filter((p) => p.manifest.contributes.settings.length > 0)
+        .filter((p) => !p.manifest.contributes.privateSettings && p.manifest.contributes.settings.length > 0)
         .map((p) => ({
           scope: p.manifest.id,
           title: p.manifest.name,
@@ -121,6 +121,9 @@ export function registerCoreSettingsRoutes({ app, db, events, plugins }: CoreSet
       const pluginDesc = plugins.getPlugin(scope);
       if (!pluginDesc) {
         return reply.code(404).send({ ok: false, error: `未知设置作用域：${scope}` });
+      }
+      if (pluginDesc.manifest.contributes.privateSettings) {
+        return reply.code(403).send({ ok: false, error: '请在此插件内更新私有设置' });
       }
       secretKeys = collectSecretFieldKeys(pluginDesc.manifest);
     }

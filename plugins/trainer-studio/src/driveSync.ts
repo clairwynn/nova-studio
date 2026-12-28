@@ -1,3 +1,4 @@
+import { adapterMetadata } from './v3/adapterDelivery.js';
 import type { ComputeProvider, ComputeSession, PluginContext, RunRecord } from '@stelaxis/plugin-sdk';
 import {
   buildBashArtifactFilterSnippet, buildBashSafetensorsCheckSnippet, classifyArtifactPath,
@@ -50,6 +51,7 @@ export function buildDriveSyncScript(opts: BuildDriveSyncScriptOptions): string 
     typeof opts.resumeInputSha256 === 'string' && SHA256_HEX_RE.test(opts.resumeInputSha256.trim())
       ? opts.resumeInputSha256.trim().toLowerCase() : '';
   const expectedWeights = opts.expectedWeights;
+  const adapters = expectedWeights?.some(f => adapterMetadata(f.file));
   const expectedCheck = expectedWeights
     ? [
       'declare -A expected_sha expected_bytes',
@@ -102,8 +104,10 @@ export function buildDriveSyncScript(opts: BuildDriveSyncScriptOptions): string 
     'while IFS= read -r -d \'\' rr;do',
     'rel="${rr#./}";[ -n "$rel" ]||continue;s="$S/$rel";d="$D/$rel";[ ! -L "$s" ]&&[ -f "$s" ]||continue',
     ...(expectedWeights ? ['[[ -n "${expected_sha[$rel]:-}" ]]||continue'] : []),
-    'stelaxis_is_model_rel "$rel"||{ m "SKIPPED_NON_MODEL:$rel";continue;}',
+    adapters ? '[[ "$rel" == exports/*/adapter_config.json || "$rel" == exports/*/adapter_manifest.json ]] || stelaxis_is_model_rel "$rel" || continue'
+      : 'stelaxis_is_model_rel "$rel"||{ m "SKIPPED_NON_MODEL:$rel";continue;}',
     'case "${rel,,}" in',
+    ...(adapters ? ['*.json)[ -s "$s" ]||continue;;'] : []),
     '*.safetensors)stelaxis_check_safetensors "$s"||{ m "SKIPPED_CORRUPT:$rel";continue;};;',
     '*)[ -s "$s" ]||continue;oz=0;noptz "$s"||oz=$?;[ "$oz" -eq 0 ]&&{ m "SKIPPED_NON_MODEL:$rel";continue;};[ "$oz" -eq 2 ]&&{ m "SKIPPED_CORRUPT:$rel";continue;};;',
     'esac',
@@ -117,7 +121,8 @@ export function buildDriveSyncScript(opts: BuildDriveSyncScriptOptions): string 
     'tp="$d.stelaxis.tmp.$$";q rm -f -- "$tp"||true',
     'if [ -e "$tp" ]||[ -L "$tp" ]||! q cp -f -- "$s" "$tp"||[ -L "$tp" ]||! q mv -f -- "$tp" "$d";then q rm -f -- "$tp"||true;xf;continue;fi',
     'CR+=("$rel");CS+=("$sh")',
-    'done < <(cd "$S"&&q find . -type f ! -type l \\( -iname \'*.safetensors\' -o -iname \'*.ckpt\' -o -iname \'*.pt\' \\) -print0|sort -z||true)',
+    adapters ? 'done < <(cd "$S"&&q find . -type f ! -type l \\( -iname \'*.safetensors\' -o -iname \'*.ckpt\' -o -iname \'*.pt\' -o -name \'adapter_config.json\' -o -name \'adapter_manifest.json\' \\) -print0|sort -z||true)'
+      : 'done < <(cd "$S"&&q find . -type f ! -type l \\( -iname \'*.safetensors\' -o -iname \'*.ckpt\' -o -iname \'*.pt\' \\) -print0|sort -z||true)',
     '(( ${#CR[@]} == 0 ))&&{ (( fc > 0 ))&&m TARGET_EMPTY||m EMPTY;exit 0;}',
     'sync',
     'for ((i=0;i<${#CR[@]};i++));do',
@@ -184,6 +189,10 @@ function parseDriveStdout(stdout: string, resumeFp: WeightFingerprint | null): P
       if (!m?.[1] || !m[2] || !m[3]) { invalidVerifiedCount += 1; continue; }
       const [sha256, size, rawRel] = [m[1].toLowerCase(), Number(m[2]), m[3]];
       if (!Number.isSafeInteger(size) || size <= 0 || !isSafeRelativeDrivePath(rawRel)) { invalidVerifiedCount += 1; continue; }
+      if (adapterMetadata(rawRel)) {
+        verifiedDetails.set(rawRel, { file: rawRel, sha256, bytes: size });
+        continue;
+      }
       if (!classifyArtifactPath(rawRel).ok) { nonModelFilteredCount += 1; continue; }
       if (isUnchangedResumeInput({ sha256 }, resumeFp)) { resumeFilteredCount += 1; continue; }
       const file = normalizeArtifactRelPath(rawRel);

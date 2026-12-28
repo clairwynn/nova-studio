@@ -1,3 +1,6 @@
+import {buildSourceAuthHeaders} from './sourceAuth.js';
+export {buildSourceAuthHeaders} from './sourceAuth.js';
+import {head} from './publicProbe.js';
 import path from 'node:path';
 import type { ModelAssetSource } from '@stelaxis/plugin-sdk';
 import {
@@ -172,24 +175,6 @@ export function resolveModelAssetSource(
   throw new SourceValidationError(`不支持的模型源类型：${String(asset.sourceType)}`);
 }
 
-export function buildSourceAuthHeaders(
-  plan: Pick<ResolvedSourcePlan, 'authKind'>,
-  creds: SourceCredentials = {},
-): Record<string, string> {
-  const tokenMap: Record<ResolvedSourcePlan['authKind'], string | undefined> = {
-    hf: creds.hfToken,
-    modelscope: creds.modelscopeToken,
-    civitai: creds.civitaiToken,
-    none: undefined,
-  };
-  const tok = tokenMap[plan.authKind]?.trim() ?? '';
-  if (!tok) return {};
-  if (/[\r\n\0]/.test(tok)) {
-    throw new SourceValidationError('鉴权 Token 包含非法控制字符');
-  }
-  return { Authorization: `Bearer ${tok}` };
-}
-
 export async function checkSourceAccess(opts: SourceCheckOptions): Promise<CheckAccessResponse> {
   const secrets = [opts.token];
   let plan: ResolvedSourcePlan;
@@ -204,7 +189,9 @@ export async function checkSourceAccess(opts: SourceCheckOptions): Promise<Check
         targetSubdir: '',
         requiresAuth: opts.requiresAuth ?? Boolean(opts.token),
       },
-      { hfEndpoint: opts.hfEndpoint, preferMirror: opts.preferMirror },
+      opts.sourceType === 'huggingface' && opts.token?.trim()
+        ? { hfEndpoint: 'https://huggingface.co', preferMirror: false }
+        : { hfEndpoint: opts.hfEndpoint, preferMirror: opts.preferMirror },
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -231,7 +218,7 @@ export async function checkSourceAccess(opts: SourceCheckOptions): Promise<Check
     return { ok: false, endpoint: safeEndpoint, detail: sanitizeSecretText(msg, secrets) };
   }
 
-  const fetchFn: FetchLike = opts.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+  const fetchFn: FetchLike = opts.fetchImpl ?? head;
   const controller = new AbortController();
   const abort = () => controller.abort();
   if (opts.signal?.aborted) abort();

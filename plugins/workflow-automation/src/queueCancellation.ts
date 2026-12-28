@@ -1,3 +1,4 @@
+import {protectedQueueSession} from './queuePolicy.js';
 import type { RunRecord } from '@stelaxis/plugin-sdk';
 import { isTerminalOrCancelledRunStatus, readLocalRun } from './runLookup.js';
 import type { WorkflowSchedulerOptions } from './scheduler.js';
@@ -34,7 +35,7 @@ export async function forwardQueueCancel(
   const pending = recordOutcome('pending');
   if (signal?.aborted || pending?.status !== 'cancelling' || pending.activeRunId !== runId || pending.cancelRequestStatus !== 'pending') return;
   try {
-    const receipt = await executor.cancelJob?.(runId, { stopSession });
+    const receipt = await executor.cancelJob?.(runId, {stopSession:stopSession&&!protectedQueueSession(run)});
     if (receipt?.accepted === true) recordOutcome('accepted');
     else if (receipt?.accepted === false) recordOutcome('failed', receipt.error || '训练服务未接受取消请求');
     else recordOutcome('pending', '取消结果未确认，请查看训练任务状态');

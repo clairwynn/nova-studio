@@ -106,17 +106,18 @@ describe('P02 plugin grouping, legacy compatibility, visibility & determinism', 
     ]);
   });
 
-  it('verifies all 8 real built-in plugin manifests align to SDK v3 and canonical groups', () => {
+  it('verifies all real built-in plugin manifests align to SDK v3 and canonical groups', () => {
     const pluginsDir = fileURLToPath(new URL('../../../plugins', import.meta.url));
     const descriptors = fs.readdirSync(pluginsDir, { withFileTypes: true })
       .filter((d) => d.isDirectory() && fs.existsSync(path.join(pluginsDir, d.name, 'stelaxis.plugin.json')))
       .map((d) => mkDesc(JSON.parse(fs.readFileSync(path.join(pluginsDir, d.name, 'stelaxis.plugin.json'), 'utf8')) as PluginManifestInput, 'active', 'builtin'));
-    expect(descriptors).toHaveLength(8);
+    expect(descriptors).toHaveLength(11);
     for (const desc of descriptors) {
       expect(desc.manifest.apiVersion).toBe('3');
     }
     expect(Object.fromEntries(descriptors.map((d) => [d.manifest.id, resolvePluginGroup(d.manifest)]))).toEqual({
       'stelaxis.provider-colab': 'compute', 'stelaxis.storage-cloud': 'storage', 'stelaxis.dataset-studio': 'training', 'stelaxis.trainer-studio': 'training',
+      'stelaxis.dataset-collector':'training', 'stelaxis.dataset-tagger':'training', 'stelaxis.training-engine':'training',
       'stelaxis.engine-headless-lora': 'training', 'stelaxis.engine-custom-script': 'training', 'stelaxis.workload-comfyui': 'comfyui',
       'stelaxis.workflow-automation': 'automation',
     });
@@ -125,7 +126,8 @@ describe('P02 plugin grouping, legacy compatibility, visibility & determinism', 
     expect(grp(groups, 'compute').pluginIds).toEqual(['stelaxis.provider-colab']);
     expect(grp(groups, 'storage').pluginIds).toEqual(['stelaxis.storage-cloud']);
     expect(grp(groups, 'training').pluginIds).toEqual([
-      'stelaxis.dataset-studio', 'stelaxis.engine-custom-script', 'stelaxis.engine-headless-lora', 'stelaxis.trainer-studio',
+      'stelaxis.dataset-collector','stelaxis.dataset-studio','stelaxis.dataset-tagger',
+      'stelaxis.engine-custom-script','stelaxis.engine-headless-lora','stelaxis.trainer-studio','stelaxis.training-engine',
     ]);
     expect(grp(groups, 'comfyui').pluginIds).toEqual(['stelaxis.workload-comfyui']);
     expect(grp(groups, 'automation').pluginIds).toEqual(['stelaxis.workflow-automation']);

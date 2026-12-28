@@ -1,3 +1,4 @@
+import { webhookDelivery } from './webhookDelivery.js';
 import { createHmac } from 'node:crypto';
 import type {
   ConcreteWebhookFormat,
@@ -85,6 +86,7 @@ function isBlockedIpv6(rawHost: string): boolean {
   if (g.every((v) => v === 0)) return true;
   if (g.slice(0, 7).every((v) => v === 0) && g[7] === 1) return true;
   const first = g[0]!;
+  if (first === 0x2002 || first === 0x0064 && g[1] === 0xff9b || first === 0x2001 && g[1] === 0) return true;
   if ((first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80 || (first & 0xff00) === 0xff00) return true;
   if (g.slice(0, 5).every((v) => v === 0) && (g[5] === 0xffff || g[5] === 0)) {
     return isBlockedIpv4([(g[6]! >> 8) & 0xff, g[6]! & 0xff, (g[7]! >> 8) & 0xff, g[7]! & 0xff]);
@@ -217,16 +219,7 @@ export function formatWebhookPayload(format: ConcreteWebhookFormat, event: Workf
 }
 
 function createFetchTransport(): WebhookTransport {
-  return async (req) => {
-    const res = await globalThis.fetch(req.url, {
-      method: req.method,
-      headers: req.headers,
-      body: req.body,
-      redirect: 'error',
-      signal: AbortSignal.timeout(req.timeoutMs),
-    });
-    return { ok: res.ok, status: res.status, statusText: res.statusText };
-  };
+  return webhookDelivery(url => validateWebhookUrl(url).ok);
 }
 
 function truncateSafeError(msg: string, extraSecrets: readonly string[]): string {
@@ -250,13 +243,13 @@ export function createWorkflowNotifier(opts: WorkflowNotifierOptions): WorkflowN
       const safeEvent = sanitizeEvent(event, secrets);
 
       let desktopEmitted = false;
-      try {
+      if(cfg.desktopNotify!==false)try {
         opts.emitEvent({ type: 'notification', level: safeEvent.level, title: safeEvent.title, body: safeEvent.body });
         desktopEmitted = true;
       } catch {
         desktopEmitted = false;
       }
-      if (!rawUrl) return { desktopEmitted, webhookAttempted: false, webhookOk: false };
+      if (!rawUrl||cfg.webhookEnabled===false) return { desktopEmitted, webhookAttempted: false, webhookOk: false };
       const errSecrets = [...secrets, ...collectUrlSecrets(rawUrl)];
       const checked = validateWebhookUrl(rawUrl);
       if (!checked.ok || !checked.normalizedUrl) {

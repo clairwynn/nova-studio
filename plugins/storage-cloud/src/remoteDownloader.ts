@@ -182,7 +182,7 @@ export async function executeRemoteDownload(opts: ExecuteRemoteDownloadOptions):
       taskId: opts.taskId ?? crypto.randomBytes(6).toString('hex'),
       plans,
       remoteTargetDir: request.remoteTargetDir,
-      concurrency: opts.concurrency,
+      concurrency: opts.concurrency, maxMBps:opts.maxMBps,
       remoteCacheEnabled: effectiveCacheEnabled,
       remoteCacheDir: opts.remoteCacheDir ?? request.remoteCacheDir,
       remoteCacheWriteBack: effectiveCacheWriteBack,

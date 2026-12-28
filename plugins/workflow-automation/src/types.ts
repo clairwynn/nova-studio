@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { AutoRelayCheckpoint, AutomationJobKind, AutomationQueueItemStatus, StelaxisEvent, RelayCheckpointValidation, RunRecord, TrainingDiagnosticCode } from '@stelaxis/plugin-sdk';
+import type { AutoRelayCheckpoint, AutomationJobKind, AutomationQueueItemStatus, RelayCheckpointValidation, RunRecord, TrainingDiagnosticCode } from '@stelaxis/plugin-sdk';
 
 export const WORKFLOW_PLUGIN_ID = 'stelaxis.workflow-automation';
 export const MAX_GRID_COMBINATIONS = 12;
@@ -7,7 +7,7 @@ export const MAX_GRID_LR_ITEMS = 4;
 export const MAX_GRID_RANK_ITEMS = 4;
 export const MAX_GRID_STEPS_ITEMS = 3;
 export const MAX_AUTO_RELAYS = 3;
-export const CONSECUTIVE_FAILURE_LIMIT = 2;
+export const CONSECUTIVE_FAILURE_LIMIT = 3;
 export const CONSECUTIVE_FAILURE_WINDOW_MS = 5 * 60 * 1000;
 export const DEFAULT_MAX_TOTAL_CU_BUDGET = 50;
 export const DEFAULT_MIN_BALANCE_CU = 5;
@@ -30,6 +30,7 @@ export function toSdkQueueStatus(status: QueueItemStatus): AutomationQueueItemSt
 }
 
 export const GridParamsSchema = z.object({
+  values: z.record(z.union([z.string(),z.number().finite(),z.boolean()])).optional(),
   learningRate: z.number().finite().positive().optional(),
   loraRank: z.number().int().positive().optional(),
   steps: z.number().int().positive().optional(),
@@ -37,6 +38,7 @@ export const GridParamsSchema = z.object({
 export type GridParams = z.infer<typeof GridParamsSchema>;
 
 export const GridSweepAxesSchema = z.object({
+  dimensions: z.record(z.array(z.union([z.string().max(100),z.number().finite(),z.boolean()])).min(1).max(12)).optional(),
   learningRates: z.array(z.number().finite().positive()).min(1).max(MAX_GRID_LR_ITEMS).optional(),
   loraRanks: z.array(z.number().int().positive()).min(1).max(MAX_GRID_RANK_ITEMS).optional(),
   stepsList: z.array(z.number().int().positive()).min(1).max(MAX_GRID_STEPS_ITEMS).optional(),
@@ -68,6 +70,7 @@ export const EnqueueJobInputSchema = z.object({
   autoRelayOnDisconnect: z.boolean().optional(),
   autoSwitchAccountOnLowCu: z.boolean().optional(),
   notifyOnFinish: z.boolean().optional(),
+  maxAutoRelays:z.number().int().min(0).max(MAX_AUTO_RELAYS).optional(),
   estimatedCu: z.number().finite().nonnegative().optional(),
   batchId: z.string().trim().min(1).nullable().optional(),
   gridParams: GridParamsSchema.nullable().optional(),
@@ -93,7 +96,7 @@ export type NotifyTestRequest = z.infer<typeof NotifyTestRequestSchema>;
 
 export interface GridExpandedItem {
   index: number; title: string; learningRate: number; loraRank: number; steps: number;
-  payload: Record<string, unknown>; estimatedCu: number;
+  payload: Record<string, unknown>; estimatedCu: number; values?:GridParams['values'];
 }
 
 export interface GridPreviewResult {
@@ -112,9 +115,17 @@ export interface QueueItemResultMetrics {
   durationSec?: number | null; samplePreviewUrl?: string | null; spentCu?: number;
   localOutputPath?: string | null; driveOutputPath?: string | null;
   diagnosticCode?: TrainingDiagnosticCode;
+  fact?:string;
+  reportedCu?:number;
 }
 
 export interface WorkflowQueueItem {
+  pipeline?:import('./pipelineSchema.js').Pipeline;
+  manualPause?:boolean;
+  retryCount?:number;
+  lastCheckpointStep?:number;
+  verifiedCheckpoint?:AutoRelayCheckpoint;
+  handoff?:import('@stelaxis/plugin-sdk').TrainingHandoff;
   id: string;
   kind: AutomationJobKind;
   title: string;
@@ -159,7 +170,9 @@ export interface CircuitBreakerState {
   tripped: boolean; reason: string | null; trippedAt: number | null; recentFailures: FailureRecord[];
 }
 
+export interface BudgetHold {runId:string; itemId:string; batchId:string|null; amount:number;}
 export interface PersistedWorkflowState {
+  holds?:BudgetHold[];
   version: 1;
   paused: boolean;
   pauseReason: string | null;
@@ -177,6 +190,9 @@ export interface WorkflowSettings {
   maxTotalCuBudget: number;
   minBalanceCu: number;
   defaultAutoRelay: boolean;
+  failureThreshold?:number;
+  desktopNotify?:boolean;
+  webhookEnabled?:boolean;
 }
 
 export interface GridComparisonRow {
@@ -184,7 +200,7 @@ export interface GridComparisonRow {
   learningRate: number | null; loraRank: number | null; steps: number | null;
   finalLoss: number | null; durationSec: number | null; samplePreviewUrl: string | null;
   diagnosticCode?: TrainingDiagnosticCode;
-  runId: string | null; spentCu: number;
+  runId: string | null; spentCu: number; reportedCu?:number; fact?:string; values?:GridParams['values'];
 }
 
 export interface WorkflowQueueCounts {
@@ -206,12 +222,14 @@ export interface WorkflowCapabilitiesStatus {
 }
 
 export interface WorkflowStateSnapshot {
+  heldCu?:number;
   paused: boolean;
   pauseReason: string | null;
   totalSpentCu: number;
   maxTotalCuBudget: number;
   minBalanceCu: number;
   defaultAutoRelay: boolean;
+  failureThreshold?:number;desktopNotify?:boolean;webhookEnabled?:boolean;
   webhookConfigured: boolean;
   webhookFormat: WebhookFormat;
   circuitBreaker: CircuitBreakerState;
@@ -223,48 +241,7 @@ export interface WorkflowStateSnapshot {
   updatedAt: number;
 }
 
-export type NotificationLevel = 'info' | 'success' | 'warning' | 'error';
-export type NotificationEventType =
-  | 'job_completed' | 'job_failed' | 'job_relayed' | 'queue_paused' | 'circuit_breaker' | 'budget_reached' | 'test';
-
-export interface WorkflowNotificationEvent {
-  level: NotificationLevel; title: string; body: string;
-  eventType?: NotificationEventType;
-  metadata?: Record<string, string | number | boolean | null>;
-  timestamp?: number;
-}
-
-export interface WebhookTransportRequest {
-  url: string; method: 'POST'; headers: Record<string, string>; body: string; timeoutMs: number;
-}
-
-export interface WebhookTransportResponse {
-  ok: boolean; status: number; statusText?: string;
-}
-
-export type WebhookTransport = (req: WebhookTransportRequest) => Promise<WebhookTransportResponse>;
-export interface WebhookValidationResult { ok: boolean; normalizedUrl?: string; error?: string; }
-
-export interface NotifySendResult {
-  desktopEmitted: boolean; webhookAttempted: boolean; webhookOk: boolean;
-  webhookFormat?: ConcreteWebhookFormat; error?: string;
-}
-
-export interface WorkflowNotifierOptions {
-  emitEvent: (event: StelaxisEvent) => void;
-  getSettings: () => Pick<WorkflowSettings, 'webhookUrl' | 'webhookSecret' | 'webhookFormat'>;
-  transport?: WebhookTransport;
-  allowDefaultFetch?: boolean;
-}
-
-export interface WorkflowNotifierPort {
-  notify(
-    event: WorkflowNotificationEvent,
-    override?: Partial<Pick<WorkflowSettings, 'webhookUrl' | 'webhookSecret' | 'webhookFormat'>>,
-  ): Promise<NotifySendResult>;
-  validateWebhookUrl(rawUrl: string): WebhookValidationResult;
-  redactSensitiveText(text: string, extraSecrets?: readonly string[]): string;
-}
+export type * from './notificationTypes.js';
 
 export interface TrainingReadinessResult { available: boolean; reason?: string; }
 export interface DispatchJobContext {
@@ -280,6 +257,7 @@ export interface WorkflowJobExecutor {
   verifyRelayCheckpoint?(item: WorkflowQueueItem, checkpoint: AutoRelayCheckpoint): RelayCheckpointValidation | undefined;
   checkTrainingReady(item: WorkflowQueueItem): Promise<TrainingReadinessResult> | TrainingReadinessResult;
   dispatchJob(ctx: DispatchJobContext): Promise<DispatchJobResult>;
+  controlJob?(runId:string,op:'pause'|'resume'):Promise<CancelJobResult>;
   cancelJob?(runId: string, opts?: { stopSession?: boolean }): Promise<CancelJobResult>;
   getRun?(runId: string): Promise<RunRecord | null> | RunRecord | null;
   findRunByIdempotencyKey?(key: string): Promise<RunRecord | null> | RunRecord | null;

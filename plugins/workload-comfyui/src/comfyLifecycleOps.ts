@@ -1,3 +1,4 @@
+import {protectedSession} from './monitor.js';
 import type { ComputeProvider, ComputeSession, PluginContext, RunRecord } from '@stelaxis/plugin-sdk';
 import { classifyReleaseFailureStatus } from './comfyProviderInspect.js';
 import { buildStartComfyScript } from './comfyScripts.js';
@@ -80,10 +81,13 @@ export async function executeRestartService(deps: RestartServiceDeps) {
 
   const stale0 = await checkStale(); if (stale0) return stale0;
   const cfg = run.config as { useDrive?: boolean; driveSubdir?: string };
-  ctx.runs.appendLog(run.id, 'info', '[*] 正在远端热重启 ComfyUI 服务（保留云卡）...');
+  const probeOnly=protectedSession(session);
+  ctx.runs.appendLog(run.id,'info',probeOnly?'核实受保护服务，保留原进程与队列':'正在恢复 ComfyUI 服务');
   let res: { ok: boolean; error?: string; stderr?: string };
   try {
-    res = await provider.exec(session, buildStartComfyScript(toDriveOutDir(cfg.useDrive, cfg.driveSubdir)), { timeoutMs: 180_000, signal: deps.signal });
+    const script=probeOnly?'curl -fsS --max-time 4 http://127.0.0.1:8188/system_stats >/dev/null':
+      buildStartComfyScript(toDriveOutDir(cfg.useDrive,cfg.driveSubdir));
+    res=await provider.exec(session,script,{timeoutMs:180_000,signal:deps.signal});
   } catch (err) {
     const staleErr = await checkStale(); if (staleErr) return staleErr;
     return failRestart(err instanceof Error ? err.message : '热重启 ComfyUI 异常', true);
@@ -152,6 +156,8 @@ export async function executeStopRun(opts: { ctx: PluginContext; latest: RunReco
     return { status: 200, body: { ok: true, stopSession, released: false } };
   }
 
+  if(stopSession&&protectedSession(session))return {status:409,body:{ok:false,stopSession,released:false,
+    tunnelClosed:false,sessionPreserved:true,sessionName:session.name,error:'受保护会话保持连接'}};
   const localPort = getRunLocalPort(latest);
   const failStop = (
     status: 409 | 502, sessionToKeep: ComputeSession | null, failMsg: string, logLine: string,

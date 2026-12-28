@@ -144,17 +144,23 @@ fi
 `.trim();
 }
 
+import { DATASET_ARCHIVE } from './datasetArchive.js';
+
 export async function packDirToPaxTar(
   distro: string,
   localDir: string,
   outTarPath: string,
   signal?: AbortSignal,
+  datasetOnly = false,
+  captionExt = 'txt',
 ): Promise<void> {
+  if(datasetOnly&&!/^[a-zA-Z0-9_-]{1,32}$/.test(captionExt))throw new Error('非法标注扩展名');
   const realDir = fs.realpathSync(localDir);
   const wslDir = winPathToWsl(realDir);
   const wslOut = winPathToWsl(outTarPath);
   const r = await runWslScript(
     distro,
+    datasetOnly ? `set -euo pipefail\npython3 -I -B - ${shellQuote(wslDir)} ${shellQuote(wslOut)} ${shellQuote(captionExt)} <<'STELAXIS_DATA'\n${DATASET_ARCHIVE}\nSTELAXIS_DATA\n` :
     `set -euo pipefail\ntar --format=pax -chf ${shellQuote(wslOut)} --exclude='.thumbs' --exclude='.DS_Store' -C ${shellQuote(wslDir)} .`,
     { timeoutMs: 300_000, signal },
   );

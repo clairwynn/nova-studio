@@ -1,342 +1,135 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Copy, Flame, FolderOpen, Layers, Link2, RefreshCw, Sparkles, Trash2 } from 'lucide-react';
+import { Download, FolderPlus, Images, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import type { PluginClientHost } from '@stelaxis/plugin-sdk';
-import { Badge, Button, Card, CardContent, EmptyState, ErrorState, Skeleton } from '@stelaxis/ui';
-import { CaptionBatchModal } from './CaptionBatchModal.js';
-import { DatasetGallery, type GalleryItem } from './DatasetGallery.js';
-import { DatasetHealthBar, type DatasetHealthReport } from './DatasetHealthBar.js';
-import { DatasetDeleteModal, DatasetImportModal, type DatasetWithImages } from './DatasetImportModal.js';
-import { useDatasetDeletion, type DatasetListEntry } from './useDatasetDeletion.js';
+import { Badge,Button,Card,EmptyState,ErrorState,Input,Modal,Skeleton } from '@stelaxis/ui';
+import { DatasetDeleteModal, DatasetImportModal } from './DatasetImportModal.js';
+import { useDatasetDeletion } from './useDatasetDeletion.js';
+import { labels, errorText, humanSize, type Tools, type Album } from './albumTypes.js';
+import { InsideAlbum } from './InsideAlbum.js';
 
-interface PluginsPayload {
-  plugins?: { manifest?: { id?: string }; enabled?: boolean; status?: string }[];
+const trainer='stelaxis.trainer-studio';
+interface Capabilities {datasetCollectors:{id:string}[];datasetTaggers:{id:string}[]}
+function useTools(host:PluginClientHost){
+  const [tools,set]=useState<Tools>({training:false});
+  useEffect(()=>{
+    let seq=0;
+    const reload=async()=>{
+      const run=++seq;
+      try{
+        const c=await host.fetchJson<Capabilities>('/api/core/capabilities');
+        if(seq===run)set({training:!!host.isPluginActive?.(trainer),tagger:c.datasetTaggers[0]?.id,collector:c.datasetCollectors[0]?.id});
+      }catch{if(seq===run)set({training:false});}
+    };
+    void reload();
+    const release=host.subscribe(e=>{if(e.type==='plugin.changed')void reload();});
+    return ()=>{seq++;release();};
+  },[host]);
+  return tools;
 }
-interface DedupeGroup {
-  id: string;
-  kind: 'exact' | 'near';
-  reason: string;
-  files: string[];
-  wastedBytes: number;
-}
-interface DedupeResult {
-  ok: boolean;
-  groups?: DedupeGroup[];
-  duplicateGroups?: string[][];
-  reclaimableBytes?: number;
-}
 
-const TRAINER_PLUGIN_ID = 'stelaxis.trainer-studio';
-type CaptionBatchTarget = { dataset: DatasetListEntry; generation: number };
-const sameCaptionDataset = (a: DatasetListEntry, b: DatasetListEntry) =>
-  !a.broken && a.id === b.id && a.name === b.name && a.localPath === b.localPath && a.deleteTag === b.deleteTag;
-
-const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pluginId }) => {
-  const [datasets, setDatasets] = useState<DatasetListEntry[]>([]);
-  const [trainerAvailable, setTrainerAvailable] = useState(false);
-  const [selected, setSelected] = useState<string | null>(null);
-  const [items, setItems] = useState<GalleryItem[]>([]);
-  const [health, setHealth] = useState<DatasetHealthReport | null>(null);
-  const [healthLoading, setHealthLoading] = useState(false);
-  const [dedupeResult, setDedupeResult] = useState<DedupeResult | null>(null);
-  const [batchTarget, setBatchTarget] = useState<CaptionBatchTarget | null>(null);
-  const [importOpen, setImportOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const gallerySeqRef = useRef(0);
-  const selectedRef = useRef<string | null>(null);
-  const batchTargetRef = useRef<CaptionBatchTarget | null>(null);
-  const batchGenerationRef = useRef(0);
-  const spotlightDatasetRef = useRef<number | null>(null);
-  const [listLoaded, setListLoaded] = useState(false);
-  const [listError, setListError] = useState(false);
-  const saveCaptionPendingRef = useRef(false);
-  const listSeqRef = useRef(0);
-  const listRefreshingRef = useRef(false);
-  const { target: deletingTarget, close: closeDelete, open: openDelete, reconcile: reconcileDelete, confirm: confirmDelete } =
-    useDatasetDeletion(host, pluginId, listRefreshingRef);
-  const closeBatch = useCallback(() => {
-    if (!batchTargetRef.current) return;
-    batchTargetRef.current = null;
-    setBatchTarget(null);
-  }, []);
-
-  const checkTrainer = useCallback(async () => {
-    try {
-      const res = await host.fetchJson<PluginsPayload>('/api/core/plugins');
-      setTrainerAvailable(
-        (res.plugins ?? []).some((p) => p.manifest?.id === TRAINER_PLUGIN_ID && p.enabled && p.status === 'active'),
-      );
-    } catch {
-      setTrainerAvailable(false);
-    }
-  }, [host]);
-
-  const loadList = useCallback(async () => {
-    const seq = ++listSeqRef.current;
-    listRefreshingRef.current = true;
-    try {
-      const res = await host.fetchJson<{ datasets: DatasetListEntry[] }>(`/api/plugins/${pluginId}/list`);
-      if (seq !== listSeqRef.current) return;
-      reconcileDelete(res.datasets);
-      const batch = batchTargetRef.current;
-      if (batch && !res.datasets.some((row) => sameCaptionDataset(row, batch.dataset))) closeBatch();
-      setDatasets(res.datasets);
-      setListLoaded(true);
-      setListError(false);
-    } catch {
-      if (seq === listSeqRef.current) setListError(true);
-    } finally {
-      if (seq === listSeqRef.current) listRefreshingRef.current = false;
-    }
-  }, [host, pluginId, reconcileDelete, closeBatch]);
-
-  const loadDatasetDetail = useCallback(async (name: string, refreshOnly = false) => {
-    if (selectedRef.current !== name) {
-      if (refreshOnly) return;
-      closeBatch();
-      selectedRef.current = name;
-      setSelected(name);
-      setItems([]);
-      setHealth(null);
-    }
-    const seq = ++gallerySeqRef.current;
-    setDedupeResult(null);
-    setHealthLoading(true);
-    try {
-      const [itemsRes, healthRes] = await Promise.all([
-        host.fetchJson<{ items: GalleryItem[] }>(`/api/plugins/${pluginId}/${encodeURIComponent(name)}/items`),
-        host.fetchJson<DatasetHealthReport>(`/api/plugins/${pluginId}/${encodeURIComponent(name)}/health`).catch(() => null),
-      ]);
-      if (gallerySeqRef.current !== seq) return;
-      setItems(itemsRes.items);
-      setHealth(healthRes);
-    } catch (err) {
-      if (gallerySeqRef.current !== seq) return;
-      setItems([]);
-      setHealth(null);
-      host.toast('error', '加载图片失败', err instanceof Error ? err.message : String(err));
-    } finally {
-      if (gallerySeqRef.current === seq) setHealthLoading(false);
-    }
-  }, [host, pluginId, closeBatch]);
-
-  useEffect(() => {
-    void loadList();
-    void checkTrainer();
-    return host.subscribe((ev) => {
-      if (ev.type === 'dataset.changed' || (ev.type === 'settings.changed' && ev.scope === pluginId)) {
-        closeDelete();
-        if (ev.type === 'settings.changed') closeBatch();
-        void loadList();
-      } else if (ev.type === 'plugin.changed') void checkTrainer();
+function Page({host,pluginId}:{host:PluginClientHost;pluginId:string}){
+  const api='/api/plugins/'+pluginId;
+  const tools=useTools(host);
+  const [rows,setRows]=useState<Album[]|null>(null),[current,setCurrent]=useState<string|null>(null);
+  const [busy,setBusy]=useState(false),[dialog,setDialog]=useState<'import'|'collect'|'create'|null>(null);
+  const [error,setError]=useState(''),[title,setTitle]=useState('');
+  const loading=useRef(false),seq=useRef(0);
+  const deletion=useDatasetDeletion(host,pluginId,loading);
+  const refresh=useCallback(async()=>{
+    const key=++seq.current;
+    loading.current=true;setError('');
+    try{
+      const result=await host.fetchJson<{datasets:Album[]}>(api+'/datasets');
+      if(seq.current===key){setRows(result.datasets);deletion.reconcile(result.datasets);}
+    }catch(e){if(seq.current===key)setError(errorText(e));}
+    finally{if(seq.current===key)loading.current=false;}
+  },[api,host,deletion.reconcile]);
+  useEffect(()=>{
+    if(current)return;
+    void refresh();
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    const release=host.subscribe(e=>{
+      if(e.type!=='dataset.changed'&&!(e.type==='dataset.collector.progress'&&e.stage!=='running'))return;
+      clearTimeout(timer);
+      timer=setTimeout(()=>void refresh(),260);
     });
-  }, [host, loadList, checkTrainer, pluginId, closeDelete, closeBatch]);
-
-  const imageUrl = (dsName: string, relFile: string) =>
-    `${host.apiBase}/api/plugins/${pluginId}/${encodeURIComponent(dsName)}/image?file=${encodeURIComponent(relFile)}`;
-
-  const handleUseForTraining = async (ds: DatasetWithImages) => {
-    let targetPath = `/p/${TRAINER_PLUGIN_ID}?dataset=${encodeURIComponent(ds.id)}`;
-    try {
-      const res = await host.fetchJson<{ targetPath?: string }>(`/api/plugins/${pluginId}/${encodeURIComponent(ds.name)}/ready-for-train`, {
-        method: 'POST',
-        body: '{}',
-      });
-      if (res.targetPath) targetPath = res.targetPath;
-    } catch {
-      // Proceed with query navigation even if backend event endpoint fails.
-    }
-    host.navigate(targetPath);
-  };
-
-  const handleRunDedupe = async () => {
-    if (!selected || busy) return;
+    return ()=>{seq.current++;clearTimeout(timer);release();loading.current=false;};
+  },[refresh,host,current]);
+  useEffect(()=>{if(!tools.collector&&dialog==='collect')setDialog(null);},[dialog,tools.collector]);
+  const train=async(id:string)=>{
+    if(!tools.training||busy)return;
     setBusy(true);
-    try {
-      const res = await host.fetchJson<DedupeResult>(`/api/plugins/${pluginId}/${encodeURIComponent(selected)}/dedupe`, { method: 'POST', body: '{}' });
-      setDedupeResult(res);
-      const count = res.groups?.length ?? res.duplicateGroups?.length ?? 0;
-      host.toast(count > 0 ? 'warning' : 'success', count > 0 ? `发现 ${count} 组重复图` : '未发现重复图片');
-    } catch (err) {
-      host.toast('error', '去重检测失败', err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
+    try{
+      const result=await host.fetchJson<{datasetId:string;ok:boolean}>(api+'/'+encodeURIComponent(id)+'/ready-for-train',
+        {method:'POST',body:'{}'});
+      if(!result.ok||result.datasetId!==id||!host.isPluginActive?.(trainer))throw new Error('数据集或训练插件不可用');
+      host.navigate('/p/'+trainer+'?dataset='+encodeURIComponent(id));
+    }catch(e){host.toast('error','无法用于训练',errorText(e));}finally{setBusy(false);}
   };
-
-  const clearRemovedSelection = (name: string) => {
-    if (selectedRef.current !== name) return;
-    gallerySeqRef.current += 1;
-    selectedRef.current = null;
-    closeBatch();
-    setSelected(null);
-    setItems([]);
-    setHealth(null);
-    setDedupeResult(null);
-  };
-
-  const handleSaveCaption = async (filename: string, caption: string): Promise<boolean> => {
-    if (!selected || saveCaptionPendingRef.current) return false;
-    const current = items.find((it) => it.filename === filename);
-    if (current && (current.captionStatus === 'read_error' || current.captionEditable === false)) {
-      host.toast('error', '标注已锁定只读', current.captionError || '标注文件读取失败，已禁止保存以保护原件');
-      return false;
-    }
-    saveCaptionPendingRef.current = true;
+  const create=async()=>{
+    if(busy||!title.trim())return;
     setBusy(true);
-    try {
-      await host.fetchJson(`/api/plugins/${pluginId}/${encodeURIComponent(selected)}/caption`, { method: 'PUT', body: JSON.stringify({ filename, caption }) });
-      host.toast('success', '标注已保存', filename);
-      await loadDatasetDetail(selected, true);
-      return true;
-    } catch (err) {
-      host.toast('error', '保存标注失败', err instanceof Error ? err.message : String(err));
-      await loadDatasetDetail(selected, true);
-      return false;
-    } finally {
-      saveCaptionPendingRef.current = false;
-      setBusy(false);
-    }
+    try{
+      const result=await host.fetchJson<{id:string}>(api+'/datasets',{method:'POST',body:JSON.stringify({title})});
+      setDialog(null);setTitle('');await refresh();
+      host.toast('success','已新建相册',result.id);
+    }catch(e){host.toast('error','创建失败',errorText(e));}finally{setBusy(false);}
   };
-
-  useEffect(() => {
-    const handoff = host.handoff;
-    if (!listLoaded || handoff?.kind !== 'spotlight.dataset' || spotlightDatasetRef.current === handoff.id) return;
-    spotlightDatasetRef.current = handoff.id;
-    const { datasetId, providerId } = handoff.payload;
-    const match = providerId === pluginId && typeof datasetId === 'string' ? datasets.find((dataset) => dataset.id === datasetId) : undefined;
-    if (match && !match.broken) void loadDatasetDetail(match.name);
-    else host.toast('warning', '此数据集已不可用');
-  }, [datasets, host, host.handoff, listLoaded, loadDatasetDetail, pluginId]);
-
-  const selectedDataset = datasets.find((d) => d.name === selected) ?? null;
-  const activeBatch = batchTarget && selectedDataset && sameCaptionDataset(selectedDataset, batchTarget.dataset) ? batchTarget : null;
-  const beginCaptionBatch = () => {
-    if (!selectedDataset || selectedDataset.broken || selectedRef.current !== selectedDataset.name) return;
-    const target = { dataset: selectedDataset, generation: ++batchGenerationRef.current };
-    batchTargetRef.current = target;
-    setBatchTarget(target);
-  };
-  const selectedDirectory = selectedDataset?.localPath;
-  const copySelectedDirectory = async () => {
-    if (!selectedDirectory) return;
-    try {
-      await navigator.clipboard.writeText(selectedDirectory);
-      host.toast('success', '已复制目录路径');
-    } catch { host.toast('warning', '无法自动复制目录', '可选中完整路径后复制。'); }
-  };
-  const dedupeGroups = dedupeResult?.groups ?? [];
-  const legacyGroups = dedupeGroups.length > 0 ? [] : (dedupeResult?.duplicateGroups ?? []);
-
-  return (
-    <div className="max-w-6xl mx-auto px-6 py-6 space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-[22px] font-semibold tracking-tight">数据集</h1>
-        <div className="flex items-center gap-2 shrink-0">
-          <Button variant="secondary" onClick={() => void loadList()}><RefreshCw className="w-3.5 h-3.5" />刷新</Button>
-          <Button variant="primary" onClick={() => setImportOpen(true)}><FolderOpen className="w-3.5 h-3.5" />导入数据集</Button>
-        </div>
+  if(current)return <div className="max-w-6xl mx-auto px-6 py-6"><InsideAlbum key={current} id={current} api={api} host={host} tools={tools}
+    back={()=>setCurrent(null)} train={()=>void train(current)} starting={busy}/></div>;
+  const openImport=()=>setDialog('import');
+  return <div className="max-w-6xl mx-auto px-6 py-6 space-y-5">
+    <header className="flex items-center justify-between gap-3 flex-wrap">
+      <h1 className="text-xl font-semibold tracking-tight">数据集</h1>
+      <div className="flex gap-2 flex-wrap">
+        <Button variant="ghost" aria-label="刷新相册" title="刷新" disabled={busy} onClick={()=>void refresh()}><RefreshCw size={15}/></Button>
+        <Button variant="ghost" onClick={()=>setDialog('create')}><FolderPlus size={15}/>新建</Button>
+        {tools.collector&&<Button onClick={()=>setDialog('collect')}><Download size={15}/>采集</Button>}
+        <Button variant="primary" onClick={openImport}><Plus size={16}/>导入</Button>
       </div>
-
-      {listError ? <ErrorState description="暂时无法读取本机数据集。" onRetry={() => void loadList()} /> : !listLoaded ? <Skeleton label="正在读取数据集" /> : datasets.length === 0 ? (
-        <Card elevated>
-          <EmptyState title="暂无数据集" description="导入本地文件夹或压缩包" action={<Button variant="primary" onClick={() => setImportOpen(true)}>导入数据集</Button>} />
-        </Card>
-      ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-          {datasets.map((ds) => (
-            <Card key={ds.id} elevated style={selectedDataset?.id === ds.id ? { borderColor: 'var(--stelaxis-accent)' } : undefined} className="min-w-0">
-              <CardContent className="space-y-2.5 p-4">
-                <div className="flex items-start justify-between gap-2">
-                  <button type="button" data-testid="dataset-open" data-dataset-id={ds.id}
-                    aria-label={`打开数据集 ${ds.name}`} aria-pressed={selectedDataset?.id === ds.id}
-                    className="min-w-0 flex-1 cursor-pointer rounded-md text-left" onClick={() => void loadDatasetDetail(ds.name)}>
-                    <span className="block text-sm font-semibold [overflow-wrap:anywhere]">{ds.name}</span>
-                    <span className="block text-xs mt-0.5 tabular-nums" style={{ color: 'var(--stelaxis-text-secondary)' }}>
-                      {ds.imageCount} 张 · {(ds.totalBytes / (1024 * 1024)).toFixed(1)} MB
-                    </span>
-                  </button>
-                  <Button type="button" variant="ghost" size="sm" aria-label={`删除数据集 ${ds.name}`} disabled={busy || !ds.deleteTag}
-                    title={ds.deleteTag ? undefined : '无法核对数据集目录'} onClick={() => openDelete(ds)}>
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </Button>
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <Badge tone={ds.importMode === 'junction' ? 'accent' : 'neutral'}>
-                      {ds.importMode === 'junction' ? <><Link2 className="w-3 h-3" />联接</> : '本地'}
-                    </Badge>
-                    <Badge tone="neutral">{ds.fileCount} 文件</Badge>
-                    {ds.broken ? <Badge tone="danger">失效</Badge> : null}
-                  </div>
-                  {trainerAvailable && !ds.broken ? (
-                    <Button type="button" variant="secondary" size="sm" onClick={() => void handleUseForTraining(ds)}>
-                      <Flame className="w-3.5 h-3.5" />用于训练
-                    </Button>
-                  ) : null}
-                </div>
-              </CardContent>
-            </Card>
-          ))}
-        </div>
-      )}
-
-      {selected ? (
-        <div className="space-y-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="min-w-0 max-w-full text-sm font-semibold [overflow-wrap:anywhere]">{selected}</h2>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <Button variant="secondary" size="sm" disabled={busy || !items.length || !selectedDataset || selectedDataset.broken}
-                onClick={beginCaptionBatch}><Sparkles className="w-3.5 h-3.5" />批量标注</Button>
-              <Button variant="secondary" size="sm" disabled={busy || !items.length} onClick={() => void handleRunDedupe()}><Layers className="w-3.5 h-3.5" />去重检测</Button>
-              {trainerAvailable && selectedDataset && !selectedDataset.broken ? (
-                <Button variant="primary" size="sm" onClick={() => void handleUseForTraining(selectedDataset)}><Flame className="w-3.5 h-3.5" />用于训练</Button>
-              ) : null}
-            </div>
-          </div>
-
-          {selectedDirectory && (
-            <div className="flex min-w-0 items-start gap-2 text-xs" data-testid="dataset-selected-directory">
-              <div className="flex min-w-0 flex-1 flex-col gap-1 sm:flex-row sm:gap-2" style={{ color: 'var(--stelaxis-text-secondary)' }}>
-                <span className="shrink-0 font-medium">本机目录</span>
-                <span className="min-w-0 select-text whitespace-pre-wrap font-mono [overflow-wrap:anywhere]">{selectedDirectory}</span>
+    </header>
+    {error?<ErrorState description={error} onRetry={()=>void refresh()}/>:!rows?<Skeleton lines={5}/>:
+      !rows.length?<EmptyState title="还没有相册" description="导入已有文件夹或压缩包，也可以先建一个空相册。"
+        action={<Button onClick={openImport}>导入素材</Button>}/>:
+      <div className="grid gap-4" style={{gridTemplateColumns:'repeat(auto-fill,minmax(min(100%,232px),1fr))'}}>
+        {rows.map(a=>{
+          const unavailable=a.broken||a.unreadable;
+          const caption=a.broken?'源路径已失效':a.unreadable?'文件夹无法读取':a.needsReview?'有待检查的素材':'未发现异常';
+          return <Card key={a.id} className="min-w-0 overflow-hidden">
+            <button className="block w-full text-left" disabled={!!unavailable} onClick={()=>setCurrent(a.id)}>
+              <div className="relative flex items-center justify-center" style={{aspectRatio:'16/10',background:'var(--stelaxis-surface-active)'}}>
+                {a.cover?<img alt={a.name} loading="lazy" decoding="async" className="object-cover absolute inset-0 w-full h-full"
+                  src={host.apiBase+api+'/datasets/'+encodeURIComponent(a.id)+'/media?file='+encodeURIComponent(a.cover)}/>:
+                  <Images size={32} style={{color:'var(--stelaxis-text-muted)'}}/>}
+                <div className="absolute left-3 top-3 flex gap-1">{a.kinds?.map(k=><Badge key={k}>{labels[k]}</Badge>)}</div>
+                <span title={caption} aria-label={caption} className="absolute right-3 top-3 h-3 w-3 rounded-full border-2 border-white"
+                  style={{background:unavailable?'var(--stelaxis-red-signal)':a.needsReview?'var(--stelaxis-amber-signal)':'var(--stelaxis-green-signal)'}}/>
               </div>
-              <Button type="button" variant="ghost" size="sm" className="shrink-0" onClick={() => void copySelectedDirectory()}><Copy className="w-3.5 h-3.5" />复制路径</Button>
-            </div>
-          )}
-          <DatasetHealthBar health={health} loading={healthLoading} />
-
-          {dedupeGroups.length > 0 || legacyGroups.length > 0 ? (
-            <div style={{ background: 'rgba(255,149,0,0.09)', borderColor: 'rgba(255,149,0,0.28)' }} className="rounded-xl border px-3.5 py-2.5 text-xs space-y-1">
-              <div className="font-medium tabular-nums">
-                检测到 {dedupeGroups.length || legacyGroups.length} 组重复/近似图片
-                {dedupeResult?.reclaimableBytes ? `（可省 ${(dedupeResult.reclaimableBytes / 1024).toFixed(1)} KB）` : ''}
+              <div className="px-4 pt-3 truncate text-sm font-semibold" title={a.name}>{a.name}</div>
+              <div className="px-4 pt-1 text-xs" style={{color:'var(--stelaxis-text-secondary)'}}>
+                {unavailable?caption:(a.count??a.imageCount)+' 项 · '+humanSize(a.totalBytes)+(a.importMode==='junction'?' · 联接':'')}
               </div>
-              <div className="font-mono text-[11px] space-y-1 max-h-24 overflow-y-auto" style={{ color: 'var(--stelaxis-text-secondary)' }}>
-                {dedupeGroups.map((g) => (
-                  <div key={g.id} className="flex flex-wrap items-center gap-1.5">
-                    <Badge tone={g.kind === 'exact' ? 'danger' : 'warning'}>{g.kind === 'exact' ? '精确' : '近似'}</Badge>
-                    <span className="min-w-0 select-text [overflow-wrap:anywhere]">{g.files.join(' · ')}</span>
-                  </div>
-                ))}
-                {legacyGroups.map((g, idx) => <div key={idx} className="select-text [overflow-wrap:anywhere]">{g.join(' · ')}</div>)}
-              </div>
+            </button>
+            <div className="flex justify-between p-3 gap-2">
+              <Button size="sm" variant="ghost" title={'移除 '+a.name} disabled={!a.deleteTag||busy} onClick={()=>deletion.open(a)}>
+                <Trash2 size={14}/>移除</Button>
+              {tools.training&&<Button size="sm" disabled={busy||!!unavailable||!a.count}
+                onClick={()=>void train(a.id)}>用于训练</Button>}
             </div>
-          ) : null}
-
-          <DatasetGallery selected={selected} items={items} health={health} busy={busy} imageUrl={imageUrl} onSaveCaption={handleSaveCaption} />
-        </div>
-      ) : null}
-
-      <DatasetImportModal open={importOpen} onClose={() => setImportOpen(false)} host={host} pluginId={pluginId} busy={busy} setBusy={setBusy} onImported={async (name) => { await loadList(); await loadDatasetDetail(name); }} />
-      <DatasetDeleteModal target={deletingTarget} busy={busy} onClose={closeDelete} onConfirm={() => confirmDelete(setBusy, clearRemovedSelection, loadList)} />
-      {activeBatch ? (
-        <CaptionBatchModal key={activeBatch.generation} open onClose={closeBatch} host={host} pluginId={pluginId}
-          datasetName={activeBatch.dataset.name} initialUndoAvailable={Boolean(health?.undoAvailable)}
-          isCurrentTarget={() => batchTargetRef.current === activeBatch}
-          onApplied={() => batchTargetRef.current === activeBatch ? loadDatasetDetail(activeBatch.dataset.name, true) : Promise.resolve()} />
-      ) : null}
-    </div>
-  );
-};
-
-export default { Page };
+          </Card>;
+        })}
+      </div>}
+    <DatasetImportModal open={dialog==='import'} host={host} pluginId={pluginId} busy={busy} setBusy={setBusy}
+      onClose={()=>setDialog(null)} onImported={async name=>setCurrent(name)}/>
+    <DatasetDeleteModal target={deletion.target} onClose={deletion.close} busy={busy}
+      onConfirm={()=>deletion.confirm(setBusy,()=>{},refresh)}/>
+    <Modal open={dialog==='create'} title="新建相册" onClose={()=>setDialog(null)} closeDisabled={busy}>
+      <label className="block mb-3 text-sm">相册名称<Input value={title} maxLength={80} onChange={e=>setTitle(e.target.value)}/></label>
+      <Button variant="primary" disabled={busy||!title.trim()} onClick={()=>void create()}>创建</Button>
+    </Modal>
+    {tools.collector&&dialog==='collect'&&<Modal open title="采集" onClose={()=>setDialog(null)}>
+      {host.renderPluginSlot?.({pluginId:tools.collector,fallback:<Skeleton/>}) as React.ReactNode}
+    </Modal>}
+  </div>;
+}
+export default {Page};

@@ -1,3 +1,4 @@
+import { webhookDelivery } from '../src/webhookDelivery.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -530,6 +531,17 @@ describe('notifier: HTTPS enforcement, SSRF blocking, secret redaction & zero li
     for (const bad of badUrls) expect(validateWebhookUrl(bad).ok, bad).toBe(false);
   });
 
+  it('rejects a restricted address even among multiple DNS answers, without opening a connection', async () => {
+    const resolve = vi.fn(async () => [{ address: '192.0.2.4', family: 4 }, { address: '127.0.0.1', family: 4 }]);
+    const deliver = webhookDelivery(url => validateWebhookUrl(url).ok, resolve);
+    const opts = { method: 'POST' as const, url: 'https://hooks.example.test/event', body: '{}', headers: {}, timeoutMs: 800 };
+    await expect(deliver(opts)).rejects.toThrow('受限');
+    expect(resolve).toHaveBeenCalledExactlyOnceWith('hooks.example.test');
+    resolve.mockResolvedValueOnce([{ address: '::ffff:10.0.0.1', family: 6 }]);
+    await expect(deliver(opts)).rejects.toThrow('受限');
+    await expect(deliver({ ...opts, url: 'http://127.0.0.1' })).rejects.toThrow('无效');
+    expect(resolve).toHaveBeenCalledTimes(2);
+  });
   it('redacts secrets everywhere and performs zero real fetch by default', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('MUST_NOT_CALL_FETCH'));
     const secret = 'super-webhook-secret-999';
@@ -704,7 +716,7 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
     expect(rig.dispatched).toHaveLength(6);
   });
 
-  it('trips circuit breaker on 2 same-reason failures within 5 min, not on different reasons or >5 min', async () => {
+  it('trips after three consecutive matching reasons across scheduling windows and requires explicit reset', async () => {
     const rig = createSchedulerRig({ maxTotalCuBudget: 100 });
     await rig.scheduler.enqueue({ kind: 'train_single', title: 'a', payload: {} });
     rig.advance(1);
@@ -719,7 +731,7 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
     await rig.scheduler.handleRunUpdated(makeRun('run-2', 'failed', { metrics: { message: 'Token invalid' } }, rig.now()));
     expect(rig.scheduler.getSnapshot().circuitBreaker.tripped).toBe(false);
 
-    // Same reason > 5 min apart does NOT trip
+    // The second matching failure alone cannot trip the default threshold.
     await rig.scheduler.enqueue({ kind: 'train_single', title: 'd', payload: {} });
     rig.advance(1);
     await rig.scheduler.enqueue({ kind: 'train_single', title: 'e', payload: {} });
@@ -727,7 +739,7 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
     await rig.scheduler.handleRunUpdated(makeRun('run-3', 'failed', { metrics: { message: '  token   invalid ' } }, rig.now()));
     expect(rig.scheduler.getSnapshot().circuitBreaker.tripped).toBe(false);
 
-    // Same normalized reason at exact 5 min window boundary TRIPS breaker & pauses remaining queue
+    // Three consecutive failures must pause the queue, regardless of job duration.
     rig.advance(CONSECUTIVE_FAILURE_WINDOW_MS);
     await rig.scheduler.handleRunUpdated(makeRun('run-4', 'failed', { metrics: { message: 'TOKEN INVALID' } }, rig.now()));
     const trippedSnap = rig.scheduler.getSnapshot();
@@ -737,6 +749,7 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
     expect(rig.dispatched).toHaveLength(4);
     expect(rig.sentNotifications.some((n) => n.eventType === 'circuit_breaker')).toBe(true);
 
+    await expect(rig.scheduler.resume(false)).rejects.toThrow('重置');
     const resumed = await rig.scheduler.resume(true);
     expect(resumed.circuitBreaker.tripped).toBe(false);
     expect(resumed.paused).toBe(false);
@@ -1003,12 +1016,16 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
     rig.harness.setComputeProviders([makeComputeProvider(async () => overview, switchFn)]);
     const item = await rig.scheduler.enqueue({ kind: 'train_single', title: 'blocked-switch', payload: {}, autoSwitchAccountOnLowCu: true });
     expect(rig.store.getItem(item.id)?.blockedReason).toContain('端口转发');
+    expect(rig.store.getState().circuitBreaker.tripped).toBe(true);
     overview = {
       ...overview, forwards: [],
       sessions: [{ id: 'held', name: 'held', providerId: overview.providerId, hardware: 'unknown', gpuName: 'NVIDIA RTX PRO 6000', status: 'running' }],
     };
     await rig.scheduler.tick();
+    expect(rig.store.getItem(item.id)?.blockedReason).toContain('端口转发');
+    await rig.scheduler.resume(true);
     expect(rig.store.getItem(item.id)?.blockedReason).toContain('G4');
+    expect(rig.store.getState().circuitBreaker.tripped).toBe(true);
     expect(switchFn).not.toHaveBeenCalled();
     expect(rig.dispatched).toHaveLength(0);
   });
@@ -1023,7 +1040,7 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
 });
 
 describe('Plugin server integration, REST routes, WorkflowAutomationPort, hot reload & client hygiene', () => {
-  it('registers port, 10 REST routes, diagnostics, handles hot reload & zero setInterval in client', async () => {
+  it('registers port, queue and pipeline routes, diagnostics, handles hot reload & zero setInterval in client', async () => {
     const dataDir = makeTmpDir();
     const harness = createFakeHarness(dataDir, { webhookUrl: 'https://hooks.example.com/ok', webhookSecret: 'top-secret-key' });
     const plugin = createWorkflowPlugin({
@@ -1032,7 +1049,7 @@ describe('Plugin server integration, REST routes, WorkflowAutomationPort, hot re
     });
     await harness.activateWorkflow(plugin);
     expect(harness.intervals).toHaveLength(1);
-    expect(harness.routes.size).toBe(11);
+    expect(harness.routes.size).toBe(15);
 
     const port = harness.getWorkflowPort();
     expect(port?.id).toBe(WORKFLOW_PLUGIN_ID);

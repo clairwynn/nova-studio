@@ -1,10 +1,11 @@
 import type { ModelAssetSource, PluginContext, PluginHttpResponse } from '@stelaxis/plugin-sdk';
 import { archiveArtifacts } from './artifactArchiver.js';
-import { CacheKeySchema, evictCacheEntry } from './cacheIndex.js';
+import {CacheKeySchema,computeModelCacheKey,verifyCacheEntry} from './cacheIndex.js';
+import {assertUnused,type CacheOps} from './cacheOperations.js';
 import { ModelLibraryError, toModelAssetSource } from './modelLibrary.js';
 import { buildStorageFavorite } from './favoriteIdentity.js';
 import {
-  executeRemoteDownload,
+
   resolveBatchDownloadTargets,
   validateRemoteTargetDir,
 } from './remoteDownloader.js';
@@ -12,9 +13,9 @@ import {
   buildCacheStatusResponse,
   buildSourceProviderStatus,
   pickTokenForSource,
-  readCoreHfToken,
+
   readStorageSettings,
-  resolveManageableCacheRoot,
+
   resolveTargetSession,
 } from './runtimeContext.js';
 import {
@@ -49,6 +50,7 @@ export function registerStorageRoutes(
   ctx: PluginContext,
   library: ModelLibrary,
   activeControllers: Set<AbortController>,
+  cache:CacheOps,transfers:import('./transfers.js').Transfers,
 ): void {
   ctx.registerRoute({
     method: 'GET',
@@ -63,10 +65,16 @@ export function registerStorageRoutes(
         sourceType: st?.data,
         query: req.query.q?.trim() || undefined,
       });
-      const endpoint = readStorageSettings(ctx).hfEndpoint;
+      const storage=readStorageSettings(ctx),endpoint=storage.hfEndpoint;
+      const cloud=storage.cacheMode==='remote_drive'&&!storage.localCacheVolumeDir?
+        await cache.status(req.signal).catch(()=>null):null;
+      const available=new Set(cloud?.entries.filter(item=>item.valid).map(e=>e.sourceKey??e.key));
       const listed = sources.map((entry) => {
         const favorite = buildStorageFavorite(entry, toModelAssetSource(entry), endpoint);
-        return favorite ? { ...entry, identity: favorite.identity } : { ...entry, repoOrUrl: '请重新核对模型源地址' };
+        const local=storage.localCacheVolumeDir;
+        const place=local&&favorite&&verifyCacheEntry(local,computeModelCacheKey(entry),{expectedSha256:entry.sha256,
+          verifySha256:true}).valid?'本机':favorite&&available.has(computeModelCacheKey(entry))?'云盘':'仅链接';
+        return favorite ? { ...entry, identity: favorite.identity,place } : { ...entry, repoOrUrl: '请重新核对模型源地址',place };
       });
       return { status: 200, body: { ok: true, sources: listed, status: await buildSourceProviderStatus(ctx) } };
     },
@@ -109,6 +117,11 @@ export function registerStorageRoutes(
     handler: async (req) => {
       const parsedId = SourceIdSchema.safeParse(req.params.id ?? '');
       if (!parsedId.success) return { status: 400, body: { ok: false, error: '无效的模型源 ID' } };
+      const entry=library.get(parsedId.data);
+      if(entry){
+        try{await assertUnused(ctx,'model_source',entry.id,computeModelCacheKey(entry));}
+        catch(e){return {status:409,body:{ok:false,error:e instanceof Error?e.message:'模型源已被引用'}};}
+      }
       if (!library.remove(parsedId.data)) return { status: 404, body: { ok: false, error: `模型源「${parsedId.data}」不存在` } };
       return { status: 200, body: { ok: true, id: parsedId.data } };
     },
@@ -144,7 +157,7 @@ export function registerStorageRoutes(
         const msg = sanitizeSecretText(err instanceof Error ? err.message : String(err), [d.token]);
         return { status: 400, body: { ok: false, error: msg, detail: msg } };
       }
-      const token = d.token ?? pickTokenForSource(sourceType!, ctx, settings);
+      const token = d.token ?? (source?.requiresAuth === false ? undefined : pickTokenForSource(sourceType!, ctx, settings));
       const res = await checkSourceAccess({
         sourceType: sourceType!, repoOrUrl: repoOrUrl!, revision, filename, token,
         role: source?.role, requiresAuth: source?.requiresAuth, signal: req.signal,
@@ -157,7 +170,10 @@ export function registerStorageRoutes(
   ctx.registerRoute({
     method: 'GET',
     path: '/cache',
-    handler: async () => ({ status: 200, body: buildCacheStatusResponse(ctx) }),
+    handler:async(req)=>{
+      try{return {body:req.query.live==='1'?await cache.status(req.signal):buildCacheStatusResponse(ctx),status:200};}
+      catch(e){return {status:409,body:{ok:false,error:e instanceof Error?e.message:'无法读取缓存'}};}
+    },
   });
 
   ctx.registerRoute({
@@ -168,8 +184,10 @@ export function registerStorageRoutes(
       if (!parsedKey.success) {
         return { status: 400, body: { ok: false, error: '无效的缓存键（必须为 64 位小写十六进制 SHA-256）' } };
       }
-      const { cacheDir, shouldInspect } = resolveManageableCacheRoot(readStorageSettings(ctx));
-      if (!shouldInspect || !evictCacheEntry(cacheDir, parsedKey.data)) {
+      let evicted=false;
+      try{evicted=await cache.evict(parsedKey.data,false,req.signal);}
+      catch(e){return {status:409,body:{error:e instanceof Error?e.message:'资源被占用'}};}
+      if (!evicted) {
         return { status: 404, body: { ok: false, error: '缓存卷未挂载或指定缓存条目不存在' } };
       }
       ctx.events.emit({ type: 'storage.cache.changed' });
@@ -247,34 +265,10 @@ export function registerStorageRoutes(
       else req.signal.addEventListener('abort', onAbort, { once: true });
       activeControllers.add(ctrl);
       try {
-        const result = await executeRemoteDownload({
-          computeProvider: ctx.registry.getComputeProvider(target.providerId),
-          request: {
-            session: target.session,
-            assets,
-            remoteTargetDir: d.remoteTargetDir,
-            preferMirror: d.preferMirror,
-            useRemoteCache: d.useRemoteCache,
-            hfToken: readCoreHfToken(ctx) || undefined,
-            civitaiToken: settings.civitaiToken || undefined,
-            signal: ctrl.signal,
-          },
-          hfEndpoint: settings.hfEndpoint,
-          modelscopeToken: settings.modelscopeToken || undefined,
-          concurrency: d.concurrency ?? settings.downloadConcurrency,
-          remoteCacheEnabled: settings.remoteCacheEnabled,
-          remoteCacheDir: settings.remoteCacheDir,
-          remoteCacheWriteBack: settings.remoteCacheWriteBack,
-          onEmitEvent: (ev) => ctx.events.emit(ev),
-          logger: ctx.logger,
-        });
-        if (
-          result.ok &&
-          (result.cacheHits > 0 ||
-            (settings.remoteCacheEnabled && settings.remoteCacheWriteBack && d.useRemoteCache !== false))
-        ) {
-          ctx.events.emit({ type: 'storage.cache.changed' });
-        }
+        const result=await transfers.ensureAssetsOnSession({
+          session:target.session,assets,remoteTargetDir:d.remoteTargetDir,preferMirror:d.preferMirror,
+          useRemoteCache:d.useRemoteCache,signal:ctrl.signal,
+        },d.concurrency);
         return {
           status: result.ok ? 200 : 502,
           body: { ...result, sessionId: target.session.id, sessionName: target.session.name },

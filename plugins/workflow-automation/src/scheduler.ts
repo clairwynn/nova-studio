@@ -1,14 +1,16 @@
 import type { PluginContext, RunRecord } from '@stelaxis/plugin-sdk';
-import { evaluateComputeGate, findRunByDispatchKey, readWorkflowCapabilities } from './computeGate.js';
+import { findRunByDispatchKey, readWorkflowCapabilities } from './computeGate.js';
 import type { WorkflowQueueStore } from './queueStore.js';
 import {
-  adoptDispatchedRun, enforceBudgetPause, handleDispatchError, pauseUnconfirmedDispatch,
-  processRunUpdated, reconcileInFlightItems, UNCONFIRMED_DISPATCH_MSG, type RunLifecycleDeps,
+  adoptDispatchedRun,processRunUpdated,reconcileInFlightItems,type RunLifecycleDeps,
 } from './runLifecycle.js';
 import {
-  isTerminalOrCancelledRunStatus, lookupActiveRun, readLocalRun, reconcileActiveInFlightItems, UNKNOWN_ACTIVE_RUN_MSG,
+  isTerminalOrCancelledRunStatus, readLocalRun, reconcileActiveInFlightItems,
 } from './runLookup.js';
-import { checkQueuedRelay, explicitResumePath, markDispatchSubmitted } from './queueDispatch.js';
+import {dispatchNext} from './dispatch.js';
+import {cancelItem} from './cancelItem.js';
+import {extractVerifiedCheckpoint} from './queueSchema.js';
+import {applyItemAction,appendStage,enqueuePipeline,type ItemAction} from './queueChanges.js';
 import { forwardQueueCancel } from './queueCancellation.js';
 import type {
   EnqueueJobInput, GridExperimentBatch, GridPreviewResult, GridSweepRequest, WorkflowCapabilitiesStatus,
@@ -48,7 +50,7 @@ export class WorkflowScheduler {
 
   private lifecycleDeps(): RunLifecycleDeps {
     return {
-      store: this.opts.store, notifier: this.opts.notifier, getSettings: this.opts.getSettings,
+      ctx:this.opts.ctx,store: this.opts.store, notifier: this.opts.notifier, getSettings: this.opts.getSettings,
       now: this.now, signal: this.activity.signal, emitQueueUpdated: () => this.emitQueueUpdated(), tickNext: () => this.tickUnsafe(),
       cancelAdoptedRun: (itemId, runId, reason) => this.forwardCancelToRun(itemId, runId, reason),
     };
@@ -95,10 +97,39 @@ export class WorkflowScheduler {
   enqueueGrid(req: GridSweepRequest, preview: GridPreviewResult): Promise<{ batch: GridExperimentBatch; items: WorkflowQueueItem[] }> {
     return this.runSerialized(async () => {
       this.activity.signal.throwIfAborted();
+      if(preview.exceedsCuBudget||preview.estimatedTotalCu+this.opts.store.getState().totalSpentCu+this.opts.store.heldCu()>this.opts.getSettings().maxTotalCuBudget)
+        throw new Error('对比实验预计消耗已超出可用预算');
+      if(this.opts.store.getBatch(preview.batchId))throw new Error('本批已入队，请刷新');
       const res = this.opts.store.enqueueGridBatch(preview, req, this.opts.getSettings().defaultAutoRelay);
       this.emitQueueUpdated(); await this.tickUnsafe();
       for (const it of res.items) await this.markBlockedIfNotReady(it.id);
       return { batch: res.batch, items: res.items.map((it) => this.opts.store.getItem(it.id) ?? it) };
+    });
+  }
+
+  edit(id:string,op:ItemAction){
+    return this.runSerialized(async()=>{
+      this.activity.signal.throwIfAborted();
+      const {store,executor}=this.opts;
+      const item=store.getItem(id);
+      if(item?.activeRunId&&(op==='pause'||op==='resume')){
+        if(item.cancelRequested||op==='resume'&&store.getState().paused)throw new Error('请先核对队列状态');
+        const run=readLocalRun(this.opts.ctx,item.activeRunId);
+        if(!run||run.legacyReadOnly||(op==='pause'?run.status!=='running':run.status!=='paused'))
+          throw new Error('当前训练状态不支持这项操作');
+        const res=await executor.controlJob?.(run.id,op);
+        this.activity.signal.throwIfAborted();
+        if(!res?.accepted)throw new Error(res?.error||'无法控制当前运行');
+      }else applyItemAction(store,id,op,this.now());
+      this.emitQueueUpdated();await this.tickUnsafe();
+    });
+  }
+  pipeline(input:unknown,id?:string){
+    return this.runSerialized(async()=>{
+      this.activity.signal.throwIfAborted();
+      const pipelineId=id?appendStage(this.opts.store,id,input):
+        enqueuePipeline(this.opts.store,input,this.opts.getSettings().defaultAutoRelay,this.now());
+      this.emitQueueUpdated();await this.tickUnsafe();return {pipelineId};
     });
   }
 
@@ -111,7 +142,7 @@ export class WorkflowScheduler {
     });
   }
 
-  resume(resetCircuitBreaker = true): Promise<WorkflowStateSnapshot> {
+  resume(resetCircuitBreaker = false): Promise<WorkflowStateSnapshot> {
     return this.runSerialized(async () => {
       this.activity.signal.throwIfAborted();
       this.lastWarnSignature = null; this.opts.store.resumeAll(resetCircuitBreaker);
@@ -124,69 +155,7 @@ export class WorkflowScheduler {
     if (pending) return pending;
     const operation = this.runSerialized(async () => {
       if (this.disposed) return null;
-      const existing = this.opts.store.getItem(id);
-      if (!existing) return null;
-      if (['completed', 'failed', 'cancelled'].includes(existing.status) || (existing.status === 'cancelling' && existing.cancelRequestStatus !== 'failed')) return existing;
-      const cancelReason = reason?.trim() || '已人工取消';
-      let runId = existing.activeRunId;
-      let adoptedRun: RunRecord | null = null;
-      if (!runId && existing.pendingDispatchKey && (existing.status === 'dispatching' || existing.status === 'paused')) {
-        const lookup = await findRunByDispatchKey(this.opts.ctx, this.opts.executor, existing.pendingDispatchKey);
-        if (this.disposed) return null;
-        if (lookup.state === 'found') {
-          adoptDispatchedRun(this.opts.store, this.now, id, lookup.run);
-          runId = lookup.run.id; adoptedRun = lookup.run;
-        } else if (!(opts?.confirmNotAccepted === true && lookup.state === 'absent')) {
-          const updated = this.opts.store.mutateItem(id, (item) => {
-            item.userCancelled = true; item.cancelRequested = true; item.status = 'paused';
-            item.blockedReason = UNCONFIRMED_DISPATCH_MSG;
-            item.lastError = `${cancelReason}（上次派发受理状态仍未确认，保留派发键并继续阻断队列，等待核对终态或确认未受理）`;
-          });
-          this.emitQueueUpdated();
-          return updated;
-        }
-      }
-      if (!runId) {
-        const updated = this.opts.store.mutateItem(id, (item) => {
-          item.userCancelled = true; item.cancelRequested = true; item.pendingDispatchKey = null;
-          item.status = 'cancelled'; item.blockedReason = null; item.lastError = cancelReason; item.finishedAt = this.now();
-        });
-        this.emitQueueUpdated(); await this.tickUnsafe(); return updated;
-      }
-      const updated = this.opts.store.mutateItem(id, (item) => {
-        item.userCancelled = true; item.cancelRequested = true;
-        item.status = 'cancelling'; item.blockedReason = null; item.lastError = cancelReason;
-        delete item.cancelRequestStatus;
-      });
-      const currentItem = updated ?? existing;
-      let beforeRun = readLocalRun(this.opts.ctx, runId) ?? adoptedRun;
-      if (!beforeRun) {
-        const res = await lookupActiveRun(this.opts.ctx, this.opts.executor, currentItem, this.activity.signal);
-        if (this.disposed) return null;
-        if (res.state === 'found') beforeRun = res.run;
-      }
-      if (beforeRun && isTerminalOrCancelledRunStatus(beforeRun.status)) {
-        await processRunUpdated(this.lifecycleDeps(), beforeRun, true);
-        return this.opts.store.getItem(id) ?? updated;
-      }
-      await forwardQueueCancel(this.opts, {
-        itemId: id, runId, reason: cancelReason, stopSession: opts?.stopSession,
-        observedRun: beforeRun, signal: this.activity.signal,
-      });
-      if (this.disposed) return null;
-      let afterRun = readLocalRun(this.opts.ctx, runId);
-      if (!afterRun) {
-        const res = await lookupActiveRun(this.opts.ctx, this.opts.executor, this.opts.store.getItem(id) ?? currentItem, this.activity.signal);
-        if (this.disposed) return null;
-        if (res.state === 'found') afterRun = res.run;
-        else this.opts.store.mutateItem(id, (item) => { if (item.status === 'cancelling' && item.activeRunId === runId) item.blockedReason = UNKNOWN_ACTIVE_RUN_MSG; });
-      }
-      if (afterRun && isTerminalOrCancelledRunStatus(afterRun.status)) {
-        await processRunUpdated(this.lifecycleDeps(), afterRun, true);
-        return this.opts.store.getItem(id) ?? updated;
-      }
-      this.emitQueueUpdated();
-      return this.opts.store.getItem(id) ?? updated;
+      return cancelItem(this.opts,this.lifecycleDeps(),id,this.activity.signal,reason,opts);
     });
     this.pendingCancels.set(id, operation);
     return operation.finally(() => { this.pendingCancels.delete(id); });
@@ -210,13 +179,22 @@ export class WorkflowScheduler {
     const item = this.opts.store.findItemByRunId(ev.runId);
     const ckpt = ev.syncedLocalPath?.trim();
     if (!item || item.activeRunId !== ev.runId || !ckpt) return;
-    this.opts.store.mutateItem(item.id, (t) => { t.latestCheckpointPath = ckpt; t.metrics.finalStep = ev.step; });
+    const run=readLocalRun(this.opts.ctx,ev.runId);
+    const verified=run&&extractVerifiedCheckpoint(run);
+    if(!verified||verified.localPath!==ckpt||ev.step<(item.lastCheckpointStep??0))return;
+    const last=(run.metrics as Record<string,unknown>).lastSyncedCheckpoint;
+    if(!last||typeof last!=='object'||!('step' in last)||last.step!==ev.step)return;
+    this.opts.store.mutateItem(item.id,t=>{
+      t.latestCheckpointPath=ckpt;t.metrics.finalStep=ev.step;t.lastCheckpointStep=ev.step;t.verifiedCheckpoint=verified;
+    });
+    this.emitQueueUpdated();
   }
 
   handleSampleReady(ev: { runId: string; step: number; previewUrl: string }): void {
     if (this.disposed) return;
     const item = this.opts.store.findItemByRunId(ev.runId);
     if (!item || item.activeRunId !== ev.runId) return;
+    if(!ev.previewUrl.startsWith('/api/')||ev.previewUrl.includes('..'))return;
     this.opts.store.mutateItem(item.id, (t) => { t.metrics.samplePreviewUrl = ev.previewUrl; t.metrics.finalStep = ev.step; });
   }
 
@@ -260,69 +238,10 @@ export class WorkflowScheduler {
     if (this.disposed) return;
     const state = this.opts.store.getState();
     if (state.paused || state.circuitBreaker.tripped || this.opts.store.listInFlightItems().length >= 1 || this.opts.store.hasUnconfirmedDispatch()) return;
-    const next = this.opts.store.pickNextDispatchable(this.now());
-    if (!next) return;
-    const settings = this.opts.getSettings();
-    const budgetPaused = await enforceBudgetPause(deps, next.batchId, settings);
-    if (this.disposed || budgetPaused) return;
-
-    const ready = await this.opts.executor.checkTrainingReady(next);
-    if (this.disposed) return;
-    if (!ready.available) { this.markBlocked(next, ready.reason || '等待训练插件启用'); return; }
-    const relay = checkQueuedRelay(this.opts.executor, next);
-    if (relay.state === 'pending') { this.markBlocked(next, relay.reason); return; }
-    if (relay.state === 'invalid') { await handleDispatchError(deps, next, new Error(relay.reason)); return; }
-    if (this.disposed) return;
-    const gate = await evaluateComputeGate(this.opts.ctx, this.opts.notifier, next, settings, this.activity.signal);
-    if (this.disposed) return;
-    if (!gate.ok) {
-      const reason = gate.blockReason || '算力余额或状态不明，禁止盲目发车';
-      this.markBlocked(next, reason);
-      await this.notifyOnce(`${next.id}:${reason}`, '自动化发车已安全拦截', reason);
-      return;
-    }
-
-    const dispatchKey = next.pendingDispatchKey || `${next.id}:r${next.relayCount}`;
-    const dispatchingItem = markDispatchSubmitted(this.opts.store, next.id, dispatchKey);
-    if (!dispatchingItem) return;
-    this.emitQueueUpdated();
-    if (this.disposed) return;
-
-    try {
-      const dispatched = await this.opts.executor.dispatchJob({
-        item: dispatchingItem, attempt: dispatchingItem.relayCount + 1,
-        idempotencyKey: dispatchKey, resumeCheckpointPath: explicitResumePath(dispatchingItem), accountId: gate.accountId,
-        signal: this.activity.signal,
-      });
-      // The next scheduler adopts the durable dispatch intent if this generation ended during handoff.
-      if (this.disposed) return;
-      if (dispatched && dispatched.accepted === false) {
-        const lookup = await findRunByDispatchKey(this.opts.ctx, this.opts.executor, dispatchKey);
-        if (this.disposed) return;
-        if (lookup.state === 'found') { await this.adoptAndConverge(next.id, lookup.run, deps); return; }
-        await handleDispatchError(deps, next, new Error(dispatched.error || '训练服务未受理该任务'));
-        return;
-      }
-      if (!dispatched || typeof dispatched.runId !== 'string' || !dispatched.runId.trim()) throw new Error('训练服务未返回有效受理回执');
-      this.lastWarnSignature = null;
-      this.opts.store.mutateItem(next.id, (t) => {
-        t.status = 'running'; t.activeRunId = dispatched.runId; t.activeDispatchKey = dispatchKey; t.pendingDispatchKey = null;
-        t.blockedReason = null; t.lastError = null; t.relayCheckpoint = null;
-        t.latestCheckpointPath = null;
-        if (!t.runHistoryIds.includes(dispatched.runId)) t.runHistoryIds.push(dispatched.runId);
-        if (dispatched.estimatedCu !== undefined && Number.isFinite(dispatched.estimatedCu)) t.estimatedCu = dispatched.estimatedCu;
-        t.startedAt = t.startedAt ?? this.now();
-      });
-      this.emitQueueUpdated();
-      const immediate = this.opts.ctx.runs.getRun(dispatched.runId);
-      if (immediate && isTerminalOrCancelledRunStatus(immediate.status)) await processRunUpdated(deps, immediate, true);
-    } catch (err) {
-      if (this.disposed) return;
-      const lookup = await findRunByDispatchKey(this.opts.ctx, this.opts.executor, dispatchKey);
-      if (this.disposed) return;
-      if (lookup.state === 'found') { await this.adoptAndConverge(next.id, lookup.run, deps); return; }
-      pauseUnconfirmedDispatch(deps, next.id, err);
-    }
+    await dispatchNext(this.opts,deps,this.activity.signal,{
+      block:(i,r)=>this.markBlocked(i,r),warn:(s,t,b)=>this.notifyOnce(s,t,b),
+      adopt:(i,r,d)=>this.adoptAndConverge(i,r,d),resetWarning:()=>{this.lastWarnSignature=null;},
+    });
   }
 
   getCapabilities(): WorkflowCapabilitiesStatus { return readWorkflowCapabilities(this.opts.ctx, this.opts.isTrainingWorkloadActive); }
@@ -331,8 +250,9 @@ export class WorkflowScheduler {
     const state = this.opts.store.getState();
     const settings = this.opts.getSettings();
     return {
-      paused: state.paused, pauseReason: state.pauseReason, totalSpentCu: state.totalSpentCu,
+      paused: state.paused, pauseReason: state.pauseReason, totalSpentCu: state.totalSpentCu, heldCu:this.opts.store.heldCu(),
       maxTotalCuBudget: settings.maxTotalCuBudget, minBalanceCu: settings.minBalanceCu, defaultAutoRelay: settings.defaultAutoRelay,
+      desktopNotify:settings.desktopNotify??true,webhookEnabled:settings.webhookEnabled??false,failureThreshold:settings.failureThreshold??3,
       webhookConfigured: settings.webhookUrl.trim().length > 0, webhookFormat: settings.webhookFormat, circuitBreaker: state.circuitBreaker,
       counts: this.opts.store.getCounts(), capabilities: this.getCapabilities(),
       items: state.items, batches: state.batches, comparisons: this.opts.store.buildComparisons(), updatedAt: state.updatedAt,

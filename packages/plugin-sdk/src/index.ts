@@ -11,3 +11,4 @@ export * from './events.js';
 export * from './resources.js';
 export * from './trainingV3.js';
 export * from './trainProtocol.js';
+export * from './artifactManifest.js';

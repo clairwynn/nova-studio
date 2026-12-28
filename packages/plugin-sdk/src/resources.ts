@@ -23,7 +23,9 @@ export interface ComfyInstance {
 }
 
 export interface ComfyInstallRequest {
-  kind: 'lora' | 'model' | 'vae' | 'text_encoder' | 'node';
+  kind: 'lora' | 'model' | 'vae' | 'text_encoder' | 'controlnet' | 'node';
+  expectedSha256?:string;
+  sourceIdentity?:string;
   localPath?: string;
   sourceId?: string;
   repoUrl?: string;
@@ -34,6 +36,7 @@ export interface ComfyInstallRequest {
 export interface ComfyInstallResult {
   ok: boolean;
   installedPath?: string;
+  refresh?: boolean;
   conflict?: boolean;
   error?: string;
 }

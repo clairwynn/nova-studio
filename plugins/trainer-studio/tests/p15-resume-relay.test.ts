@@ -819,6 +819,11 @@ describe('P15 workflow-automation surgical alignment & resume relay integration'
     expect(cancelRes.mode).toBe('skipped');
     expect((await rig.getWorkflowState()).items).toHaveLength(0);
 
+    // The standalone failure handlers classify runs, but the operator owns the terminal transitions.
+    await rig.emitRunFailed(oomStandalone.id, { failureKind: 'oom' });
+    await rig.emitRunStopped(cancelStandalone.id);
+    expect(rig.dispatchedPayloads).toHaveLength(0);
+
     // 3. Queue-managed OOM crash (with valid verified checkpoint!) -> workflow-automation MUST block relay
     const oomCases: Array<{ title: string; metrics: Record<string, unknown> }> = [
       { title: 'q-oom-flag', metrics: { message: 'oom-flag-1', oomDetected: true, lastSyncedCheckpoint: verifiedRecord } },
@@ -941,6 +946,9 @@ describe('P15 workflow-automation surgical alignment & resume relay integration'
     expect(cappedRes.mode).toBe('skipped');
     expect((rig.runs.get(cappedRun.id)!.metrics as Record<string, unknown>).relayEligible).toBe(false);
     expect((await rig.getWorkflowState()).items).toHaveLength(0);
+
+    await rig.emitRunFailed(cappedRun.id, { failureKind:'disconnect', relayEligible:false });
+    expect(rig.dispatchedPayloads).toHaveLength(0);
 
     // 2. Standalone disconnect #1 hands off to workflow-automation -> total relays strictly capped at 3 (not 4!)
     const handoffRun = rig.createStandaloneRun('handoff-0', outDir);

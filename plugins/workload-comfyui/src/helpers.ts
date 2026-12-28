@@ -191,7 +191,7 @@ export function writeJsonAtomicUtf8(filePath: string, data: unknown): void {
   const content = `${JSON.stringify(data, null, 2)}\n`;
   const tmpPath = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
   try {
-    fs.writeFileSync(tmpPath, Buffer.from(content, 'utf8'));
+    fs.writeFileSync(tmpPath, Buffer.from(content, 'utf8'),{flag:'wx',mode:0o600,flush:true});
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
     try {

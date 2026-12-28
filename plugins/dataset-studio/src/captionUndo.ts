@@ -24,7 +24,7 @@ export interface CaptionUndoEntry {
 
 export interface CaptionUndoSnapshot {
   snapshotId: string;
-  action: 'prepend_trigger' | 'append_trigger' | 'replace' | 'create_missing';
+  action: 'prepend_trigger' | 'append_trigger' | 'replace' | 'replace_text' | 'create_missing';
   createdAt: number;
   entries: CaptionUndoEntry[];
 }

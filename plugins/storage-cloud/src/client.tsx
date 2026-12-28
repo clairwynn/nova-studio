@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CheckCircle2, Download, Globe, HardDrive, Loader2, Plus, RefreshCw, Search, ShieldCheck, Trash2, XCircle, Zap } from 'lucide-react';
 import type { CloudDownloadProgress, ModelAssetRole, PluginClientHost } from '@stelaxis/plugin-sdk';
 import { Badge, Button, Card, CardContent, EmptyState, ErrorState, Input, Modal, ProgressBar, Select, Skeleton, Switch, Tabs } from '@stelaxis/ui';
+import {TransferTab} from './TransferTab.js';
+import {ArtifactsTab} from './ArtifactsTab.js';
 import { CacheTab, fmtBytes } from './CacheTab.js';
 import { SourceFavoriteActions, useFavoriteTargets } from './SourceFavoriteActions.js';
 import { EMPTY_FORM, validateDraft, type DraftForm } from './sourceDraft.js';
-import type { CheckAccessResponse, CloudSourceType, CreateSourceResponse, DownloadToSessionResponse, ListedModelSource, ListSourcesResponse, ModelSourceCategory, ModelSourceEntry, SourceProviderStatus } from './types.js';
+import type { CheckAccessResponse, CloudSourceType, CreateSourceResponse, ListedModelSource, ListSourcesResponse, ModelSourceCategory, ModelSourceEntry, SourceProviderStatus } from './types.js';
 
 const DEFAULT_HF_ENDPOINT = 'https://huggingface.co';
 const HF_MIRROR_ENDPOINT = 'https://hf-mirror.com';
@@ -32,7 +34,6 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const [deleting, setDeleting] = useState<ModelSourceEntry | null>(null);
   const [accessMap, setAccessMap] = useState<Record<string, CheckAccessResponse>>({});
   const [progressMap, setProgressMap] = useState<Record<string, CloudDownloadProgress>>({});
-  const [cacheHitMap, setCacheHitMap] = useState<Record<string, number>>({});
   const [cacheRefreshSeq, setCacheRefreshSeq] = useState(0);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const sourceRequest = useRef<AbortController | null>(null);
@@ -49,7 +50,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       const res = await host.fetchJson<ListSourcesResponse>(`/api/plugins/${pluginId}/sources`, { signal: ctrl.signal });
       if (ctrl.signal.aborted || host.isPluginActive?.(pluginId) === false) return;
       setSources(res.sources); setStatus(res.status); setLoadError(null);
-      setSelectedSessionId((prev) => (prev && res.status.activeSessions.some((s) => s.id === prev) ? prev : res.status.activeSessions[0]?.id ?? ''));
+      setSelectedSessionId((prev) => (prev ? (res.status.activeSessions.some(s=>s.id===prev)?prev:'') : res.status.activeSessions.length===1?res.status.activeSessions[0]!.id:''));
     } catch (err) { if (!ctrl.signal.aborted) setLoadError(errMsg(err)); }
   }, [host, pluginId]);
 
@@ -84,7 +85,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const progressList = useMemo(() => Object.values(progressMap).slice(-4), [progressMap]);
   const usingMirror = status?.usingMirror ?? false;
   const activeSessions = status?.activeSessions ?? [];
-  const canDownload = Boolean(status?.computeAvailable && activeSessions.length > 0);
+  const canDownload = Boolean(status?.computeAvailable && activeSessions.some(s=>s.id===selectedSessionId));
   const isBusy = busyKey !== null;
 
   const handleToggleMirror = (next: boolean) => runExclusive('mirror', async () => {
@@ -125,12 +126,13 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   });
 
   const handleDownload = (entry: ModelSourceEntry) => runExclusive(`dl:${entry.id}`, async () => {
-    const sess = activeSessions.find((s) => s.id === selectedSessionId) ?? activeSessions[0];
+    const sess = activeSessions.find((s) => s.id === selectedSessionId);
     if (!sess) { host.toast('warning', '暂无活跃云端会话'); return; }
     try {
-      const res = await host.fetchJson<DownloadToSessionResponse>(`/api/plugins/${pluginId}/download-to-session`, { method: 'POST', body: JSON.stringify({ sourceIds: [entry.id], providerId: sess.providerId, sessionId: sess.id, sessionName: sess.name, preferMirror: usingMirror }) });
-      if (res.ok && res.cacheHits > 0) { setCacheHitMap((prev) => ({ ...prev, [entry.id]: res.cacheHits })); setCacheRefreshSeq((n) => n + 1); }
-      host.toast(res.ok ? 'success' : 'error', res.ok ? (res.cacheHits > 0 ? '云端直下完成（缓存命中）' : '云端直下完成') : '云端直下失败', res.ok ? (res.cacheHits > 0 ? `${entry.name} · 缓存命中 ${res.cacheHits} 项` : `${entry.name} · ${fmtBytes(res.downloadedBytes)}`) : res.error || '请检查会话与源站凭据');
+      await host.fetchJson('/api/plugins/'+pluginId+'/sources/'+encodeURIComponent(entry.id)+'/enqueue',
+        {method:'POST',body:JSON.stringify({providerId:sess.providerId,sessionId:sess.id,sessionName:sess.name,preferMirror:usingMirror})});
+      host.toast('success','已加入传输队列',entry.name);
+      setTab('queue');
     } catch (err) { host.toast('error', '云端直下失败', errMsg(err)); }
   });
 
@@ -144,7 +146,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           <div className="flex flex-wrap items-center gap-1.5">
             <Badge tone={status ? 'success' : 'neutral'}><ShieldCheck className="w-3 h-3" />{status ? (usingMirror ? 'HF 镜像源' : 'HF 官方源') : 'HF 配置加载中'}</Badge>
             <Badge tone={status ? 'success' : 'neutral'}><Globe className="w-3 h-3" />{status ? 'ModelScope 源' : 'ModelScope 配置加载中'}</Badge>
-            <Badge tone={status?.civitaiTokenConfigured ? 'success' : 'warning'}>{status ? (status.civitaiTokenConfigured ? 'Civitai 已配置凭证' : 'Civitai 缺少凭证') : 'Civitai 待检测'}</Badge>
+            <Badge tone={status?.civitaiTokenConfigured ? 'success' : 'neutral'}>{status ? (status.civitaiTokenConfigured ? 'Civitai 已配置凭证' : 'Civitai 公开模式') : 'Civitai 待检测'}</Badge>
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -152,8 +154,10 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           <Button variant="primary" disabled={isBusy} onClick={openAddModal}><Plus className="w-3.5 h-3.5" />添加模型源</Button>
         </div>
       </div>
-      <Tabs value={tab} onChange={setTab} options={[{ value: 'sources', label: '模型源' }, { value: 'cache', label: '云端缓存' }]} />
-      {tab === 'cache' ? <CacheTab host={host} pluginId={pluginId} refreshSeq={cacheRefreshSeq} disabled={isBusy} /> : (
+      <Tabs value={tab} onChange={setTab} options={[{ value: 'sources', label: '模型源' }, {value:'queue',label:'传输队列'},{value:'cache',label:'缓存'},{value:'artifacts',label:'产物库'}]} />
+      {tab==='queue'?<TransferTab host={host} pluginId={pluginId} refreshSeq={cacheRefreshSeq} sessions={activeSessions}/>:
+        tab==='artifacts'?<ArtifactsTab host={host} pluginId={pluginId} refreshSeq={cacheRefreshSeq}/>:
+        tab === 'cache' ? <CacheTab host={host} pluginId={pluginId} refreshSeq={cacheRefreshSeq} disabled={isBusy} /> : (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
@@ -162,7 +166,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                 <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索名称、仓库或标签" style={{ paddingLeft: 32 }} />
               </div>
               <Select value={category} onChange={(e) => setCategory(e.target.value)} style={{ width: 136, flexShrink: 0 }}><option value="all">全部分类</option>{renderOptions(CATEGORY_LABELS)}</Select>
-              {activeSessions.length > 0 ? <Select value={selectedSessionId} onChange={(e) => setSelectedSessionId(e.target.value)} style={{ width: 'auto', minWidth: 190, maxWidth: 240, flexShrink: 0 }} aria-label="目标云端会话">{activeSessions.map((s) => <option key={s.id} value={s.id}>{s.name} ({s.hardware})</option>)}</Select> : null}
+              {activeSessions.length > 0 ? <Select value={selectedSessionId} onChange={(e) => setSelectedSessionId(e.target.value)} style={{ width: 'auto', minWidth: 190, maxWidth: 240, flexShrink: 0 }} aria-label="目标云端会话"><option value="">选择活跃会话</option>{activeSessions.map((s) => <option key={s.id} value={s.id}>{s.name} ({s.hardware})</option>)}</Select> : null}
             </div>
             <div className="flex items-center gap-3 flex-shrink-0">
               <Switch checked={usingMirror} disabled={isBusy || !status} onChange={handleToggleMirror} label="HF 国内镜像" />
@@ -188,7 +192,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {filteredSources.map((entry) => {
-                const check = accessMap[entry.id], hitCount = cacheHitMap[entry.id] ?? 0;
+                const check = accessMap[entry.id];
                 return (
                   <Card key={entry.id} elevated><CardContent className="space-y-3">
                     <div className="flex items-start justify-between gap-2">
@@ -200,14 +204,14 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Badge tone="accent">{CATEGORY_LABELS[entry.category]}</Badge><Badge tone="neutral">{SOURCE_LABELS[entry.sourceType]}</Badge><Badge tone="neutral">{entry.revision}</Badge>
-                      {hitCount > 0 ? <Badge tone="success"><Zap className="w-3 h-3" />缓存命中</Badge> : null}
+                      <Badge tone={entry.place&&entry.place!=='仅链接'?'success':'neutral'}>{entry.place??'仅链接'}</Badge>
                       {entry.tags.map((tag) => <Badge key={tag} tone="neutral">{tag}</Badge>)}
                     </div>
                     {check ? <div className="flex items-center gap-1.5 text-xs" style={{ color: check.ok ? 'var(--stelaxis-green)' : 'var(--stelaxis-red)' }}>{check.ok ? <CheckCircle2 className="w-3.5 h-3.5 flex-shrink-0" /> : <XCircle className="w-3.5 h-3.5 flex-shrink-0" />}<span className="min-w-0 tabular-nums [overflow-wrap:anywhere]" title={check.detail}>{check.statusCode ? `[${check.statusCode}] ` : ''}{check.detail}</span></div> : null}
                     <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
                       <SourceFavoriteActions host={host} entry={entry} targets={{ ...favoriteTargets, trainer: favoriteTargets.trainer && status?.trainFavoritesAvailable === true }} />
                       <Button variant="secondary" size="sm" disabled={isBusy} onClick={() => void handleCheck(entry)}>{busyKey === `chk:${entry.id}` ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Globe className="w-3.5 h-3.5" />}检测可达性</Button>
-                      <Button variant="primary" size="sm" disabled={isBusy || !canDownload} title={canDownload ? '触发云端直下' : '需启用算力池并保持活跃会话'} onClick={() => void handleDownload(entry)}>{busyKey === `dl:${entry.id}` ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}云端直下</Button>
+                      <Button variant="primary" size="sm" disabled={isBusy || !canDownload} title={canDownload ? '加入传输队列' : '请选择一个可用的云端会话'} onClick={() => void handleDownload(entry)}>{busyKey === `dl:${entry.id}` ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}下载到会话</Button>
                     </div>
                   </CardContent></Card>
                 );

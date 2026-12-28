@@ -119,7 +119,8 @@ async function assertSafeMigError(
   const desc = ctx.plugins.getPlugin(id);
   expect(desc?.status).toBe('error');
   expect(ctx.db.getScopeSchemaVersion(id)).toBe(2);
-  expect(rawRowMap(ctx, id).legacySecret).toMatchObject({ value_json: JSON.stringify(expectedSecret), is_secret: 1 });
+  expect(rawRowMap(ctx, id).legacySecret).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});
+  expect(JSON.stringify(ctx.db.getSetting(id,'legacySecret'))).toBe(JSON.stringify(expectedSecret));
   expect(rawRowMap(ctx, id).plain).toMatchObject({ value_json: '"http-updated"', is_secret: 0 });
   const pluginsRes = await ctx.app.inject({ method: 'GET', url: '/api/core/plugins', headers: HOST });
   expect(pluginsRes.statusCode).toBe(200);
@@ -160,7 +161,8 @@ describe('P02 monotonic secret lifecycle across restarts & safe migration errors
     assertNoTokens(saveV1.body, allSecrets);
     expect(ctx.plugins.getPlugin(id)?.status).toBe('active');
     expect(ctx.db.getScopeSchemaVersion(id)).toBe(1);
-    expect(rawRowMap(ctx, id).legacySecret).toMatchObject({ value_json: JSON.stringify(v1Secret), is_secret: 1 });
+    expect(rawRowMap(ctx, id).legacySecret).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});
+    expect(JSON.stringify(ctx.db.getSetting(id,'legacySecret'))).toBe(JSON.stringify(v1Secret));
     await assertSettingsMasked(ctx, id, allSecrets, 'v1-init');
     await closeServer(ctx);
 
@@ -170,7 +172,8 @@ describe('P02 monotonic secret lifecycle across restarts & safe migration errors
     );
     ctx = await startServer(rootDir, dataDir, userDir, true);
     const checkV2 = async (expected: string, plain: string): Promise<void> => {
-      expect(rawRowMap(ctx, id).legacySecret).toMatchObject({ value_json: JSON.stringify(expected), is_secret: 1 });
+      expect(rawRowMap(ctx, id).legacySecret).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});
+      expect(JSON.stringify(ctx.db.getSetting(id,'legacySecret'))).toBe(JSON.stringify(expected));
       await assertSettingsMasked(ctx, id, allSecrets, plain);
       const r = await ctx.app.inject({ method: 'GET', url: `/api/plugins/${id}/raw`, headers: HOST });
       expect(r.statusCode).toBe(200);
@@ -261,7 +264,8 @@ describe('P02 monotonic secret lifecycle across restarts & safe migration errors
       expect(ctx.plugins.getPlugin(c.id)?.status).toBe('error');
       expect(state.activateCount).toBe(0);
       expect(ctx.db.getScopeSchemaVersion(c.id)).toBe(c.expectedVer);
-      expect(rawRowMap(ctx, c.id).legacySecret).toMatchObject({ value_json: JSON.stringify(secretVal), is_secret: 1 });
+      expect(rawRowMap(ctx, c.id).legacySecret).toMatchObject({value_json:expect.stringMatching(/^sx3:aes-gcm:/),is_secret:1});
+      expect(JSON.stringify(ctx.db.getSetting(c.id,'legacySecret'))).toBe(JSON.stringify(secretVal));
       for (const text of [ctx.plugins.getPlugin(c.id)?.lastError ?? '', rawLastError(ctx, c.id) ?? '', frame.plugins.find((p) => p.manifest.id === c.id)?.lastError ?? '', pluginsRes.body, frame.raw]) {
         assertNoTokens(text, [secretVal, 'v1-plain-note', 'concurrent-plain-note']);
         expect(text).toContain('并发冲突');

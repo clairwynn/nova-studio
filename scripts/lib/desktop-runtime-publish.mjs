@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { readJsonFile } from './desktop-runtime-assets.mjs';
 
+import { trainingDataSource } from './desktop-plugin-resources.mjs';
+
 const RUNTIME_NAME = 'stelaxis-runtime';
 const GENERATED_PATH = /^\.stelaxis-stage-[A-Za-z0-9]+$/;
 const WINDOWS_PERSONAL_PATH = /[A-Z]:[/\\]+(?:Users|Documents and Settings)[/\\]+[^/\\\s"'\x60*<>]+[/\\]+/i;
@@ -116,7 +118,7 @@ export function inspectStage(stage, expected, sensitivePaths) {
       const full = path.join(dir, item.name);
       const rel = path.relative(stage, full).split(path.sep).join('/');
       const stat = fs.lstatSync(full);
-      if (FORBIDDEN_PATH.test(rel) || stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile())) {
+      if ((FORBIDDEN_PATH.test(rel) && !trainingDataSource(rel, stat.isDirectory())) || stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile())) {
         throw new Error('不允许的 runtime 资源 ' + rel);
       }
       if (stat.isDirectory()) {

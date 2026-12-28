@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import {TrainingHandoffSchema} from '@stelaxis/plugin-sdk';
+import {PipelineSchema} from './pipelineSchema.js';
+import {guardQueueData} from './queuePolicy.js';
 import { AutoRelayCheckpointSchema, isTrainingDiagnosticCode, type AutoRelayCheckpoint, type TrainingDiagnosticCode, type PluginContext, type RunRecord } from '@stelaxis/plugin-sdk';
 import { z } from 'zod';
 import {
@@ -13,6 +16,7 @@ import {
 } from './types.js';
 
 const QueueMetricsSchema = z.object({
+  fact:z.string().optional(),reportedCu:z.number().nonnegative().optional(),
   finalLoss: z.number().nullable().optional(),
   finalStep: z.number().nullable().optional(),
   totalSteps: z.number().nullable().optional(),
@@ -26,7 +30,10 @@ const QueueMetricsSchema = z.object({
 
 export const WorkflowQueueItemSchema = z.object({
   id: z.string().min(1),
-  kind: z.enum(['train_single', 'train_resume', 'train_grid_sweep']),
+  kind: z.enum(['train_single','train_resume','train_grid_sweep','train_pipeline']),
+  pipeline: PipelineSchema.optional(),manualPause:z.boolean().optional(),retryCount:z.number().int().nonnegative().optional(),
+  lastCheckpointStep:z.number().int().nonnegative().optional(),verifiedCheckpoint:AutoRelayCheckpointSchema.optional(),
+  handoff:TrainingHandoffSchema.optional(),
   title: z.string().min(1),
   status: QueueItemStatusSchema,
   payload: z.record(z.unknown()),
@@ -81,6 +88,7 @@ const CircuitBreakerSchema = z.object({
 });
 
 export const PersistedStateSchema = z.object({
+  holds:z.array(z.object({runId:z.string(),itemId:z.string(),batchId:z.string().nullable(),amount:z.number().positive().finite()})).optional(),
   version: z.literal(1),
   paused: z.boolean(),
   pauseReason: z.string().nullable(),
@@ -116,6 +124,7 @@ export function buildQueueItem(
   input: EnqueueJobInput,
   opts: { paused: boolean; defaultAutoRelay: boolean; now: number },
 ): WorkflowQueueItem {
+  guardQueueData([input.title,input.payload]);
   const scheduleAt = input.scheduleAt ?? null;
   const status = opts.paused ? 'paused' : scheduleAt !== null && scheduleAt > opts.now ? 'waiting_schedule' : 'queued';
   const initialCkpt =
@@ -131,7 +140,7 @@ export function buildQueueItem(
     kind: input.kind,
     title: input.title,
     status,
-    payload: { ...input.payload },
+    payload: structuredClone(input.payload),
     batchId: input.batchId ?? null,
     priority: 0,
     scheduleAt,
@@ -139,7 +148,7 @@ export function buildQueueItem(
     autoSwitchAccountOnLowCu: input.autoSwitchAccountOnLowCu ?? false,
     notifyOnFinish: input.notifyOnFinish ?? true,
     relayCount: initialRelayCount,
-    maxAutoRelays: MAX_AUTO_RELAYS,
+    maxAutoRelays: input.maxAutoRelays??MAX_AUTO_RELAYS,
     latestCheckpointPath: initialCkpt,
     relayCheckpoint: input.relayCheckpoint ?? null,
     activeRunId: null,
@@ -164,13 +173,17 @@ export function buildQueueItem(
 }
 
 export function resolveRunSpentCu(run: RunRecord, item: WorkflowQueueItem): number {
+  if(run.engineId==='stelaxis.training-engine'){
+    const actual=run.metrics.spentCu;
+    return typeof actual==='number'&&Number.isFinite(actual)&&actual>=0?actual:0;
+  }
   const sessionSpend = run.session?.estimatedSpendCu;
   if (typeof sessionSpend === 'number' && Number.isFinite(sessionSpend) && sessionSpend > 0) return sessionSpend;
   const metricSpend = (run.metrics as Record<string, unknown>).spentCu;
   if (typeof metricSpend === 'number' && Number.isFinite(metricSpend) && metricSpend > 0) return metricSpend;
   if (typeof sessionSpend === 'number' && Number.isFinite(sessionSpend) && sessionSpend === 0) return 0;
   if (typeof metricSpend === 'number' && Number.isFinite(metricSpend) && metricSpend === 0) return 0;
-  if (run.status === 'completed' && Number.isFinite(item.estimatedCu) && item.estimatedCu > 0) return item.estimatedCu;
+  // A planned estimate is never a settlement receipt.
   return 0;
 }
 
@@ -201,7 +214,7 @@ const SyncedCheckpointSchema = AutoRelayCheckpointSchema.and(z.object({
   syncedAt: z.number().finite().nonnegative(),
 }));
 
-function extractVerifiedCheckpoint(run: RunRecord): AutoRelayCheckpoint | null {
+export function extractVerifiedCheckpoint(run: RunRecord): AutoRelayCheckpoint | null {
   const parsed = SyncedCheckpointSchema.safeParse((run.metrics as Record<string, unknown>).lastSyncedCheckpoint);
   if (!parsed.success || parsed.data.runId !== run.id) return null;
   return AutoRelayCheckpointSchema.parse(parsed.data);
