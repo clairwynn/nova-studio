@@ -27,7 +27,7 @@ async function loopback(handler: (request: IncomingMessage, reply: ServerRespons
 async function runClient(dataDir: string, script: string, args: string[], input = '') {
   return new Promise<{ status: number | null; stdout: string }>((resolve, reject) => {
     const child = spawn(process.execPath, [path.join(project, 'scripts', script), ...args], {
-      env: { ...process.env, NOVA_DATA_DIR: dataDir },
+      env: { ...process.env, STELAXIS_DATA_DIR: dataDir },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -52,18 +52,18 @@ it('sends no Bearer or mutation to a service reusing the token port', async () =
     reply.setHeader('Content-Type', 'application/json');
     reply.end(JSON.stringify({ ok: true, instance: { protocol: 1, pid: process.pid, launchId: 'c'.repeat(32) } }));
   });
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-p20-control-'));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-p20-control-'));
   try {
     setOwner(dataDir, service.port);
-    const cli = await runClient(dataDir, 'nova-ctl.mjs', ['refresh']);
+    const cli = await runClient(dataDir, 'stelaxis-ctl.mjs', ['refresh']);
     expect(cli.status).toBe(1);
     expect(JSON.parse(cli.stdout).error.code).toBe('target_unverified');
     expect(cli.stdout).not.toContain(token);
     const requests = [
       { jsonrpc: '2.0', id: 0, method: 'initialize' },
-      { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'nova_refresh' } },
+      { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'stelaxis_refresh' } },
     ].map((request) => JSON.stringify(request)).join('\n') + '\n';
-    const mcp = await runClient(dataDir, 'nova-mcp.mjs', [], requests);
+    const mcp = await runClient(dataDir, 'stelaxis-mcp.mjs', [], requests);
     expect(mcp.status).toBe(0);
     const responses = mcp.stdout.trim().split(/\r?\n/).map((line) => JSON.parse(line));
     expect(responses[0]).toMatchObject({ jsonrpc: '2.0', id: 0, result: { serverInfo: { version: '3.0.0' } } });
@@ -97,16 +97,16 @@ it('refuses redirects on both identity and control requests, while preserving a 
     const instance = { protocol: 1, pid: process.pid, launchId };
     reply.end(JSON.stringify(health ? { ok: true, instance } : { ok: true, accepted: request.method }));
   });
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-p20-control-'));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-p20-control-'));
   try {
     setOwner(dataDir, service.port);
-    const healthRedirect = await runClient(dataDir, 'nova-ctl.mjs', ['refresh']);
+    const healthRedirect = await runClient(dataDir, 'stelaxis-ctl.mjs', ['refresh']);
     expect(JSON.parse(healthRedirect.stdout).error.code).toBe('target_unverified');
     mode = 'control';
-    const controlRedirect = await runClient(dataDir, 'nova-ctl.mjs', ['refresh']);
+    const controlRedirect = await runClient(dataDir, 'stelaxis-ctl.mjs', ['refresh']);
     expect(JSON.parse(controlRedirect.stdout).error.code).toBe('connection_failed');
     mode = 'direct';
-    const direct = await runClient(dataDir, 'nova-ctl.mjs', ['refresh']);
+    const direct = await runClient(dataDir, 'stelaxis-ctl.mjs', ['refresh']);
     expect(direct.status).toBe(0);
     expect(JSON.parse(direct.stdout)).toEqual({ ok: true, accepted: 'POST' });
     expect(observed).toEqual([]);

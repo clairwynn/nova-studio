@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DatasetRecord, PluginContext, PluginHttpResponse } from '@nova/plugin-sdk';
+import type { DatasetRecord, PluginContext, PluginHttpResponse } from '@stelaxis/plugin-sdk';
 import { invalidateDatasetHealthCache } from './analyzer.js';
 import { extractTarArchiveSafely, extractZipArchiveSafely } from './archiveImport.js';
 import type { CaptionUndoStore } from './captionUndo.js';
@@ -189,7 +189,7 @@ export function registerBaseDatasetRoutes(
       const headers = req.headers ?? {};
       const ifMatch = headers['if-match'];
       const tag = typeof ifMatch === 'string' ? /^"([a-f0-9]{64})"$/.exec(ifMatch)?.[1] : undefined;
-      if (!tag && (ifMatch !== undefined || headers['x-nova-plugin-activation'] !== undefined)) {
+      if (!tag && (ifMatch !== undefined || headers['x-stelaxis-plugin-activation'] !== undefined)) {
         return { status: 428, body: { ok: false, code: 'DATASET_DELETE_STALE', error: '请重新打开数据集的移除确认' } };
       }
       const root = store.getRoot();

@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ComputeProvider, ComputeSession, RunRecord, RunStatus } from '@nova/plugin-sdk';
-import { createNovaServer, type NovaServerContext } from '../../server/src/app.js';
+import type { ComputeProvider, ComputeSession, RunRecord, RunStatus } from '@stelaxis/plugin-sdk';
+import { createStelaxisServer, type StelaxisServerContext } from '../../server/src/app.js';
 import {
   createQuitGuardController, runQuitGuardCheck,
   type CoreHealthResponse, type QuitGuardResult, type QuitGuardState,
@@ -16,7 +16,7 @@ const STOP_URL = '/api/core/compute/stop';
 const PROMPT_ORDER = ['sessions:start', 'sessions:end', 'health:start', 'health:end', 'onPrompt'];
 const QUIT_ORDER = ['sessions:start', 'sessions:end', 'health:start', 'health:end', 'confirmQuit'];
 const SAMPLE_SESSION: ComputeSession = {
-  id: 'sess-l4-timing', name: 'nova-l4-timing', providerId: 'ext.mock-compute', hardware: 'L4',
+  id: 'sess-l4-timing', name: 'stelaxis-l4-timing', providerId: 'ext.mock-compute', hardware: 'L4',
   gpuName: 'NVIDIA L4', vramMib: 23034, status: 'running', watchdogArmed: false, estimatedRateCuPerHour: 1.96,
 };
 
@@ -30,14 +30,14 @@ afterEach(() => {
   for (const dir of Array.from(activeTmpDirs)) { fs.rmSync(dir, { recursive: true, force: true }); activeTmpDirs.delete(dir); }
 });
 
-async function withIsolatedServer(fn: (ctx: NovaServerContext, serverUrls: string[]) => Promise<void>): Promise<void> {
-  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-p11-timing-'));
+async function withIsolatedServer(fn: (ctx: StelaxisServerContext, serverUrls: string[]) => Promise<void>): Promise<void> {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-p11-timing-'));
   activeTmpDirs.add(rootDir);
   const dataDir = path.join(rootDir, 'data');
   const builtinPluginsDir = path.join(rootDir, 'plugins');
   fs.mkdirSync(builtinPluginsDir, { recursive: true });
-  const ctx = await createNovaServer({
-    rootDir, dataDir, builtinPluginsDir, userPluginsDir: path.join(dataDir, 'user-plugins'), dbPath: path.join(dataDir, 'nova.db'),
+  const ctx = await createStelaxisServer({
+    rootDir, dataDir, builtinPluginsDir, userPluginsDir: path.join(dataDir, 'user-plugins'), dbPath: path.join(dataDir, 'stelaxis.db'),
   });
   const serverUrls: string[] = [];
   ctx.app.addHook('onRequest', async (req) => { serverUrls.push(req.url); });
@@ -47,13 +47,13 @@ async function withIsolatedServer(fn: (ctx: NovaServerContext, serverUrls: strin
   }
 }
 
-async function injectJson<T>(ctx: NovaServerContext, url: string): Promise<T> {
+async function injectJson<T>(ctx: StelaxisServerContext, url: string): Promise<T> {
   const res = await ctx.app.inject({ method: 'GET', url, headers: HOST_HEADER });
   if (res.statusCode < 200 || res.statusCode >= 300) throw new Error(`HTTP ${res.statusCode}: ${res.body}`);
   return res.json<T>();
 }
 
-const seedRun = (ctx: NovaServerContext, id: string, status: RunStatus): RunRecord =>
+const seedRun = (ctx: StelaxisServerContext, id: string, status: RunStatus): RunRecord =>
   ctx.runs.createRun({
     id, pluginId: 'ext.trainer', kind: 'train', title: `Run ${id}`, status,
     providerId: 'ext.mock-compute', session: null, config: {}, metrics: {}, autoStop: false,
@@ -64,7 +64,7 @@ async function waitForNewerTimestamp(referenceTs: number): Promise<void> {
 }
 
 async function withProvider(
-  ctx: NovaServerContext,
+  ctx: StelaxisServerContext,
   onGetOverview: (bypassCache: boolean) => Promise<ComputeSession[]>,
   fn: (release: ReturnType<typeof vi.fn<ComputeProvider['release']>>) => Promise<void>,
 ): Promise<void> {
@@ -96,7 +96,7 @@ type GuardHarness = {
   requests: string[];
 };
 
-function createTrackedFetch(ctx: NovaServerContext, opts: TrackedFetchOptions = {}) {
+function createTrackedFetch(ctx: StelaxisServerContext, opts: TrackedFetchOptions = {}) {
   const events: string[] = [];
   const requests: string[] = [];
   const fetchJson = async <T>(url: string): Promise<T> => {
@@ -114,7 +114,7 @@ function createTrackedFetch(ctx: NovaServerContext, opts: TrackedFetchOptions = 
   return { fetchJson, events, requests };
 }
 
-async function withTrackedGuard(ctx: NovaServerContext, opts: TrackedFetchOptions, fn: (h: GuardHarness) => Promise<void>) {
+async function withTrackedGuard(ctx: StelaxisServerContext, opts: TrackedFetchOptions, fn: (h: GuardHarness) => Promise<void>) {
   const tracked = createTrackedFetch(ctx, opts);
   const confirmQuit = vi.fn<() => Promise<void>>(async () => { tracked.events.push('confirmQuit'); });
   const onPrompt = vi.fn<(state: QuitGuardState) => void>(() => { tracked.events.push('onPrompt'); });
@@ -137,14 +137,14 @@ function expectPromptBlocked(h: GuardHarness, decision: QuitGuardResult | null, 
   expect(h.events).toEqual(PROMPT_ORDER);
 }
 
-async function runDirectCheck(ctx: NovaServerContext, opts: TrackedFetchOptions = {}) {
+async function runDirectCheck(ctx: StelaxisServerContext, opts: TrackedFetchOptions = {}) {
   const tracked = createTrackedFetch(ctx, opts);
   const confirmQuit = vi.fn<() => Promise<void>>(async () => { tracked.events.push('confirmQuit'); });
   const result = await runQuitGuardCheck({ fetchJson: tracked.fetchJson, confirmQuit });
   return { result, confirmQuit, ...tracked };
 }
 
-describe('quit guard sessions-first timing against real createNovaServer', () => {
+describe('quit guard sessions-first timing against real createStelaxisServer', () => {
   it('blocks silent quit when a preflight run starts during a slow sessions response', async () => {
     await withIsolatedServer(async (ctx, serverUrls) => {
       expect((await injectJson<CoreHealthResponse>(ctx, HEALTH_URL)).runsActive).toBe(0);

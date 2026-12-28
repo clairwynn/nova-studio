@@ -1,15 +1,15 @@
-import type { RemoteTrainContext, TrainJobSpec } from '@nova/plugin-sdk';
+import type { RemoteTrainContext, TrainJobSpec } from '@stelaxis/plugin-sdk';
 import { renderEnvExports, shQuote } from './envBuilder.js';
 
 const OPTIONAL_STRING_EXTRA_KEYS: readonly (readonly [string, string])[] = [
-  ['trainEntrypoint', 'NOVA_TRAIN_ENTRYPOINT'],
-  ['diffusersScript', 'NOVA_DIFFUSERS_SCRIPT'],
-  ['kohyaScript', 'NOVA_KOHYA_SCRIPT'],
-  ['sdScriptsDir', 'NOVA_SD_SCRIPTS_DIR'],
-  ['launcherBin', 'NOVA_LAUNCHER_BIN'],
-  ['baseModel', 'NOVA_BASE_MODEL'],
-  ['pythonBin', 'NOVA_PYTHON_BIN'],
-  ['debugDir', 'NOVA_DEBUG_DIR'],
+  ['trainEntrypoint', 'STELAXIS_TRAIN_ENTRYPOINT'],
+  ['diffusersScript', 'STELAXIS_DIFFUSERS_SCRIPT'],
+  ['kohyaScript', 'STELAXIS_KOHYA_SCRIPT'],
+  ['sdScriptsDir', 'STELAXIS_SD_SCRIPTS_DIR'],
+  ['launcherBin', 'STELAXIS_LAUNCHER_BIN'],
+  ['baseModel', 'STELAXIS_BASE_MODEL'],
+  ['pythonBin', 'STELAXIS_PYTHON_BIN'],
+  ['debugDir', 'STELAXIS_DEBUG_DIR'],
 ];
 
 const MAX_EXTRA_ENV_VAL_LEN = 1024;
@@ -31,7 +31,7 @@ export function buildOptionalTemplateEnvVars(spec: Pick<TrainJobSpec, 'extraConf
   if (rawGrace !== undefined && rawGrace !== null && rawGrace !== '') {
     const grace = Number(rawGrace);
     if (Number.isFinite(grace) && grace >= 1 && grace <= 300) {
-      out.NOVA_STOP_GRACE_SEC = String(Math.round(grace));
+      out.STELAXIS_STOP_GRACE_SEC = String(Math.round(grace));
     }
   }
   return out;
@@ -48,7 +48,7 @@ export function assembleLaunchScript(opts: {
   const qOut = shQuote(runCtx.remoteOutputDir);
   const qPid = shQuote(`${runCtx.remoteRunDir}/train.pid`);
   const qExit = shQuote(`${runCtx.remoteRunDir}/train.exit`);
-  const qTermMarker = shQuote(`${runCtx.remoteRunDir}/.nova_term_requested`);
+  const qTermMarker = shQuote(`${runCtx.remoteRunDir}/.stelaxis_term_requested`);
   const envBlock = renderEnvExports(envVars).join('\n');
 
   return `#!/usr/bin/env bash

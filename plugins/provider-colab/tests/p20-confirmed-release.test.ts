@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { ComputeConfirmedRelease } from '@nova/plugin-sdk';
+import type { ComputeConfirmedRelease } from '@stelaxis/plugin-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import { SlotLock, type AccountStore } from '../src/accountStore.js';
 import { ColabCostGuard, type CostGuardDeps } from '../src/costGuard.js';
@@ -19,7 +19,7 @@ const session: ComputeConfirmedRelease['session'] = {
 
 async function withLedger(exercise: (ledger: ColabLedgerStore, dir: string) => Promise<void>) {
   const parent = fs.realpathSync(os.tmpdir());
-  const prefix = 'nova-p20-colab-stop-';
+  const prefix = 'stelaxis-p20-colab-stop-';
   const dir = fs.mkdtempSync(path.join(parent, prefix));
   try {
     await exercise(new ColabLedgerStore(dir), dir);

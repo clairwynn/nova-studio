@@ -1,4 +1,4 @@
-import type { AcquireGpuRequest, ComputeSession, GpuTier, PortForwardInfo } from '@nova/plugin-sdk';
+import type { AcquireGpuRequest, ComputeSession, GpuTier, PortForwardInfo } from '@stelaxis/plugin-sdk';
 import type { AccountCooldownTracker, AccountRoutingInput, AccountRoutingResult } from './accountRouter.js';
 import type { AccountStore, SavedAccountMeta } from './accountStore.js';
 import type { ColabExecRunner } from './execRunner.js';
@@ -20,7 +20,7 @@ export interface ProvisionerDeps {
   accounts: AccountStore;
   ledger: ColabLedgerStore;
   execRunner: ColabExecRunner;
-  onStopSession: (target: Pick<ComputeSession, 'name' | 'endpoint' | 'accountId'>) => Promise<void>;
+  onStopSession: (target: Pick<ComputeSession, 'name' | 'endpoint' | 'accountId'>, hardware: string) => Promise<void>;
   onChange: () => void;
   getAccountUsage?: (accountId: string) => AccountUsageSnapshot | null;
   refreshUsage?: () => Promise<void>;
@@ -68,16 +68,10 @@ export function buildColabNewArgs(req: { sessionName: string; hardware: GpuTier;
   return args;
 }
 
-const G4_TIER_RE = /(?:^|[^A-Z0-9])(?:G4|RTX[\s_-]*PRO[\s_-]*6000)(?:$|[^A-Z0-9])/;
-
-export function isG4Tier(hardware?: string, accelerator?: string): boolean {
-  const hw = (hardware ?? '').trim().toUpperCase();
-  const acc = (accelerator ?? '').trim().toUpperCase();
-  return hw === 'G4' || G4_TIER_RE.test(hw) || G4_TIER_RE.test(acc);
-}
+export { isG4Tier } from './sessionProtection.js';
 
 export function extractStateEndpoint(stdout: string): string | null {
-  return stdout.match(/NOVA_STATE_EP:(\S+)/)?.[1] ?? null;
+  return stdout.match(/STELAXIS_STATE_EP:(\S+)/)?.[1] ?? null;
 }
 
 export function verifyAllocatedAssignment(opts: {
@@ -189,7 +183,8 @@ export function evaluateAccountPreAlloc(opts: {
   maxConcurrentSessions: number;
   cooldownActive: boolean;
 }): PreAllocAccountCheck {
-  if (!opts.usage || opts.usage.balanceCu === null || !Number.isFinite(opts.usage.balanceCu) || opts.usage.balanceCu < 0 || opts.usage.stale) {
+  if (!opts.usage || opts.usage.accountId !== opts.accountId || opts.usage.balanceCu === null ||
+      !Number.isFinite(opts.usage.balanceCu) || opts.usage.balanceCu < 0 || opts.usage.stale !== false) {
     return { ok: false, status: 400, error: '当前账号 CU 余额未知或已过期，已拦截开卡（请先刷新额度后再试）', switchable: true };
   }
   if (opts.usage.balanceCu <= opts.effectiveMinBalanceCu) {
@@ -224,7 +219,7 @@ export function buildRoutingInputForAccounts(opts: {
       return {
         id,
         balanceCu: snap ? snap.balanceCu : null,
-        usageStale: snap ? snap.stale : false,
+        usageStale: !snap || snap.accountId !== id || snap.stale,
         activeSessions: countAccountActiveSessions(
           id,
           opts.managed,

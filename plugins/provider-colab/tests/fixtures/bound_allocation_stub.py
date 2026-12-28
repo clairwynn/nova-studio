@@ -22,7 +22,7 @@ beta = {**alpha, "refresh_token": "SYNTHETIC_BETA_CREDENTIAL"}
 foreign_bearer = "SYNTHETIC_FOREIGN_BEARER"
 slot = beta if mode == "wrong-slot-before" else alpha
 
-helper = module("nova_account_helper")
+helper = module("stelaxis_account_helper")
 stored = {**alpha, "token": foreign_bearer, "expiry": "2999-01-01T00:00:00Z", "rapt_token": foreign_bearer}
 helper.read_account = lambda account_id: json.dumps(stored) if account_id == "acct-alpha" else None
 helper.read_slot = lambda: json.dumps(slot)

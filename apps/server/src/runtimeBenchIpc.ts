@@ -1,14 +1,14 @@
 import { createHook } from 'node:async_hooks';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
-import type { NovaServerContext } from './app.js';
+import type { StelaxisServerContext } from './app.js';
 
 export const benchRunId = 'p20-bench-run';
 
 interface TimerSnapshot { count: number; stacks?: string[]; }
 
 export function trackRuntimeBenchTimers(): (() => TimerSnapshot) | undefined {
-  if (process.env.NOVA_RUNTIME_BENCH !== '1' || typeof process.send !== 'function') return undefined;
-  const trace = process.env.NOVA_RUNTIME_BENCH_TRACE === '1';
+  if (process.env.STELAXIS_RUNTIME_BENCH !== '1' || typeof process.send !== 'function') return undefined;
+  const trace = process.env.STELAXIS_RUNTIME_BENCH_TRACE === '1';
   const timers = new Map<number, string | undefined>();
   const hook = createHook({
     init: (id, type) => {
@@ -23,7 +23,7 @@ export function trackRuntimeBenchTimers(): (() => TimerSnapshot) | undefined {
   });
 }
 
-function stats(context: NovaServerContext, timerSnapshot: () => TimerSnapshot) {
+function stats(context: StelaxisServerContext, timerSnapshot: () => TimerSnapshot) {
   const timers = timerSnapshot();
   const resources: Record<string, number> = {};
   for (const kind of process.getActiveResourcesInfo()) resources[kind] = (resources[kind] ?? 0) + 1;
@@ -52,7 +52,7 @@ function readRequest(value: unknown): Request | null {
 }
 
 /** Test controls are on the parent-owned IPC channel. No HTTP routes are added. */
-export function attachRuntimeBenchIpc(context: NovaServerContext, timerCount: (() => TimerSnapshot) | undefined): void {
+export function attachRuntimeBenchIpc(context: StelaxisServerContext, timerCount: (() => TimerSnapshot) | undefined): void {
   if (!timerCount) return;
   const countTimers = timerCount;
   let logs = 0;

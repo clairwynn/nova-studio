@@ -1,9 +1,9 @@
 import type { FastifyInstance } from 'fastify';
-import type { NovaDatabase, PluginManager } from '@nova/core';
+import type { StelaxisDatabase, PluginManager } from '@stelaxis/core';
 
 interface RunSearchDependencies {
   app: FastifyInstance;
-  db: NovaDatabase;
+  db: StelaxisDatabase;
   plugins: Pick<PluginManager, 'getPlugin'>;
 }
 
@@ -13,7 +13,7 @@ interface RunSearchHit {
   startedAt: number;
 }
 
-function searchRuns(db: NovaDatabase, pluginId: string, query: string, limit: number): RunSearchHit[] {
+function searchRuns(db: StelaxisDatabase, pluginId: string, query: string, limit: number): RunSearchHit[] {
   const words = query.split(/\s+/u).filter(Boolean);
   const matches = words.map(() => ' AND (instr(lower(title), lower(?)) > 0 OR instr(lower(id), lower(?)) > 0)').join('');
   const sql = 'SELECT id, title, started_at AS startedAt FROM runs'

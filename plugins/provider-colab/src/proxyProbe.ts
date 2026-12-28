@@ -60,7 +60,7 @@ export async function probeGoogleFromWsl(distro: string, proxyUrl?: string): Pro
   CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 4 ${proxyArgs} https://oauth2.googleapis.com/tokeninfo 2>/dev/null || true)
   CODE="\${CODE##*$'\n'}"
   case "$CODE" in
-    2??|3??|4??) echo "NOVA_NET_OK:$CODE"; exit 0 ;;
+    2??|3??|4??) echo "STELAXIS_NET_OK:$CODE"; exit 0 ;;
   esac
   exit 1
 else
@@ -68,12 +68,12 @@ else
   python3 -c 'import urllib.request, urllib.error
 try:
     urllib.request.urlopen("https://oauth2.googleapis.com/tokeninfo", timeout=4)
-    print("NOVA_NET_OK:200")
+    print("STELAXIS_NET_OK:200")
 except urllib.error.HTTPError as e:
-    print(f"NOVA_NET_OK:{e.code}")' 2>/dev/null
+    print(f"STELAXIS_NET_OK:{e.code}")' 2>/dev/null
 fi`;
   const r = await runWslScript(distro, script, { timeoutMs: 8_000 });
-  return r.ok && r.stdout.includes('NOVA_NET_OK:');
+  return r.ok && r.stdout.includes('STELAXIS_NET_OK:');
 }
 
 export function defaultSleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {

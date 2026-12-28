@@ -1,10 +1,10 @@
 import type {
   PluginCategory, PluginDescriptor, PluginGroup,
   PluginGroupSummary, PluginManifest, RunStatus, SidebarNavItem,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 
 export interface PluginCompatibility {
-  api: 'native-v2' | 'compat-v1';
+  api: 'native-v3' | 'native-v2' | 'compat-v1';
   settings: 'unknown' | 'current' | 'migration-pending' | 'newer-settings';
 }
 
@@ -32,7 +32,7 @@ export type MainTrackStatus = 'active' | 'hidden' | 'no-nav' | 'disabled' | 'err
 
 export interface MainTrackEntry {
   id: MainTrackId;
-  title: '云端炼丹' | '云端 ComfyUI';
+  title: '训练' | 'ComfyUI';
   subtitle: string;
   available: boolean;
   status: MainTrackStatus;
@@ -45,7 +45,7 @@ export interface MainTrackEntry {
 export interface SummarizedDescription { short: string; truncated: boolean; full: string; }
 
 const LABELS: Record<PluginGroup, string> = {
-  training: '炼丹', comfyui: 'ComfyUI', storage: '存储',
+  training: '训练', comfyui: 'ComfyUI', storage: '存储',
   compute: '算力', automation: '自动化', system: '系统',
 };
 const S_LABELS: Record<PluginGroup, string> = { ...LABELS, storage: '模型与存储' };
@@ -87,7 +87,13 @@ export const PLUGIN_GROUP_LABELS = LABELS;
 export const SIDEBAR_GROUP_LABELS = S_LABELS;
 export const SIDEBAR_GROUP_ORDER: readonly PluginGroup[] = ORDER;
 export const PLUGIN_FILTER_GROUP_ORDER: readonly PluginGroup[] = ['training', 'comfyui', 'compute', 'storage', 'automation', 'system'];
-export const isActiveRunStatus = (s: RunStatus): boolean => Boolean(s && !['idle', 'completed', 'stopped', 'failed'].includes(s));
+// Keep the browser independent of the SDK's Zod runtime and check every SDK state at compile time.
+const ACTIVE_STATES: Record<RunStatus, boolean> = {
+  idle: false, preflight: true, downloading: true, grabbing: true, mounting: true, awaiting_auth: true,
+  uploading: true, installing: true, running: true, paused: false, finishing: true, cancelling: true,
+  completed: false, stopped: false, failed: false,
+};
+export const isActiveRunStatus = (s: RunStatus): boolean => ACTIVE_STATES[s] === true;
 export const resolvePluginGroupFallback = groupOf;
 export const summarizeDescription = sumDesc;
 
@@ -146,7 +152,7 @@ export const resolveMainTracks = (
       : wls[0] ? ['disabled', '未启用', wls[0]]
       : ['missing', `未安装${LABELS[id]}插件`];
     return {
-      id, title: `云端${id === 'comfyui' ? ' ' : ''}${LABELS[id]}` as '云端炼丹' | '云端 ComfyUI',
+      id, title: id === 'training' ? '训练' : 'ComfyUI',
       subtitle, available: Boolean(nav), status, navPath: nav?.path ?? null,
       fallbackPath: `/plugins?group=${id}`,
       ...(p && { pluginName: p.manifest.name }),
@@ -154,3 +160,12 @@ export const resolveMainTracks = (
     };
   });
 };
+
+export function resolveLibraryEntry(plugins: readonly PluginDescriptor[], navigation?: readonly SidebarNavItem[]) {
+  const candidates = plugins.filter(p => p.manifest.category === 'dataset' && p.manifest.entry?.client
+    && navOf(p).some(n => !n.hiddenInSidebar));
+  const dataNav = getVisibleNavs(plugins,navigation).find(n => n.category === 'dataset'
+    && candidates.some(p => n.pluginId === p.manifest.id));
+  const datasets = candidates.find(p => p.manifest.id === dataNav?.pluginId) ?? candidates[0];
+  return { datasets, dataNav };
+}

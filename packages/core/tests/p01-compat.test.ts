@@ -5,19 +5,19 @@ import {
   ACTIVE_RUN_STATUSES, TERMINAL_RUN_STATUSES, PARAM_CONFLICT_MESSAGE_MAX_LENGTH,
   ModelProfileSchema, PluginManifestSchema, estimateModelProfileVram,
   isActiveRunStatus, isTerminalRunStatus,
-  type NovaEvent, type PluginManifestInput, type RunStatus,
+  type StelaxisEvent, type PluginManifestInput, type RunStatus,
   type StorageCloudProvider, type WorkflowAutomationPort,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  CoreCapabilityRegistry, EventBus, NovaDatabase,
+  CoreCapabilityRegistry, EventBus, StelaxisDatabase,
   PluginInUseError, PluginManager, RunOrchestrator,
 } from '../src/index.js';
 
 const tmpDirs: string[] = [];
 
 function makeTmpDir(): string {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-p01-compat-'));
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-p01-compat-'));
   tmpDirs.push(d);
   return d;
 }
@@ -53,13 +53,13 @@ function createFixturePlugin(parentDir: string, manifest: Record<string, unknown
   const id = String(manifest.id);
   const dir = path.join(parentDir, id);
   fs.mkdirSync(path.join(dir, 'dist'), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'nova.plugin.json'), JSON.stringify(manifest));
+  fs.writeFileSync(path.join(dir, 'stelaxis.plugin.json'), JSON.stringify(manifest));
   fs.writeFileSync(path.join(dir, 'dist', 'server.mjs'), serverCode);
   return dir;
 }
 
-describe('P01 external @nova/plugin-sdk consumption & CoreCapabilityRegistry v2 slots', () => {
-  it('consumes @nova/plugin-sdk v2 exports cleanly from external package @nova/core', () => {
+describe('P01 external @stelaxis/plugin-sdk consumption & CoreCapabilityRegistry v2 slots', () => {
+  it('consumes @stelaxis/plugin-sdk v2 exports cleanly from external package @stelaxis/core', () => {
     expect(PARAM_CONFLICT_MESSAGE_MAX_LENGTH).toBe(60);
     expect(ACTIVE_RUN_STATUSES).toContain('preflight');
     expect(ACTIVE_RUN_STATUSES).toContain('downloading');
@@ -177,7 +177,7 @@ describe('P01 PluginManager v1/v2 loading, activation priority & auto-dispose', 
       createFixturePlugin(builtinDir, manifest, d.code);
     }
 
-    const db = new NovaDatabase(':memory:');
+    const db = new StelaxisDatabase(':memory:');
     const events = new EventBus();
     const registry = new CoreCapabilityRegistry();
     const runs = new RunOrchestrator(db, events);
@@ -188,7 +188,7 @@ describe('P01 PluginManager v1/v2 loading, activation priority & auto-dispose', 
 
     const order: string[] = [];
     const bodies = new Map<string, string | undefined>();
-    const v2Seen: NovaEvent['type'][] = [];
+    const v2Seen: StelaxisEvent['type'][] = [];
     events.on('notification', (ev) => { order.push(ev.title); bodies.set(ev.title, ev.body); });
     events.on('storage.cache.changed', (ev) => v2Seen.push(ev.type));
     events.on('workflow.queue.updated', (ev) => v2Seen.push(ev.type));
@@ -234,7 +234,7 @@ describe('P01 RunOrchestrator preflight/downloading 409 lock & terminal anti-reg
     createFixturePlugin(builtinDir, { id: 'ext.runner', name: 'Runner', version: '2.0.0', apiVersion: '2', category: 'workload', entry: { server: './dist/server.mjs' } }, 'export default { activate() {} };');
     createFixturePlugin(builtinDir, { id: 'ext.prov', name: 'Prov', version: '1.0.0', apiVersion: '1', category: 'compute-provider', entry: { server: './dist/server.mjs' } }, 'export default { activate() {} };');
 
-    const db = new NovaDatabase(':memory:');
+    const db = new StelaxisDatabase(':memory:');
     const events = new EventBus();
     const runs = new RunOrchestrator(db, events);
     const pm = new PluginManager(

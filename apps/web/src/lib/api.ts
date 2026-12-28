@@ -64,6 +64,6 @@ export async function downloadPluginDiagnostics(id: string): Promise<void> {
   const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2) + '\n'], { type: 'application/json' }));
   const link = document.createElement('a');
   link.href = url;
-  link.download = `nova-${id}-diagnostics.json`;
+  link.download = `stelaxis-${id}-diagnostics.json`;
   try { link.click(); } finally { setTimeout(() => URL.revokeObjectURL(url), 0); }
 }

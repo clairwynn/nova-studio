@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
-import type { SettingsField } from '@nova/plugin-sdk';
+import type { SettingsField } from '@stelaxis/plugin-sdk';
 
 const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src');
 
@@ -141,7 +141,7 @@ describe('InfoTooltip keyboard focus/blur/Escape & Modal Esc isolation', () => {
       const btn = findNodes(tip, (n) => n.type === 'button')[0]!;
       const bubble = findNodes(tip, (n) => n.props?.role === 'tooltip')[0]!;
       expect([btn.props?.['aria-expanded'], btn.props?.['aria-describedby'], textOf(bubble)]).toEqual([true, bubble.props?.id, '气泡说明正文']);
-      expect((bubble.props?.style as Record<string, unknown>).background).toBe('var(--nova-surface-elevated)');
+      expect((bubble.props?.style as Record<string, unknown>).background).toBe('var(--stelaxis-surface-elevated)');
 
       const esc1 = win.dispatch('keydown', makeEvent({ key: 'Escape' }));
       expect([esc1.defaultPrevented, esc1.propagationStopped, esc1.immediateStopped, modalCloses]).toEqual([true, true, true, 0]);

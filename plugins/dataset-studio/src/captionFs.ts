@@ -247,7 +247,7 @@ export function assertSafeCaptionTarget(datasetDir: string, capPath: string): vo
 export function writeCaptionAtomically(datasetDir: string, capPath: string, content: string | Buffer): void {
   assertSafeCaptionTarget(datasetDir, capPath);
   const parentDir = path.dirname(capPath);
-  const tmpName = `.nova-cap-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.tmp`;
+  const tmpName = `.stelaxis-cap-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.tmp`;
   const tmpPath = path.join(parentDir, tmpName);
   const payload = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
   let fd: number | null = null;

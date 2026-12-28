@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Plus, ExternalLink, Copy, X, AlertTriangle } from 'lucide-react';
-import type { ComputeSession, PluginClientHost, PortForwardInfo } from '@nova/plugin-sdk';
+import type { ComputeSession, PluginClientHost, PortForwardInfo } from '@stelaxis/plugin-sdk';
 import { ProviderActionDialog } from './ProviderActionDialog.js';
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, InfoTooltip, Input, Modal, Select, StatusDot } from '@nova/ui';
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, InfoTooltip, Input, Modal, Select, StatusDot } from '@stelaxis/ui';
 
 interface TunnelsTabProps {
   host: PluginClientHost;
@@ -64,7 +64,7 @@ export const TunnelsTab: React.FC<TunnelsTabProps> = ({
             }
           />
         ) : (
-          <div className="divide-y" style={{ borderColor: 'var(--nova-border)' }}>
+          <div className="divide-y" style={{ borderColor: 'var(--stelaxis-border)' }}>
             {forwards.map((f) => (
               <div key={f.localPort} className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-1">
@@ -74,7 +74,7 @@ export const TunnelsTab: React.FC<TunnelsTabProps> = ({
                       pulse={f.state === 'starting' || f.state === 'reconnecting'}
                     />
                     <span className="font-semibold">{f.url}</span>
-                    <span style={{ color: 'var(--nova-text-muted)' }}>
+                    <span style={{ color: 'var(--stelaxis-text-muted)' }}>
                       → {f.sessionName}:{f.remotePort}
                     </span>
                     {f.health && f.health !== 'unknown' ? (
@@ -82,11 +82,11 @@ export const TunnelsTab: React.FC<TunnelsTabProps> = ({
                     ) : null}
                   </div>
                   {f.error ? (
-                    <div className="text-[11px]" style={{ color: 'var(--nova-red)' }}>
+                    <div className="text-[11px]" style={{ color: 'var(--stelaxis-red)' }}>
                       {f.error}
                     </div>
                   ) : f.healthPath ? (
-                    <div className="text-[11px] font-mono" style={{ color: 'var(--nova-text-muted)' }}>
+                    <div className="text-[11px] font-mono" style={{ color: 'var(--stelaxis-text-muted)' }}>
                       健康检查：{f.healthPath}
                     </div>
                   ) : null}
@@ -251,7 +251,7 @@ export const NewForwardModal: React.FC<{
         </div>
 
         {isReserved ? (
-          <div style={{ background: 'rgba(255,59,48,0.09)', color: 'var(--nova-red)' }} className="rounded-xl p-2.5 text-xs flex items-center gap-2">
+          <div style={{ background: 'rgba(255,59,48,0.09)', color: 'var(--stelaxis-red)' }} className="rounded-xl p-2.5 text-xs flex items-center gap-2">
             <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
             <span>端口 8080 为保留端口，禁止转发</span>
           </div>
@@ -264,7 +264,7 @@ export const NewForwardModal: React.FC<{
           </div>
           <Input value={healthPath} onChange={(e) => setHealthPath(e.target.value)} placeholder="/health" className="font-mono" />
           {!healthValid ? (
-            <div className="text-[11px]" style={{ color: 'var(--nova-red)' }}>
+            <div className="text-[11px]" style={{ color: 'var(--stelaxis-red)' }}>
               须以单个 / 开头且不含非法字符
             </div>
           ) : null}

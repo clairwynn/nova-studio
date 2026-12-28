@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { ComputeProvider, ComputeSession } from '@nova/plugin-sdk';
+import type { ComputeProvider, ComputeSession } from '@stelaxis/plugin-sdk';
 import { buildBashArtifactFilterSnippet, classifyArtifactPath, computeFileSha256, DELIVERABLE_WEIGHT_EXTS, isUnchangedResumeInput, normalizeArtifactRelPath, parseWeightStep, type WeightFingerprint } from './artifactPolicy.js';
 import { FORBIDDEN_STAGE_RE, isAllowedSampleRelPath, isSmokeArtifactPath, sanitizeDeliveryRelPath, SMOKE_ERE } from './deliveryArtifactPaths.js';
 import { isDownloadNonEmpty, shQuote } from './policy.js';
@@ -10,8 +10,8 @@ import { isDownloadNonEmpty, shQuote } from './policy.js';
 export { isSmokeArtifactPath, sanitizeDeliveryRelPath } from './deliveryArtifactPaths.js';
 
 export const DELIVERY_CHUNK_BYTES = 12 * 1024 * 1024;
-export const DELIVERY_STAGE_PREFIX = '.nova-delivery-stage-';
-const [INVENTORY_PREFIX, SHA256_RE, COPY_BUF_BYTES, MAX_SCAN_DEPTH] = ['NOVA_DELIVERY_INVENTORY:', /^[0-9a-f]{64}$/i, 256 * 1024, 16];
+export const DELIVERY_STAGE_PREFIX = '.stelaxis-delivery-stage-';
+const [INVENTORY_PREFIX, SHA256_RE, COPY_BUF_BYTES, MAX_SCAN_DEPTH] = ['STELAXIS_DELIVERY_INVENTORY:', /^[0-9a-f]{64}$/i, 256 * 1024, 16];
 export type DeliveryFileKind = 'weight' | 'log' | 'sample';
 export type DeliveryStagingErrorCode = 'LOW_DISK_SPACE' | 'ABORTED' | 'NO_VALID_WEIGHTS' | 'INVENTORY_FAILED' | 'DOWNLOAD_FAILED' | 'SIZE_MISMATCH' | 'HASH_MISMATCH' | 'CORRUPT_WEIGHT' | 'INVALID_PATH' | 'INCOMPLETE_ARTIFACTS';
 export interface RemoteDeliveryFileEntry { relPath: string; remotePath: string; kind: DeliveryFileKind; bytes: number; sha256: string; }
@@ -57,13 +57,13 @@ export function buildRemoteDeliveryInventoryScript(opts: { remoteOutputDir: stri
     `set -euo pipefail\nS=${shQuote(opts.remoteOutputDir)};R=${shQuote(opts.remoteRunDir ?? '')};RF=${shQuote(cleanResume)}\n[ "$S" = / ]||S="\${S%/}";[ -z "$R" ]||[ "$R" = / ]||R="\${R%/}";echo '${INVENTORY_PREFIX}BEGIN'`,
     `inventory_error(){ printf '${INVENTORY_PREFIX}ERROR:%s\\n' "$1";exit 1; }\n[ -d "$S" ]&&[ ! -L "$S" ]||inventory_error 'remote artifact directory is unavailable'`,
     buildBashArtifactFilterSnippet(),
-    `_SMK=${shQuote(SMOKE_ERE)}\nnova_is_smoke_rel(){ local l="\${1,,}" g b s _d;l="\${l#./}";IFS=/ read -ra _d<<<"$l";for g in "\${_d[@]}";do [ -n "$g" ]&&[[ "$g" =~ $_SMK ]]&&return 0;done;b="\${l##*/}";s="\${b%.*}";[[ "$s" =~ $_SMK ]];}`,
+    `_SMK=${shQuote(SMOKE_ERE)}\nstelaxis_is_smoke_rel(){ local l="\${1,,}" g b s _d;l="\${l#./}";IFS=/ read -ra _d<<<"$l";for g in "\${_d[@]}";do [ -n "$g" ]&&[[ "$g" =~ $_SMK ]]&&return 0;done;b="\${l##*/}";s="\${b%.*}";[[ "$s" =~ $_SMK ]];}`,
     'has(){ command -v "$1" >/dev/null 2>&1;};nh(){ local o="${1,,}";o="${o//[^0-9a-f]/}";[[ "$o" =~ ^[0-9a-f]{64}$ ]]&&printf %s "$o";}\nnsz(){ local z;z=$(wc -c < "$1" 2>/dev/null||true);z="${z//[^0-9]/}";printf %s "$z";}',
     'nsha(){ local f="$1" h="" c;for c in "sha256sum --" "shasum -a 256 --";do if has ${c%% *};then h=$($c "$f" 2>/dev/null||true);nh "${h%% *}"&&return 0;fi;done;if has openssl;then h=$(openssl dgst -sha256 < "$f" 2>/dev/null||true);nh "${h##* }"&&return 0;fi;for p in python3 python;do if has "$p";then h=$("$p" -I -c \'import hashlib,sys;h=hashlib.sha256();f=open(sys.argv[1],"rb");[h.update(b)for b in iter(lambda:f.read(65536),b"")];print(h.hexdigest())\' "$f" 2>/dev/null||true);nh "$h"&&return 0;fi;done;return 1;}',
     'inventory_fingerprint(){ sz=$(nsz "$1");sh=$(nsha "$1")||inventory_error "cannot hash artifact: $1";[[ "$sz" =~ ^[0-9]+$ ]]&&[ "$sz" -gt 0 ]||inventory_error "artifact is empty or unreadable: $1"; }',
     `L=$(mktemp)\ntrap 'rm -f -- "$L"' EXIT\n(cd "$S"&&find . -type f -print0|sort -z) >"$L"||inventory_error 'cannot enumerate remote artifacts'`,
-    `while IFS= read -r -d '' rr;do rel="\${rr#./}";[ -n "$rel" ]||continue;f="$S/$rel";[ ! -L "$f" ]&&[ -f "$f" ]||inventory_error "artifact changed during inventory: $rel"\nif nova_is_smoke_rel "$rel";then echo "${INVENTORY_PREFIX}SKIPPED:smoke:$rel";continue;fi;lc="\${rel,,}";case "$lc" in`,
-    `*.safetensors|*.ckpt|*.pt) nova_is_model_rel "$rel"||{ echo "${INVENTORY_PREFIX}SKIPPED:non_model:$rel";continue;};inventory_fingerprint "$f";if [ -n "$RF" ]&&[ "$sh" = "$RF" ];then echo "${INVENTORY_PREFIX}SKIPPED:resume:$rel";continue;fi;echo "${INVENTORY_PREFIX}FILE:weight:$sz:$sh:$rel";;`,
+    `while IFS= read -r -d '' rr;do rel="\${rr#./}";[ -n "$rel" ]||continue;f="$S/$rel";[ ! -L "$f" ]&&[ -f "$f" ]||inventory_error "artifact changed during inventory: $rel"\nif stelaxis_is_smoke_rel "$rel";then echo "${INVENTORY_PREFIX}SKIPPED:smoke:$rel";continue;fi;lc="\${rel,,}";case "$lc" in`,
+    `*.safetensors|*.ckpt|*.pt) stelaxis_is_model_rel "$rel"||{ echo "${INVENTORY_PREFIX}SKIPPED:non_model:$rel";continue;};inventory_fingerprint "$f";if [ -n "$RF" ]&&[ "$sh" = "$RF" ];then echo "${INVENTORY_PREFIX}SKIPPED:resume:$rel";continue;fi;echo "${INVENTORY_PREFIX}FILE:weight:$sz:$sh:$rel";;`,
     `*.png|*.jpg|*.jpeg|*.webp) case "/$lc/" in */.*|*/tmp/*|*/temp/*|*/cache/*|*/__pycache__/*|*/optimizer_state/*|*/optimizer_states/*|*/resume_inputs/*) echo "${INVENTORY_PREFIX}SKIPPED:sample:$rel";continue;;esac;inventory_fingerprint "$f";echo "${INVENTORY_PREFIX}FILE:sample:$sz:$sh:$rel";;`,
     `esac;done < "$L"\nF="\${R:-$S}/train.log"\nif [ ! -L "$F" ]&&[ -f "$F" ];then inventory_fingerprint "$F";echo "${INVENTORY_PREFIX}LOG:$sz:$sh:$F";fi\necho '${INVENTORY_PREFIX}END'`,
   ].join('\n');
@@ -151,13 +151,13 @@ async function downloadEntryIntoStaging(opts: DownloadAndVerifyDeliveryStagingOp
   }
   const totalChunks = Math.ceil(entry.bytes / chunkBytes), tid = crypto.randomBytes(4).toString('hex');
   const rBase = opts.remoteRunDir?.trim() || path.posix.dirname(opts.remoteOutputDir.replace(/\/+$/, ''));
-  const remotePrefix = `${rBase && rBase !== '/' && rBase !== '.' ? rBase.replace(/\/+$/, '') : '/tmp'}/.nova_dl_chunk_${tid}_`, partsDir = path.join(stagingDir, '.chunks');
+  const remotePrefix = `${rBase && rBase !== '/' && rBase !== '.' ? rBase.replace(/\/+$/, '') : '/tmp'}/.stelaxis_dl_chunk_${tid}_`, partsDir = path.join(stagingDir, '.chunks');
   let destFd = -1;
   try {
-    const splitRes = await opts.provider.exec(opts.session, `set -euo pipefail\nsplit -b ${chunkBytes} -d -a 4 ${shQuote(entry.remotePath)} ${shQuote(remotePrefix)}\nls -1 ${shQuote(remotePrefix)}* | wc -l | awk '{print "NOVA_SPLIT_PARTS:"$1}'`, { timeoutMs: 180_000, signal: opts.signal });
+    const splitRes = await opts.provider.exec(opts.session, `set -euo pipefail\nsplit -b ${chunkBytes} -d -a 4 ${shQuote(entry.remotePath)} ${shQuote(remotePrefix)}\nls -1 ${shQuote(remotePrefix)}* | wc -l | awk '{print "STELAXIS_SPLIT_PARTS:"$1}'`, { timeoutMs: 180_000, signal: opts.signal });
     if (opts.signal?.aborted) throw new StageError('ABORTED', '产物分片下载已中止');
     if (!splitRes.ok) throw new StageError('DOWNLOAD_FAILED', `远端分片切分失败（${entry.relPath}）：${splitRes.error || splitRes.stderr}`);
-    const pm = /NOVA_SPLIT_PARTS:(\d+)/.exec(splitRes.stdout ?? '');
+    const pm = /STELAXIS_SPLIT_PARTS:(\d+)/.exec(splitRes.stdout ?? '');
     if (pm && Number(pm[1]) !== totalChunks) throw new StageError('SIZE_MISMATCH', `远端分片数量异常（期望 ${totalChunks}，实际 ${pm[1]}）`);
     fs.mkdirSync(partsDir, { recursive: true }); destFd = fs.openSync(targetPath, 'w');
     for (let i = 0, transferred = 0; i < totalChunks; i += 1) {

@@ -1,12 +1,12 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
-import type { RemoteTrainContext, TrainJobSpec } from '@nova/plugin-sdk';
+import type { RemoteTrainContext, TrainJobSpec } from '@stelaxis/plugin-sdk';
 import { shQuote } from './security.js';
 import { buildSmokeStepHooksPy } from './smokeStepHooksPy.js';
 
-export const SMOKE_RESULT_PREFIX = '__NOVA_SMOKE_RESULT__';
-export const INTERNAL_SMOKE_PROBE_ID_KEY = '__novaSmokeProbeId';
-export const HEADLESS_ENGINE_ID = 'nova.engine-headless-lora';
+export const SMOKE_RESULT_PREFIX = '__STELAXIS_SMOKE_RESULT__';
+export const INTERNAL_SMOKE_PROBE_ID_KEY = '__stelaxisSmokeProbeId';
+export const HEADLESS_ENGINE_ID = 'stelaxis.engine-headless-lora';
 
 const SAFE_PROBE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const UNSAFE_PATH_RE = /[\u0000\r\n]/;
@@ -79,11 +79,11 @@ function buildConfigRewritePy(probeId: string, smokeOut: string): string {
     'if not torch.cuda.is_available(): raise RuntimeError("CUDA GPU unavailable")',
     'props = torch.cuda.get_device_properties(0) if hasattr(torch.cuda, "get_device_properties") else None',
     'gpu_name = str(getattr(props, "name", "cuda:0") if props is not None else "cuda:0").encode("ascii", "backslashreplace").decode("ascii")',
-    `job, probe_id, smoke_out_dir = os.environ["NOVA_JOB"], os.environ.get("NOVA_SMOKE_ID") or ${pyStr(probeId)}, os.environ.get("NOVA_SMOKE_OUT") or ${pyStr(smokeOut)}`,
+    `job, probe_id, smoke_out_dir = os.environ["STELAXIS_JOB"], os.environ.get("STELAXIS_SMOKE_ID") or ${pyStr(probeId)}, os.environ.get("STELAXIS_SMOKE_OUT") or ${pyStr(smokeOut)}`,
     'safe_job = "".join("_" if ch in "/\\\\\\r\\n\\t" else ch for ch in job).replace("..", "_").strip() or "job"',
-    'with open(os.environ["NOVA_CFG"], "r", encoding="utf-8") as f: doc = yaml.safe_load(f)',
+    'with open(os.environ["STELAXIS_CFG"], "r", encoding="utf-8") as f: doc = yaml.safe_load(f)',
     'if not isinstance(doc, dict): raise RuntimeError("Invalid job_config.yaml root object")',
-    'cfg = doc.get("config") if isinstance(doc.get("config"), dict) else {}; doc["config"], cfg["name"] = cfg, f"__nova_smoke__{safe_job}__{probe_id}"',
+    'cfg = doc.get("config") if isinstance(doc.get("config"), dict) else {}; doc["config"], cfg["name"] = cfg, f"__stelaxis_smoke__{safe_job}__{probe_id}"',
     'strip_keys = ("drive_output_dir", "drive_dir", "drive_folder", "sync_to_drive", "output_dir", "output_folder", "push_to_hub", "hf_repo_id", "resume_checkpoint", "resume_path", "resume_from")',
     'for k in strip_keys + ("training_folder", "auto_resume", "resume_from_checkpoint"): cfg.pop(k, None)',
     'procs = cfg.get("process")',
@@ -97,7 +97,7 @@ function buildConfigRewritePy(probeId: string, smokeOut: string): string {
     '    sample["sample_every"], sample["prompts"] = 999999999, []; sample.pop("sample_at_first", None)',
     '    save.update({"save_every": 1000000, "max_step_saves_to_keep": 0, "save_final": False, "save_on_exit": False})',
     '    for k in strip_keys: proc.pop(k, None); train.pop(k, None); save.pop(k, None)',
-    'with open(os.environ["NOVA_SMOKE_CFG"], "w", encoding="utf-8") as f: yaml.safe_dump(doc, f, sort_keys=False)',
+    'with open(os.environ["STELAXIS_SMOKE_CFG"], "w", encoding="utf-8") as f: yaml.safe_dump(doc, f, sort_keys=False)',
     'print(f"[smoke] GPU={gpu_name} probe={probe_id} job={safe_job.encode(\'ascii\', \'backslashreplace\').decode(\'ascii\')} target_steps=1", flush=True)',
   ].join('\n');
 }
@@ -107,8 +107,8 @@ function buildSmokeExecPy(): string {
     'import json, os, runpy, sys, time, torch, yaml',
     buildSmokeStepHooksPy(),
     'if not torch.cuda.is_available(): raise RuntimeError("CUDA GPU unavailable")',
-    'smoke_cfg, smoke_out_dir, smoke_result_path = os.environ["NOVA_SMOKE_CFG"], os.environ["NOVA_SMOKE_OUT"], os.environ["NOVA_SMOKE_RESULT"]',
-    'run_id, probe_id, engine_id = os.environ["NOVA_RUN_ID"], os.environ["NOVA_SMOKE_ID"], os.environ["NOVA_ENGINE_ID"]',
+    'smoke_cfg, smoke_out_dir, smoke_result_path = os.environ["STELAXIS_SMOKE_CFG"], os.environ["STELAXIS_SMOKE_OUT"], os.environ["STELAXIS_SMOKE_RESULT"]',
+    'run_id, probe_id, engine_id = os.environ["STELAXIS_RUN_ID"], os.environ["STELAXIS_SMOKE_ID"], os.environ["STELAXIS_ENGINE_ID"]',
     'if smoke_result_path and os.path.exists(smoke_result_path): os.remove(smoke_result_path)',
     'def _emit(rec):',
     '    payload = json.dumps(rec, ensure_ascii=True, separators=(",", ":"))',
@@ -126,12 +126,12 @@ function buildSmokeExecPy(): string {
     '    if not forb: return False',
     '    c, fb = os.path.normcase(os.path.realpath(cand)).rstrip("/\\\\"), os.path.normcase(os.path.realpath(forb)).rstrip("/\\\\")',
     '    return c == fb or c.startswith(fb + os.sep) or fb.startswith(c + os.sep)',
-    'for forb in (os.environ.get("NOVA_FORMAL_OUT", ""), os.environ.get("NOVA_DRIVE_OUT", "")):',
+    'for forb in (os.environ.get("STELAXIS_FORMAL_OUT", ""), os.environ.get("STELAXIS_DRIVE_OUT", "")):',
     '    if _overlaps(smoke_out_dir, forb): raise RuntimeError("Smoke output directory overlaps formal or Drive directory")',
     'kernel_dir = os.getcwd(); run_py = os.path.join(kernel_dir, "run.py")',
     'if not os.path.isfile(run_py): raise FileNotFoundError(f"Missing trainer entrypoint: {run_py}")',
     'if kernel_dir not in sys.path: sys.path.insert(0, kernel_dir)',
-    'hooks_ready, missing_hooks, cleanup_hooks = _nova_install_smoke_hooks(torch)',
+    'hooks_ready, missing_hooks, cleanup_hooks = _stelaxis_install_smoke_hooks(torch)',
     'if not hooks_ready:',
     `    cleanup_hooks(); _emit({"version": 1, "kind": "unsupported", "status": "unsupported", "engine": engine_id, "runId": run_id, "probeId": probe_id, "cuda": True, "executedSteps": 0, "reason": ${pyStr(UNSUPPORTED_HOOKS_REASON)}}); sys.exit(3)`,
     'torch.cuda.reset_peak_memory_stats(0)',
@@ -141,11 +141,11 @@ function buildSmokeExecPy(): string {
     'except SystemExit as exc:',
     '    if exc.code not in (None, 0): sys_exit_err = exc.code',
     'finally: cleanup_hooks(); sys.argv = orig_argv',
-    'fwd, bwd, opt = int(_nova_hook_state["forward_count"]), int(_nova_hook_state["backward_count"]), int(_nova_hook_state["optimizer_step_count"])',
-    'ver, unpaired = int(_nova_hook_state["verified_steps"]), int(_nova_hook_state["unpaired_optimizer_steps"])',
-    'extra_blocked = bool(extra_exc is not None or _nova_hook_state["extra_step_blocked"])',
-    'attempted = max(int(_nova_hook_state["attempted_steps"]), opt, 2) if extra_blocked else int(_nova_hook_state["attempted_steps"])',
-    'k_confirmed, k_start, k_end, evidence_src = _nova_finalize_kernel_step()',
+    'fwd, bwd, opt = int(_stelaxis_hook_state["forward_count"]), int(_stelaxis_hook_state["backward_count"]), int(_stelaxis_hook_state["optimizer_step_count"])',
+    'ver, unpaired = int(_stelaxis_hook_state["verified_steps"]), int(_stelaxis_hook_state["unpaired_optimizer_steps"])',
+    'extra_blocked = bool(extra_exc is not None or _stelaxis_hook_state["extra_step_blocked"])',
+    'attempted = max(int(_stelaxis_hook_state["attempted_steps"]), opt, 2) if extra_blocked else int(_stelaxis_hook_state["attempted_steps"])',
+    'k_confirmed, k_start, k_end, evidence_src = _stelaxis_finalize_kernel_step()',
     'def _fail(reason, exec_steps, exit_code=2, extra=None):',
     '    rec = {"version": 1, "kind": "one_step_train", "status": "error", "engine": engine_id, "runId": run_id, "probeId": probe_id, "cuda": True, "executedSteps": int(exec_steps), "forwardSteps": fwd, "backwardSteps": bwd, "optimizerSteps": opt, "stepEvidenceSource": evidence_src, "reason": reason}',
     '    if extra: rec.update(extra)',
@@ -155,7 +155,7 @@ function buildSmokeExecPy(): string {
     `if sys_exit_err is not None: _fail(${pyStr('1 步冒烟训练脚本异常退出，退出码 ')} + str(sys_exit_err), ver, 2)`,
     `if unpaired > 0: _fail(${pyStr('1 步冒烟检测到缺少可训练前向或反向传播的裸优化器更新，拒绝判定通过')}, 0, 2)`,
     `if fwd < 1 or bwd < 1 or opt != 1 or ver != 1: _fail(${pyStr('1 步冒烟未观测到完整的 1 次可训练前向、反向与优化器更新')} + f" (forward={fwd}, backward={bwd}, optimizer={opt})", ver, 2)`,
-    'rep_val = run_globals.get("__nova_smoke_executed_steps__")',
+    'rep_val = run_globals.get("__stelaxis_smoke_executed_steps__")',
     `if isinstance(rep_val, int) and not isinstance(rep_val, bool) and rep_val != ver: _fail(${pyStr('1 步冒烟脚本声明步数与实测挂钩步数冲突')} + f" (reported={rep_val}, verified={ver})", rep_val, 4 if rep_val > 1 else 2)`,
     'if k_confirmed:',
     `    if type(k_end) is not int or k_end != k_start + 1: _fail(${pyStr('1 步冒烟训练内核步数状态冲突')} + f" (start={k_start}, end={k_end}, expected={k_start + 1})", (k_end - k_start) if (type(k_end) is int and k_end > k_start + 1) else 0, 4 if (type(k_end) is int and k_end > k_start + 1) else 2)`,
@@ -181,22 +181,22 @@ export function buildSmokeTestScriptText(spec: TrainJobSpec, runCtx: RemoteTrain
   const mainSecretsPath = `${remoteRunDir}/secrets.env`, remoteSecretsPath = normalizeOptionalRemotePath(runCtx.remoteSecretsPath);
   const probeId = resolveSmokeProbeId(spec, runCtx), resumeStep = extractResumeStepHint(spec), runId = String(runCtx.runId || spec.runId || '');
   const engineId = String(spec.engineId || HEADLESS_ENGINE_ID).trim() || HEADLESS_ENGINE_ID;
-  const smokeDir = `${remoteRunDir}/.nova_smoke_${probeId}`, smokeOut = `${smokeDir}/output`, cfgPath = `${remoteRunDir}/job_config.yaml`;
+  const smokeDir = `${remoteRunDir}/.stelaxis_smoke_${probeId}`, smokeOut = `${smokeDir}/output`, cfgPath = `${remoteRunDir}/job_config.yaml`;
   return [
     '#!/usr/bin/env bash',
     'set -euo pipefail',
-    `NOVA_RUN_ID=${shQuote(runId)}; NOVA_SMOKE_ID=${shQuote(probeId)}`,
-    `NOVA_ENGINE_ID=${shQuote(engineId)}; NOVA_SMOKE_MODE=1; NOVA_CFG=${shQuote(cfgPath)}; NOVA_JOB=${shQuote(spec.jobName)}`,
-    `NOVA_SMOKE_RESUME_STEP=${shQuote(String(resumeStep))}; NOVA_FORMAL_OUT=${shQuote(remoteOutputDir)}; NOVA_DRIVE_OUT=${shQuote(driveOutputDir)}`,
+    `STELAXIS_RUN_ID=${shQuote(runId)}; STELAXIS_SMOKE_ID=${shQuote(probeId)}`,
+    `STELAXIS_ENGINE_ID=${shQuote(engineId)}; STELAXIS_SMOKE_MODE=1; STELAXIS_CFG=${shQuote(cfgPath)}; STELAXIS_JOB=${shQuote(spec.jobName)}`,
+    `STELAXIS_SMOKE_RESUME_STEP=${shQuote(String(resumeStep))}; STELAXIS_FORMAL_OUT=${shQuote(remoteOutputDir)}; STELAXIS_DRIVE_OUT=${shQuote(driveOutputDir)}`,
     `MAIN_SECRETS=${shQuote(mainSecretsPath)}; SMOKE_SECRETS=${shQuote(remoteSecretsPath)}; SMOKE_DIR=${shQuote(smokeDir)}`,
     'SMOKE_OUT="${SMOKE_DIR}/output"; SMOKE_CFG="${SMOKE_DIR}/smoke_config.yaml"; SMOKE_RESULT="${SMOKE_DIR}/smoke_result.json"',
-    'NOVA_SMOKE_OUT="$SMOKE_OUT"; NOVA_SMOKE_CFG="$SMOKE_CFG"; NOVA_SMOKE_RESULT="$SMOKE_RESULT"',
-    'export NOVA_RUN_ID NOVA_SMOKE_ID NOVA_ENGINE_ID NOVA_SMOKE_MODE NOVA_CFG NOVA_JOB NOVA_SMOKE_RESUME_STEP NOVA_FORMAL_OUT NOVA_DRIVE_OUT NOVA_SMOKE_OUT NOVA_SMOKE_CFG NOVA_SMOKE_RESULT',
+    'STELAXIS_SMOKE_OUT="$SMOKE_OUT"; STELAXIS_SMOKE_CFG="$SMOKE_CFG"; STELAXIS_SMOKE_RESULT="$SMOKE_RESULT"',
+    'export STELAXIS_RUN_ID STELAXIS_SMOKE_ID STELAXIS_ENGINE_ID STELAXIS_SMOKE_MODE STELAXIS_CFG STELAXIS_JOB STELAXIS_SMOKE_RESUME_STEP STELAXIS_FORMAL_OUT STELAXIS_DRIVE_OUT STELAXIS_SMOKE_OUT STELAXIS_SMOKE_CFG STELAXIS_SMOKE_RESULT',
     'CHILD_PID=""; SMOKE_DONE=0',
     'cleanup() {',
     '  local rc=$?',
     '  if [ -n "${CHILD_PID:-}" ]; then kill -TERM "$CHILD_PID" 2>/dev/null || true; wait "$CHILD_PID" 2>/dev/null || true; CHILD_PID=""; fi',
-    '  if [ -n "${SMOKE_DIR:-}" ] && [ "$SMOKE_DIR" != "/" ] && [ "$SMOKE_DIR" != "$NOVA_FORMAL_OUT" ]; then rm -rf "$SMOKE_DIR" 2>/dev/null || true; fi',
+    '  if [ -n "${SMOKE_DIR:-}" ] && [ "$SMOKE_DIR" != "/" ] && [ "$SMOKE_DIR" != "$STELAXIS_FORMAL_OUT" ]; then rm -rf "$SMOKE_DIR" 2>/dev/null || true; fi',
     '  if [ -n "${SMOKE_SECRETS:-}" ] && [ "$SMOKE_SECRETS" != "$MAIN_SECRETS" ] && [ ! "$SMOKE_SECRETS" -ef "$MAIN_SECRETS" ]; then rm -f "$SMOKE_SECRETS" 2>/dev/null || true; fi',
     '  if [ "$SMOKE_DONE" -eq 0 ] && [ "$rc" -eq 0 ]; then exit 143; fi',
     '  return "$rc"',
@@ -206,10 +206,10 @@ export function buildSmokeTestScriptText(spec: TrainJobSpec, runCtx: RemoteTrain
     '  chmod 600 "$SMOKE_SECRETS"; set -a; source "$SMOKE_SECRETS"; set +a',
     '  if [ "$SMOKE_SECRETS" != "$MAIN_SECRETS" ] && [ ! "$SMOKE_SECRETS" -ef "$MAIN_SECRETS" ]; then rm -f "$SMOKE_SECRETS"; fi',
     'fi',
-    'KERNEL_DIR="${NOVA_KERNEL_DIR:-/content/nova_trainer_kernel}"',
-    'PY_BIN="${NOVA_PYTHON_BIN:-/content/nova_trainer_kernel/.venv/bin/python}"',
-    'if [ -z "${NOVA_PYTHON_BIN:-}" ] && [ "$KERNEL_DIR" != "/content/nova_trainer_kernel" ]; then PY_BIN="${KERNEL_DIR}/.venv/bin/python"; fi',
-    `command -v "$PY_BIN" >/dev/null 2>&1 || test -x "$PY_BIN"; test -d ${shQuote(remoteDatasetDir)}; test -f "$NOVA_CFG"`,
+    'KERNEL_DIR="${STELAXIS_KERNEL_DIR:-/content/stelaxis_trainer_kernel}"',
+    'PY_BIN="${STELAXIS_PYTHON_BIN:-/content/stelaxis_trainer_kernel/.venv/bin/python}"',
+    'if [ -z "${STELAXIS_PYTHON_BIN:-}" ] && [ "$KERNEL_DIR" != "/content/stelaxis_trainer_kernel" ]; then PY_BIN="${KERNEL_DIR}/.venv/bin/python"; fi',
+    `command -v "$PY_BIN" >/dev/null 2>&1 || test -x "$PY_BIN"; test -d ${shQuote(remoteDatasetDir)}; test -f "$STELAXIS_CFG"`,
     'rm -rf "$SMOKE_DIR"; mkdir -p "$SMOKE_OUT"; cd "$KERNEL_DIR"',
     '"$PY_BIN" - <<\'PY\'',
     buildConfigRewritePy(probeId, smokeOut),
@@ -221,7 +221,7 @@ export function buildSmokeTestScriptText(spec: TrainJobSpec, runCtx: RemoteTrain
     ') &',
     'CHILD_PID=$!; wait "$CHILD_PID"; CHILD_PID=""',
     'test -s "$SMOKE_RESULT"',
-    'echo "[+] NOVA_SMOKE_TEST_OK"',
+    'echo "[+] STELAXIS_SMOKE_TEST_OK"',
     'SMOKE_DONE=1',
   ].join('\n');
 }

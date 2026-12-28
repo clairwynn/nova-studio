@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ChevronDown, RotateCcw, Save } from 'lucide-react';
-import type { GpuTier, PluginClientHost } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, InfoTooltip, Input, Select, Switch } from '@nova/ui';
+import type { GpuTier, PluginClientHost } from '@stelaxis/plugin-sdk';
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, InfoTooltip, Input, Select, Switch } from '@stelaxis/ui';
 import { HARDWARE_CHOICES, type ColabDefaultsView } from './types.js';
 
 interface GuardDefaultsTabProps {
@@ -153,7 +153,7 @@ export const GuardDefaultsTab: React.FC<GuardDefaultsTabProps> = ({ host, plugin
       <CardHeader>
         <div className="flex items-center gap-2">
           <CardTitle>自动停卡守卫</CardTitle>
-          <InfoTooltip content="新建云卡自动启用 VM 独立看门狗与本机时长、花费、余额保底守卫" />
+            <InfoTooltip content="G4 与复用会话不自动停卡。其他新会话可设置时长、花费和余额下限。" />
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <Button variant="secondary" size="sm" disabled={saving} onClick={() => void handleReset()}>
@@ -236,12 +236,12 @@ export const GuardDefaultsTab: React.FC<GuardDefaultsTabProps> = ({ host, plugin
 const FoldSection: React.FC<{ title: string; count: number; open: boolean; onToggle: () => void; children: React.ReactNode }> = ({
   title, count, open, onToggle, children,
 }) => (
-  <div style={{ background: 'var(--nova-surface)', border: '1px solid var(--nova-border)' }} className="rounded-xl">
+  <div style={{ background: 'var(--stelaxis-surface)', border: '1px solid var(--stelaxis-border)' }} className="rounded-xl">
     <button
       type="button"
       aria-expanded={open}
       onClick={onToggle}
-      className={`w-full px-4 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-[var(--nova-surface-hover)] transition-colors cursor-pointer ${open ? 'rounded-t-xl' : 'rounded-xl'}`}
+      className={`w-full px-4 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-[var(--stelaxis-surface-hover)] transition-colors cursor-pointer ${open ? 'rounded-t-xl' : 'rounded-xl'}`}
     >
       <div className="flex items-center gap-2">
         <span className="text-xs font-semibold">{title}</span>
@@ -250,7 +250,7 @@ const FoldSection: React.FC<{ title: string; count: number; open: boolean; onTog
       <ChevronDown className={`w-4 h-4 opacity-60 transition-transform ${open ? '' : '-rotate-90'}`} />
     </button>
     {open ? (
-      <div className="px-4 pb-4 pt-2 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5" style={{ borderTop: '1px solid var(--nova-border)' }}>
+      <div className="px-4 pb-4 pt-2 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5" style={{ borderTop: '1px solid var(--stelaxis-border)' }}>
         {children}
       </div>
     ) : null}
@@ -274,7 +274,7 @@ const NumField: React.FC<{ label: string; unit: string; tip: string; children: R
         <span>{label}</span>
         <InfoTooltip content={tip} />
       </span>
-      <span className="text-[11px] tabular-nums shrink-0" style={{ color: 'var(--nova-text-muted)' }}>{unit}</span>
+      <span className="text-[11px] tabular-nums shrink-0" style={{ color: 'var(--stelaxis-text-muted)' }}>{unit}</span>
     </div>
     {children}
   </div>

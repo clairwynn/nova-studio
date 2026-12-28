@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ComputeProvider, ComputeSession, PluginContext, RunRecord } from '@nova/plugin-sdk';
+import type { ComputeProvider, ComputeSession, PluginContext, RunRecord } from '@stelaxis/plugin-sdk';
 import {
   classifyArtifactPath, computeFileSha256, isUnchangedResumeInput,
   normalizeArtifactRelPath, resolveResumeInputFingerprint, type WeightFingerprint,
@@ -12,7 +12,7 @@ import { isSafeArtifactPathForRecord, readTrainingSecrets, redactManifestText } 
 
 export const CHECKPOINT_STAGE_DIR_NAME = '.ckpt-stage';
 export const CHECKPOINT_OUTPUT_DIR_NAME = 'checkpoints';
-export const REMOTE_CKPT_META_PREFIX = 'NOVA_CKPT_META:';
+export const REMOTE_CKPT_META_PREFIX = 'STELAXIS_CKPT_META:';
 
 const [SHA256_HEX_RE, WIN_RESERVED_RE, UNSAFE_NAME_RE, PROBE_TIMEOUT_MS] = [
   /^[0-9a-f]{64}$/i, /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i, /[<>:"/\\|?*\x00-\x1f\x7f]/, 30_000,

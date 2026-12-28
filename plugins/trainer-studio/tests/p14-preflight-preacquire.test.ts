@@ -16,7 +16,7 @@ import type {
   ExecOptions,
   ExecResult,
   ModelProfile,
-  NovaEvent,
+  StelaxisEvent,
   PluginContext,
   PluginManifest,
   PluginRouteDefinition,
@@ -30,7 +30,7 @@ import type {
   StorageCloudProvider,
   TrainingEngine,
   WorkflowAutomationPort,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import trainerPlugin from '../src/server.js';
 import { DEFAULT_SOURCE_CHECK_TIMEOUT_MS } from '../src/preflightAuth.js';
 import { MAX_CORRUPT_IMAGE_RATIO } from '../src/preflightDataset.js';
@@ -40,7 +40,7 @@ import type {
   TrainerPreflightReport,
 } from '../src/preflightTypes.js';
 
-const TMP_PREFIX = 'nova-p14-preacquire-test-';
+const TMP_PREFIX = 'stelaxis-p14-preacquire-test-';
 const TRAINER_PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WORKSPACE_PLUGINS_ROOT = path.resolve(TRAINER_PLUGIN_ROOT, '..');
 
@@ -137,7 +137,7 @@ async function loadRealSiblingPlugin(dirName: string): Promise<{
 }> {
   const rootDir = path.join(WORKSPACE_PLUGINS_ROOT, dirName);
   const manifest = JSON.parse(
-    fs.readFileSync(path.join(rootDir, 'nova.plugin.json'), 'utf8'),
+    fs.readFileSync(path.join(rootDir, 'stelaxis.plugin.json'), 'utf8'),
   ) as PluginManifest;
   const entryPath = path.join(rootDir, 'src', 'server.ts');
   const loaded = (await import(pathToFileURL(entryPath).href)) as { default: PluginServerModule };
@@ -165,25 +165,25 @@ function parseScriptEnvVar(script: string, name: string): string | undefined {
 function isSmokeTestScript(script: string): boolean {
   if (script.includes('setsid') || script.includes('_run_train.sh')) return false;
   return (
-    script.includes('NOVA_SMOKE_ID') ||
-    script.includes('__NOVA_SMOKE_RESULT__') ||
-    script.includes('NOVA_SMOKE_TEST_OK')
+    script.includes('STELAXIS_SMOKE_ID') ||
+    script.includes('__STELAXIS_SMOKE_RESULT__') ||
+    script.includes('STELAXIS_SMOKE_TEST_OK')
   );
 }
 
-function buildMockSmokeOkStdout(script: string, defaultEngine = 'nova.engine-headless-lora'): string {
-  const runId = parseScriptEnvVar(script, 'NOVA_RUN_ID') ?? 'mock-run';
-  const probeId = parseScriptEnvVar(script, 'NOVA_SMOKE_ID') ?? 'smoke-mock';
-  const engine = parseScriptEnvVar(script, 'NOVA_ENGINE_ID') ?? defaultEngine;
-  const smokeDir = parseScriptEnvVar(script, 'SMOKE_DIR') ?? parseScriptEnvVar(script, 'NOVA_SMOKE_DIR');
-  const rawSmokeOut = parseScriptEnvVar(script, 'NOVA_SMOKE_OUTPUT_DIR') ?? parseScriptEnvVar(script, 'NOVA_SMOKE_OUT');
+function buildMockSmokeOkStdout(script: string, defaultEngine = 'stelaxis.engine-headless-lora'): string {
+  const runId = parseScriptEnvVar(script, 'STELAXIS_RUN_ID') ?? 'mock-run';
+  const probeId = parseScriptEnvVar(script, 'STELAXIS_SMOKE_ID') ?? 'smoke-mock';
+  const engine = parseScriptEnvVar(script, 'STELAXIS_ENGINE_ID') ?? defaultEngine;
+  const smokeDir = parseScriptEnvVar(script, 'SMOKE_DIR') ?? parseScriptEnvVar(script, 'STELAXIS_SMOKE_DIR');
+  const rawSmokeOut = parseScriptEnvVar(script, 'STELAXIS_SMOKE_OUTPUT_DIR') ?? parseScriptEnvVar(script, 'STELAXIS_SMOKE_OUT');
   const isolatedOutputDir =
     rawSmokeOut && !rawSmokeOut.includes('$')
       ? rawSmokeOut
       : smokeDir && !smokeDir.includes('$')
         ? `${smokeDir.replace(/\/+$/, '')}/output`
-        : `/content/runs/${runId}/.nova_smoke_${probeId}/output`;
-  const resumeStep = Number.parseInt(parseScriptEnvVar(script, 'NOVA_SMOKE_RESUME_STEP') ?? '0', 10);
+        : `/content/runs/${runId}/.stelaxis_smoke_${probeId}/output`;
+  const resumeStep = Number.parseInt(parseScriptEnvVar(script, 'STELAXIS_SMOKE_RESUME_STEP') ?? '0', 10);
   const startStep = Number.isInteger(resumeStep) && resumeStep >= 0 ? resumeStep : 0;
   const record = {
     version: 1,
@@ -207,7 +207,7 @@ function buildMockSmokeOkStdout(script: string, defaultEngine = 'nova.engine-hea
     isolatedOutputDir,
     savedCheckpoints: 0,
   };
-  return `__NOVA_SMOKE_RESULT__ ${JSON.stringify(record)}\n[+] NOVA_SMOKE_TEST_OK\n`;
+  return `__STELAXIS_SMOKE_RESULT__ ${JSON.stringify(record)}\n[+] STELAXIS_SMOKE_TEST_OK\n`;
 }
 
 function createMockComputeProvider(): MockComputeHarness {
@@ -272,7 +272,7 @@ function createMockComputeProvider(): MockComputeHarness {
       if (isSmokeTestScript(script)) {
         return { ok: true, exitCode: 0, stdout: buildMockSmokeOkStdout(script), stderr: '' };
       }
-      if (script.includes('NOVA_POLL:')) {
+      if (script.includes('STELAXIS_POLL:')) {
         const chunk = '100/100 [00:10<00:00, 0.10s/it, loss: 0.042]\n';
         const payload = {
           offset: Buffer.byteLength(chunk, 'utf8'),
@@ -282,7 +282,7 @@ function createMockComputeProvider(): MockComputeHarness {
           chunk,
           partial: false,
         };
-        return { ok: true, exitCode: 0, stdout: `NOVA_POLL:${JSON.stringify(payload)}`, stderr: '' };
+        return { ok: true, exitCode: 0, stdout: `STELAXIS_POLL:${JSON.stringify(payload)}`, stderr: '' };
       }
       return { ok: true, exitCode: 0, stdout: '', stderr: '' };
     },
@@ -389,8 +389,8 @@ async function createTestWorld(opts: TestWorldOptions = {}): Promise<TestWorld> 
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
   const appDataRoot = path.join(rootDir, 'app-data');
   const datasetsRoot = path.join(appDataRoot, 'datasets');
-  const trainerDataDir = path.join(appDataRoot, 'plugins', 'nova.trainer-studio');
-  const headlessDataDir = path.join(appDataRoot, 'plugins', 'nova.engine-headless-lora');
+  const trainerDataDir = path.join(appDataRoot, 'plugins', 'stelaxis.trainer-studio');
+  const headlessDataDir = path.join(appDataRoot, 'plugins', 'stelaxis.engine-headless-lora');
   fs.mkdirSync(datasetsRoot, { recursive: true });
   fs.mkdirSync(trainerDataDir, { recursive: true });
   fs.mkdirSync(headlessDataDir, { recursive: true });
@@ -442,16 +442,16 @@ async function createTestWorld(opts: TestWorldOptions = {}): Promise<TestWorld> 
     listWorkflowPorts: () => Array.from(workflowPorts.values()),
   };
 
-  const listeners = new Map<NovaEvent['type'], Set<(ev: NovaEvent) => void>>();
+  const listeners = new Map<StelaxisEvent['type'], Set<(ev: StelaxisEvent) => void>>();
   const events: ScopedEventBus = {
     emit(ev) {
       for (const fn of listeners.get(ev.type) ?? []) fn(ev);
     },
     on(type, handler) {
-      const wrapped = (ev: NovaEvent) => {
-        if (ev.type === type) handler(ev as Extract<NovaEvent, { type: typeof type }>);
+      const wrapped = (ev: StelaxisEvent) => {
+        if (ev.type === type) handler(ev as Extract<StelaxisEvent, { type: typeof type }>);
       };
-      const set = listeners.get(type) ?? new Set<(ev: NovaEvent) => void>();
+      const set = listeners.get(type) ?? new Set<(ev: StelaxisEvent) => void>();
       set.add(wrapped);
       listeners.set(type, set);
       return { dispose: () => { set.delete(wrapped); } };
@@ -608,7 +608,7 @@ async function createTestWorld(opts: TestWorldOptions = {}): Promise<TestWorld> 
       activeSourceCheckHandler = mockOpts.checkSourceAccess;
     }
     const disp = registry.registerStorageProvider({
-      id: 'nova.storage-cloud',
+      id: 'stelaxis.storage-cloud',
       displayName: 'Mock Storage Cloud',
       ensureAssetsOnSession: async (req) => {
         const resolvedPaths: Record<string, string> = {};
@@ -663,7 +663,7 @@ async function createTestWorld(opts: TestWorldOptions = {}): Promise<TestWorld> 
   );
 
   const trainerManifest = JSON.parse(
-    fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'nova.plugin.json'), 'utf8'),
+    fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'stelaxis.plugin.json'), 'utf8'),
   ) as PluginManifest;
   await trainerPlugin.activate(
     makePluginCtx(trainerManifest, TRAINER_PLUGIN_ROOT, trainerDataDir, true),
@@ -776,11 +776,11 @@ function buildValidDatasetFiles(
 function makeStartPayload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     jobName: 'p14_preacquire_test',
-    engineId: 'nova.engine-headless-lora',
+    engineId: 'stelaxis.engine-headless-lora',
     profileId: 'anima',
     recipeId: 'anima',
     datasetId: 'clean_ds',
-    datasetProviderId: 'nova.dataset-studio',
+    datasetProviderId: 'stelaxis.dataset-studio',
     hardware: 'L4',
     steps: 100,
     quantizeMode: 'qfloat8',
@@ -863,9 +863,9 @@ describe('P17 storage favorite into actual trainer and headless compiler', () =>
       const yaml = [...uploads.entries()].find(([key]) => key.endsWith('/job_config.yaml'))?.[1] ?? '';
       expect(yaml).toContain(`name_or_path: /content/models/anima/favorite-${identity}/specific-variant/weights/model-b.safetensors`);
       expect(yaml).not.toMatch(/Anima|untrusted-a|hf_Fake/);
-      const downloads = world.compute.execCalls.map(({ script }) => script).filter((script) => script.includes('__NOVA_DL__'));
+      const downloads = world.compute.execCalls.map(({ script }) => script).filter((script) => script.includes('__STELAXIS_DL__'));
       expect(downloads).toHaveLength(1);
-      const encodedTasks = /NOVA_DL_TASKS_B64='([A-Za-z0-9+/=]+)'/.exec(downloads[0]!)?.[1] ?? '';
+      const encodedTasks = /STELAXIS_DL_TASKS_B64='([A-Za-z0-9+/=]+)'/.exec(downloads[0]!)?.[1] ?? '';
       const downloadTasks = Buffer.from(encodedTasks, 'base64').toString('utf8');
       expect(downloadTasks).toContain(checksum);
       expect(downloadTasks).toContain(source.filename);
@@ -1172,7 +1172,7 @@ describe('P14 pre-acquire adversarial token/auth checks (zero CU waste)', () => 
         }),
       },
     });
-    const engine = world.registry.getTrainingEngine('nova.engine-headless-lora')!;
+    const engine = world.registry.getTrainingEngine('stelaxis.engine-headless-lora')!;
     await engine.importModelProfile!(makeCivitaiGatedProfile('civitai_403_test'));
     world.createDatasetOnDisk('clean_ds', buildValidDatasetFiles(4));
 
@@ -1223,7 +1223,7 @@ describe('P14 pre-acquire adversarial token/auth checks (zero CU waste)', () => 
 
   it('blocks requiresAuth models when storage-cloud is absent and token is missing (0 CU), warns when token is configured, and passes public models', async () => {
     const world = await createTestWorld({ enableStorageCloud: false });
-    const engine = world.registry.getTrainingEngine('nova.engine-headless-lora')!;
+    const engine = world.registry.getTrainingEngine('stelaxis.engine-headless-lora')!;
     await engine.importModelProfile!(makeCivitaiGatedProfile('civitai_no_storage'));
     world.createDatasetOnDisk('clean_ds', buildValidDatasetFiles(4));
 
@@ -1395,7 +1395,7 @@ describe('P14 pre-acquire adversarial token/auth checks (zero CU waste)', () => 
         },
       },
     });
-    const engine = world.registry.getTrainingEngine('nova.engine-headless-lora')!;
+    const engine = world.registry.getTrainingEngine('stelaxis.engine-headless-lora')!;
     const multiProfile: ModelProfile = {
       ...makeCivitaiGatedProfile('multi_auth_mixed'),
       assets: [
@@ -1450,7 +1450,7 @@ describe('P14 pre-acquire adversarial token/auth checks (zero CU waste)', () => 
     world.sourceCheckCalls.length = 0;
     const customPre = await world.invokeTrainer<PreflightRouteResponse>('POST', '/preflight', {
       body: makeStartPayload({
-        engineId: 'nova.engine-custom-script',
+        engineId: 'stelaxis.engine-custom-script',
         profileId: 'custom-script-default',
         recipeId: 'custom-script-default',
         quantizeMode: 'none',
@@ -1497,7 +1497,7 @@ describe('P14 pre-acquire adversarial dataset health checks (0 images, >20% corr
       expect(dsCheck.severity, `dataset severity for ${datasetId}`).toBe('error');
       expect(dsCheck.ok, `dataset ok for ${datasetId}`).toBe(false);
       expect(dsCheck.action?.kind).toBe('open_dataset');
-      expect(dsCheck.action?.route).toBe('/p/nova.dataset-studio');
+      expect(dsCheck.action?.route).toBe('/p/stelaxis.dataset-studio');
 
       const start = await world.invokeTrainer<StartRouteResponse>('POST', '/start', {
         body: payload,

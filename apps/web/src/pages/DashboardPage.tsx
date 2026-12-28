@@ -1,16 +1,17 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { ArrowRight, Flame, RefreshCw, Sparkles } from 'lucide-react';
+import { ArrowRight, Flame, RefreshCw, Sparkles, Images } from 'lucide-react';
 import type {
   PluginDescriptor, PluginGroup, PluginGroupSummary, RunEventRecord, RunRecord, SidebarNavItem,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import {
   Badge, Button, Card, EmptyState, InspectorDrawer, MetricCard, MetricSparkline, Skeleton, StatusDot, TerminalLog,
-} from '@nova/ui';
+} from '@stelaxis/ui';
+import { LegacyHistory } from '../components/LegacyHistory.js';
 import { apiFetch } from '../lib/api.js';
 import {
-  isActiveRunStatus, resolveMainTracks, resolvePluginGroupsWithFallback, summarizeDescription,
+  isActiveRunStatus, resolveMainTracks, resolveLibraryEntry, resolvePluginGroupsWithFallback, summarizeDescription,
   type CoreCapabilitiesSummary, type MainTrackEntry,
 } from '../lib/hostDiscovery.js';
 
@@ -26,10 +27,10 @@ export interface DashboardPageProps {
 type DotTone = 'active' | 'warning' | 'error' | 'idle';
 type BadgeTone = 'success' | 'warning' | 'danger' | 'neutral';
 
-const SUB: React.CSSProperties = { color: 'var(--nova-text-secondary)' };
-const ERR: React.CSSProperties = { color: 'var(--nova-red)' };
-const BD = '1px solid var(--nova-border)';
-const BOX: React.CSSProperties = { background: 'var(--nova-surface)', border: BD };
+const SUB: React.CSSProperties = { color: 'var(--stelaxis-text-secondary)' };
+const ERR: React.CSSProperties = { color: 'var(--stelaxis-red)' };
+const BD = '1px solid var(--stelaxis-border)';
+const BOX: React.CSSProperties = { background: 'var(--stelaxis-surface)', border: BD };
 const FIX = 'shrink-0 whitespace-nowrap';
 const ROW = 'flex items-center justify-between gap-3 min-w-0';
 const FAIL = '加载失败';
@@ -54,7 +55,7 @@ const runTones = (s: RunRecord['status']) =>
 const RUN_STATUS: Record<RunRecord['status'], string> = {
   idle: '待运行', preflight: '检查中', downloading: '下载中', grabbing: '分配算力',
   mounting: '挂载中', awaiting_auth: '等待授权', uploading: '上传中', installing: '安装中',
-  running: '运行中', finishing: '收尾中', cancelling: '停止中', completed: '已完成', stopped: '已停止', failed: '失败',
+  running: '运行中', paused: '已暂停', finishing: '收尾中', cancelling: '停止中', completed: '已完成', stopped: '已停止', failed: '失败',
 };
 const runStatusLabel = (status: RunRecord['status']) => Object.hasOwn(RUN_STATUS, status) ? RUN_STATUS[status] : '状态未知';
 const runKindLabel = (kind: RunRecord['kind']) => kind === 'train' ? '训练' : kind === 'comfyui' ? 'ComfyUI' : '插件任务';
@@ -92,7 +93,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const [inspectRunId, setInspectRunId] = useState<string | null>(null);
 
   const healthQuery = useApi<{ runsActive: number }>(['runs', 'health'], 'health');
-  const runsQuery = useApi<{ runs: RunRecord[] }>(['runs'], 'runs?limit=5');
+  const runsQuery = useApi<{ runs: RunRecord[]; active?: Pick<RunRecord,'id'|'title'|'kind'|'status'>[] }>(['runs'], 'runs?limit=5&includeActive=1');
   const capQuery = useApi<CoreCapabilitiesSummary>(['capabilities'], 'capabilities');
   const detailQuery = useApi<{ run: RunRecord; logs: RunEventRecord[] }>(
     ['run-detail', inspectRunId],
@@ -125,11 +126,17 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const pSt = pluginsError ? 2 : pluginsLoading ? 1 : 0;
 
   const runs = runsQuery.data?.runs.slice(0, 5) ?? [];
-  const activeRuns = runs.filter((r) => isActiveRunStatus(r.status));
+  const activeRuns = runsQuery.data?.active ?? runs.filter((r) => isActiveRunStatus(r.status));
   const activeCount = plugins.filter((p) => p.status === 'active').length;
   const errorCount = plugins.filter((p) => p.status === 'error').length;
   const resolvedGroups = resolvePluginGroupsWithFallback(plugins, groups);
   const tracks = resolveMainTracks(plugins, groups, navigation, cap);
+  const { datasets, dataNav } = resolveLibraryEntry(plugins, navigation);
+  const library: Omit<MainTrackEntry, 'id' | 'title'> & { id: 'dataset'; title: '数据集' } = {
+    id:'dataset', title:'数据集', subtitle:dataNav ? '浏览素材，管理标注' : datasets ? '数据集暂不可用' : '未安装数据集插件',
+    available:!!dataNav, status:dataNav ? 'active' : datasets?.status === 'error' ? 'error' : datasets ? 'disabled' : 'missing',
+    navPath:dataNav?.path ?? null, fallbackPath:'/plugins?group=training', lastError:datasets?.lastError,
+  };
   const te = (cap?.trainingEngines ?? []).filter((engine) => !retiredIds.has(engine.id));
   const businessData = business.isError || business.isFetching ? undefined : business.data;
   const balance = metricValue(businessData?.balanceCu);
@@ -164,16 +171,19 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         <Button size="sm" onClick={refresh}><RefreshCw className="w-4 h-4" />刷新</Button>
       </div>
 
+      {globalActive !== null && globalActive > 0 && <Card elevated className="p-4 space-y-2">
+        <h2 className="text-sm font-semibold">正在运行 · {globalActive}</h2>
+        {activeRuns.map((run) => <button key={run.id} className="w-full flex items-center gap-3 text-left py-1 cursor-pointer"
+          onClick={() => setInspectRunId(run.id)}><StatusDot tone="active" /><span className="flex-1 truncate">{run.title}</span>
+          <span className="text-xs" style={SUB}>{runStatusLabel(run.status)}</span><ArrowRight className="w-4 h-4" /></button>)}
+        {rSt ? stateBox(rSt > 1, () => { void runsQuery.refetch(); }) : null}
+      </Card>}
       <section className="space-y-3" aria-label="主线入口">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold">主线入口</h2>
-        </div>
-
-        <div className="grid sm:grid-cols-2 gap-3">
-          {tracks.map((track) => {
+        <div className="grid md:grid-cols-3 gap-3">
+          {[tracks[0]!, library, tracks[1]!].map((track) => {
             const [dot, badge, label, cta] = TRACK_UI[pSt || track.status];
             const isTrain = track.id === 'training';
-            const Icon = isTrain ? Flame : Sparkles;
+            const Icon = isTrain ? Flame : track.id === 'dataset' ? Images : Sparkles;
             const ready = !pSt && track.available && Boolean(track.navPath);
             const rawSub = pSt > 1 ? (pluginsError || FAIL) : pSt ? LOAD : ready ? stText(cSt, track.subtitle) : (track.lastError || track.subtitle);
             return (
@@ -181,7 +191,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 <div className={ROW}>
                   <div className="flex items-center gap-2 min-w-0">
                     <span
-                      style={{ background: ready ? 'var(--nova-accent-soft)' : 'var(--nova-surface-hover)', color: ready ? 'var(--nova-accent)' : 'var(--nova-text-secondary)' }}
+                      style={{ background: ready ? 'var(--stelaxis-accent-soft)' : 'var(--stelaxis-surface-hover)', color: ready ? 'var(--stelaxis-accent)' : 'var(--stelaxis-text-secondary)' }}
                       className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0"
                     >
                       <Icon className="w-4 h-4" />
@@ -200,7 +210,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                     disabled={pSt === 1}
                     onClick={pSt > 1 ? refresh : () => !pSt && navigate(ready ? track.navPath! : track.fallbackPath)}
                   >
-                    {ready ? (isTrain ? '进入炼丹' : '进入 ComfyUI') : (cta || '查看插件')}{!pSt && <ArrowRight className="w-4 h-4" />}
+                    {ready ? (isTrain ? '进入训练' : track.id === 'dataset' ? '打开数据集' : '进入 ComfyUI') : (cta || '查看插件')}{!pSt && <ArrowRight className="w-4 h-4" />}
                   </Button>
                 </div>
               </Card>
@@ -208,24 +218,26 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           })}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {pill('compute', '算力', hasCompute, balance === null ? null : '可用')}
-          {pill('storage', '存储', hasStorage, cache === null ? null : formatBytes(cache))}
-          {pill('automation', '自动化', hasWorkflow, queue === null ? null : `${queue} 排队`)}
+          {pill('compute', '算力', hasCompute, balance === null ? null : balance + ' CU')}
+          {pill('storage', '缓存', hasStorage, cache === null ? null : formatBytes(cache))}
+          {pill('automation', '队列', hasWorkflow, queue === null ? null : `${queue} 排队`)}
+          <details className="ml-auto open:w-full">
+            <summary className="w-fit text-xs cursor-pointer" style={SUB}>运行详情</summary>
+            <div className="mt-3 grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {card('活跃任务', hSt, globalActive || 0, globalActive ? ((activeRuns[0] && short18(activeRuns[0].title)) || `${globalActive} 运行中`) : '暂无活跃任务', globalActive)}
+              {(cSt > 0 || hasCompute || groupErr('compute')) && card(
+                '算力池', cSt, balance === null ? '未知' : `${balance} CU`, groupErr('compute') ? '激活异常' : '可用额度', balance !== null, groupErr('compute'),
+              )}
+              {(cSt > 0 || te.length > 0) && card('训练引擎', cSt, te.length, te.map((engine) => engine.displayName).join(' · '), te.length)}
+              {card('已启用插件', pSt, `${activeCount} / ${plugins.length}`, errorCount ? `${errorCount} 异常` : activeCount ? '已就绪' : '未启用', !errorCount && activeCount, errorCount)}
+            </div>
+          </details>
         </div>
       </section>
 
-      <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
-        {card('活跃任务', hSt, globalActive || 0, globalActive ? ((activeRuns[0] && short18(activeRuns[0].title)) || `${globalActive} 运行中`) : '暂无活跃任务', globalActive)}
-        {(cSt > 0 || hasCompute || groupErr('compute')) && card(
-          '算力池', cSt, balance === null ? '未知' : `${balance} CU`, groupErr('compute') ? '激活异常' : '可用额度', balance !== null, groupErr('compute'),
-        )}
-        {(cSt > 0 || te.length > 0) && card('训练引擎', cSt, te.length, te.map((engine) => engine.displayName).join(' · '), te.length)}
-        {card('已启用插件', pSt, `${activeCount} / ${plugins.length}`, errorCount ? `${errorCount} 异常` : activeCount ? '已就绪' : '未启用', !errorCount && activeCount, errorCount)}
-      </div>
-
       <Card elevated className="overflow-hidden">
         <div style={{ borderBottom: BD }} className={`${ROW} px-4 py-3`}>
-          <h3 className="text-sm font-semibold">最近任务</h3>
+          <div className="flex items-center gap-3"><h3 className="text-sm font-semibold">最近任务</h3><LegacyHistory /></div>
           <span className="text-xs tabular-nums shrink-0" style={rSt > 1 ? ERR : SUB}>
             {stText(rSt, `${runPrefix ? `${runPrefix} 运行中 · ` : ''}最近 ${runs.length} 条`)}
           </span>
@@ -239,7 +251,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               type="button"
               onClick={() => setInspectRunId(run.id)}
               style={i ? { borderTop: BD } : undefined}
-              className={`${ROW} w-full text-left px-4 py-3 hover:bg-[var(--nova-surface-hover)] cursor-pointer`}
+              className={`${ROW} w-full text-left px-4 py-3 hover:bg-[var(--stelaxis-surface-hover)] cursor-pointer`}
             >
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2 min-w-0">

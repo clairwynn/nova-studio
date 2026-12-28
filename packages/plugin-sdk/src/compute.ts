@@ -11,6 +11,8 @@ export interface ComputeAccount {
   etaHours?: number | null;
   assignmentsCount?: number;
   usageStale?: boolean;
+  /** Mirrors usageStale for v3 consumers. Stale and unreported balances are null. */
+  stale?: boolean;
   usageUpdatedAt?: number | null;
   tier?: string;
 }
@@ -37,6 +39,16 @@ export interface ComputeSession {
   autoStopAt?: number | null;
   watchdogArmed?: boolean;
   guardWarnings?: string[];
+  /** Absent when the provider has no ownership information. */
+  lockOwner?: { ownerRunId: string; label: string } | null;
+}
+
+/** Shared by workloads and providers. Account labels and aliases are not physical session identities. */
+export function computeSessionKey(session: Pick<ComputeSession, 'providerId' | 'endpoint' | 'id'>): string {
+  const provider = session.providerId.trim();
+  const identity = session.endpoint?.trim() || session.id.trim();
+  if (!provider || !identity) throw new TypeError('无法确认算力会话标识');
+  return JSON.stringify([provider, identity]);
 }
 
 export interface PortForwardInfo {

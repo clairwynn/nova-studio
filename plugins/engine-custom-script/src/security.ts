@@ -1,4 +1,4 @@
-import type { TrainProgressEvent } from '@nova/plugin-sdk';
+import type { TrainProgressEvent } from '@stelaxis/plugin-sdk';
 
 export const MAX_CUSTOM_REGEX_LENGTH = 256;
 export const MAX_REGEX_LINE_LENGTH = 512;

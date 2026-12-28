@@ -1,5 +1,5 @@
 {
-  "name": "@nova/plugin-workflow-automation",
+  "name": "@stelaxis/plugin-workflow-automation",
   "version": "2.0.0",
   "private": true,
   "type": "module",
@@ -7,8 +7,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@nova/plugin-sdk": "workspace:*",
-    "@nova/ui": "workspace:*",
+    "@stelaxis/plugin-sdk": "workspace:*",
+    "@stelaxis/ui": "workspace:*",
     "zod": "^3.24.2"
   },
   "devDependencies": {

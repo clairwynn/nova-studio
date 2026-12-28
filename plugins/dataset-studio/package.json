@@ -1,5 +1,5 @@
 {
-  "name": "@nova/plugin-dataset-studio",
+  "name": "@stelaxis/plugin-dataset-studio",
   "version": "2.0.0",
   "private": true,
   "type": "module",
@@ -7,8 +7,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@nova/plugin-sdk": "workspace:*",
-    "@nova/ui": "workspace:*",
+    "@stelaxis/plugin-sdk": "workspace:*",
+    "@stelaxis/ui": "workspace:*",
     "adm-zip": "^0.5.16"
   },
   "devDependencies": {

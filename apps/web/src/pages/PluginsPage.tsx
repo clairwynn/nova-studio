@@ -1,8 +1,8 @@
 import React, { useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { AlertTriangle, Download, FolderPlus, Link2, RefreshCw, Trash2, Upload } from 'lucide-react';
-import type { PluginDescriptor, PluginGroupSummary } from '@nova/plugin-sdk';
-import { Badge, Button, Card, EmptyState, InfoTooltip, Modal, SegmentedControl, StatusDot, Switch } from '@nova/ui';
+import type { PluginDescriptor, PluginGroupSummary } from '@stelaxis/plugin-sdk';
+import { Badge, Button, Card, EmptyState, InfoTooltip, Modal, SegmentedControl, StatusDot, Switch } from '@stelaxis/ui';
 import { ApiError, apiFetch, downloadPluginDiagnostics } from '../lib/api.js';
 import { pickDirectory } from '../lib/desktopBridge.js';
 import {
@@ -14,7 +14,7 @@ import { useToast } from '../lib/toast.js';
 
 type PluginAction = 'enable' | 'disable' | 'reload' | 'uninstall';
 interface ActiveRunSummary { id: string; title: string; status: string; }
-type ForceState = [string, 'disable' | 'uninstall', ActiveRunSummary[], HTMLElement | null];
+type ForceState = [string, 'disable' | 'uninstall' | 'reload', ActiveRunSummary[], HTMLElement | null];
 type PackageTarget = Pick<PluginDescriptor['manifest'], 'id' | 'name' | 'version'>;
 export interface PluginsPageProps {
   plugins: PluginDescriptor[];
@@ -26,7 +26,7 @@ export interface PluginsPageProps {
 }
 
 const VERBS: Readonly<Record<PluginAction, string>> = { enable: '启用', disable: '停用', reload: '重载', uninstall: '卸载' };
-const S_SEC: React.CSSProperties = { color: 'var(--nova-text-secondary)' };
+const S_SEC: React.CSSProperties = { color: 'var(--stelaxis-text-secondary)' };
 const IC = 'w-3.5 h-3.5';
 
 export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, compatibility, pluginsLoading, pluginsError, onRefresh }) => {
@@ -103,10 +103,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, compa
     });
   };
 
-  const pickZip = (target?: PackageTarget) => {
-    packageTarget.current = target;
-    zipRef.current?.click();
-  };
+  const pickZip = (target?: PackageTarget) => { packageTarget.current = target; zipRef.current?.click(); };
 
   const exportDiagnostics = (id: string) => run(id, '导出', () => downloadPluginDiagnostics(id));
 
@@ -119,7 +116,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, compa
         const name = plugin?.manifest.name || plugins.find((item) => item.manifest.id === id)?.manifest.name || '插件';
         done(VERBS[action], name, plugin, 'plugin:' + id);
       } catch (e) {
-        if (!forced && (action === 'disable' || action === 'uninstall') && e instanceof ApiError && e.status === 409 && e.code === 'PLUGIN_IN_USE') {
+        if (!forced && (action === 'disable' || action === 'uninstall' || action === 'reload') && e instanceof ApiError && e.status === 409 && e.code === 'PLUGIN_IN_USE') {
           const runs = e.payload && (e.payload as { activeRuns?: ActiveRunSummary[] }).activeRuns;
           setForce([id, action, Array.isArray(runs) ? runs : [], el]);
         } else throw e;
@@ -143,12 +140,12 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, compa
     <div className="space-y-3">
       {body}
       <div className="flex justify-end gap-2">
-        <Button data-nova-cancel disabled={busy} onClick={cancel}>取消</Button>
-        <Button variant="danger" disabled={busy} onClick={async () => {
+        <Button data-stelaxis-cancel disabled={busy} onClick={cancel}>取消</Button>
+        {action !== 'reload' && <Button variant="danger" disabled={busy} onClick={async () => {
           if (busyRef.current) return;
           await act(id, action, forced);
           cancel();
-        }}>{label}</Button>
+        }}>{label}</Button>}
       </div>
     </div>
   );
@@ -215,7 +212,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, compa
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {filtered.map((p) => {
-            const { id, name, version, description, permissions: perms = [] } = p.manifest;
+            const { id, name, version, apiVersion = '1', description, permissions: perms = [] } = p.manifest;
             const grp = selectedGroup || resolved.find((g) => g.pluginIds.includes(id)) || grpBy(resolvePluginGroupFallback(p.manifest))!;
             const gDeps = grp.dependencies;
             const desc = summarizeDescription(description, 18);
@@ -230,9 +227,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, compa
                     <span className="text-[15px] font-semibold min-w-0 [overflow-wrap:anywhere]">{name}</span>
                     <Badge className="tabular-nums">v{version}</Badge>
                     <Badge tone={isUser ? 'accent' : 'neutral'}>{isUser ? '外部' : '内置'}</Badge>
-                    {isUser && <Badge tone={p.manifest.apiVersion === '2' ? 'success' : 'neutral'}>
-                      {p.manifest.apiVersion === '2' ? '接口 v2' : '兼容 v1'}
-                    </Badge>}
+                    <Badge tone={apiVersion === '1' ? 'neutral' : 'success'}>{apiVersion === '1' ? '兼容 v1' : `接口 v${apiVersion}`}</Badge>
                     {support?.settings === 'migration-pending' && <Badge tone="warning">设置待迁移</Badge>}
                     {support?.settings === 'newer-settings' && <Badge tone="warning">设置版本较新</Badge>}
                   </div>
@@ -242,8 +237,8 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, compa
                   <p className="text-xs truncate min-w-0" style={S_SEC}>{desc.short || '暂无说明'}</p>
                   {desc.truncated && <InfoTooltip content={desc.full} label={`${name}说明`} />}
                 </div>
-                {p.lastError && notice('var(--nova-red)', p.lastError)}
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 min-w-0" style={{ borderTop: '1px solid var(--nova-border)' }}>
+                {p.lastError && notice('var(--stelaxis-red)', p.lastError)}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 min-w-0" style={{ borderTop: '1px solid var(--stelaxis-border)' }}>
                   <div className="flex items-center gap-1.5 min-w-0 text-xs" style={S_SEC}>
                     <span className="truncate">{PLUGIN_GROUP_LABELS[grp.id]}</span>
                     {meta && <span className="tabular-nums shrink-0">{meta}</span>}
@@ -270,17 +265,17 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, compa
           {upload.target && <p className="text-sm [overflow-wrap:anywhere]">更新 {upload.target.name} v{upload.target.version}</p>}
           <p className="text-xs [overflow-wrap:anywhere]" style={S_SEC}>{upload.file.name}。确认来源可信后再继续。</p>
           <div className="flex justify-end gap-2">
-            <Button data-nova-cancel disabled={busy} onClick={() => setUpload(null)}>取消</Button>
+            <Button data-stelaxis-cancel disabled={busy} onClick={() => setUpload(null)}>取消</Button>
             <Button variant="primary" disabled={busy} onClick={() => doInstall(upload.file, upload.target)}>
               {upload.target ? '确认更新' : '确认导入'}
             </Button>
           </div>
         </div>}
       </Modal>
-      <Modal dangerous open={!!force} closeDisabled={busyId !== null} onClose={closeForce} title={`确认${forceLabel}？`}>
+      <Modal dangerous open={!!force} closeDisabled={busyId !== null} onClose={closeForce} title={force?.[1] === 'reload' ? '暂时无法重载' : `确认${forceLabel}？`}>
         {force && confirmBox(
           closeForce, force[0], force[1], `仍要${forceLabel}`, true,
-          notice('var(--nova-amber)', `${force[2].length} 个活跃任务占用 ${force[0]}，强制将中断`),
+          notice('var(--stelaxis-amber)', `${force[2].length} 个活跃任务占用 ${force[0]}，${force[1] === 'reload' ? '任务结束后可重载' : '强制将中断'}`),
           <div className="space-y-2 max-h-40 overflow-y-auto">
             {force[2].map((r) => (
               <Card key={r.id} className="p-3 text-xs flex items-center justify-between gap-2 min-w-0">

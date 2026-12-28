@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { GpuTier } from '@nova/plugin-sdk';
+import type { GpuTier } from '@stelaxis/plugin-sdk';
 import { atomicWriteJson } from './atomicFs.js';
 import { DEFAULT_COLAB_SETTINGS, parseColabDefaults, type ColabDefaults } from './ledgerDefaults.js';
 import {
@@ -36,6 +36,8 @@ export interface ManagedSessionRecord {
   policy: SessionPolicy;
   autoStopAtMs: number | null;
   watchdogArmed: boolean;
+  /** Set durably before handing this session to a second workload. */
+  reused?: boolean;
   driveMounted: boolean;
   estimatedSpendCu: number;
   lastSpendTickMs: number;
@@ -54,7 +56,7 @@ export interface StoppedSessionRecord {
   gpuName?: string;
   startedAtMs: number;
   stoppedAtMs: number;
-  reason: 'user' | 'cli' | 'cost_guard' | 'vanished';
+  reason: 'user' | 'cli' | 'cost_guard' | 'automatic' | 'vanished';
   estimatedSpendCu: number;
 }
 

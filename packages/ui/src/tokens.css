@@ -1,91 +1,91 @@
 /* ==========================================================================
-   星枢 Nova Studio 2.0 — Apple Light Minimalism First (macOS HIG)
+   Stelaxis — Apple Light Minimalism First (macOS HIG)
    Default: Crisp Pure-White Canvas + Frosted Light Sidebar (#F5F5F7)
    Optional Dark Mode (.dark): Matte Obsidian Studio (#0D0E11)
    ========================================================================== */
 
 :root {
   color-scheme: light;
-  --nova-bg: #ffffff;
-  --nova-sidebar: #f5f5f7;
-  --nova-surface: #fafafc;
-  --nova-surface-elevated: #ffffff;
-  --nova-surface-hover: #f2f2f5;
-  --nova-surface-active: #e8e8ed;
-  --nova-border: rgba(0, 0, 0, 0.08);
-  --nova-border-strong: rgba(0, 0, 0, 0.15);
-  --nova-text: #1d1d1f;
-  --nova-text-secondary: #50525b;
-  --nova-text-muted: #62656d;
-  --nova-accent: #005dbb;
-  --nova-accent-hover: #004c99;
-  --nova-accent-soft: #e7f1fe;
-  --nova-primary-bg: #075fc1;
-  --nova-primary-fg: #ffffff;
-  --nova-focus: #1d61c0;
-  --nova-control-track: #7b808c;
-  --nova-control-knob: #ffffff;
-  --nova-overlay-scrim: rgba(16, 20, 30, 0.42);
-  --nova-motion-duration: 150ms;
-  --nova-motion-ease: cubic-bezier(0.2, 0, 0, 1);
-  --nova-ink: #1d1d1f;
-  --nova-ink-fg: #ffffff;
-  --nova-green: #116434;
-  --nova-green-soft: #e3f4e9;
-  --nova-green-signal: #168346;
-  --nova-amber: #8a5100;
-  --nova-amber-soft: #fff1d9;
-  --nova-amber-signal: #a86100;
-  --nova-red: #ac2a2b;
-  --nova-red-soft: #fce9e9;
-  --nova-red-signal: #c7323d;
-  --nova-danger-bg: #ad2932;
-  --nova-danger-fg: #ffffff;
-  --nova-terminal-bg: #141518;
-  --nova-terminal-fg: #e5e7eb;
-  --nova-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
-  --nova-shadow-md: 0 10px 30px -12px rgba(0, 0, 0, 0.14);
+  --stelaxis-bg: #ffffff;
+  --stelaxis-sidebar: #f5f5f7;
+  --stelaxis-surface: #fafafc;
+  --stelaxis-surface-elevated: #ffffff;
+  --stelaxis-surface-hover: #f2f2f5;
+  --stelaxis-surface-active: #e8e8ed;
+  --stelaxis-border: rgba(0, 0, 0, 0.08);
+  --stelaxis-border-strong: rgba(0, 0, 0, 0.15);
+  --stelaxis-text: #1d1d1f;
+  --stelaxis-text-secondary: #50525b;
+  --stelaxis-text-muted: #62656d;
+  --stelaxis-accent: #005dbb;
+  --stelaxis-accent-hover: #004c99;
+  --stelaxis-accent-soft: #e7f1fe;
+  --stelaxis-primary-bg: #075fc1;
+  --stelaxis-primary-fg: #ffffff;
+  --stelaxis-focus: #1d61c0;
+  --stelaxis-control-track: #7b808c;
+  --stelaxis-control-knob: #ffffff;
+  --stelaxis-overlay-scrim: rgba(16, 20, 30, 0.42);
+  --stelaxis-motion-duration: 150ms;
+  --stelaxis-motion-ease: cubic-bezier(0.2, 0, 0, 1);
+  --stelaxis-ink: #1d1d1f;
+  --stelaxis-ink-fg: #ffffff;
+  --stelaxis-green: #116434;
+  --stelaxis-green-soft: #e3f4e9;
+  --stelaxis-green-signal: #168346;
+  --stelaxis-amber: #8a5100;
+  --stelaxis-amber-soft: #fff1d9;
+  --stelaxis-amber-signal: #a86100;
+  --stelaxis-red: #ac2a2b;
+  --stelaxis-red-soft: #fce9e9;
+  --stelaxis-red-signal: #c7323d;
+  --stelaxis-danger-bg: #ad2932;
+  --stelaxis-danger-fg: #ffffff;
+  --stelaxis-terminal-bg: #141518;
+  --stelaxis-terminal-fg: #e5e7eb;
+  --stelaxis-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --stelaxis-shadow-md: 0 10px 30px -12px rgba(0, 0, 0, 0.14);
 }
 
 .dark {
   color-scheme: dark;
-  --nova-bg: #0d0e11;
-  --nova-sidebar: #141519;
-  --nova-surface: #17191e;
-  --nova-surface-elevated: #1e2027;
-  --nova-surface-hover: rgba(255, 255, 255, 0.06);
-  --nova-surface-active: rgba(255, 255, 255, 0.1);
-  --nova-border: rgba(255, 255, 255, 0.085);
-  --nova-border-strong: rgba(255, 255, 255, 0.16);
-  --nova-text: #f5f5f7;
-  --nova-text-secondary: #c0c3cd;
-  --nova-text-muted: #a9adbb;
-  --nova-accent: #77baff;
-  --nova-accent-hover: #a5d0ff;
-  --nova-accent-soft: #233b59;
-  --nova-primary-bg: #78bbff;
-  --nova-primary-fg: #101a2b;
-  --nova-focus: #8dd0ff;
-  --nova-control-track: #697384;
-  --nova-control-knob: #fcfcff;
-  --nova-overlay-scrim: rgba(0, 0, 0, 0.66);
-  --nova-ink: #f5f5f7;
-  --nova-ink-fg: #0d0e11;
-  --nova-green: #78dda1;
-  --nova-green-soft: #173328;
-  --nova-green-signal: #55d487;
-  --nova-amber: #ffcc85;
-  --nova-amber-soft: #392a1a;
-  --nova-amber-signal: #ffb95e;
-  --nova-red: #ff9fa8;
-  --nova-red-soft: #41242c;
-  --nova-red-signal: #ff818d;
-  --nova-danger-bg: #ff8c99;
-  --nova-danger-fg: #25090f;
-  --nova-terminal-bg: #090a0d;
-  --nova-terminal-fg: #d8dce3;
-  --nova-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
-  --nova-shadow-md: 0 18px 44px -14px rgba(0, 0, 0, 0.65);
+  --stelaxis-bg: #0d0e11;
+  --stelaxis-sidebar: #141519;
+  --stelaxis-surface: #17191e;
+  --stelaxis-surface-elevated: #1e2027;
+  --stelaxis-surface-hover: rgba(255, 255, 255, 0.06);
+  --stelaxis-surface-active: rgba(255, 255, 255, 0.1);
+  --stelaxis-border: rgba(255, 255, 255, 0.085);
+  --stelaxis-border-strong: rgba(255, 255, 255, 0.16);
+  --stelaxis-text: #f5f5f7;
+  --stelaxis-text-secondary: #c0c3cd;
+  --stelaxis-text-muted: #a9adbb;
+  --stelaxis-accent: #77baff;
+  --stelaxis-accent-hover: #a5d0ff;
+  --stelaxis-accent-soft: #233b59;
+  --stelaxis-primary-bg: #78bbff;
+  --stelaxis-primary-fg: #101a2b;
+  --stelaxis-focus: #8dd0ff;
+  --stelaxis-control-track: #697384;
+  --stelaxis-control-knob: #fcfcff;
+  --stelaxis-overlay-scrim: rgba(0, 0, 0, 0.66);
+  --stelaxis-ink: #f5f5f7;
+  --stelaxis-ink-fg: #0d0e11;
+  --stelaxis-green: #78dda1;
+  --stelaxis-green-soft: #173328;
+  --stelaxis-green-signal: #55d487;
+  --stelaxis-amber: #ffcc85;
+  --stelaxis-amber-soft: #392a1a;
+  --stelaxis-amber-signal: #ffb95e;
+  --stelaxis-red: #ff9fa8;
+  --stelaxis-red-soft: #41242c;
+  --stelaxis-red-signal: #ff818d;
+  --stelaxis-danger-bg: #ff8c99;
+  --stelaxis-danger-fg: #25090f;
+  --stelaxis-terminal-bg: #090a0d;
+  --stelaxis-terminal-fg: #d8dce3;
+  --stelaxis-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --stelaxis-shadow-md: 0 18px 44px -14px rgba(0, 0, 0, 0.65);
 }
 
 html,
@@ -93,8 +93,8 @@ body {
   margin: 0;
   padding: 0;
   height: 100%;
-  background: var(--nova-bg);
-  color: var(--nova-text);
+  background: var(--stelaxis-bg);
+  color: var(--stelaxis-text);
   font-family:
     -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'PingFang SC',
     'Hiragino Sans GB', 'Microsoft YaHei UI', 'Segoe UI', sans-serif;
@@ -109,7 +109,7 @@ body {
 
 * {
   scrollbar-width: thin;
-  scrollbar-color: var(--nova-border-strong) transparent;
+  scrollbar-color: var(--stelaxis-border-strong) transparent;
 }
 ::-webkit-scrollbar {
   width: 6px;
@@ -119,50 +119,50 @@ body {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: var(--nova-border-strong);
+  background: var(--stelaxis-border-strong);
   border-radius: 999px;
 }
 
 :is(button, a[href], input, textarea, select, [tabindex]:not([tabindex="-1"]), [contenteditable="true"]):focus-visible {
-  outline: 2px solid var(--nova-focus);
+  outline: 2px solid var(--stelaxis-focus);
   outline-offset: 2px;
 }
 
 :root :is(.transition, .transition-colors, .transition-opacity, .transition-transform) {
-  transition-duration: var(--nova-motion-duration);
-  transition-timing-function: var(--nova-motion-ease);
+  transition-duration: var(--stelaxis-motion-duration);
+  transition-timing-function: var(--stelaxis-motion-ease);
 }
 
-.nova-overlay {
+.stelaxis-overlay {
   z-index: 100;
-  background: var(--nova-overlay-scrim);
+  background: var(--stelaxis-overlay-scrim);
   backdrop-filter: blur(3px);
 }
 
-.nova-modal-panel {
+.stelaxis-modal-panel {
   max-height: calc(100vh - 2rem);
   max-height: calc(100dvh - 2rem);
 }
 
-.nova-overlay-close {
-  color: var(--nova-text-secondary);
+.stelaxis-overlay-close {
+  color: var(--stelaxis-text-secondary);
 }
 
-.nova-overlay-close:hover {
-  background: var(--nova-surface-hover);
+.stelaxis-overlay-close:hover {
+  background: var(--stelaxis-surface-hover);
 }
 
-.nova-overlay-close:disabled {
+.stelaxis-overlay-close:disabled {
   cursor: not-allowed;
-  color: var(--nova-text-muted);
+  color: var(--stelaxis-text-muted);
 }
 
-.nova-skeleton {
-  background: var(--nova-surface-active);
-  animation: nova-skeleton-pulse 1.4s var(--nova-motion-ease) infinite alternate;
+.stelaxis-skeleton {
+  background: var(--stelaxis-surface-active);
+  animation: stelaxis-skeleton-pulse 1.4s var(--stelaxis-motion-ease) infinite alternate;
 }
 
-@keyframes nova-skeleton-pulse {
+@keyframes stelaxis-skeleton-pulse {
   to { opacity: 0.68; }
 }
 

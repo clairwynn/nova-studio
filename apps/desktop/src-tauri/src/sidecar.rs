@@ -14,8 +14,7 @@ use std::os::windows::process::CommandExt;
 
 const PORT: u16 = 8675;
 const HEALTH_LIMIT: u64 = 64 * 1024;
-const READY_PREFIX: &[u8] = b"NOVA_KERNEL_READY ";
-// Eight bundled plugins may each run a bounded migration and activation.
+const READY_PREFIX: &[u8] = b"STELAXIS_KERNEL_READY ";
 const STARTUP_WAIT: Duration = Duration::from_secs(260);
 const HEALTH_WAIT: Duration = Duration::from_secs(2);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(65);
@@ -72,7 +71,7 @@ fn resources(app: &AppHandle) -> io::Result<Runtime> {
         let node = root.join(if cfg!(windows) { "node.exe" } else { "node" });
         if server_entry(&root).is_file() && node.is_file() {
             let data = std::env::var_os("LOCALAPPDATA")
-                .map(|base| PathBuf::from(base).join("NovaStudio/data"))
+                .map(|base| PathBuf::from(base).join("Stelaxis/data"))
                 .or_else(|| app.path().app_local_data_dir().ok().map(|dir| dir.join("data")))
                 .ok_or_else(|| io::Error::other("找不到应用数据目录"))?;
             return Ok(Runtime { root, data: strip_win_verbatim_prefix(data), node });
@@ -81,13 +80,13 @@ fn resources(app: &AppHandle) -> io::Result<Runtime> {
 
     #[cfg(debug_assertions)]
     {
-        let explicit = std::env::var_os("NOVA_ROOT_DIR").map(PathBuf::from);
+        let explicit = std::env::var_os("STELAXIS_ROOT_DIR").map(PathBuf::from);
         let cwd = std::env::current_dir().ok();
         let exe = std::env::current_exe().ok();
         for path in explicit.iter().chain(cwd.iter()).chain(exe.iter()) {
             if let Some(root) = path.ancestors().take(7).find(|dir| server_entry(dir).is_file()) {
                 let root = strip_win_verbatim_prefix(root.to_path_buf());
-                let data = std::env::var_os("NOVA_DATA_DIR").map(PathBuf::from)
+                let data = std::env::var_os("STELAXIS_DATA_DIR").map(PathBuf::from)
                     .unwrap_or_else(|| root.join("data"));
                 return Ok(Runtime { root, data, node: PathBuf::from("node") });
             }
@@ -167,7 +166,7 @@ fn drain_stdout(stdout: ChildStdout, mut log: File, pid: u32, tx: mpsc::SyncSend
 }
 
 fn apply_proxy_defaults(cmd: &mut Command) {
-    let disabled = std::env::var("NOVA_DISABLE_AUTO_PROXY")
+    let disabled = std::env::var("STELAXIS_DISABLE_AUTO_PROXY")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let configured = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
         .iter()
@@ -190,7 +189,7 @@ impl OwnedKernel {
     pub fn start(app: &AppHandle) -> io::Result<Self> {
         if TcpStream::connect_timeout(&loopback(PORT), Duration::from_millis(200)).is_ok() {
             return Err(io::Error::new(
-                io::ErrorKind::AddrInUse, "端口 8675 已被占用，请检查后重新启动星枢",
+                io::ErrorKind::AddrInUse, "端口 8675 已被占用，请检查后重新启动 Stelaxis",
             ));
         }
 
@@ -207,13 +206,19 @@ impl OwnedKernel {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(log.try_clone()?))
-            .env("NOVA_ROOT_DIR", &root)
-            .env("NOVA_DATA_DIR", data)
-            .env("NOVA_HOST", "127.0.0.1")
-            .env("NOVA_PORT", PORT.to_string())
-            .env("NOVA_SHUTDOWN_ON_STDIN_EOF", "1");
+            .env("STELAXIS_ROOT_DIR", &root)
+            .env("STELAXIS_DATA_DIR", &data)
+            .env("STELAXIS_HOST", "127.0.0.1")
+            .env("STELAXIS_PORT", PORT.to_string())
+            .env("STELAXIS_SHUTDOWN_ON_STDIN_EOF", "1");
         #[cfg(not(debug_assertions))]
         cmd.env_remove("NODE_OPTIONS").env_remove("NODE_PATH");
+        cmd.env_remove("STELAXIS_LEGACY_DB_PATH");
+        if let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            if base.is_absolute() && data == base.join("Stelaxis/data") {
+                cmd.env("STELAXIS_LEGACY_DB_PATH", base.join("NovaStudio/data/nova.db"));
+            }
+        }
         apply_proxy_defaults(&mut cmd);
         #[cfg(target_os = "windows")]
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
@@ -222,7 +227,7 @@ impl OwnedKernel {
         let stdout = kernel.0.stdout.take().ok_or_else(|| io::Error::other("后端未提供启动状态"))?;
         let pid = kernel.0.id();
         let (tx, rx) = mpsc::sync_channel(1);
-        thread::Builder::new().name("nova-kernel-stdout".into())
+        thread::Builder::new().name("stelaxis-kernel-stdout".into())
             .spawn(move || drain_stdout(stdout, log, pid, tx))?;
 
         let limit = Instant::now() + STARTUP_WAIT;
@@ -277,18 +282,17 @@ impl Drop for OwnedKernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn readiness_requires_the_child_identity() {
-        let json = br#"NOVA_KERNEL_READY {"protocol":1,"pid":81,"port":8675,"launchId":"1234567890abcdef1234567890abcdef"}"#;
+        let json = br#"STELAXIS_KERNEL_READY {"protocol":1,"pid":81,"port":8675,"launchId":"1234567890abcdef1234567890abcdef"}"#;
         let ready = parse_ready(json, 81).unwrap();
         assert!(parse_ready(json, 82).is_none());
-        assert!(parse_ready(b"NOVA_KERNEL_READY {}", 81).is_none());
+        assert!(parse_ready(b"STELAXIS_KERNEL_READY {}", 81).is_none());
         let response = br#"{"instance":{"protocol":1,"pid":81,"launchId":"1234567890abcdef1234567890abcdef"}}"#;
         let mut http = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
         http.extend(response);
         assert_eq!(parse_health(&http), Some(ready.identity));
-        assert!(parse_health(b"HTTP/1.1 200 OK\r\n\r\n{\"product\":\"Nova Studio\"}").is_none());
+        assert!(parse_health(b"HTTP/1.1 200 OK\r\n\r\n{\"product\":\"Stelaxis\"}").is_none());
         assert!(parse_health(b"HTTP/1.1 403 200 OK\r\n\r\n{}").is_none());
     }
 }

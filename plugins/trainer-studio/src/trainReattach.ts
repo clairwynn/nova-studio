@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { PluginContext, RunRecord } from '@nova/plugin-sdk';
+import type { PluginContext, RunRecord } from '@stelaxis/plugin-sdk';
 import { resolveResumeInputFingerprint } from './artifactPolicy.js';
 import { monitorRemoteAndFinish, type ActiveRunControl } from './monitor.js';
 import { isProtectedGpu, resolveSafeLocalOutputDir, sanitizeJobName, shQuote } from './policy.js';
@@ -29,7 +29,7 @@ export function buildIsolatedOutputSegment(safeJobName: string, runId: string): 
   const safeId = sanitizeRunIdSegment(runId);
   const maxPrefix = Math.max(1, 120 - 2 - safeId.length);
   const cleanJob = safeJobName.trim().replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '').replace(/\.{2,}/g, '_');
-  const prefix = (cleanJob || 'nova_run').slice(0, maxPrefix).replace(/\.+$/, '') || 'nova_run';
+  const prefix = (cleanJob || 'stelaxis_run').slice(0, maxPrefix).replace(/\.+$/, '') || 'stelaxis_run';
   return `${prefix}__${safeId}`;
 }
 

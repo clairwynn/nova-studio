@@ -46,7 +46,7 @@ function fixture(id: string, group = 'system', options: {
   settings?: Record<string, unknown>[];
 } = {}) {
   const dir = path.join(root, id);
-  write(path.join(dir, 'nova.plugin.json'), JSON.stringify({
+  write(path.join(dir, 'stelaxis.plugin.json'), JSON.stringify({
     id, name: id, version: options.version ?? '1.0.0', apiVersion: options.apiVersion ?? '2', category: 'utility',
     entry: options.entry ?? { server: './dist/server.mjs' }, contributes: { group, settings: options.settings ?? [] },
   }));
@@ -55,18 +55,44 @@ function fixture(id: string, group = 'system', options: {
 }
 
 describe('P19 plugin toolchain release and runtime contracts', () => {
+  it('releases a v3 plugin’s PATCH route, resource references, session lock and new capabilities', () => {
+    const dir = fixture('ext.v3-contract', 'system', {
+      apiVersion: '3',
+      server: `
+      export default {
+        activate(ctx) {
+          if (ctx.manifest.apiVersion !== '3') throw new Error('unexpected apiVersion');
+          ctx.registerRoute({ method: 'PATCH', path: '/update', handler: () => ({ body: { ok: true } }) });
+          ctx.registry.registerResourceRefProvider(() => [{ resourceType: 'dataset', resourceId: 'ds', refLabel: 'job' }]);
+          ctx.registry.registerDatasetCollectorProvider({ id: 'test.collector' });
+          ctx.registry.registerDatasetTaggerProvider({ id: 'test.tagger' });
+          ctx.registry.registerComfyWorkload({ id: 'test.comfy' });
+          ctx.registerRoute({ method: 'GET', path: '/status', handler() {
+            const lock = ctx.runs.acquireSessionLock('test.session', 'test-run', 'test session');
+            if (!lock || ctx.runs.getSessionLockOwner('test.session')?.ownerRunId !== 'test-run') throw new Error('lock failed');
+            return { body: { ok: true } };
+          } });
+        },
+      };`,
+    });
+    const file = path.join(root, 'v3.zip');
+    fs.writeFileSync(file, packDirectory(dir).buffer);
+    const { packs } = inspectInput(file, core);
+    expect(verifyLifecycle(packs[0], 'none')).toMatchObject({ routes: 2, registrations: 5, retainedResources: 0 });
+  });
+
   it('keeps only public runtime files and executes installed routes and disposables', () => {
     const dir = fixture('ext.tools-probe', 'system', {
       entry: { server: './dist/server.mjs', client: './dist/client.mjs' },
     });
-    write(path.join(dir, 'dist', 'client.mjs'), 'export default { Page() { return globalThis.__NOVA_HOST__.React.createElement("main"); } };');
+    write(path.join(dir, 'dist', 'client.mjs'), 'export default { Page() { return globalThis.__STELAXIS_HOST__.React.createElement("main"); } };');
     write(path.join(dir, 'dist', 'server.mjs.map'), 'map payload');
     write(path.join(dir, 'dist', 'debug.log'), 'diagnostic payload');
     write(path.join(dir, 'dist', 'runtime-debug.mjs'), 'private scratch marker');
     write(path.join(dir, 'node_modules', 'dependency', 'index.js'), 'dependency payload');
     write(path.join(dir, '.env'), 'LOCAL_TEST_CREDENTIAL=fixture-only');
     const { buffer, files } = packDirectory(dir);
-    expect(files).toEqual(['dist/client.mjs', 'dist/server.mjs', 'nova.plugin.json']);
+    expect(files).toEqual(['dist/client.mjs', 'dist/server.mjs', 'stelaxis.plugin.json']);
     const zipFile = path.join(root, 'release.zip');
     fs.writeFileSync(zipFile, buffer);
     const product = inspectInput(zipFile, core);
@@ -92,7 +118,7 @@ describe('P19 plugin toolchain release and runtime contracts', () => {
     fixture('ext.storage-only', 'storage');
     const { buffer, files, ids } = packGroup(root, 'system', core);
     expect(ids).toEqual(['ext.system-first', 'ext.system-second']);
-    expect(files).toEqual(['nova.collection.json', 'plugins/ext.system-first.zip', 'plugins/ext.system-second.zip']);
+    expect(files).toEqual(['plugins/ext.system-first.zip', 'plugins/ext.system-second.zip', 'stelaxis.collection.json']);
     const zipFile = path.join(root, 'collection.zip');
     fs.writeFileSync(zipFile, buffer);
     const contents = inspectInput(zipFile, core);
@@ -101,16 +127,20 @@ describe('P19 plugin toolchain release and runtime contracts', () => {
   });
 
   it('rejects incompatible versions or IDs, package identity mismatches and invalid source dependencies', () => {
-    const unknown = fixture('ext.api-mismatch', 'system', { apiVersion: '3' });
+    for (const apiVersion of ['1', '2', '3']) {
+      const dir = fixture('ext.api-' + apiVersion, 'system', { apiVersion });
+      expect(inspectInput(dir, core).packs[0].manifest.apiVersion).toBe(apiVersion);
+    }
+    const unknown = fixture('ext.api-mismatch', 'system', { apiVersion: '4' });
     expect(() => packDirectory(unknown)).toThrow(/清单/);
-    const invalidId = fixture('nova.reserved');
+    const invalidId = fixture('stelaxis.reserved');
     expect(() => packDirectory(invalidId)).toThrow(/官方前缀/);
     const invalidVersion = fixture('ext.not-semver', 'system', { version: '1.00.0' });
     expect(() => packDirectory(invalidVersion)).toThrow(/SemVer/);
     const packageMismatch = fixture('ext.package-mismatch');
     write(path.join(packageMismatch, 'package.json'), '{"name":"ext.other","version":"1.0.0"}');
     expect(() => packDirectory(packageMismatch)).toThrow(/一致/);
-    write(path.join(packageMismatch, 'package.json'), '{"name":"ext.package-mismatch","version":"1.0.0","dependencies":{"@nova/core":"2.0.0"}}');
+    write(path.join(packageMismatch, 'package.json'), '{"name":"ext.package-mismatch","version":"1.0.0","dependencies":{"@stelaxis/core":"2.0.0"}}');
     expect(() => packDirectory(packageMismatch)).toThrow(/依赖/);
     const src = fixture('ext.import-mismatch');
     write(path.join(src, 'src', 'index.ts'), 'import "../../another-plugin/src/server.js";');
@@ -163,7 +193,7 @@ describe('P19 plugin toolchain release and runtime contracts', () => {
       expect(() => inspectInput(dir, core)).toThrow(/依赖或调试|正式 ESM/);
 
       const zip = new AdmZip();
-      zip.addFile('nova.plugin.json', fs.readFileSync(path.join(dir, 'nova.plugin.json')));
+      zip.addFile('stelaxis.plugin.json', fs.readFileSync(path.join(dir, 'stelaxis.plugin.json')));
       zip.addFile(entry, Buffer.from(cleanServer));
       const file = path.join(root, id + '.zip');
       fs.writeFileSync(file, zip.toBuffer());
@@ -181,7 +211,7 @@ describe('P19 plugin toolchain release and runtime contracts', () => {
       const dir = fixture('ext.oauth-' + index, 'system', { server: cleanServer + '\n' + row });
       expect(() => packDirectory(dir)).toThrow(/凭据/);
       const zip = new AdmZip();
-      zip.addFile('nova.plugin.json', fs.readFileSync(path.join(dir, 'nova.plugin.json')));
+      zip.addFile('stelaxis.plugin.json', fs.readFileSync(path.join(dir, 'stelaxis.plugin.json')));
       zip.addFile('dist/server.mjs', fs.readFileSync(path.join(dir, 'dist', 'server.mjs')));
       const file = path.join(root, 'oauth-' + index + '.zip');
       fs.writeFileSync(file, zip.toBuffer());
@@ -218,7 +248,7 @@ describe('P19 plugin toolchain release and runtime contracts', () => {
     fixture('ext.budget-two');
     const collection = packGroup(root, 'system', core);
     const collectionZip = new AdmZip(collection.buffer);
-    let expanded = collectionZip.getEntry('nova.collection.json').getData().length;
+    let expanded = collectionZip.getEntry('stelaxis.collection.json').getData().length;
     const childSizes: number[] = [];
     for (const item of collectionZip.getEntries()) {
       if (!item.entryName.endsWith('.zip')) continue;

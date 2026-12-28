@@ -1,0 +1,61 @@
+{
+  "id": "stelaxis.provider-colab",
+  "name": "云端算力",
+  "version": "2.0.0",
+  "apiVersion": "3",
+  "category": "compute-provider",
+  "description": "管理 Colab 账号、会话、预算与计费保护",
+  "author": "Stelaxis",
+  "entry": {
+    "server": "./dist/server.mjs",
+    "client": "./dist/client.mjs"
+  },
+  "contributes": {
+    "group": "compute",
+    "spotlight": { "accountOverview": "/overview" },
+    "navItems": [
+      {
+        "id": "compute-colab",
+        "label": "云端算力",
+        "description": "多账号 OAuth、CU 计费守卫、云卡与端口隧道",
+        "path": "/p/stelaxis.provider-colab",
+        "icon": "Cpu",
+        "order": 10,
+        "section": "compute"
+      }
+    ],
+    "topbarWidget": true,
+    "settings": [
+      {
+        "key": "wslDistro",
+        "label": "WSL2 发行版名称",
+        "description": "用于运行 google-colab-cli、OpenSSH 端口隧道与分片传输的 WSL2 发行版",
+        "type": "text",
+        "defaultValue": "Ubuntu-24.04",
+        "placeholder": "Ubuntu-24.04"
+      },
+      {
+        "key": "colabPath",
+        "label": "自定义 colab 可执行文件路径（WSL 内，选填）",
+        "description": "留空将自动从 $HOME/.local/bin 与 $PATH 查找",
+        "type": "text",
+        "placeholder": "留空自动探测"
+      },
+      {
+        "key": "colabPython",
+        "label": "自定义 Python 解释器路径（WSL 内，选填）",
+        "description": "留空将自动解析 colab 脚本首行 shebang 对应的 venv Python",
+        "type": "text",
+        "placeholder": "留空自动探测"
+      },
+      {
+        "key": "proxyUrl",
+        "label": "WSL 访问 Google 代理地址（选填，留空自动桥接本机代理）",
+        "description": "留空将自动检测直连或自动桥接 Windows 系统代理（含 WSL2 NAT 下仅监听 127.0.0.1 的 Clash/v2rayN）；如需强制指定也可填写如 http://127.0.0.1:7890",
+        "type": "text",
+        "placeholder": "留空自动桥接 Windows 系统代理"
+      }
+    ]
+  },
+  "permissions": ["process.exec", "wsl", "network.local", "network.remote"]
+}

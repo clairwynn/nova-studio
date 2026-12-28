@@ -1,10 +1,10 @@
 import type { SmokeCompletionKind, SmokeCompletionRecord, SmokeCompletionStatus, SmokePeakVramSource, SmokeStepEvidenceSource } from './preflightTypes.js';
 
-const SMOKE_RESULT_PREFIX = '__NOVA_SMOKE_RESULT__';
-const HEADLESS_ENGINE_ID = 'nova.engine-headless-lora';
+const SMOKE_RESULT_PREFIX = '__STELAXIS_SMOKE_RESULT__';
+const HEADLESS_ENGINE_ID = 'stelaxis.engine-headless-lora';
 const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
-const OK_MARKER_RE = /\bNOVA_SMOKE_TEST_OK\b/;
-const FAIL_MARKER_RE = /\bNOVA_SMOKE_TEST_(?:FAIL(?:ED)?|ERR(?:OR)?)\b/;
+const OK_MARKER_RE = /\bSTELAXIS_SMOKE_TEST_OK\b/;
+const FAIL_MARKER_RE = /\bSTELAXIS_SMOKE_TEST_(?:FAIL(?:ED)?|ERR(?:OR)?)\b/;
 const STRONG_OOM_RE = /(?:cuda\s+out\s+of\s+memory|torch(?:\.cuda)?\.outofmemoryerror|\boutofmemoryerror\b|cuda\s+oom|gpu\s+oom|hip\s+out\s+of\s+memory|cudnn_status_alloc_failed|cublas_status_alloc_failed|oom[\s_-]*killer|killed\s+by\s+oom|\bout\s+of\s+memory\b)/i;
 const BARE_OOM_RE = /(?:^|[\s:(\[/-])oom(?:$|[\s:)\]!,.])/i;
 const NON_ERR_OOM_RE = /(?:防\s*oom|anti[\s_-]*oom|no[\s_-]*oom|oom[\s_-]*free|\[smoke\]\s+gpu=)/i;
@@ -186,14 +186,14 @@ export function parseAndVerifySmokeCompletion(opts: ParseSmokeCompletionOptions)
     ...(hasOom ? { oomDetected: true } : {}), ...(hasImportErr ? { importError: true } : {}),
   });
   if (truncated) return fail('SMOKE_RECORD_TRUNCATED', '检测到截断或损坏的 1 步冒烟完成记录，拒绝判定通过', first?.record);
-  if (!first) return fail('SMOKE_RECORD_MISSING', '缺少可验证的 __NOVA_SMOKE_RESULT__ 1 步冒烟完成记录，拒绝仅凭退出状态或空日志放行');
+  if (!first) return fail('SMOKE_RECORD_MISSING', '缺少可验证的 __STELAXIS_SMOKE_RESULT__ 1 步冒烟完成记录，拒绝仅凭退出状态或空日志放行');
   if (entries.some((e) => entriesConflict(first, e))) return fail('SMOKE_RECORD_CONTRADICTORY', '检测到多条相互矛盾的 1 步冒烟完成记录，拒绝判定通过', entries[entries.length - 1]?.record);
   const rec = first.record;
   const reasonConflict = Boolean(rec.reason && (isOomLine(rec.reason) || IMPORT_ERR_RE.test(rec.reason) || TRACEBACK_RE.test(rec.reason)));
   if (rec.status === 'ok' && (hasOom || hasImportErr || (sawTb && sawPyErr) || hasFailMarker || Boolean(rec.missingModule) || first.startEndConflict || first.invalidTotalSteps || first.totalStepsConflict || reasonConflict)) {
     return fail('SMOKE_RECORD_CONTRADICTORY', '1 步冒烟完成记录标记为成功，但日志存在 OOM、依赖异常、Python 报错或步数/总步数矛盾，拒绝放行', rec);
   }
-  if (rec.status !== 'ok' && hasOkMarker) return fail('SMOKE_RECORD_CONTRADICTORY', `1 步冒烟完成记录状态为 ${rec.status}，但日志同时输出了 NOVA_SMOKE_TEST_OK 成功标记，存在矛盾`, rec);
+  if (rec.status !== 'ok' && hasOkMarker) return fail('SMOKE_RECORD_CONTRADICTORY', `1 步冒烟完成记录状态为 ${rec.status}，但日志同时输出了 STELAXIS_SMOKE_TEST_OK 成功标记，存在矛盾`, rec);
   if (rec.kind === 'unsupported' || rec.status === 'unsupported') return fail('SMOKE_UNSUPPORTED', rec.reason || '当前引擎或自定义脚本不支持受控 1 步冒烟探测，请关闭冒烟后直接启动原训练路径', rec);
   if (rec.kind === 'env_check' || rec.cuda !== true) return fail('SMOKE_ENV_OR_ZERO_STEP', rec.reason || (rec.kind === 'env_check' ? '仅执行了环境检查，未完成真实 1 步前向与反向训练' : '1 步冒烟记录显示 CUDA 不可用，拒绝判定通过'), rec);
   if (first.extraSteps || first.extraOptSteps) {

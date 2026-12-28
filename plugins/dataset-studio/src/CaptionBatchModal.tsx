@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { RotateCcw, Sparkles } from 'lucide-react';
-import type { PluginClientHost } from '@nova/plugin-sdk';
-import { Badge, Button, Input, Modal, SegmentedControl } from '@nova/ui';
+import type { PluginClientHost } from '@stelaxis/plugin-sdk';
+import { Badge, Button, Input, Modal, SegmentedControl } from '@stelaxis/ui';
 
 export type CaptionBatchAction = 'prepend_trigger' | 'append_trigger' | 'replace' | 'create_missing';
 
@@ -211,14 +211,14 @@ export const CaptionBatchModal: React.FC<CaptionBatchModalProps> = ({
                 setTriggerWord(e.target.value);
                 setPreview(null);
               }}
-              placeholder="例如：nova_style"
+              placeholder="例如：stelaxis_style"
             />
           </div>
         )}
 
         {preview ? (
           <div
-            style={{ background: 'var(--nova-surface)', borderColor: 'var(--nova-border)' }}
+            style={{ background: 'var(--stelaxis-surface)', borderColor: 'var(--stelaxis-border)' }}
             className="rounded-xl border p-3 space-y-2.5"
             data-testid="batch-preview-box"
           >
@@ -235,7 +235,7 @@ export const CaptionBatchModal: React.FC<CaptionBatchModalProps> = ({
               </div>
             </div>
             {preview.previews.length === 0 ? (
-              <div className="text-xs" style={{ color: 'var(--nova-text-muted)' }}>
+              <div className="text-xs" style={{ color: 'var(--stelaxis-text-muted)' }}>
                 没有需要变更的文件
               </div>
             ) : (
@@ -243,14 +243,14 @@ export const CaptionBatchModal: React.FC<CaptionBatchModalProps> = ({
                 {preview.previews.slice(0, 5).map((p) => (
                   <div
                     key={p.filename}
-                    style={{ background: 'var(--nova-surface-elevated)', borderColor: 'var(--nova-border)' }}
+                    style={{ background: 'var(--stelaxis-surface-elevated)', borderColor: 'var(--stelaxis-border)' }}
                     className="rounded-lg border p-2 text-[11px] space-y-1"
                   >
                     <div className="select-text font-medium [overflow-wrap:anywhere]">{p.captionFile || p.filename}</div>
-                    <div className="font-mono break-all" style={{ color: 'var(--nova-text-muted)' }}>
+                    <div className="font-mono break-all" style={{ color: 'var(--stelaxis-text-muted)' }}>
                       - {p.before || '（空）'}
                     </div>
-                    <div className="font-mono break-all" style={{ color: 'var(--nova-green)' }}>
+                    <div className="font-mono break-all" style={{ color: 'var(--stelaxis-green)' }}>
                       + {p.after || '（空）'}
                     </div>
                   </div>
@@ -285,8 +285,8 @@ export const CaptionBatchModal: React.FC<CaptionBatchModalProps> = ({
       <div className="space-y-4">
         <p className="break-words text-sm" data-testid="caption-preview-impact">从「{datasetName}」的 {deletePreview?.result.affectedCount ?? 0} 个标注文件删除匹配「{find.trim()}」的标签。</p>
         <div className="flex justify-end gap-2">
-          <Button type="button" data-nova-cancel variant="secondary" disabled={busy} onClick={closeDeleteConfirmation}>取消</Button>
-          <Button type="button" data-nova-confirm data-testid="caption-confirm-delete" variant="danger" disabled={busy} onClick={() => void runBatch(false)}>删除标签</Button>
+          <Button type="button" data-stelaxis-cancel variant="secondary" disabled={busy} onClick={closeDeleteConfirmation}>取消</Button>
+          <Button type="button" data-stelaxis-confirm data-testid="caption-confirm-delete" variant="danger" disabled={busy} onClick={() => void runBatch(false)}>删除标签</Button>
         </div>
       </div>
     </Modal>
@@ -294,8 +294,8 @@ export const CaptionBatchModal: React.FC<CaptionBatchModalProps> = ({
       <div className="space-y-4">
         <p className="text-sm">将受影响的标注恢复到上一次批量修改之前。</p>
         <div className="flex justify-end gap-2">
-          <Button type="button" data-nova-cancel variant="secondary" disabled={busy} onClick={() => { if (!pending.current) setUndoOpen(false); }}>取消</Button>
-          <Button type="button" data-nova-confirm variant="danger" disabled={busy} onClick={() => void handleUndo()}>确认撤销</Button>
+          <Button type="button" data-stelaxis-cancel variant="secondary" disabled={busy} onClick={() => { if (!pending.current) setUndoOpen(false); }}>取消</Button>
+          <Button type="button" data-stelaxis-confirm variant="danger" disabled={busy} onClick={() => void handleUndo()}>确认撤销</Button>
         </div>
       </div>
     </Modal>

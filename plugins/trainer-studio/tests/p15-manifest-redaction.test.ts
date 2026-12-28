@@ -25,7 +25,7 @@ const SECRETS = {
   aws: 'AKIAIOSFODNN7EXAMPLE',
   basicCred: 'dXNlcjpzdXBlcl9zZWNyZXRfcGFzcw==',
   bearerRaw: 'opaque_bearer_secret_value_001',
-  cookieVal: 'nova_session=abc123secret; csrf_token=xyz987secret',
+  cookieVal: 'stelaxis_session=abc123secret; csrf_token=xyz987secret',
   urlPass: 's3cr3tPassWord99',
   queryTok: 'qtok_secret_888999',
   queryKey: 'qkey_secret_666777',
@@ -38,7 +38,7 @@ function makeBaseInput(overrides: Partial<BuildRunManifestInput> = {}): BuildRun
     runId: 'run_p15_manifest_01',
     jobName: 'anima_style_v1',
     profileId: 'anima',
-    engineId: 'nova.engine-headless-lora',
+    engineId: 'stelaxis.engine-headless-lora',
     engineRef: '7e1bc5e90a1b2c3d4e5f',
     datasetName: 'my_chars_ds',
     completedSteps: 2000,
@@ -76,7 +76,7 @@ describe('P15 manifestRedaction — deep config redaction, Schema v2 & zero-secr
     expect(manifest.runId).toBe('run_p15_manifest_01');
     expect(manifest.jobName).toBe('anima_style_v1');
     expect(manifest.profileId).toBe('anima');
-    expect(manifest.engineId).toBe('nova.engine-headless-lora');
+    expect(manifest.engineId).toBe('stelaxis.engine-headless-lora');
     expect(manifest.engineRef).toBe('7e1bc5e90a1b2c3d4e5f');
     expect(manifest.datasetName).toBe('my_chars_ds');
     expect(manifest.completedSteps).toBe(2000);
@@ -114,9 +114,9 @@ describe('P15 manifestRedaction — deep config redaction, Schema v2 & zero-secr
       apiKey: 'plain_api_key_value_999',
       webhookSecret: 'whsec_plain_secret_123',
       password: SECRETS.inlineConfigOpaque,
-      __novaResumeInputFingerprint: { size: 1024, sha256: SAMPLE_SHA256, baseName: 'prev.safetensors' },
+      __stelaxisResumeInputFingerprint: { size: 1024, sha256: SAMPLE_SHA256, baseName: 'prev.safetensors' },
       resumeInputFingerprint: { size: 1024, sha256: SAMPLE_SHA256, baseName: 'prev.safetensors' },
-      __novaSmokeProbeId: 'smoke-probe-123',
+      __stelaxisSmokeProbeId: 'smoke-probe-123',
       _idempotencyKey: 'idem-001',
       remoteSecretsPath: '/content/runs/r1/secrets.env',
       smokeSecretsPath: '/content/runs/r1/smoke_secrets.env',
@@ -172,7 +172,7 @@ describe('P15 manifestRedaction — deep config redaction, Schema v2 & zero-secr
 
     // Internal temporary keys stripped
     for (const strippedKey of [
-      '__novaResumeInputFingerprint', 'resumeInputFingerprint', '__novaSmokeProbeId', '_idempotencyKey',
+      '__stelaxisResumeInputFingerprint', 'resumeInputFingerprint', '__stelaxisSmokeProbeId', '_idempotencyKey',
       'remoteSecretsPath', 'smokeSecretsPath', '_tmpScratch', 'hf_token', 'civitai_token', 'ms_token',
     ]) {
       expect(strippedKey in manifest.config).toBe(false);
@@ -190,7 +190,7 @@ describe('P15 manifestRedaction — deep config redaction, Schema v2 & zero-secr
     const allForbidden = [
       ...Object.values(SECRETS), encodeURIComponent(SECRETS.runtimeOpaque), SAMPLE_JWT,
       'plain_api_key_value_999', 'whsec_plain_secret_123', 'secret_set_cookie_val',
-      'x_api_key_secret_777', 'x_wh_secret_888', 'nova_session=abc123secret', 'csrf_token=xyz987secret',
+      'x_api_key_secret_777', 'x_wh_secret_888', 'stelaxis_session=abc123secret', 'csrf_token=xyz987secret',
     ];
     for (const secret of allForbidden) {
       expect(json, `leaked secret fragment`).not.toContain(secret);

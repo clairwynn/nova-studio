@@ -1,4 +1,4 @@
-import type { ComputeProvider, ComputeSession, PluginContext, RunRecord } from '@nova/plugin-sdk';
+import type { ComputeProvider, ComputeSession, PluginContext, RunRecord } from '@stelaxis/plugin-sdk';
 import {
   buildBashArtifactFilterSnippet, buildBashSafetensorsCheckSnippet, classifyArtifactPath,
   isResumeInputSameBaseName, isUnchangedResumeInput, normalizeArtifactRelPath,
@@ -9,10 +9,10 @@ import type { ActiveRunControl } from './monitor.js';
 import { shQuote } from './policy.js';
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
-const VERIFIED_LINE_RE = /^NOVA_DRIVE_VERIFIED:([0-9a-fA-F]{64}):([0-9]+):(.+)$/;
+const VERIFIED_LINE_RE = /^STELAXIS_DRIVE_VERIFIED:([0-9a-fA-F]{64}):([0-9]+):(.+)$/;
 const [PFX_FLUSH_FAIL, PFX_CORRUPT, PFX_RESUME, PFX_NON_MODEL, PFX_COPY_FAIL, PFX_MISMATCH, PFX_WEIGHTS] = [
-  'NOVA_DRIVE_FLUSH_FAILED:', 'NOVA_DRIVE_SKIPPED_CORRUPT:', 'NOVA_DRIVE_SKIPPED_RESUME:',
-  'NOVA_DRIVE_SKIPPED_NON_MODEL:', 'NOVA_DRIVE_COPY_FAILED:', 'NOVA_DRIVE_CONTENT_MISMATCH:', 'NOVA_DRIVE_WEIGHTS:',
+  'STELAXIS_DRIVE_FLUSH_FAILED:', 'STELAXIS_DRIVE_SKIPPED_CORRUPT:', 'STELAXIS_DRIVE_SKIPPED_RESUME:',
+  'STELAXIS_DRIVE_SKIPPED_NON_MODEL:', 'STELAXIS_DRIVE_COPY_FAILED:', 'STELAXIS_DRIVE_CONTENT_MISMATCH:', 'STELAXIS_DRIVE_WEIGHTS:',
 ];
 const MODEL_PKL_ERE =
   '([._](weight|bias)|lora_(a|b|down|up|te|unet)|model_state_dict'
@@ -61,11 +61,11 @@ export function buildDriveSyncScript(opts: BuildDriveSyncScriptOptions): string 
     : [
         'sync', 'FLUSH_RC=0', 'FLUSH_OUT=$({ :', "python3 - <<'PY'", 'try:',
         '    from google.colab import drive', '    drive.flush_and_unmount()',
-        "    print('NOVA_DRIVE_FLUSH_OK')", 'except Exception as e:',
-        "    print('NOVA_DRIVE_FLUSH_FAILED:' + ' '.join(str(e).splitlines()))",
+        "    print('STELAXIS_DRIVE_FLUSH_OK')", 'except Exception as e:',
+        "    print('STELAXIS_DRIVE_FLUSH_FAILED:' + ' '.join(str(e).splitlines()))",
         '    raise SystemExit(1)', 'PY', '} 2>&1)||FLUSH_RC=$?',
         'if [ -n "$FLUSH_OUT" ];then printf \'%s\\n\' "$FLUSH_OUT";fi',
-        'if [ "$FLUSH_RC" -ne 0 ]||[[ "$FLUSH_OUT" == *NOVA_DRIVE_FLUSH_FAILED:* ]];then m FLUSH_ABORTED;exit 0;fi',
+        'if [ "$FLUSH_RC" -ne 0 ]||[[ "$FLUSH_OUT" == *STELAXIS_DRIVE_FLUSH_FAILED:* ]];then m FLUSH_ABORTED;exit 0;fi',
         'm SYNCED',
       ].join('\n');
 
@@ -74,7 +74,7 @@ export function buildDriveSyncScript(opts: BuildDriveSyncScriptOptions): string 
     `S=${shQuote(opts.remoteOutputDir)};D=${shQuote(opts.driveOutputDir)};R=${shQuote(cleanResumeSha)}`,
     `M_ERE=${shQuote(MODEL_PKL_ERE)};O_ERE=${shQuote(OPTIM_PKL_ERE)}`,
     '[ "$S" != / ]&&S="${S%/}";[ "$D" != / ]&&D="${D%/}"',
-    'm(){ printf \'NOVA_DRIVE_%s\\n\' "$1";}',
+    'm(){ printf \'STELAXIS_DRIVE_%s\\n\' "$1";}',
     'q(){ "$@" 2>/dev/null;}',
     '[ -d "$S" ]||{ m EMPTY;exit 0;}',
     ...expectedCheck,
@@ -102,9 +102,9 @@ export function buildDriveSyncScript(opts: BuildDriveSyncScriptOptions): string 
     'while IFS= read -r -d \'\' rr;do',
     'rel="${rr#./}";[ -n "$rel" ]||continue;s="$S/$rel";d="$D/$rel";[ ! -L "$s" ]&&[ -f "$s" ]||continue',
     ...(expectedWeights ? ['[[ -n "${expected_sha[$rel]:-}" ]]||continue'] : []),
-    'nova_is_model_rel "$rel"||{ m "SKIPPED_NON_MODEL:$rel";continue;}',
+    'stelaxis_is_model_rel "$rel"||{ m "SKIPPED_NON_MODEL:$rel";continue;}',
     'case "${rel,,}" in',
-    '*.safetensors)nova_check_safetensors "$s"||{ m "SKIPPED_CORRUPT:$rel";continue;};;',
+    '*.safetensors)stelaxis_check_safetensors "$s"||{ m "SKIPPED_CORRUPT:$rel";continue;};;',
     '*)[ -s "$s" ]||continue;oz=0;noptz "$s"||oz=$?;[ "$oz" -eq 0 ]&&{ m "SKIPPED_NON_MODEL:$rel";continue;};[ "$oz" -eq 2 ]&&{ m "SKIPPED_CORRUPT:$rel";continue;};;',
     'esac',
     'sh=$(nsha "$s");[ -n "$sh" ]||{ xf;continue;}',
@@ -114,7 +114,7 @@ export function buildDriveSyncScript(opts: BuildDriveSyncScriptOptions): string 
       'if [[ "$sh" != "${expected_sha[$rel]}" || "$sz" != "${expected_bytes[$rel]}" ]];then m "CONTENT_MISMATCH:$rel";xf;continue;fi',
     ] : []),
     'if nsymp "$D" "$rel"||{ [ -d "$d" ]&&[ ! -L "$d" ];}||! q mkdir -p -- "${d%/*}"||{ [ -L "$d" ]&&{ ! q rm -f -- "$d"||[ -L "$d" ];};};then xf;continue;fi',
-    'tp="$d.nova.tmp.$$";q rm -f -- "$tp"||true',
+    'tp="$d.stelaxis.tmp.$$";q rm -f -- "$tp"||true',
     'if [ -e "$tp" ]||[ -L "$tp" ]||! q cp -f -- "$s" "$tp"||[ -L "$tp" ]||! q mv -f -- "$tp" "$d";then q rm -f -- "$tp"||true;xf;continue;fi',
     'CR+=("$rel");CS+=("$sh")',
     'done < <(cd "$S"&&q find . -type f ! -type l \\( -iname \'*.safetensors\' -o -iname \'*.ckpt\' -o -iname \'*.pt\' \\) -print0|sort -z||true)',
@@ -124,7 +124,7 @@ export function buildDriveSyncScript(opts: BuildDriveSyncScriptOptions): string 
     'rel="${CR[$i]}";sh="${CS[$i]}";s="$S/$rel";d="$D/$rel"',
     'if [ ! -L "$d" ]&&[ -f "$d" ]&&[ -s "$d" ]&&cmp -s -- "$s" "$d";then',
     'dsh=$(nsha "$d");dsz=$(wc -c < "$d" 2>/dev/null||true);dsz=${dsz//[^0-9]/}',
-    'if [ -n "$dsh" ]&&[ "$sh" = "$dsh" ]&&[ -n "$dsz" ]&&[ "$dsz" -gt 0 ]&&{ [[ "${rel,,}" != *.safetensors ]]||nova_check_safetensors "$d";};then m "VERIFIED:$dsh:$dsz:$rel";VR+=("$rel");continue;fi;fi',
+    'if [ -n "$dsh" ]&&[ "$sh" = "$dsh" ]&&[ -n "$dsz" ]&&[ "$dsz" -gt 0 ]&&{ [[ "${rel,,}" != *.safetensors ]]||stelaxis_check_safetensors "$d";};then m "VERIFIED:$dsh:$dsz:$rel";VR+=("$rel");continue;fi;fi',
     'm "CONTENT_MISMATCH:$rel";mc=$((mc+1))',
     'done',
     '(( ${#VR[@]} == 0 ))&&{ m TARGET_EMPTY;exit 0;}',
@@ -162,11 +162,11 @@ function parseDriveStdout(stdout: string, resumeFp: WeightFingerprint | null): P
   for (const rawLine of stdout.replace(/\r/g, '').split('\n')) {
     const line = rawLine.trim();
     if (!line) continue;
-    if (line === 'NOVA_DRIVE_SYNCED') { hasSyncedMarker = true; continue; }
-    if (line === 'NOVA_DRIVE_EMPTY' || line === 'NOVA_DRIVE_TARGET_EMPTY') { hasEmptyMarker = true; continue; }
-    if (line === 'NOVA_DRIVE_VERIFY_FAILED') { hasVerifyFailedMarker = true; continue; }
-    if (line === 'NOVA_DRIVE_FLUSH_ABORTED') { hasFlushAbortedMarker = true; continue; }
-    if (line === 'NOVA_DRIVE_FLUSH_SKIPPED_REUSED') { hasFlushSkippedReused = true; continue; }
+    if (line === 'STELAXIS_DRIVE_SYNCED') { hasSyncedMarker = true; continue; }
+    if (line === 'STELAXIS_DRIVE_EMPTY' || line === 'STELAXIS_DRIVE_TARGET_EMPTY') { hasEmptyMarker = true; continue; }
+    if (line === 'STELAXIS_DRIVE_VERIFY_FAILED') { hasVerifyFailedMarker = true; continue; }
+    if (line === 'STELAXIS_DRIVE_FLUSH_ABORTED') { hasFlushAbortedMarker = true; continue; }
+    if (line === 'STELAXIS_DRIVE_FLUSH_SKIPPED_REUSED') { hasFlushSkippedReused = true; continue; }
     if (line.startsWith(PFX_FLUSH_FAIL)) {
       hasFlushFailedMarker = true;
       const reason = line.slice(PFX_FLUSH_FAIL.length).trim();
@@ -178,7 +178,7 @@ function parseDriveStdout(stdout: string, resumeFp: WeightFingerprint | null): P
     if (line.startsWith(PFX_NON_MODEL)) { skippedNonModel.push(line.slice(PFX_NON_MODEL.length).trim()); continue; }
     if (line.startsWith(PFX_COPY_FAIL)) { copyFailed.push(line.slice(PFX_COPY_FAIL.length).trim()); continue; }
     if (line.startsWith(PFX_MISMATCH)) { contentMismatch.push(line.slice(PFX_MISMATCH.length).trim()); continue; }
-    if (line.startsWith('NOVA_DRIVE_VERIFIED:')) {
+    if (line.startsWith('STELAXIS_DRIVE_VERIFIED:')) {
       hasVerifiedLines = true;
       const m = VERIFIED_LINE_RE.exec(line);
       if (!m?.[1] || !m[2] || !m[3]) { invalidVerifiedCount += 1; continue; }
@@ -221,7 +221,7 @@ function buildDriveFailureReason(
   if (flushFailed) {
     const detail = parsed.flushFailedReasons.join('; ')
       || (!execClean ? (execError || `exitCode=${exitCode ?? 'unknown'}`)
-        : (!parsed.hasSyncedMarker && !parsed.hasFlushAbortedMarker ? '未收到最终落盘完成标记 NOVA_DRIVE_SYNCED' : '最终落盘刷新返回异常'));
+        : (!parsed.hasSyncedMarker && !parsed.hasFlushAbortedMarker ? '未收到最终落盘完成标记 STELAXIS_DRIVE_SYNCED' : '最终落盘刷新返回异常'));
     return readbackVerified
       ? `目标文件已读回一致，但 Drive 最终落盘刷新失败（${detail}），未计入有效回传`
       : `Drive 最终落盘刷新失败（${detail}），未计入有效回传`;
@@ -239,7 +239,7 @@ function buildDriveFailureReason(
   if (hasResumeOnly && hasNonModelOnly) return '远端输出仅检测到未变更续训输入或优化器/训练状态文件，未产出本次有效模型权重，未计入 Drive 有效回传';
   if (hasResumeOnly) return '远端输出仅检测到未变更的续训输入文件，未产出本次新模型权重，未计入 Drive 有效回传';
   if (hasNonModelOnly) return '远端输出仅检测到优化器或训练状态等非模型文件，未核验到有效模型权重，未计入 Drive 有效回传';
-  if (!parsed.hasSyncedMarker && !parsed.hasEmptyMarker) return 'Drive 同步未收到最终完成标记（NOVA_DRIVE_SYNCED），未计入有效回传';
+  if (!parsed.hasSyncedMarker && !parsed.hasEmptyMarker) return 'Drive 同步未收到最终完成标记（STELAXIS_DRIVE_SYNCED），未计入有效回传';
   return '远端或 Drive 目标目录无有效非空模型权重文件，未计入有效回传';
 }
 

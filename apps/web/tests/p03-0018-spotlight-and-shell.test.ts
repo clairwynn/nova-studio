@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
-import type { ComputeSession } from '@nova/plugin-sdk';
+import type { ComputeSession } from '@stelaxis/plugin-sdk';
 import { createQuitGuardController } from '../src/components/quitGuardCheck.js';
 import { getQuitSessionProtection, recheckQuitStopTargets } from '../src/components/quitGuardSessions.js';
 
@@ -566,7 +566,7 @@ function createSharedRuntime(options?: {
       if (id === 'react-dom') return { createPortal: (content: unknown) => content };
       if (id === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'Fragment' };
       if (id === 'lucide-react') return iconProxy;
-      if (id === '@nova/ui') return loadFile(UI_CMP_PATH);
+      if (id === '@stelaxis/ui') return loadFile(UI_CMP_PATH);
       if (id === '@tanstack/react-query') return { useQuery: () => ({ data: { scopes: [] }, isPending: false, isError: false }) };
       if (id === 'react-router-dom') {
         return {
@@ -602,6 +602,7 @@ function createSharedRuntime(options?: {
       if (id === '../lib/pluginHost.js') return { HOST_ICONS: {}, PluginTopbarSlot: 'PluginTopbarSlot' };
       if (id === '../lib/api.js') return { apiFetch: async () => ({ scopes: [] }) };
       if (id === './quitGuardCheck.js') return { createQuitGuardController };
+      if (id === './QuitSessionList.js') return loadFile(path.join(WEB_SRC, 'components/QuitSessionList.tsx'));
       if (id === './quitGuardSessions.js') return { getQuitSessionProtection, recheckQuitStopTargets };
       if (id === './SpotlightModal.js') return loadFile(SPOT_PATH);
       if (id === './SidebarVisitor.js') return { SidebarVisitor: 'SidebarVisitor' };

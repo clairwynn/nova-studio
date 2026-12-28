@@ -2,6 +2,7 @@
 
 mod quit_authorization;
 mod sidecar;
+mod tray;
 
 use quit_authorization::QuitAuthorization;
 use sidecar::OwnedKernel;
@@ -11,16 +12,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::{thread, time::Duration};
-use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tray::create_startup_tray;
 use tauri::{AppHandle, Emitter, EventTarget, Manager, State, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 struct MicrokernelProcess(Mutex<Option<OwnedKernel>>);
 struct CloseToTray(AtomicBool);
 
-const TRAY_ID: &str = "nova-main";
-const STARTING: &str = "星枢正在启动本机后端";
+const TRAY_ID: &str = "stelaxis-main";
+const STARTING: &str = "Stelaxis 正在启动本机后端";
 
 impl MicrokernelProcess {
     fn take(&self) -> Option<OwnedKernel> {
@@ -55,21 +55,21 @@ fn request_app_quit(app: &AppHandle) {
     if let Ok(id) = auth.issue() {
         focus_main_window(app);
         let target = EventTarget::webview_window("main");
-        if app.emit_to(target, "nova://request-quit", &id).is_err() {
+        if app.emit_to(target, "stelaxis://request-quit", &id).is_err() {
             auth.cancel(&id);
         }
     }
 }
 
 fn interactive() -> bool {
-    !std::env::var_os("NOVA_DESKTOP_NONINTERACTIVE").is_some_and(|v| v == "1")
+    !std::env::var_os("STELAXIS_DESKTOP_NONINTERACTIVE").is_some_and(|v| v == "1")
 }
 
 fn show_or_check_startup(app: &AppHandle) {
     if app.get_webview_window("main").is_some() {
         focus_main_window(app);
     } else if interactive() && app.tray_by_id(TRAY_ID).is_some() {
-        app.dialog().message("正在启动本机后端并加载插件。启动完成后会自动打开星枢窗口。")
+        app.dialog().message("正在启动本机后端并加载插件。启动完成后会自动打开 Stelaxis 窗口。")
             .title(STARTING)
             .show(|_| {});
     }
@@ -77,18 +77,18 @@ fn show_or_check_startup(app: &AppHandle) {
 
 fn startup_failure(error: io::ErrorKind) -> &'static str {
     match error {
-        io::ErrorKind::AddrInUse => "本机端口 8675 已被占用。请在确认占用程序后释放端口，再重新打开星枢。",
-        io::ErrorKind::NotFound => "随包 Node 或后端文件未找到。请核对安装内容，再重新打开星枢。",
-        io::ErrorKind::PermissionDenied => "星枢无法读取安装文件或写入本机数据。请核对目录权限，再重新打开星枢。",
-        io::ErrorKind::InvalidData => "本机后端身份校验失败。请核对端口 8675 的占用情况，再重新打开星枢。",
-        io::ErrorKind::TimedOut => "星枢未能在等待时间内确认本机后端。请查看本机日志，再重新打开星枢。",
-        _ => "本机后端启动失败。请检查端口 8675 和本机应用日志，再重新打开星枢。",
+        io::ErrorKind::AddrInUse => "本机端口 8675 已被占用。请在确认占用程序后释放端口，再重新打开 Stelaxis。",
+        io::ErrorKind::NotFound => "随包 Node 或后端文件未找到。请核对安装内容，再重新打开 Stelaxis。",
+        io::ErrorKind::PermissionDenied => "Stelaxis 无法读取安装文件或写入本机数据。请核对目录权限，再重新打开 Stelaxis。",
+        io::ErrorKind::InvalidData => "本机后端身份校验失败。请核对端口 8675 的占用情况，再重新打开 Stelaxis。",
+        io::ErrorKind::TimedOut => "Stelaxis 未能在等待时间内确认本机后端。请查看本机日志，再重新打开 Stelaxis。",
+        _ => "本机后端启动失败。请检查端口 8675 和本机应用日志，再重新打开 Stelaxis。",
     }
 }
 
 fn report_failure(app: &AppHandle, reason: &'static str) {
     eprintln!("{reason}");
-    let log_dir = std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("NovaStudio/logs"))
+    let log_dir = std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("Stelaxis/logs"))
         .or_else(|| app.path().app_local_data_dir().ok().map(|dir| dir.join("logs")));
     if let Some(dir) = log_dir {
         if fs::create_dir_all(&dir).is_ok() {
@@ -105,37 +105,9 @@ fn report_failure(app: &AppHandle, reason: &'static str) {
             return;
         }
         let on_close = handle.clone();
-        handle.dialog().message(reason).title("星枢 · Nova Studio").kind(MessageDialogKind::Error)
+        handle.dialog().message(reason).title("Stelaxis").kind(MessageDialogKind::Error)
             .show(move |_| on_close.exit(1));
     });
-}
-
-fn create_startup_tray(app: &AppHandle) -> tauri::Result<()> {
-    let show_item = MenuItem::with_id(app, "show", "显示星枢 Nova Studio", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit", "退出星枢...", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
-    let mut tray = TrayIconBuilder::with_id(TRAY_ID)
-        .menu(&menu)
-        .tooltip(STARTING)
-        .on_menu_event(|app, event| match event.id.as_ref() {
-            "show" => show_or_check_startup(app),
-            "quit" => request_app_quit(app),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event {
-                show_or_check_startup(tray.app_handle());
-            }
-        });
-    if let Some(icon) = app.default_window_icon() {
-        tray = tray.icon(icon.clone());
-    }
-    tray.build(app)?;
-    Ok(())
 }
 
 fn open_desktop(app: &AppHandle) -> tauri::Result<()> {
@@ -143,11 +115,11 @@ fn open_desktop(app: &AppHandle) -> tauri::Result<()> {
         return Err(io::Error::other("缺少主窗口配置").into());
     };
     let window = WebviewWindowBuilder::from_config(app, config)?.build()?;
-    window.show()?;
+    if interactive() { window.show()?; }
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let _ = tray.set_tooltip(Some("星枢 · Nova Studio"));
+        let _ = tray.set_tooltip(Some("Stelaxis"));
     }
-    let _ = window.set_focus();
+    if interactive() { let _ = window.set_focus(); }
     Ok(())
 }
 
@@ -163,7 +135,7 @@ fn supervise_kernel(app: AppHandle) {
     if let Ok(mut child) = state.0.lock() {
         *child = Some(kernel);
     } else {
-        report_failure(&app, "无法监管本机后端。请重新打开星枢。");
+        report_failure(&app, "无法监管本机后端。请重新打开 Stelaxis。");
         return;
     }
 
@@ -175,7 +147,7 @@ fn supervise_kernel(app: AppHandle) {
         if open_desktop(&handle).is_err() {
             let owned = handle.state::<MicrokernelProcess>().take();
             tauri::async_runtime::spawn_blocking(move || drop(owned));
-            report_failure(&handle, "桌面窗口启动失败。请核对应用文件和 WebView2 Runtime，再重新打开星枢。");
+            report_failure(&handle, "桌面窗口启动失败。请核对应用文件和 WebView2 Runtime，再重新打开 Stelaxis。");
         }
     }).is_err() {
         drop(state.take());
@@ -198,7 +170,7 @@ fn supervise_kernel(app: AppHandle) {
         }
         let stopped = child.take();
         drop(child);
-        report_failure(&app, "本机后端已退出，桌面操作已关闭。请查看本机应用日志，再重新打开星枢。");
+        report_failure(&app, "本机后端已退出，桌面操作已关闭。请查看本机应用日志，再重新打开 Stelaxis。");
         drop(stopped);
         return;
     }
@@ -235,7 +207,7 @@ async fn confirm_quit(
     let owned = {
         let mut child = state.0.lock().map_err(|_| "暂时无法确认本机后端".to_owned())?;
         if !child.as_mut().is_some_and(OwnedKernel::is_running) {
-            return Err("本机后端已退出，请重新打开星枢".into());
+            return Err("本机后端已退出，请重新打开 Stelaxis".into());
         }
         auth.consume(&request_id).map_err(str::to_owned)?;
         child.take()
@@ -263,17 +235,18 @@ fn main() {
         .setup(|app| {
             let handle = app.handle().clone();
             if create_startup_tray(&handle).is_err() {
-                report_failure(&handle, "星枢无法打开本机托盘。请检查桌面环境，再重新打开星枢。");
+                report_failure(&handle, "Stelaxis 无法打开本机托盘。请检查桌面环境，再重新打开 Stelaxis。");
                 return Ok(());
             }
-            if thread::Builder::new().name("nova-kernel-supervisor".into())
+            if thread::Builder::new().name("stelaxis-kernel-supervisor".into())
                 .spawn(move || supervise_kernel(handle)).is_err()
             {
-                report_failure(app.handle(), "无法启动本机后端监控。请重新打开星枢。");
+                report_failure(app.handle(), "无法启动本机后端监控。请重新打开 Stelaxis。");
             }
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let WindowEvent::ThemeChanged(theme) = event { tray::refresh(window.app_handle(), *theme); }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let tray_mode = window.app_handle().state::<CloseToTray>().0.load(Ordering::Relaxed);
@@ -286,7 +259,7 @@ fn main() {
         })
         .build(tauri::generate_context!());
     let Ok(app) = app else {
-        eprintln!("星枢桌面组件初始化失败。请核对安装内容和 WebView2 Runtime，再重新打开星枢。");
+        eprintln!("Stelaxis 桌面组件初始化失败。请核对安装内容和 WebView2 Runtime，再重新打开 Stelaxis。");
         std::process::exit(1);
     };
     app.run(|app, event| match event {

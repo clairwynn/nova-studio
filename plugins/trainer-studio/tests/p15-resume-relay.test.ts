@@ -9,7 +9,7 @@ import type {
   ComputeSession,
   DatasetProvider,
   Disposable,
-  NovaEvent,
+  StelaxisEvent,
   PluginContext,
   PluginHttpRequest,
   PluginHttpResponse,
@@ -21,7 +21,7 @@ import type {
   TrainingEngine,
   TrainingWorkloadPort,
   WorkflowAutomationPort,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { afterEach, describe, expect, it } from 'vitest';
 import { validateResumeCheckpointFile } from '../src/artifactPolicy.js';
 import {
@@ -77,7 +77,7 @@ interface WorkflowStateView {
 const tmpDirs: string[] = [];
 
 function makeTmpDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-p15-relay-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-p15-relay-'));
   tmpDirs.push(dir);
   return dir;
 }
@@ -111,7 +111,7 @@ async function loadWorkflowModules(): Promise<{
   extractCheckpointFromRun: WorkflowQueueSchemaModule['extractCheckpointFromRun'];
   manifest: PluginManifest;
 }> {
-  const manifest = JSON.parse(fs.readFileSync(path.join(WORKFLOW_ROOT, 'nova.plugin.json'), 'utf8')) as PluginManifest;
+  const manifest = JSON.parse(fs.readFileSync(path.join(WORKFLOW_ROOT, 'stelaxis.plugin.json'), 'utf8')) as PluginManifest;
   const serverMod = (await import(pathToFileURL(path.join(WORKFLOW_ROOT, 'src', 'server.ts')).href)) as WorkflowPluginFactoryModule;
   const schemaMod = (await import(pathToFileURL(path.join(WORKFLOW_ROOT, 'src', 'queueSchema.ts')).href)) as WorkflowQueueSchemaModule;
   return {
@@ -123,7 +123,7 @@ async function loadWorkflowModules(): Promise<{
 
 function makeMockEngine(): TrainingEngine {
   return {
-    id: 'nova.engine-mock',
+    id: 'stelaxis.engine-mock',
     displayName: 'Mock Engine',
     description: 'Offline relay test engine',
     getVersionInfo: async () => ({ pinnedRef: 'test-ref', mode: 'pinned' }),
@@ -132,7 +132,7 @@ function makeMockEngine(): TrainingEngine {
         schemaVersion: 1,
         id: 'mock-profile',
         name: 'Mock Profile',
-        engineId: 'nova.engine-mock',
+        engineId: 'stelaxis.engine-mock',
         modelArch: 'custom',
         description: '',
         minVramGb: 12,
@@ -154,7 +154,7 @@ function makeMockEngine(): TrainingEngine {
 
 function makeHealthyOverview(): ComputeOverview {
   return {
-    providerId: 'nova.compute-mock',
+    providerId: 'stelaxis.compute-mock',
     connected: true,
     canMutate: true,
     activeAccountId: 'acct-a',
@@ -169,7 +169,7 @@ function makeSession(): ComputeSession {
   return {
     id: 'sess-1',
     name: 'gpu-1',
-    providerId: 'nova.compute-mock',
+    providerId: 'stelaxis.compute-mock',
     accountId: 'acct-a',
     hardware: 'L4',
     status: 'running',
@@ -193,7 +193,7 @@ interface IntegratedRig {
   ctx: PluginContext;
   trainerCtx: PluginContext;
   runs: Map<string, RunRecord>;
-  events: NovaEvent[];
+  events: StelaxisEvent[];
   dispatchedPayloads: Array<{ payload: Record<string, unknown>; idempotencyKey?: string; runId: string }>;
   datasetDir: string;
   setWorkflowActive: (active: boolean) => void;
@@ -228,8 +228,8 @@ async function createIntegratedRig(opts: {
     return clock;
   };
 
-  const events: NovaEvent[] = [];
-  const listeners = new Map<string, Set<(ev: NovaEvent) => void>>();
+  const events: StelaxisEvent[] = [];
+  const listeners = new Map<string, Set<(ev: StelaxisEvent) => void>>();
   const wfRoutes = new Map<string, PluginRouteDefinition>();
   const runs = new Map<string, RunRecord>();
   const subscriptions: Disposable[] = [];
@@ -253,7 +253,7 @@ async function createIntegratedRig(opts: {
   const engines: TrainingEngine[] = [makeMockEngine()];
   const computeProviders: ComputeProvider[] = [
     {
-      id: 'nova.compute-mock',
+      id: 'stelaxis.compute-mock',
       displayName: 'Mock Compute',
       supportsAccountBoundAcquire: true,
       getOverview: async () => makeHealthyOverview(),
@@ -284,7 +284,7 @@ async function createIntegratedRig(opts: {
   };
   const datasetProviders: DatasetProvider[] = [
     {
-      id: 'nova.dataset-mock',
+      id: 'stelaxis.dataset-mock',
       listDatasets: async () => [datasetRecord],
       getDataset: async (id) => (id === 'ds-1' ? datasetRecord : null),
     },
@@ -296,11 +296,11 @@ async function createIntegratedRig(opts: {
   let seq = 0;
   let runSeq = 0;
 
-  const deliverEvent = (ev: NovaEvent) => {
+  const deliverEvent = (ev: StelaxisEvent) => {
     events.push(ev);
     return Array.from(listeners.get(ev.type) ?? [], (fn) => fn(ev));
   };
-  const emitEvent = (ev: NovaEvent): void => { deliverEvent(ev); };
+  const emitEvent = (ev: StelaxisEvent): void => { deliverEvent(ev); };
 
   const runsPort: PluginContext['runs'] = {
     createRun(input) {
@@ -343,8 +343,8 @@ async function createIntegratedRig(opts: {
   };
 
   const trainingWorkload: TrainingWorkloadPort = {
-    id: 'nova.trainer-studio',
-    verifyRelayCheckpoint: (checkpoint) => verifyApprovedRelayCheckpoint({ runs: runsPort, pluginId: 'nova.trainer-studio' }, checkpoint),
+    id: 'stelaxis.trainer-studio',
+    verifyRelayCheckpoint: (checkpoint) => verifyApprovedRelayCheckpoint({ runs: runsPort, pluginId: 'stelaxis.trainer-studio' }, checkpoint),
     startTraining: async (payload, startOpts) => {
       const idemKey = startOpts?.idempotencyKey;
       if (idemKey) {
@@ -363,11 +363,11 @@ async function createIntegratedRig(opts: {
       fs.mkdirSync(runOutDir, { recursive: true });
       runsPort.createRun({
         id: runId,
-        pluginId: 'nova.trainer-studio',
+        pluginId: 'stelaxis.trainer-studio',
         kind: 'train',
         title: parsed.data.jobName ?? runId,
         status: 'running',
-        providerId: 'nova.compute-mock',
+        providerId: 'stelaxis.compute-mock',
         engineId: parsed.data.engineId,
         session: makeSession(),
         config: {
@@ -415,7 +415,7 @@ async function createIntegratedRig(opts: {
   };
 
   const ctx: PluginContext = {
-    pluginId: 'nova.workflow-automation',
+    pluginId: 'stelaxis.workflow-automation',
     manifest: wfMods.manifest,
     rootDir: WORKFLOW_ROOT,
     dataDir: wfDataDir,
@@ -426,7 +426,7 @@ async function createIntegratedRig(opts: {
       on(type, handler) {
         let set = listeners.get(type);
         if (!set) { set = new Set(); listeners.set(type, set); }
-        const wrapped = handler as (ev: NovaEvent) => void;
+        const wrapped = handler as (ev: StelaxisEvent) => void;
         set.add(wrapped);
         return track({ dispose: () => { set?.delete(wrapped); } });
       },
@@ -448,7 +448,7 @@ async function createIntegratedRig(opts: {
     registerDiagnostic: () => track({ dispose: () => {} }),
   };
 
-  const trainerCtx: PluginContext = { ...ctx, pluginId: 'nova.trainer-studio' };
+  const trainerCtx: PluginContext = { ...ctx, pluginId: 'stelaxis.trainer-studio' };
 
   if (workflowEnabled) {
     await wfMods.createWorkflowPlugin({ disableInterval: true, now }).activate(ctx);
@@ -486,16 +486,16 @@ async function createIntegratedRig(opts: {
       fs.mkdirSync(localOutputDir, { recursive: true });
       return runsPort.createRun({
         id,
-        pluginId: 'nova.trainer-studio',
+        pluginId: 'stelaxis.trainer-studio',
         kind: 'train',
         title: `job-${id}`,
         status: 'running',
-        providerId: 'nova.compute-mock',
-        engineId: 'nova.engine-mock',
+        providerId: 'stelaxis.compute-mock',
+        engineId: 'stelaxis.engine-mock',
         session: makeSession(),
         config: {
           jobName: `job-${id}`,
-          engineId: 'nova.engine-mock',
+          engineId: 'stelaxis.engine-mock',
           profileId: 'mock-profile',
           recipeId: 'mock-profile',
           datasetId: 'ds-1',
@@ -535,11 +535,11 @@ async function createIntegratedRig(opts: {
 function makeFakeRunForExtract(metrics: Record<string, unknown>): RunRecord {
   return {
     id: 'run-extract',
-    pluginId: 'nova.trainer-studio',
+    pluginId: 'stelaxis.trainer-studio',
     kind: 'train',
     title: 'extract-test',
     status: 'failed',
-    providerId: 'nova.compute-mock',
+    providerId: 'stelaxis.compute-mock',
     session: null,
     logOffset: 0,
     config: {},
@@ -590,7 +590,7 @@ describe('P15 workflow-automation surgical alignment & resume relay integration'
     const qNoVerified = ((await rig.invokeWorkflow('POST', '/queue', {
       title: 'drop-before-verified',
       kind: 'train_single',
-      payload: { engineId: 'nova.engine-mock', profileId: 'mock-profile', datasetId: 'ds-1' },
+      payload: { engineId: 'stelaxis.engine-mock', profileId: 'mock-profile', datasetId: 'ds-1' },
       autoRelayOnDisconnect: true,
     })).body as { item: WorkflowQueueItemView }).item;
     expect(rig.dispatchedPayloads).toHaveLength(1);
@@ -634,7 +634,7 @@ describe('P15 workflow-automation surgical alignment & resume relay integration'
     const qPartial = ((await rig.invokeWorkflow('POST', '/queue', {
       title: 'drop-after-s200',
       kind: 'train_single',
-      payload: { engineId: 'nova.engine-mock', profileId: 'mock-profile', datasetId: 'ds-1' },
+      payload: { engineId: 'stelaxis.engine-mock', profileId: 'mock-profile', datasetId: 'ds-1' },
       autoRelayOnDisconnect: true,
     })).body as { item: WorkflowQueueItemView }).item;
     expect(rig.dispatchedPayloads).toHaveLength(2);
@@ -733,7 +733,7 @@ describe('P15 workflow-automation surgical alignment & resume relay integration'
         hfToken: 'hf_MustNeverLeak123456',
         apiKey: 'sk-secret-key-9999',
         max_token_length: 225,
-        __novaResumeInputFingerprint: { size: 10, sha256: 'a'.repeat(64), baseName: 'old.safetensors' },
+        __stelaxisResumeInputFingerprint: { size: 10, sha256: 'a'.repeat(64), baseName: 'old.safetensors' },
       },
     });
     rig.ctx.runs.updateRun(run.id, { metrics: { lastSyncedCheckpoint: verifiedRecord } as RunRecord['metrics'] });
@@ -776,7 +776,7 @@ describe('P15 workflow-automation surgical alignment & resume relay integration'
     const serialized = JSON.stringify(buildResumeStartPayload(run, verifiedRecord));
     expect(serialized).not.toContain('hf_MustNeverLeak123456');
     expect(serialized).not.toContain('sk-secret-key-9999');
-    expect(serialized).not.toContain('__novaResumeInputFingerprint');
+    expect(serialized).not.toContain('__stelaxisResumeInputFingerprint');
     expect(serialized).toContain('max_token_length');
 
     await rig.disposeAll();
@@ -830,7 +830,7 @@ describe('P15 workflow-automation surgical alignment & resume relay integration'
       const item = ((await rig.invokeWorkflow('POST', '/queue', {
         title: tc.title,
         kind: 'train_single',
-        payload: { engineId: 'nova.engine-mock', profileId: 'mock-profile', datasetId: 'ds-1' },
+        payload: { engineId: 'stelaxis.engine-mock', profileId: 'mock-profile', datasetId: 'ds-1' },
         autoRelayOnDisconnect: true,
       })).body as { item: WorkflowQueueItemView }).item;
       expect(rig.dispatchedPayloads).toHaveLength(beforeDispatches + 1);
@@ -848,7 +848,7 @@ describe('P15 workflow-automation surgical alignment & resume relay integration'
     const cancelItem = ((await rig.invokeWorkflow('POST', '/queue', {
       title: 'q-user-cancel',
       kind: 'train_single',
-      payload: { engineId: 'nova.engine-mock', profileId: 'mock-profile', datasetId: 'ds-1' },
+      payload: { engineId: 'stelaxis.engine-mock', profileId: 'mock-profile', datasetId: 'ds-1' },
       autoRelayOnDisconnect: true,
     })).body as { item: WorkflowQueueItemView }).item;
     rig.ctx.events.emit({
@@ -896,7 +896,7 @@ describe('P15 workflow-automation surgical alignment & resume relay integration'
     // Enqueue throw degrades cleanly and redacts secrets
     const runErr = rig.createStandaloneRun('standalone-wf-throw', outDir);
     const failingPort: WorkflowAutomationPort = {
-      id: 'nova.workflow-automation',
+      id: 'stelaxis.workflow-automation',
       enqueue: async () => { throw new Error('enqueue failed with hf_TopSecretToken999'); },
       listQueue: async () => [],
     };
@@ -994,7 +994,7 @@ describe('P15 workflow-automation surgical alignment & resume relay integration'
     const overrideItem = ((await rig.invokeWorkflow('POST', '/queue', {
       title: 'verified-ckpt-override',
       kind: 'train_single',
-      payload: { engineId: 'nova.engine-mock', profileId: 'mock-profile', datasetId: 'ds-1' },
+      payload: { engineId: 'stelaxis.engine-mock', profileId: 'mock-profile', datasetId: 'ds-1' },
       autoRelayOnDisconnect: true,
     })).body as { item: WorkflowQueueItemView }).item;
     await rig.emitRunFailed(overrideItem.activeRunId!, {
@@ -1033,7 +1033,7 @@ describe('0036 automatic relay fails closed at the workflow and trainer boundari
       const rig = await createIntegratedRig();
       const queued = ((await rig.invokeWorkflow('POST', '/queue', {
         kind: 'train_single', title: scenario, autoRelayOnDisconnect: true,
-        payload: { engineId: 'nova.engine-mock', profileId: 'mock-profile', datasetId: 'ds-1' },
+        payload: { engineId: 'stelaxis.engine-mock', profileId: 'mock-profile', datasetId: 'ds-1' },
       })).body as { item: WorkflowQueueItemView }).item;
       const run = rig.runs.get(queued.activeRunId!)!;
       const { record, original } = validCkpt(run.id, String(run.config.localOutputDir));

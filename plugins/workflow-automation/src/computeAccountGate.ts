@@ -1,4 +1,4 @@
-import type { ComputeAccount, ComputeOverview, ComputeProvider } from '@nova/plugin-sdk';
+import type { ComputeAccount, ComputeOverview, ComputeProvider } from '@stelaxis/plugin-sdk';
 import type { WorkflowNotifierPort, WorkflowQueueItem, WorkflowSettings } from './types.js';
 
 export interface ComputeGateResult { ok: boolean; accountId?: string; blockReason?: string }

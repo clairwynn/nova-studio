@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type { RemoteTrainContext, TrainJobSpec } from '@nova/plugin-sdk';
+import type { RemoteTrainContext, TrainJobSpec } from '@stelaxis/plugin-sdk';
 import {
   buildCustomSmokeTestScript as buildCustomSmokeTestScriptImpl,
   type BuildCustomSmokeOptions,
@@ -16,9 +16,9 @@ export {
 } from './customSmokeBuilder.js';
 
 export const STANDARD_ENV_VAR_NAMES = Object.freeze([
-  'NOVA_RUN_ID', 'NOVA_JOB_NAME', 'NOVA_DATASET_DIR', 'NOVA_OUTPUT_DIR',
-  'NOVA_MODELS_DIR', 'NOVA_TRIGGER_WORD', 'NOVA_STEPS', 'NOVA_LR',
-  'NOVA_RANK', 'NOVA_RESOLUTION', 'NOVA_RESUME_PATH', 'NOVA_GRACEFUL_STOP_FILE',
+  'STELAXIS_RUN_ID', 'STELAXIS_JOB_NAME', 'STELAXIS_DATASET_DIR', 'STELAXIS_OUTPUT_DIR',
+  'STELAXIS_MODELS_DIR', 'STELAXIS_TRIGGER_WORD', 'STELAXIS_STEPS', 'STELAXIS_LR',
+  'STELAXIS_RANK', 'STELAXIS_RESOLUTION', 'STELAXIS_RESUME_PATH', 'STELAXIS_GRACEFUL_STOP_FILE',
 ] as const);
 
 const PRIMARY_ASSET_ROLES = ['transformer', 'unet', 'repo', 'lora_base'] as const;
@@ -59,7 +59,7 @@ export function buildCustomInstallScript(defaultScript: string, spec?: TrainJobS
 }
 
 export function resolveGracefulStopFile(runCtx: Pick<RemoteTrainContext, 'remoteRunDir'>): string {
-  return `${runCtx.remoteRunDir}/.nova_graceful_stop`;
+  return `${runCtx.remoteRunDir}/.stelaxis_graceful_stop`;
 }
 
 export function resolveResumeInputRemoteDir(runCtx: Pick<RemoteTrainContext, 'remoteRunDir'>): string {
@@ -168,20 +168,20 @@ export function buildStandardEnvVars(
   const resolvedAssets = extractResolvedAssetPaths(spec.extraConfig);
   const primaryModelPath = pickPrimaryAssetPath(resolvedAssets);
   const env: Record<string, string> = {
-    NOVA_RUN_ID: spec.runId || runCtx.runId, NOVA_JOB_NAME: spec.jobName,
-    NOVA_DATASET_DIR: runCtx.remoteDatasetDir, NOVA_OUTPUT_DIR: runCtx.remoteOutputDir,
-    NOVA_MODELS_DIR: resolveModelsDir(spec, Boolean(opts?.hasStorageProvider), resolvedAssets),
-    NOVA_TRIGGER_WORD: spec.triggerWord, NOVA_STEPS: String(spec.steps),
-    NOVA_LR: String(spec.learningRate), NOVA_RANK: String(spec.loraRank),
-    NOVA_RESOLUTION: String(spec.resolution), NOVA_RESUME_PATH: resolveRemoteResumePath(spec, runCtx),
-    NOVA_GRACEFUL_STOP_FILE: resolveGracefulStopFile(runCtx), NOVA_RUN_DIR: runCtx.remoteRunDir,
-    NOVA_TRIGGER: spec.triggerWord, NOVA_BATCH_SIZE: String(spec.batchSize),
-    NOVA_GRAD_ACCUM: String(spec.gradAccum), NOVA_SAVE_EVERY: String(spec.saveEvery),
+    STELAXIS_RUN_ID: spec.runId || runCtx.runId, STELAXIS_JOB_NAME: spec.jobName,
+    STELAXIS_DATASET_DIR: runCtx.remoteDatasetDir, STELAXIS_OUTPUT_DIR: runCtx.remoteOutputDir,
+    STELAXIS_MODELS_DIR: resolveModelsDir(spec, Boolean(opts?.hasStorageProvider), resolvedAssets),
+    STELAXIS_TRIGGER_WORD: spec.triggerWord, STELAXIS_STEPS: String(spec.steps),
+    STELAXIS_LR: String(spec.learningRate), STELAXIS_RANK: String(spec.loraRank),
+    STELAXIS_RESOLUTION: String(spec.resolution), STELAXIS_RESUME_PATH: resolveRemoteResumePath(spec, runCtx),
+    STELAXIS_GRACEFUL_STOP_FILE: resolveGracefulStopFile(runCtx), STELAXIS_RUN_DIR: runCtx.remoteRunDir,
+    STELAXIS_TRIGGER: spec.triggerWord, STELAXIS_BATCH_SIZE: String(spec.batchSize),
+    STELAXIS_GRAD_ACCUM: String(spec.gradAccum), STELAXIS_SAVE_EVERY: String(spec.saveEvery),
   };
-  if (primaryModelPath) env.NOVA_MODEL_PATH = primaryModelPath;
+  if (primaryModelPath) env.STELAXIS_MODEL_PATH = primaryModelPath;
   for (const [role, assetPath] of Object.entries(resolvedAssets)) {
     const suffix = toEnvKeyName(role);
-    if (suffix) env[`NOVA_ASSET_${suffix}`] = assetPath;
+    if (suffix) env[`STELAXIS_ASSET_${suffix}`] = assetPath;
   }
   return env;
 }
@@ -212,7 +212,7 @@ export function buildRedactedEnvPreview(
   };
   const spec: TrainJobSpec = {
     runId, jobName: String(rawSpec.jobName ?? input.jobName ?? 'custom-job'),
-    engineId: 'nova.engine-custom-script', recipeId: String(rawSpec.recipeId ?? 'custom-script-default'),
+    engineId: 'stelaxis.engine-custom-script', recipeId: String(rawSpec.recipeId ?? 'custom-script-default'),
     datasetId: String(rawSpec.datasetId ?? 'preview-dataset'), datasetName: String(rawSpec.datasetName ?? 'preview-dataset'),
     datasetRemotePath: runCtx.remoteDatasetDir, triggerWord: String(rawSpec.triggerWord ?? input.triggerWord ?? ''),
     steps: toFiniteOr(rawSpec.steps ?? input.steps, 1000), learningRate: toFiniteOr(rawSpec.learningRate ?? input.learningRate, 0.0001),
@@ -273,17 +273,17 @@ export function buildCustomGracefulStopScript(runCtx: RemoteTrainContext, graceS
   const qStop = shQuote(resolveGracefulStopFile(runCtx));
   const qPid = shQuote(`${runCtx.remoteRunDir}/train.pid`);
   return [
-    '#!/usr/bin/env bash', 'set -euo pipefail', `export NOVA_GRACEFUL_STOP_FILE=${qStop}`,
+    '#!/usr/bin/env bash', 'set -euo pipefail', `export STELAXIS_GRACEFUL_STOP_FILE=${qStop}`,
     `cleanup() { rm -f ${qStop} 2>/dev/null || true; }`, 'trap cleanup EXIT', 'P=""',
     `if [ -f ${qPid} ]; then`, `  P=$(cat ${qPid} 2>/dev/null | tr -dc '0-9' || true)`, 'fi',
     'if [ -z "$P" ] || [ "$P" -le 1 ] 2>/dev/null || ! kill -0 "$P" 2>/dev/null; then',
-    '  cleanup', '  echo "NOVA_GRACEFUL_STOP_STATUS=not_running"', '  exit 2', 'fi',
+    '  cleanup', '  echo "STELAXIS_GRACEFUL_STOP_STATUS=not_running"', '  exit 2', 'fi',
     `mkdir -p ${qRunDir}`, `printf 'stop\\n' > ${qStop}`, 'waited=0',
     `while [ "$waited" -lt ${waitSec} ] && kill -0 "$P" 2>/dev/null; do`, '  sleep 1', '  waited=$((waited + 1))', 'done',
-    'if ! kill -0 "$P" 2>/dev/null; then', '  cleanup', '  echo "NOVA_GRACEFUL_STOP_STATUS=exited_gracefully"', '  exit 0', 'fi',
+    'if ! kill -0 "$P" 2>/dev/null; then', '  cleanup', '  echo "STELAXIS_GRACEFUL_STOP_STATUS=exited_gracefully"', '  exit 0', 'fi',
     'kill -TERM -- -"$P" 2>/dev/null || kill -TERM "$P" 2>/dev/null || true',
     'for _j in 1 2 3 4 5; do', '  if ! kill -0 "$P" 2>/dev/null; then break; fi', '  sleep 1', 'done',
     'if kill -0 "$P" 2>/dev/null; then', '  kill -KILL -- -"$P" 2>/dev/null || kill -KILL "$P" 2>/dev/null || true', 'fi',
-    'cleanup', 'echo "NOVA_GRACEFUL_STOP_STATUS=forced_kill"', 'exit 124',
+    'cleanup', 'echo "STELAXIS_GRACEFUL_STOP_STATUS=forced_kill"', 'exit 124',
   ].join('\n');
 }

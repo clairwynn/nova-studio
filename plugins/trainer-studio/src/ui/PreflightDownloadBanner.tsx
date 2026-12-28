@@ -3,8 +3,8 @@ import {
   AlertTriangle, CheckCircle2, Cpu, Download, FolderOpen,
   HardDrive, Key, Puzzle, RotateCcw, Shield, Wrench, Zap,
 } from 'lucide-react';
-import type { CloudDownloadProgress, PluginClientHost, RunRecord } from '@nova/plugin-sdk';
-import { Badge, Button, ProgressBar } from '@nova/ui';
+import type { CloudDownloadProgress, PluginClientHost, RunRecord } from '@stelaxis/plugin-sdk';
+import { Badge, Button, ProgressBar } from '@stelaxis/ui';
 import type {
   DownloadBannerState, PreflightActionHint, SmokeTestResult, TrainerPreflightCheckItem,
 } from '../preflightTypes.js';
@@ -22,7 +22,7 @@ export interface PreflightDownloadBannerProps {
   onFallbackWizard?: () => void;
 }
 
-const CAPSULE = { background: 'var(--nova-surface-elevated)', borderColor: 'var(--nova-border)' };
+const CAPSULE = { background: 'var(--stelaxis-surface-elevated)', borderColor: 'var(--stelaxis-border)' };
 const FAIL_BOX = { background: 'rgba(255,59,48,0.08)', borderColor: 'rgba(255,59,48,0.28)' };
 const ANSI_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*[A-Za-z]`, 'g');
 const TRACE_RE = /Traceback\s*\(most recent call last\)|^\s*File\s+"[^"]+",\s*line\s+\d+/im;
@@ -30,7 +30,7 @@ const TRACE_RE = /Traceback\s*\(most recent call last\)|^\s*File\s+"[^"]+",\s*li
 const DEFAULT_ROUTES: Readonly<Partial<Record<PreflightActionHint['kind'], string>>> = {
   open_settings_hf: '/settings',
   open_settings_civitai: '/settings',
-  open_dataset: '/p/nova.dataset-studio',
+  open_dataset: '/p/stelaxis.dataset-studio',
   open_plugins: '/plugins',
 };
 
@@ -127,7 +127,7 @@ function resolveFailureAction(
     return { kind, label: DEFAULT_LABELS[kind], route: '/settings' };
   }
   if (blocking?.id === 'dataset') {
-    return { kind: 'open_dataset', label: DEFAULT_LABELS.open_dataset, route: '/p/nova.dataset-studio' };
+    return { kind: 'open_dataset', label: DEFAULT_LABELS.open_dataset, route: '/p/stelaxis.dataset-studio' };
   }
   if (blocking?.id === 'vram' || smoke?.oomDetected || m.oomDetected) {
     return { kind: 'switch_gpu', label: DEFAULT_LABELS.switch_gpu };
@@ -194,14 +194,14 @@ export const PreflightDownloadBanner: React.FC<PreflightDownloadBannerProps> = (
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs min-w-0">
             <div className="flex items-center gap-2 min-w-0 flex-1">
               {banner.cacheHit
-                ? <HardDrive className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--nova-green)' }} />
-                : <Download className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--nova-accent)' }} />}
+                ? <HardDrive className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--stelaxis-green)' }} />
+                : <Download className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--stelaxis-accent)' }} />}
               <span className="font-medium tabular-nums truncate" data-testid="download-summary-text" title={summaryLine}>{summaryLine}</span>
             </div>
             <div className="flex items-center gap-1.5 shrink-0 tabular-nums">
               {banner.cacheHit
                 ? <span data-testid="download-cache-hit-badge"><Badge tone="success">缓存命中</Badge></span>
-                : banner.totalBytes > 0 && <span className="text-[11px] font-medium" style={{ color: 'var(--nova-text-secondary)' }}>{Math.round(pct)}%</span>}
+                : banner.totalBytes > 0 && <span className="text-[11px] font-medium" style={{ color: 'var(--stelaxis-text-secondary)' }}>{Math.round(pct)}%</span>}
             </div>
           </div>
           <div role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100} data-testid="download-progress-bar">
@@ -226,12 +226,12 @@ export const PreflightDownloadBanner: React.FC<PreflightDownloadBannerProps> = (
       {failureActive && (
         <div style={FAIL_BOX} className="rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs min-w-0" data-testid="preflight-failure-banner">
           <div className="flex items-start gap-2 min-w-0 flex-1">
-            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--nova-red)' }} />
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--stelaxis-red)' }} />
             <div className="space-y-1 min-w-0 flex-1">
-              <div className="font-medium break-words" style={{ color: 'var(--nova-red)' }} data-testid="preflight-failure-reason">{failureReason}</div>
+              <div className="font-medium break-words" style={{ color: 'var(--stelaxis-red)' }} data-testid="preflight-failure-reason">{failureReason}</div>
               {showPreserved && (
-                <div className="flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--nova-text-secondary)' }} data-testid="failure-card-preserved-badge">
-                  <Shield className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--nova-accent)' }} />
+                <div className="flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--stelaxis-text-secondary)' }} data-testid="failure-card-preserved-badge">
+                  <Shield className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--stelaxis-accent)' }} />
                   <span>云卡已保留，未自动释放</span>
                 </div>
               )}

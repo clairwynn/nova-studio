@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { datasetSelectionKey, makeTrainingPayload, readTrainerDraft } from '../src/trainerDraft.js';
 import { getUsableDraftCu } from '../src/useTrainerDraftEstimate.js';
 
-const dataset = { id: 'ds-1', name: 'Offline fixture', providerId: 'nova.dataset-mock' };
+const dataset = { id: 'ds-1', name: 'Offline fixture', providerId: 'stelaxis.dataset-mock' };
 const incoming = {
   jobName: 'next_lora', datasetId: dataset.id, datasetProviderId: dataset.providerId, engineId: 'non-default',
   profileId: 'profile', learningRate: 1e-4, loraRank: 32, steps: 1000, hardware: 'L4',

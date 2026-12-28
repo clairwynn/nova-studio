@@ -3,7 +3,7 @@ import {
   type ModelProfile,
   type ParamConflictSeverity,
   type TrainingEngine,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import {
   checkSafeOptionalString,
   cleanSafeRecord,

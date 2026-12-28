@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, ChevronLeft, ChevronRight } from 'lucide-react';
-import { Badge, Button, Card, EmptyState } from '@nova/ui';
+import { Badge, Button, Card, EmptyState } from '@stelaxis/ui';
 import {
   CaptionInspectorDrawer,
   formatCaptionCardPreview,
@@ -30,7 +30,7 @@ function isEditableElement(target: EventTarget | null): boolean {
   return ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable;
 }
 
-const pillBackingStyle: React.CSSProperties = { background: 'var(--nova-surface-elevated)' };
+const pillBackingStyle: React.CSSProperties = { background: 'var(--stelaxis-surface-elevated)' };
 
 export const DatasetGallery: React.FC<DatasetGalleryProps> = ({
   selected,
@@ -165,10 +165,10 @@ export const DatasetGallery: React.FC<DatasetGalleryProps> = ({
           {filters.map((f) => {
             const active = filter === f.id;
             const pillStyle = active
-              ? { background: f.danger ? 'var(--nova-danger-bg)' : 'var(--nova-primary-bg)', color: f.danger ? 'var(--nova-danger-fg)' : 'var(--nova-primary-fg)', borderColor: 'transparent' }
+              ? { background: f.danger ? 'var(--stelaxis-danger-bg)' : 'var(--stelaxis-primary-bg)', color: f.danger ? 'var(--stelaxis-danger-fg)' : 'var(--stelaxis-primary-fg)', borderColor: 'transparent' }
               : f.danger
-                ? { background: 'rgba(255,59,48,0.10)', color: 'var(--nova-red)', borderColor: 'rgba(255,59,48,0.35)' }
-                : { background: 'var(--nova-surface-elevated)', color: 'var(--nova-text-secondary)', borderColor: 'var(--nova-border)' };
+                ? { background: 'rgba(255,59,48,0.10)', color: 'var(--stelaxis-red)', borderColor: 'rgba(255,59,48,0.35)' }
+                : { background: 'var(--stelaxis-surface-elevated)', color: 'var(--stelaxis-text-secondary)', borderColor: 'var(--stelaxis-border)' };
             return (
               <button
                 key={f.id}
@@ -218,17 +218,17 @@ export const DatasetGallery: React.FC<DatasetGalleryProps> = ({
             const previewText = formatCaptionCardPreview(it, captionStatus);
             return (
               <div key={it.filename} style={{
-                  background: 'var(--nova-surface-elevated)',
-                  borderColor: activeFile === it.filename ? 'var(--nova-accent)' : readError ? 'rgba(255,59,48,0.45)' : 'var(--nova-border)',
+                  background: 'var(--stelaxis-surface-elevated)',
+                  borderColor: activeFile === it.filename ? 'var(--stelaxis-accent)' : readError ? 'rgba(255,59,48,0.45)' : 'var(--stelaxis-border)',
                 }}
-                className="relative min-w-0 rounded-xl border text-left transition-colors hover:border-[var(--nova-accent)]"
+                className="relative min-w-0 rounded-xl border text-left transition-colors hover:border-[var(--stelaxis-accent)]"
               >
                 <button type="button" disabled={busy} data-filename={it.filename} data-caption-status={captionStatus}
-                  aria-label={`编辑标注 ${it.filename}`} className="absolute inset-0 z-10 cursor-pointer rounded-xl focus-visible:outline-2 focus-visible:outline-[var(--nova-accent)]"
+                  aria-label={`编辑标注 ${it.filename}`} className="absolute inset-0 z-10 cursor-pointer rounded-xl focus-visible:outline-2 focus-visible:outline-[var(--stelaxis-accent)]"
                   onClick={() => { setActiveFile(it.filename); setCaptionDraft(readError ? '' : it.caption); }} />
-                <div className="relative aspect-square bg-[var(--nova-surface)] rounded-t-xl overflow-hidden flex items-center justify-center">
+                <div className="relative aspect-square bg-[var(--stelaxis-surface)] rounded-t-xl overflow-hidden flex items-center justify-center">
                   {bad ? (
-                    <div className="flex flex-col items-center gap-1 text-[10px]" style={{ color: 'var(--nova-red)' }}>
+                    <div className="flex flex-col items-center gap-1 text-[10px]" style={{ color: 'var(--stelaxis-red)' }}>
                       <AlertTriangle className="w-5 h-5" />
                       <span>异常图</span>
                     </div>
@@ -253,7 +253,7 @@ export const DatasetGallery: React.FC<DatasetGalleryProps> = ({
                   <div
                     className="mt-0.5 text-xs tabular-nums [overflow-wrap:anywhere]"
                     title={previewText}
-                    style={{ color: readError ? 'var(--nova-red)' : 'var(--nova-text-muted)' }}
+                    style={{ color: readError ? 'var(--stelaxis-red)' : 'var(--stelaxis-text-muted)' }}
                   >
                     {previewText}
                   </div>

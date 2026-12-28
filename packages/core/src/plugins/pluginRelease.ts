@@ -1,4 +1,4 @@
-import type { PluginManifest } from '@nova/plugin-sdk';
+import type { PluginManifest } from '@stelaxis/plugin-sdk';
 
 const releasePattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const numeric = /^\d+$/;

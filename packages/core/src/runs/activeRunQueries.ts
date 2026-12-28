@@ -4,8 +4,8 @@ import {
   type RunEventRecord,
   type RunRecord,
   type RunStatus,
-} from '@nova/plugin-sdk';
-import type { NovaDatabase, RunRow } from '../db/database.js';
+} from '@stelaxis/plugin-sdk';
+import type { StelaxisDatabase, RunRow } from '../db/database.js';
 import { normalizeRunMetrics } from './runMetrics.js';
 import type { RunCapabilityKind, RunCapabilityReference } from '../registry/runCapabilityOwnership.js';
 
@@ -59,7 +59,7 @@ export function mapRunRow(row: RunRow): RunRecord {
   };
 }
 
-export function countActiveRunsInDb(storage: NovaDatabase): number {
+export function countActiveRunsInDb(storage: StelaxisDatabase): number {
   const row = storage.db
     .prepare(`SELECT COUNT(*) AS count FROM runs WHERE status IN (${ACTIVE_STATUS_SQL_PLACEHOLDERS})`)
     .get(...ACTIVE_RUN_STATUSES) as { count: number } | undefined;
@@ -67,7 +67,7 @@ export function countActiveRunsInDb(storage: NovaDatabase): number {
 }
 
 export function listActiveRunsForPluginInDb(
-  storage: NovaDatabase, pluginId: string, references: readonly RunCapabilityReference[] = [],
+  storage: StelaxisDatabase, pluginId: string, references: readonly RunCapabilityReference[] = [],
 ): RunRecord[] {
   const ids = (kind: RunCapabilityKind) => JSON.stringify([
     pluginId, ...references.filter((ref) => ref.kind === kind).map((ref) => ref.id),
@@ -81,7 +81,7 @@ export function listActiveRunsForPluginInDb(
            OR provider_id IN (SELECT value FROM json_each(?))
            OR engine_id IN (SELECT value FROM json_each(?))
            OR CASE WHEN json_valid(session_json) THEN json_extract(session_json, '$.providerId') END IN (SELECT value FROM json_each(?))
-           OR CASE WHEN json_valid(config_json) THEN json_extract(config_json, '$.__novaStorageProviderId') END IN (SELECT value FROM json_each(?))
+           OR CASE WHEN json_valid(config_json) THEN json_extract(config_json, '$.__stelaxisStorageProviderId') END IN (SELECT value FROM json_each(?))
            OR CASE WHEN json_valid(config_json) THEN json_extract(config_json, '$.datasetProviderId') END IN (SELECT value FROM json_each(?)))
        ORDER BY started_at DESC`,
     )
@@ -90,7 +90,7 @@ export function listActiveRunsForPluginInDb(
 }
 
 export async function reconcileActiveRunsInDb(
-  storage: NovaDatabase,
+  storage: StelaxisDatabase,
   deps: ReconcileActiveRunsDeps,
   opts?: ReconcileActiveRunsOptions,
 ): Promise<ReconcileActiveRunsSummary> {
@@ -105,7 +105,19 @@ export async function reconcileActiveRunsInDb(
   let reattached = 0;
   let orphaned = 0;
   let deferred = 0;
+  // A previous asynchronous handler may have paused this job or moved it to a different session.
+  const probe = storage.db.prepare('SELECT status, session_json FROM runs WHERE id = ?');
   for (const run of activeRuns) {
+    const stillCurrent = (): boolean => {
+      const state = probe.get(run.id);
+      if (!state || state.status !== run.status) return false;
+      const session = safeJsonParse<ComputeSession | null>(
+        typeof state.session_json === 'string' ? state.session_json : null, null,
+      );
+      return session?.id === run.session?.id && session?.name === run.session?.name &&
+        session?.providerId === run.session?.providerId && session?.accountId === run.session?.accountId;
+    };
+    if (!stillCurrent()) continue;
     const isDepDisabled =
       Boolean(opts?.isPluginDisabled?.(run.pluginId)) ||
       Boolean(run.providerId && opts?.isPluginDisabled?.(run.providerId)) ||
@@ -124,14 +136,18 @@ export async function reconcileActiveRunsInDb(
     const handler = deps.reattachHandlers.get(run.pluginId);
     if (handler && run.session) {
       try {
-        await new Promise<void>((resolve, reject) => {
+        const handled = await new Promise<boolean>((resolve, reject) => {
           const timer = setTimeout(() => reject(new Error('重附着探测超时（15s）')), REATTACH_TIMEOUT_MS);
           Promise.resolve()
-            .then(() => handler(run))
+            .then(async () => {
+              if (!stillCurrent()) return false;
+              await handler(run);
+              return true;
+            })
             .then(
-              () => {
+              (called) => {
                 clearTimeout(timer);
-                resolve();
+                resolve(called);
               },
               (err) => {
                 clearTimeout(timer);
@@ -139,13 +155,15 @@ export async function reconcileActiveRunsInDb(
               },
             );
         });
-        reattached++;
+        if (handled) reattached++;
         continue;
       } catch (err) {
+        if (!stillCurrent()) continue;
         const msg = err instanceof Error ? err.message : String(err);
         deps.appendLog(run.id, 'warn', `重启恢复重附着失败：${msg}`);
       }
     }
+    if (!stillCurrent()) continue;
     deps.updateRun(run.id, {
       status: 'stopped',
       metrics: { message: '服务重启后未检测到可续接的云端会话，已标记为已停止' },

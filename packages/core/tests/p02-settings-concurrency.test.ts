@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { PluginManifest, PluginManifestInput, PluginServerModule } from '@nova/plugin-sdk';
+import type { PluginManifest, PluginManifestInput, PluginServerModule } from '@stelaxis/plugin-sdk';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  CoreCapabilityRegistry, EventBus, NovaDatabase, PluginManager,
+  CoreCapabilityRegistry, EventBus, StelaxisDatabase, PluginManager,
   REDACTED_SECRET_PLACEHOLDER, RunOrchestrator, SETTINGS_SCHEMA_VERSION_KEY,
   SettingsMigrationConflictError, runSettingsMigrationBeforeActivate,
 } from '../src/index.js';
@@ -14,7 +14,7 @@ interface Deferred { promise: Promise<void>; resolve: () => void }
 interface BarrierState { entered: Deferred; release: Deferred; activateCount: number; seen: Record<string, unknown>[]; pauseOnce: boolean }
 
 const tmpDirs: string[] = [];
-const openDbs: NovaDatabase[] = [];
+const openDbs: StelaxisDatabase[] = [];
 const managers: PluginManager[] = [];
 const globalKeys: symbol[] = [];
 const g = globalThis as Record<symbol, unknown>;
@@ -25,18 +25,18 @@ const deferred = (): Deferred => {
 };
 
 function makeBarrier(label: string): { key: symbol; state: BarrierState } {
-  const key = Symbol.for(`nova.p02.conc.${label}.${Date.now()}.${Math.random()}`);
+  const key = Symbol.for(`stelaxis.p02.conc.${label}.${Date.now()}.${Math.random()}`);
   const state: BarrierState = { entered: deferred(), release: deferred(), activateCount: 0, seen: [], pauseOnce: true };
   g[key] = state;
   globalKeys.push(key);
   return { key, state };
 }
 
-function openHarness(root = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-p02-conc-')), dbPath = path.join(root, 'nova.db')) {
+function openHarness(root = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-p02-conc-')), dbPath = path.join(root, 'stelaxis.db')) {
   tmpDirs.push(root);
   const builtinDir = path.join(root, 'builtin');
   fs.mkdirSync(builtinDir, { recursive: true });
-  const db = new NovaDatabase(dbPath);
+  const db = new StelaxisDatabase(dbPath);
   const events = new EventBus();
   const pm = new PluginManager(
     { builtinPluginsDir: builtinDir, userPluginsDir: path.join(root, 'user'), appDataRoot: root },
@@ -61,15 +61,15 @@ const mkFull = (id: string, extra?: Partial<PluginManifest>): PluginManifest => 
 function writePlugin(builtinDir: string, manifest: PluginManifestInput, code: string): void {
   const dir = path.join(builtinDir, manifest.id);
   fs.mkdirSync(path.join(dir, 'dist'), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'nova.plugin.json'), JSON.stringify(manifest, null, 2), 'utf8');
+  fs.writeFileSync(path.join(dir, 'stelaxis.plugin.json'), JSON.stringify(manifest, null, 2), 'utf8');
   fs.writeFileSync(path.join(dir, 'dist', 'server.mjs'), code, 'utf8');
 }
 
-const rawRows = (db: NovaDatabase, scope: string): RawRow[] => db.db
+const rawRows = (db: StelaxisDatabase, scope: string): RawRow[] => db.db
   .prepare('SELECT key, value_json, is_secret FROM settings WHERE scope = ? ORDER BY key')
   .all(scope) as unknown as RawRow[];
 
-const rawRowMap = (db: NovaDatabase, scope: string): Record<string, RawRow> => (
+const rawRowMap = (db: StelaxisDatabase, scope: string): Record<string, RawRow> => (
   Object.fromEntries(rawRows(db, scope).map((r) => [r.key, r]))
 );
 
@@ -137,7 +137,7 @@ describe('P02 settings secret promotion, CAS concurrency & empty-object guards',
   });
 
   it('rejects concurrent modify, insert, delete, secret-flag flip & version bump via CAS without holding lock', async () => {
-    const cases: { name: string; reason: 'settings_changed' | 'version_changed'; ver: number; mutate: (db: NovaDatabase, s: string) => void; verify: (db: NovaDatabase, s: string) => void }[] = [
+    const cases: { name: string; reason: 'settings_changed' | 'version_changed'; ver: number; mutate: (db: StelaxisDatabase, s: string) => void; verify: (db: StelaxisDatabase, s: string) => void }[] = [
       { name: 'modify', reason: 'settings_changed', ver: 1, mutate: (db, s) => db.setSetting(s, 'pref', 'concurrent-edit'), verify: (db, s) => expect(db.getScopeSettings(s, false)).toEqual({ pref: 'concurrent-edit', dropMe: 'orig' }) },
       { name: 'insert', reason: 'settings_changed', ver: 1, mutate: (db, s) => db.setSetting(s, 'added', true), verify: (db, s) => expect(db.getScopeSettings(s, false)).toEqual({ pref: 'v1', dropMe: 'orig', added: true }) },
       { name: 'delete', reason: 'settings_changed', ver: 1, mutate: (db, s) => db.deleteSetting(s, 'dropMe'), verify: (db, s) => expect(db.getScopeSettings(s, false)).toEqual({ pref: 'v1' }) },
@@ -147,7 +147,7 @@ describe('P02 settings secret promotion, CAS concurrency & empty-object guards',
 
     for (const tc of cases) {
       const h = openHarness();
-      const writer = new NovaDatabase(h.dbPath);
+      const writer = new StelaxisDatabase(h.dbPath);
       writer.db.exec('PRAGMA busy_timeout = 200;');
       openDbs.push(writer);
       const scope = `ext.cas-${tc.name}`;

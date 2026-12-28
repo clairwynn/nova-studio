@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { ComputeOverview, DatasetRecord, PluginClientHandoff, PluginClientHost, PluginDescriptor, SidebarNavItem } from '@nova/plugin-sdk';
+import type { ComputeOverview, DatasetRecord, PluginClientHandoff, PluginClientHost, PluginDescriptor, SidebarNavItem } from '@stelaxis/plugin-sdk';
 import { resolveSidebarGroups, type CoreCapabilitiesSummary } from './hostDiscovery.js';
 
 type Module = 'training' | 'dataset' | 'comfyui' | 'storage' | 'compute';
@@ -31,7 +31,7 @@ function moduleFor(nav: SidebarNavItem): Module | undefined {
   if (nav.category === 'workload' && (nav.group === 'training' || nav.group === 'comfyui')) return nav.group;
   if (nav.category === 'dataset') return 'dataset';
   if (nav.category === 'storage') return 'storage';
-  if (nav.category === 'compute-provider') return 'compute';
+  if (nav.category === 'compute-provider' || nav.category === 'automation') return 'compute';
   return undefined;
 }
 
@@ -51,7 +51,10 @@ export function spotlightDestinations(plugins: readonly PluginDescriptor[], navi
 
 export function shortcutDestination(destinations: readonly SpotlightDestination[], key: string): SpotlightDestination | undefined {
   const module = SHORTCUT_MODULES[Number(key) - 2];
-  return module ? destinations.find((item) => item.module === module) : undefined;
+  if (!module) return undefined;
+  const matches = destinations.filter(item => item.module === module);
+  return matches.find(item => item.plugin.sourceType === 'builtin' && item.nav.category !== 'automation')
+    ?? matches.find(item => item.plugin.sourceType === 'builtin') ?? matches[0];
 }
 
 export function matchesSpotlight(query: string, ...parts: string[]): boolean {
@@ -143,7 +146,7 @@ function historySources(host: PluginClientHost, destinations: readonly Spotlight
       if (host.isPluginActive?.(pluginId) === false) return [];
       const args = new URLSearchParams({ pluginId, q: query, limit: '30' });
       const result = await host.fetchJson<{ runs: Array<{ id: string; title: string }> }>(`/api/ui/run-search?${args}`, { signal });
-      return result.runs.map((run) => match('spotlight.run', [run.id], run.title, `炼丹历史 · ${run.id}`, '任务 运行',
+      return result.runs.map((run) => match('spotlight.run', [run.id], run.title, `训练历史 · ${run.id}`, '任务 运行',
         [pluginId], target, { runId: run.id }));
     });
 }

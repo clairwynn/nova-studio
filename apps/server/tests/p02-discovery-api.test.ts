@@ -6,8 +6,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type {
   PluginDescriptor, PluginDiagnosticItem, PluginGroupSummary, PluginManifest,
   SidebarNavItem, StorageCloudProvider, TrainingEngine, WorkflowAutomationPort,
-} from '@nova/plugin-sdk';
-import { createNovaServer } from '../src/app.js';
+} from '@stelaxis/plugin-sdk';
+import { createStelaxisServer } from '../src/app.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const HOST = { host: '127.0.0.1:8675' };
@@ -28,7 +28,7 @@ function readBuiltinManifests(): { manifest: PluginManifest; raw: string }[] {
   const dir = path.join(REPO_ROOT, 'plugins');
   return fs.readdirSync(dir, { withFileTypes: true })
     .filter((d) => d.isDirectory())
-    .map((d) => path.join(dir, d.name, 'nova.plugin.json'))
+    .map((d) => path.join(dir, d.name, 'stelaxis.plugin.json'))
     .filter((f) => fs.existsSync(f))
     .map((f) => { const raw = fs.readFileSync(f, 'utf8'); return { manifest: JSON.parse(raw) as PluginManifest, raw }; })
     .sort((a, b) => a.manifest.id.localeCompare(b.manifest.id));
@@ -37,7 +37,7 @@ function readBuiltinManifests(): { manifest: PluginManifest; raw: string }[] {
 function writePluginDir(parentDir: string, manifest: PluginManifest, serverCode = 'export default { activate() {} };\n', rawJson?: string): void {
   const dir = path.join(parentDir, manifest.id);
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'nova.plugin.json'), rawJson ?? `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(path.join(dir, 'stelaxis.plugin.json'), rawJson ?? `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
   for (const [rel, code] of [[manifest.entry.server, serverCode], [manifest.entry.client, 'export default {};\n']] as const) {
     if (!rel) continue;
     fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
@@ -87,13 +87,14 @@ function walkSourceFiles(dir: string): string[] {
 
 describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcodes', () => {
   it('degrades gracefully with 200 OK when zero plugins are loaded', async () => {
-    const rootDir = mkTmp('nova-p02-zero-');
-    const ctx = await createNovaServer({ rootDir, dataDir: path.join(rootDir, 'data') });
+    const rootDir = mkTmp('stelaxis-p02-zero-');
+    const ctx = await createStelaxisServer({ rootDir, dataDir: path.join(rootDir, 'data') });
     try {
       await ctx.plugins.discoverAndLoadAll();
       const capRes = await ctx.app.inject({ method: 'GET', url: '/api/core/capabilities', headers: HOST });
       expect(capRes.statusCode).toBe(200);
       expect(capRes.json()).toEqual({
+        datasetTaggers: [], datasetCollectors: [], comfyWorkloads: [],
         computeProviders: [], trainingEngines: [], datasetProviders: [], storageProviders: [], workflowPorts: [],
         hasDatasetProvider: false, hasStorageProvider: false, hasWorkflowPort: false,
       });
@@ -121,21 +122,21 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
     const entries = readBuiltinManifests();
     const manifests = entries.map((e) => e.manifest);
     expect(manifests).toHaveLength(8);
-    expect(manifests.filter((m) => m.id !== 'nova.storage-cloud' && m.id !== 'nova.workflow-automation').every((m) => m.apiVersion === '1')).toBe(true);
-    expect(manifests.find((m) => m.id === 'nova.storage-cloud')).toMatchObject({
-      apiVersion: '2',
+    expect(manifests.every((m) => m.apiVersion === '3')).toBe(true);
+    expect(manifests.find((m) => m.id === 'stelaxis.storage-cloud')).toMatchObject({
+      apiVersion: '3',
       category: 'storage',
       contributes: expect.objectContaining({ group: 'storage' }),
     });
-    expect(manifests.find((m) => m.id === 'nova.workflow-automation')).toMatchObject({
-      apiVersion: '2',
+    expect(manifests.find((m) => m.id === 'stelaxis.workflow-automation')).toMatchObject({
+      apiVersion: '3',
       category: 'automation',
       contributes: expect.objectContaining({ group: 'automation' }),
     });
-    const stageRoot = mkTmp('nova-p02-official-');
+    const stageRoot = mkTmp('stelaxis-p02-official-');
     const builtinPluginsDir = path.join(stageRoot, 'plugins');
     for (const e of entries) writePluginDir(builtinPluginsDir, e.manifest, stubServer(e.manifest.category), e.raw);
-    const ctx = await createNovaServer({ rootDir: stageRoot, dataDir: path.join(stageRoot, 'data'), builtinPluginsDir });
+    const ctx = await createStelaxisServer({ rootDir: stageRoot, dataDir: path.join(stageRoot, 'data'), builtinPluginsDir });
     try {
       await ctx.plugins.discoverAndLoadAll();
       const plugRes = await ctx.app.inject({ method: 'GET', url: '/api/core/plugins', headers: HOST });
@@ -152,7 +153,7 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
       }
       const workloads = manifests.filter((m) => m.category === 'workload').map((m) => m.id);
       expect(workloads).toHaveLength(2);
-      expect(body.groups.find((g) => g.id === 'storage')!.pluginIds).toEqual(['nova.storage-cloud']);
+      expect(body.groups.find((g) => g.id === 'storage')!.pluginIds).toEqual(['stelaxis.storage-cloud']);
       expect(body.groups.find((g) => g.id === 'training')!.pluginIds.filter((id) => workloads.includes(id))).toHaveLength(1);
       expect(body.groups.find((g) => g.id === 'comfyui')!.pluginIds.filter((id) => workloads.includes(id))).toHaveLength(1);
       const expectedNavKeys = manifests
@@ -165,8 +166,8 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
       expect(capRes.statusCode).toBe(200);
       expect(capRes.json()).toMatchObject({
         hasDatasetProvider: true, hasStorageProvider: true, hasWorkflowPort: true,
-        storageProviders: [{ id: 'nova.storage-cloud', displayName: '模型与云端存储' }],
-        workflowPorts: [{ id: 'nova.workflow-automation' }],
+        storageProviders: [{ id: 'stelaxis.storage-cloud', displayName: '模型与存储' }],
+        workflowPorts: [{ id: 'stelaxis.workflow-automation' }],
       });
       const caps = capRes.json() as {
         computeProviders: { id: string }[];
@@ -183,7 +184,7 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
   }, 30_000);
 
   it('filters hiddenInSidebar while retaining details, exposes storage/workflow capabilities, and degrades thrown diagnostics to warning', async () => {
-    const rootDir = mkTmp('nova-p02-multi-');
+    const rootDir = mkTmp('stelaxis-p02-multi-');
     const dataDir = path.join(rootDir, 'data');
     writePluginDir(path.join(dataDir, 'user-plugins'), {
       id: 'ext.sample-canvas', name: 'Sample Canvas', version: '1.0.0', apiVersion: '1', category: 'workload', description: 'Hidden nav check',
@@ -199,7 +200,7 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
       permissions: [],
     });
 
-    const ctx = await createNovaServer({ rootDir, dataDir });
+    const ctx = await createStelaxisServer({ rootDir, dataDir });
     try {
       await ctx.plugins.discoverAndLoadAll();
       ctx.registry.registerTrainingEngine(mkEngine('ext.eng-profiles', true));
@@ -248,7 +249,7 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
   });
 
   it('returns HTTP 409 PLUGIN_IN_USE for preflight/downloading runs and blocks _schemaVersion tampering', async () => {
-    const rootDir = mkTmp('nova-p02-guards-');
+    const rootDir = mkTmp('stelaxis-p02-guards-');
     const dataDir = path.join(rootDir, 'data');
     const pluginId = 'ext.guard-target';
     writePluginDir(path.join(dataDir, 'user-plugins'), {
@@ -256,7 +257,7 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
       entry: { server: './dist/server.mjs' }, contributes: { group: 'training', navItems: [], topbarWidget: false, settings: [] }, permissions: [],
     });
 
-    const ctx = await createNovaServer({ rootDir, dataDir });
+    const ctx = await createStelaxisServer({ rootDir, dataDir });
     try {
       await ctx.plugins.discoverAndLoadAll();
       for (const status of ['preflight', 'downloading'] as const) {
@@ -289,8 +290,8 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
   it('keeps zero hardcoded official plugin IDs across web, server, and pluginGrouping (HOST_PLUGIN_ID_HARDCODES=0)', () => {
     const officialIds = readBuiltinManifests().map((e) => e.manifest.id);
     expect(officialIds).toHaveLength(8);
-    expect(officialIds).toContain('nova.storage-cloud');
-    expect(officialIds).toContain('nova.workflow-automation');
+    expect(officialIds).toContain('stelaxis.storage-cloud');
+    expect(officialIds).toContain('stelaxis.workflow-automation');
     const files = [
       ...walkSourceFiles(path.join(REPO_ROOT, 'apps', 'web', 'src')),
       ...walkSourceFiles(path.join(REPO_ROOT, 'apps', 'server', 'src')),

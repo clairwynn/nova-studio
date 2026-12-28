@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Play, Square, Terminal } from 'lucide-react';
-import type { ComputeSession, PluginClientHost } from '@nova/plugin-sdk';
-import { Badge, Button, InspectorDrawer, SegmentedControl, TerminalLog, Textarea } from '@nova/ui';
+import type { ComputeSession, PluginClientHost } from '@stelaxis/plugin-sdk';
+import { Badge, Button, InspectorDrawer, SegmentedControl, TerminalLog, Textarea } from '@stelaxis/ui';
 
 interface QuickExecDrawerProps {
   session: ComputeSession | null;
@@ -130,8 +130,8 @@ export const QuickExecDrawer: React.FC<QuickExecDrawerProps> = ({ session, onClo
                 setLanguage(p.lang);
                 setCode(p.code);
               }}
-              style={{ background: 'var(--nova-surface)', border: '1px solid var(--nova-border)' }}
-              className="px-2.5 py-1 rounded-lg text-[11px] hover:border-[var(--nova-accent)] transition-colors cursor-pointer"
+              style={{ background: 'var(--stelaxis-surface)', border: '1px solid var(--stelaxis-border)' }}
+              className="px-2.5 py-1 rounded-lg text-[11px] hover:border-[var(--stelaxis-accent)] transition-colors cursor-pointer"
             >
               {p.label}
             </button>

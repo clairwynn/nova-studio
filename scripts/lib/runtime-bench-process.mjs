@@ -6,8 +6,8 @@ import { fileURLToPath } from 'node:url';
 
 const preload = fileURLToPath(new URL('./runtime-bench-offline.cjs', import.meta.url));
 const deadlineMs = 15_000;
-const phasePrefix = 'NOVA_BENCH_PHASE ';
-const readyPrefix = 'NOVA_KERNEL_READY ';
+const phasePrefix = 'STELAXIS_BENCH_PHASE ';
+const readyPrefix = 'STELAXIS_KERNEL_READY ';
 const streamCaptureLimit = 8192;
 
 export async function waitFor(promise, label, ms = deadlineMs) {
@@ -31,15 +31,15 @@ function isolatedEnv(runtime, node, data, port, stress, trace) {
   return {
     ...env,
     PATH: path.dirname(node),
-    NOVA_ROOT_DIR: runtime,
-    NOVA_DATA_DIR: data,
-    NOVA_HOST: '127.0.0.1',
-    NOVA_PORT: String(port),
-    NOVA_SHUTDOWN_ON_STDIN_EOF: '1',
-    NOVA_DISABLE_AUTO_PROXY: '1',
-    NOVA_DISABLE_OS_OPEN: '1',
-    NOVA_RUNTIME_BENCH: stress ? '1' : '0',
-    NOVA_RUNTIME_BENCH_TRACE: trace ? '1' : '0',
+    STELAXIS_ROOT_DIR: runtime,
+    STELAXIS_DATA_DIR: data,
+    STELAXIS_HOST: '127.0.0.1',
+    STELAXIS_PORT: String(port),
+    STELAXIS_SHUTDOWN_ON_STDIN_EOF: '1',
+    STELAXIS_DISABLE_AUTO_PROXY: '1',
+    STELAXIS_DISABLE_OS_OPEN: '1',
+    STELAXIS_RUNTIME_BENCH: stress ? '1' : '0',
+    STELAXIS_RUNTIME_BENCH_TRACE: trace ? '1' : '0',
   };
 }
 

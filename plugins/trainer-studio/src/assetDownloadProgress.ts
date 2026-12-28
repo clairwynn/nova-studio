@@ -1,4 +1,4 @@
-import type { CloudDownloadProgress, CloudDownloadStage, ModelAssetSource, PluginContext } from '@nova/plugin-sdk';
+import type { CloudDownloadProgress, CloudDownloadStage, ModelAssetSource, PluginContext } from '@stelaxis/plugin-sdk';
 import type { DownloadBannerStage, DownloadBannerState, TrainerPreflightRunMetrics } from './preflightTypes.js';
 
 const BYTES_PER_MB = 1024 ** 2;

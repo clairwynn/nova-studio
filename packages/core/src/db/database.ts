@@ -18,6 +18,9 @@ import {
 } from './settingsStore.js';
 
 import type { RunCapabilityReference } from '../registry/runCapabilityOwnership.js';
+import { assertSeparateDatabase } from './legacySnapshot.js';
+import { CONNECTION_SQL, SCHEMA_SQL } from './schema.js';
+import { writeTransaction } from './transaction.js';
 
 const _require = createRequire(import.meta.url);
 const { DatabaseSync } = _require('node:sqlite') as typeof import('node:sqlite');
@@ -71,101 +74,14 @@ export interface RunEventRow {
   created_at: number;
 }
 
-function writeTransaction(db: NodeDatabaseSync, write: () => void): void {
-  const nested = db.isTransaction;
-  db.exec(nested ? 'SAVEPOINT nova_atomic_write' : 'BEGIN IMMEDIATE');
-  try {
-    write();
-    db.exec(nested ? 'RELEASE SAVEPOINT nova_atomic_write' : 'COMMIT');
-  } catch (error) {
-    if (db.isTransaction) {
-      try {
-        db.exec(nested ? 'ROLLBACK TO SAVEPOINT nova_atomic_write; RELEASE SAVEPOINT nova_atomic_write;' : 'ROLLBACK');
-      } catch (rollbackError) {
-        throw new AggregateError([error, rollbackError], 'SQLite write and rollback both failed');
-      }
-    }
-    throw error;
-  }
-}
-
-const CONNECTION_SQL = `
-PRAGMA journal_mode = WAL;
-PRAGMA busy_timeout = 5000;
-PRAGMA foreign_keys = ON;
-`;
-
-const SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS settings (
-  scope TEXT NOT NULL,
-  key TEXT NOT NULL,
-  value_json TEXT NOT NULL,
-  is_secret INTEGER NOT NULL DEFAULT 0,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (scope, key)
-);
-
-CREATE TABLE IF NOT EXISTS plugins (
-  id TEXT PRIMARY KEY,
-  enabled INTEGER NOT NULL DEFAULT 1,
-  source_type TEXT NOT NULL DEFAULT 'builtin',
-  source_path TEXT NOT NULL,
-  version TEXT NOT NULL DEFAULT '0.0.0',
-  status TEXT NOT NULL DEFAULT 'disabled',
-  last_error TEXT,
-  updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS plugin_run_capabilities (
-  plugin_id TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  capability_id TEXT NOT NULL,
-  PRIMARY KEY (plugin_id, kind, capability_id),
-  CONSTRAINT plugin_run_capabilities_owner FOREIGN KEY (plugin_id) REFERENCES plugins(id) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS runs (
-  id TEXT PRIMARY KEY,
-  plugin_id TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  title TEXT NOT NULL,
-  status TEXT NOT NULL,
-  provider_id TEXT NOT NULL,
-  engine_id TEXT,
-  session_json TEXT,
-  remote_run_dir TEXT,
-  log_offset INTEGER NOT NULL DEFAULT 0,
-  config_json TEXT NOT NULL DEFAULT '{}',
-  metrics_json TEXT NOT NULL DEFAULT '{}',
-  auto_stop INTEGER NOT NULL DEFAULT 1,
-  started_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  finished_at INTEGER
-);
-CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
-CREATE INDEX IF NOT EXISTS idx_runs_plugin ON runs(plugin_id);
-
-CREATE TABLE IF NOT EXISTS run_events (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  run_id TEXT NOT NULL,
-  seq INTEGER NOT NULL,
-  level TEXT NOT NULL DEFAULT 'info',
-  message TEXT NOT NULL,
-  step INTEGER,
-  loss REAL,
-  created_at INTEGER NOT NULL,
-  FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_run_events_run_seq ON run_events(run_id, seq);
-`;
-
-export class NovaDatabase {
+export class StelaxisDatabase {
   readonly db: NodeDatabaseSync;
   readonly dbPath: string;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options: { legacyDbPath?: string } = {}) {
     this.dbPath = dbPath;
     if (dbPath !== ':memory:') {
+      assertSeparateDatabase(dbPath, options.legacyDbPath);
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);

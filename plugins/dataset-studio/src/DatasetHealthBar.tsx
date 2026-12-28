@@ -1,5 +1,5 @@
 import React from 'react';
-import { Badge, InfoTooltip } from '@nova/ui';
+import { Badge, InfoTooltip } from '@stelaxis/ui';
 
 export type AspectBucketLabel = '1:1' | '3:4' | '4:3' | '16:9' | '9:16' | 'other';
 
@@ -31,8 +31,8 @@ interface DatasetHealthBarProps {
 }
 
 const capsuleStyle: React.CSSProperties = {
-  background: 'var(--nova-surface-elevated)',
-  borderColor: 'var(--nova-border)',
+  background: 'var(--stelaxis-surface-elevated)',
+  borderColor: 'var(--stelaxis-border)',
 };
 
 export const DatasetHealthBar: React.FC<DatasetHealthBarProps> = ({ health, loading }) => {
@@ -41,7 +41,7 @@ export const DatasetHealthBar: React.FC<DatasetHealthBarProps> = ({ health, load
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
         {['图数', '标注覆盖率', '主分辨率分桶', '异常告警'].map((label) => (
           <div key={label} style={capsuleStyle} className="rounded-xl border px-3 py-2 min-w-0">
-            <div className="text-[11px]" style={{ color: 'var(--nova-text-muted)' }}>
+            <div className="text-[11px]" style={{ color: 'var(--stelaxis-text-muted)' }}>
               {label}
             </div>
             <div className="text-sm font-semibold mt-0.5 tabular-nums">—</div>
@@ -76,7 +76,7 @@ export const DatasetHealthBar: React.FC<DatasetHealthBarProps> = ({ health, load
   if (smallCount > 0) alertParts.push(`低分辨率 ${smallCount}`);
   if (dupGroupCount > 0) alertParts.push(`重复组 ${dupGroupCount}`);
   if (truncatedFlag) alertParts.push('存在超深目录截断');
-  const alertTooltip = alertParts.length > 0 ? alertParts.join(' · ') : '全部图片正常，可用于炼丹';
+  const alertTooltip = alertParts.length > 0 ? alertParts.join(' · ') : '全部图片正常，可用于训练';
   const alertBadgeText =
     corruptCount > 0 && captionReadErrorCount > 0
       ? `损坏 ${corruptCount} · 读错 ${captionReadErrorCount}`
@@ -99,7 +99,7 @@ export const DatasetHealthBar: React.FC<DatasetHealthBarProps> = ({ health, load
     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5" data-testid="dataset-health-bar">
       <div style={capsuleStyle} className="rounded-xl border px-3 py-2 min-w-0">
         <div className="flex items-center justify-between gap-1">
-          <span className="text-[11px] truncate" style={{ color: 'var(--nova-text-muted)' }}>
+          <span className="text-[11px] truncate" style={{ color: 'var(--stelaxis-text-muted)' }}>
             图数
           </span>
           <Badge tone={health.readyForTraining ? 'success' : 'neutral'}>
@@ -111,7 +111,7 @@ export const DatasetHealthBar: React.FC<DatasetHealthBarProps> = ({ health, load
 
       <div style={capsuleStyle} className="rounded-xl border px-3 py-2 min-w-0">
         <div className="flex items-center justify-between gap-1">
-          <span className="text-[11px] truncate" style={{ color: 'var(--nova-text-muted)' }}>
+          <span className="text-[11px] truncate" style={{ color: 'var(--stelaxis-text-muted)' }}>
             标注覆盖率
           </span>
           <InfoTooltip side="bottom" label="标注覆盖率说明" content={coverageTip} />
@@ -126,7 +126,7 @@ export const DatasetHealthBar: React.FC<DatasetHealthBarProps> = ({ health, load
 
       <div style={capsuleStyle} className="rounded-xl border px-3 py-2 min-w-0">
         <div className="flex items-center justify-between gap-1">
-          <span className="text-[11px] truncate" style={{ color: 'var(--nova-text-muted)' }}>
+          <span className="text-[11px] truncate" style={{ color: 'var(--stelaxis-text-muted)' }}>
             主分辨率分桶
           </span>
           <InfoTooltip side="bottom" label="分辨率分桶分布" content={bucketDetail} />
@@ -138,7 +138,7 @@ export const DatasetHealthBar: React.FC<DatasetHealthBarProps> = ({ health, load
 
       <div style={capsuleStyle} className="rounded-xl border px-3 py-2 min-w-0">
         <div className="flex items-center justify-between gap-1">
-          <span className="text-[11px] truncate" style={{ color: 'var(--nova-text-muted)' }}>
+          <span className="text-[11px] truncate" style={{ color: 'var(--stelaxis-text-muted)' }}>
             异常告警
           </span>
           <InfoTooltip side="bottom" label="异常明细" content={alertTooltip} />

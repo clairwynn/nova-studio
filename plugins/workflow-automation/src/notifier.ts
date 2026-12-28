@@ -19,10 +19,10 @@ const SENSITIVE_QUERY_RE =
   /([?&]|%3f|%26)(token|access_token|api_?key|secret|webhook_?secret|auth|authorization|sig|sign|signature|password|passwd|credential|client_secret)(=|%3d)[^&#\s"'<>]*/gi;
 const URL_USERINFO_RE = /([a-zA-Z][a-zA-Z0-9+.-]{0,15}:\/\/)[^/\s@?#]+@/g;
 const AUTH_HEADER_RE =
-  /\b(authorization|proxy-authorization|x-webhook-secret|x-nova-webhook-secret|cookie|set-cookie)\s*:\s*[^\r\n,;]+/gi;
+  /\b(authorization|proxy-authorization|x-webhook-secret|x-stelaxis-webhook-secret|cookie|set-cookie)\s*:\s*[^\r\n,;]+/gi;
 const AUTH_SCHEME_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
 const KV_SECRET_RE =
-  /("(?:hf_token|civitai_?token|modelscope_?token|webhook_?secret|api_?key|access_?token|authorization|proxy-authorization|x-webhook-secret|x-nova-webhook-secret|cookie|set-cookie|password|secret|token)"\s*:\s*")[^"]*(")/gi;
+  /("(?:hf_token|civitai_?token|modelscope_?token|webhook_?secret|api_?key|access_?token|authorization|proxy-authorization|x-webhook-secret|x-stelaxis-webhook-secret|cookie|set-cookie|password|secret|token)"\s*:\s*")[^"]*(")/gi;
 const ENV_SECRET_RE =
   /\b(HF_TOKEN|CIVITAI_TOKEN|MODELSCOPE_TOKEN|WEBHOOK_SECRET|webhookSecret|webhook_secret|API_KEY|apiKey|ACCESS_TOKEN|access_token|PASSWORD|password|secret|token)\s*=\s*[^\s,;'"&]+/gi;
 const TOKEN_PREFIX_RE =
@@ -199,14 +199,14 @@ function sanitizeEvent(event: WorkflowNotificationEvent, extraSecrets: readonly 
 
 export function formatWebhookPayload(format: ConcreteWebhookFormat, event: WorkflowNotificationEvent): Record<string, unknown> {
   const safe = sanitizeEvent(event, []);
-  const text = safe.body ? `[Nova Studio] ${safe.title}\n${safe.body}` : `[Nova Studio] ${safe.title}`;
+  const text = safe.body ? `[Stelaxis] ${safe.title}\n${safe.body}` : `[Stelaxis] ${safe.title}`;
   if (format === 'feishu') return { msg_type: 'text', content: { text } };
   if (format === 'dingtalk') return { msgtype: 'text', text: { content: text } };
   if (format === 'discord') {
     return { content: `**[${safe.level.toUpperCase()}] ${safe.title}**${safe.body ? `\n${safe.body}` : ''}`.slice(0, 1900) };
   }
   return {
-    source: 'nova.workflow-automation',
+    source: 'stelaxis.workflow-automation',
     eventType: safe.eventType ?? 'notification',
     level: safe.level,
     title: safe.title,
@@ -271,8 +271,8 @@ export function createWorkflowNotifier(opts: WorkflowNotifierOptions): WorkflowN
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (secret) {
         const ts = String(safeEvent.timestamp ?? Date.now());
-        headers['X-Nova-Timestamp'] = ts;
-        headers['X-Nova-Signature-256'] = `sha256=${createHmac('sha256', secret).update(`${ts}.${body}`).digest('hex')}`;
+        headers['X-Stelaxis-Timestamp'] = ts;
+        headers['X-Stelaxis-Signature-256'] = `sha256=${createHmac('sha256', secret).update(`${ts}.${body}`).digest('hex')}`;
       }
       try {
         const res = await transport({ url: checked.normalizedUrl, method: 'POST', headers, body, timeoutMs: WEBHOOK_TIMEOUT_MS });

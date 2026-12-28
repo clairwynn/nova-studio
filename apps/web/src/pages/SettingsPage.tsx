@@ -1,8 +1,8 @@
 import React, { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { RefreshCw, Save } from 'lucide-react';
-import type { PluginDiagnosticItem, SettingsField } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, hasActiveOverlay, InfoTooltip, SchemaForm, Skeleton } from '@nova/ui';
+import type { PluginDiagnosticItem, SettingsField } from '@stelaxis/plugin-sdk';
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, hasActiveOverlay, InfoTooltip, SchemaForm, Skeleton } from '@stelaxis/ui';
 import { apiFetch } from '../lib/api.js';
 import { pickDirectory, pickFile } from '../lib/desktopBridge.js';
 import { useTheme } from '../lib/theme.js';
@@ -22,8 +22,8 @@ interface SettingsScope {
 const REDACTED = '__REDACTED__';
 const KEY = ['settings'] as const;
 const API = '/api/core/';
-const RED = 'var(--nova-red)';
-const SEC = 'var(--nova-text-secondary)';
+const RED = 'var(--stelaxis-red)';
+const SEC = 'var(--stelaxis-text-secondary)';
 const isSec = (s: SettingsScope, k: string) => s.fields.some((f) => f.key === k && (f.secret || f.type === 'password'));
 const errOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 

@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { NovaEventV2Additions, RunStatus, StorageCloudProvider, WorkflowAutomationPort } from '@nova/plugin-sdk';
-import { createNovaServer, type NovaServerContext } from '../src/app.js';
+import type { StelaxisEventV2Additions, RunStatus, StorageCloudProvider, WorkflowAutomationPort } from '@stelaxis/plugin-sdk';
+import { createStelaxisServer, type StelaxisServerContext } from '../src/app.js';
 
 const HOST_HEADER = { host: '127.0.0.1:8675' };
 const tmpDirs: string[] = [];
@@ -21,18 +21,18 @@ interface ConflictDisableBody {
   activeRuns: { id: string; status: string; pluginId: string }[];
 }
 
-async function createIsolatedServer(): Promise<{ builtinPluginsDir: string; ctx: NovaServerContext }> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-p01-srv-'));
+async function createIsolatedServer(): Promise<{ builtinPluginsDir: string; ctx: StelaxisServerContext }> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-p01-srv-'));
   tmpDirs.push(dir);
   const dataDir = path.join(dir, 'data');
   const builtinPluginsDir = path.join(dir, 'plugins');
   fs.mkdirSync(builtinPluginsDir, { recursive: true });
-  const ctx = await createNovaServer({
+  const ctx = await createStelaxisServer({
     rootDir: dir,
     dataDir,
     builtinPluginsDir,
     userPluginsDir: path.join(dataDir, 'user-plugins'),
-    dbPath: path.join(dataDir, 'nova.db'),
+    dbPath: path.join(dataDir, 'stelaxis.db'),
   });
   return { builtinPluginsDir, ctx };
 }
@@ -41,7 +41,7 @@ function writeMinimalPlugin(parentDir: string, id: string): void {
   const pluginDir = path.join(parentDir, id);
   fs.mkdirSync(path.join(pluginDir, 'dist'), { recursive: true });
   fs.writeFileSync(
-    path.join(pluginDir, 'nova.plugin.json'),
+    path.join(pluginDir, 'stelaxis.plugin.json'),
     JSON.stringify({
       id,
       name: `Fixture ${id}`,
@@ -57,18 +57,18 @@ function writeMinimalPlugin(parentDir: string, id: string): void {
   fs.writeFileSync(path.join(pluginDir, 'dist', 'server.mjs'), 'export default { activate() {} };\n');
 }
 
-function seedRun(ctx: NovaServerContext, id: string, pluginId: string, status: RunStatus): void {
+function seedRun(ctx: StelaxisServerContext, id: string, pluginId: string, status: RunStatus): void {
   ctx.runs.createRun({
     id, pluginId, kind: 'train', title: `Run ${id}`, status,
     providerId: 'ext.mock-provider', session: null, config: {}, metrics: {}, autoStop: true,
   });
 }
 
-function parseSseNovaEvents(raw: string): unknown[] {
+function parseSseStelaxisEvents(raw: string): unknown[] {
   const parsed: unknown[] = [];
   for (const frame of raw.split('\n\n')) {
     const lines = frame.split('\n');
-    if (!lines.some((line) => line.trim() === 'event: nova')) continue;
+    if (!lines.some((line) => line.trim() === 'event: stelaxis')) continue;
     const dataLine = lines.find((line) => line.startsWith('data: '));
     if (dataLine) parsed.push(JSON.parse(dataLine.slice(6)));
   }
@@ -142,7 +142,7 @@ describe('Phase 01 server HTTP status guard, capabilities boundary, and v2 event
     }
   });
 
-  it('exposes P02 /api/core/capabilities fields and streams NovaEventV2Additions over event bus + SSE', async () => {
+  it('exposes P02 /api/core/capabilities fields and streams StelaxisEventV2Additions over event bus + SSE', async () => {
     const { ctx } = await createIsolatedServer();
     const abortCtrl = new AbortController();
     const timeout = setTimeout(() => abortCtrl.abort(), 4000);
@@ -169,8 +169,11 @@ describe('Phase 01 server HTTP status guard, capabilities boundary, and v2 event
       expect(capRes.statusCode).toBe(200);
       const capBody = capRes.json<Record<string, unknown>>();
       expect(Object.keys(capBody).sort()).toEqual([
+        'comfyWorkloads',
         'computeProviders',
+        'datasetCollectors',
         'datasetProviders',
+        'datasetTaggers',
         'hasDatasetProvider',
         'hasStorageProvider',
         'hasWorkflowPort',
@@ -187,7 +190,7 @@ describe('Phase 01 server HTTP status guard, capabilities boundary, and v2 event
       dispStorage.dispose();
       dispWorkflow.dispose();
 
-      const busReceived: NovaEventV2Additions[] = [];
+      const busReceived: StelaxisEventV2Additions[] = [];
       const subCache = ctx.events.on('storage.cache.changed', (ev) => busReceived.push(ev));
       const subCkpt = ctx.events.on('train.checkpoint.saved', (ev) => busReceived.push(ev));
 
@@ -210,8 +213,8 @@ describe('Phase 01 server HTTP status guard, capabilities boundary, and v2 event
 
       await readUntil((buf) => buf.includes('event: connected'));
 
-      const evCache: NovaEventV2Additions = { type: 'storage.cache.changed' };
-      const evCkpt: NovaEventV2Additions = {
+      const evCache: StelaxisEventV2Additions = { type: 'storage.cache.changed' };
+      const evCkpt: StelaxisEventV2Additions = {
         type: 'train.checkpoint.saved',
         runId: 'run-v2-ckpt',
         step: 250,
@@ -221,9 +224,9 @@ describe('Phase 01 server HTTP status guard, capabilities boundary, and v2 event
       ctx.events.emit(evCache);
       ctx.events.emit(evCkpt);
 
-      await readUntil((buf) => parseSseNovaEvents(buf).length >= 2);
+      await readUntil((buf) => parseSseStelaxisEvents(buf).length >= 2);
       expect(busReceived).toEqual([evCache, evCkpt]);
-      expect(parseSseNovaEvents(sseBuffer)).toEqual([evCache, evCkpt]);
+      expect(parseSseStelaxisEvents(sseBuffer)).toEqual([evCache, evCkpt]);
 
       subCache.dispose();
       subCkpt.dispose();

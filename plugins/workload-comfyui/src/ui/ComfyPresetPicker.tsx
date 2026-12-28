@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { Trash2 } from 'lucide-react';
-import { Badge, Button, Modal } from '@nova/ui';
+import { Badge, Button, Modal } from '@stelaxis/ui';
 import type { ComfyPreset } from './comfyTypes.js';
 
 export function ComfyPresetPicker({ presets, presetId, customNodeCount, onSelect, onDelete }: {
@@ -25,8 +25,8 @@ export function ComfyPresetPicker({ presets, presetId, customNodeCount, onSelect
           const selected = preset.id === presetId;
           return (
             <div key={preset.id} className="flex min-w-0 items-center gap-1 rounded-xl border p-1.5" style={{
-              background: selected ? 'var(--nova-accent-soft)' : 'var(--nova-surface)',
-              borderColor: selected ? 'var(--nova-accent)' : 'var(--nova-border)',
+              background: selected ? 'var(--stelaxis-accent-soft)' : 'var(--stelaxis-surface)',
+              borderColor: selected ? 'var(--stelaxis-accent)' : 'var(--stelaxis-border)',
             }}>
               <button type="button" aria-pressed={selected} className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 rounded-lg p-2 text-left" onClick={() => onSelect(preset.id)}>
                 <span className="break-words text-sm font-semibold [overflow-wrap:anywhere]">{preset.name}</span>
@@ -46,8 +46,8 @@ export function ComfyPresetPicker({ presets, presetId, customNodeCount, onSelect
         <div className="space-y-4">
           <p className="break-words text-sm">移除「{target?.name}」的配置。运行中的 ComfyUI 与本机文件会保留。</p>
           <div className="flex justify-end gap-2">
-            <Button type="button" data-nova-cancel variant="secondary" disabled={busy} onClick={close}>取消</Button>
-            <Button type="button" data-nova-confirm data-testid="comfy-confirm-delete-preset" variant="danger" disabled={busy} onClick={() => void confirm()}>
+            <Button type="button" data-stelaxis-cancel variant="secondary" disabled={busy} onClick={close}>取消</Button>
+            <Button type="button" data-stelaxis-confirm data-testid="comfy-confirm-delete-preset" variant="danger" disabled={busy} onClick={() => void confirm()}>
               {busy ? '删除中…' : '删除预设'}
             </Button>
           </div>

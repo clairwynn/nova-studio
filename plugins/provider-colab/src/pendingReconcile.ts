@@ -1,4 +1,4 @@
-import type { ComputeSession, ProvisionEvent } from '@nova/plugin-sdk';
+import type { ComputeSession, ProvisionEvent } from '@stelaxis/plugin-sdk';
 import type { AccountStore } from './accountStore.js';
 import type { ColabLedgerStore } from './ledger.js';
 import {
@@ -13,6 +13,7 @@ import {
   extractStateEndpoint,
   isCapacityQueueError,
   isDefiniteAllocationRejection,
+  isExplicitNonG4Hardware,
   isG4Tier,
   isHttp412LimitError,
   isNonRetryableAllocationError,
@@ -27,8 +28,12 @@ export async function fetchAccountAssignments(accounts: AccountStore, accountId:
   const res = await accounts.callHelper<{
     accounts?: { id: string; ok: boolean; assignments?: { endpoint: string; accelerator: string; variant: string; shape: string; proxy_host: string | null }[] }[];
   }>('assignments', [accountId], undefined, 25_000);
-  const acc = res.data?.accounts?.find((a) => a.id === accountId);
-  if (!res.ok || !acc?.ok || !Array.isArray(acc.assignments)) return { ok: false, list: [] };
+  const rows = res.data?.accounts;
+  const acc = Array.isArray(rows) && rows.length === 1 && rows[0]?.id === accountId ? rows[0] : undefined;
+  if (res.ok !== true || res.error || acc?.ok !== true || !Array.isArray(acc.assignments) ||
+      acc.assignments.some((a) => !a || typeof a.endpoint !== 'string' || !a.endpoint.trim() ||
+        typeof a.accelerator !== 'string' || typeof a.variant !== 'string' || typeof a.shape !== 'string') ||
+      new Set(acc.assignments.map((a) => a.endpoint)).size !== acc.assignments.length) return { ok: false, list: [] };
   return {
     ok: true,
     list: acc.assignments.map((a) => ({ endpoint: a.endpoint, accelerator: a.accelerator, variant: a.variant, shape: a.shape, proxyHost: a.proxy_host })),
@@ -54,7 +59,7 @@ try:
             s = d["sessions"].get(sys.argv[2])
         ep = s.get("endpoint") if isinstance(s, dict) else ""
         if isinstance(ep, str) and ep:
-            print("NOVA_STATE_EP:" + ep)
+            print("STELAXIS_STATE_EP:" + ep)
 except Exception:
     pass' "$STATE" ${shellQuote(sessionName)}`;
   const ctrl = new AbortController();
@@ -144,13 +149,16 @@ export async function reapProvenOrphanOnAllocFailure(opts: {
   }
   const stateEp = await readStateEp(true);
   const proven = isFreshEp(stateEp) ? newEps.find((a) => a.endpoint === stateEp) : undefined;
-  const provenIsG4 = Boolean(proven && isG4Tier(opts.hardware, proven.accelerator));
+  const provenIsG4 = Boolean(proven && isG4Tier(proven.variant, proven.accelerator));
   if (isG4Tier(opts.hardware) || provenIsG4) {
     const cancelPrefix = opts.signal.aborted ? '开卡已取消，' : '';
     opts.emit({ stage: 'warning', attempt: opts.attempt, maxAttempts: opts.maxAttempts, message: '检测到新增云端端点，但 G4 与未核实归属实例严禁自动释放；请点击「刷新」核对' });
     return { unverifiedNewFound: true, verificationFailed: false, knownEndpoint: proven?.endpoint ?? null, reasonDetail: proven ? `${cancelPrefix}已保留新增 G4 端点 ${proven.endpoint}` : `${cancelPrefix}检测到新增云端端点但无法核实归属` };
   }
   let provenNonG4Reaped = false;
+  if (proven && !isExplicitNonG4Hardware(proven.accelerator, proven.variant)) {
+    return { unverifiedNewFound: true, verificationFailed: false, knownEndpoint: proven.endpoint, reasonDetail: '硬件型号未核实，已阻止自动停卡' };
+  }
   if (proven) {
     const u = await opts.accounts.callHelper('unassign', [opts.accountId, proven.endpoint]).catch(() => ({ ok: false as const, error: { kind: 'other', detail: 'unassign failed' } }));
     if (u.ok || u.error?.kind === 'session_gone') provenNonG4Reaped = true;

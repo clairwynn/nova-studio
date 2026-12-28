@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
-import type { ComputeProvider, ComputeSession, PluginContext, RunRecord, StorageCloudProvider, TrainingEngine } from '@nova/plugin-sdk';
+import type { ComputeProvider, ComputeSession, PluginContext, RunRecord, StorageCloudProvider, TrainingEngine } from '@stelaxis/plugin-sdk';
 import { classifyArtifactPath, computeFileSha256, normalizeArtifactRelPath, type WeightFingerprint } from './artifactPolicy.js';
 import { downloadAndVerifyDeliveryStaging, type DeliveryProgressInfo, type DeliveryStagingErrorCode, type ExcludedWeightFingerprint } from './deliveryChunked.js';
 import { commitStagingAtomically, realOrRes, rmSafe, snapshotPreExistingWeights, verifyFrozenDelivery } from './deliveryFiles.js';

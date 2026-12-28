@@ -3,7 +3,7 @@ import type {
   ModelProfile,
   ParamConflictSeverity,
   TrainingEngine,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { estimateTrainingCost } from './policy.js';
 import {
   cleanSafeRecord,

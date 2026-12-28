@@ -3,8 +3,8 @@ import {
   AlertTriangle, ArrowLeft, CheckCircle2, Clock, Cloud, Cpu, Database,
   Key, Layers, Loader2, Play, Puzzle, RotateCcw, Shield, ShieldCheck, XCircle, Zap,
 } from 'lucide-react';
-import type { GpuTier } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, InfoTooltip, Input, SegmentedControl, Select, Switch } from '@nova/ui';
+import type { GpuTier } from '@stelaxis/plugin-sdk';
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, InfoTooltip, Input, SegmentedControl, Select, Switch } from '@stelaxis/ui';
 import {
   DEFAULT_GPU_TIERS, DEFAULT_SMOKE_UNSUPPORTED_REASON, findCatalogSmokeSupport, formatDurationMinutes,
   resolvePreflightBlockingSummary, sanitizePreflightReason,
@@ -25,10 +25,10 @@ export interface Step3ComputeLaunchProps {
   onWorkflowAction: (mode: 'queue' | 'sweep') => void; onNavigate: (path: string) => void;
 }
 
-const CAPSULE_STYLE = { background: 'var(--nova-surface-elevated)', borderColor: 'var(--nova-border)' };
-const WARN_BOX = { background: 'rgba(255,149,0,0.09)', borderColor: 'rgba(255,149,0,0.28)', color: 'var(--nova-amber)' };
+const CAPSULE_STYLE = { background: 'var(--stelaxis-surface-elevated)', borderColor: 'var(--stelaxis-border)' };
+const WARN_BOX = { background: 'rgba(255,149,0,0.09)', borderColor: 'rgba(255,149,0,0.28)', color: 'var(--stelaxis-amber)' };
 const ERR_BOX = { background: 'rgba(255,59,48,0.09)', borderColor: 'rgba(255,59,48,0.28)' };
-const DIVIDER = { borderTop: '1px solid var(--nova-border)' };
+const DIVIDER = { borderTop: '1px solid var(--stelaxis-border)' };
 
 function PreflightActionIcon({ kind }: { kind: PreflightActionHint['kind'] }) {
   if (kind === 'open_settings_hf' || kind === 'open_settings_civitai') return <Key className="w-3.5 h-3.5" />;
@@ -80,22 +80,22 @@ export const Step3ComputeLaunch: React.FC<Step3ComputeLaunchProps> = ({
     <div className="space-y-4 min-w-0">
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 min-w-0" data-testid="summary-capsules">
         <div style={CAPSULE_STYLE} className="rounded-2xl border px-4 py-3 flex items-center justify-between gap-2 min-w-0 tabular-nums">
-          <span className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>预估显存</span>
+          <span className="text-xs" style={{ color: 'var(--stelaxis-text-secondary)' }}>预估显存</span>
           <Badge tone={vramOver ? 'danger' : vramWarn ? 'warning' : 'success'}>{estimate ? `${estimate.estimatedVramGb.toFixed(1)} / ${estimate.gpuVramGb.toFixed(1)} GB` : '--'}</Badge>
         </div>
         <div style={CAPSULE_STYLE} className="rounded-2xl border px-4 py-3 flex items-center justify-between gap-2 min-w-0 tabular-nums">
-          <span className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>预估耗时</span>
+          <span className="text-xs" style={{ color: 'var(--stelaxis-text-secondary)' }}>预估耗时</span>
           <Badge tone="neutral">{estimate ? formatDurationMinutes(estimate.estimatedDurationMin) : '--'}</Badge>
         </div>
         <div style={CAPSULE_STYLE} className="rounded-2xl border px-4 py-3 flex items-center justify-between gap-2 min-w-0 tabular-nums">
-          <span className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>预估 CU</span>
+          <span className="text-xs" style={{ color: 'var(--stelaxis-text-secondary)' }}>预估 CU</span>
           <Badge tone="accent">{estimate ? `${estimate.estimatedCu.toFixed(2)} CU` : '--'}</Badge>
         </div>
       </div>
 
       <Card elevated className="min-w-0">
         <CardHeader>
-          <div className="flex items-center gap-2 min-w-0"><Cpu className="w-4 h-4 shrink-0" style={{ color: 'var(--nova-accent)' }} /><CardTitle>算力配置</CardTitle></div>
+          <div className="flex items-center gap-2 min-w-0"><Cpu className="w-4 h-4 shrink-0" style={{ color: 'var(--stelaxis-accent)' }} /><CardTitle>算力配置</CardTitle></div>
           {isProtectedGpu && <Badge tone="accent"><Shield className="w-3 h-3" />G4 受保护</Badge>}
         </CardHeader>
         <CardContent className="space-y-4">
@@ -140,7 +140,7 @@ export const Step3ComputeLaunch: React.FC<Step3ComputeLaunchProps> = ({
 
       {catalog.hasStorageCloud && (
         <Card elevated className="min-w-0" data-testid="storage-cloud-section">
-          <CardHeader><div className="flex items-center gap-2 min-w-0"><Cloud className="w-4 h-4 shrink-0" style={{ color: 'var(--nova-accent)' }} /><CardTitle>底模下载源</CardTitle></div></CardHeader>
+          <CardHeader><div className="flex items-center gap-2 min-w-0"><Cloud className="w-4 h-4 shrink-0" style={{ color: 'var(--stelaxis-accent)' }} /><CardTitle>底模下载源</CardTitle></div></CardHeader>
           <CardContent className="space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5"><span className="text-xs font-medium">启用云端缓存</span><InfoTooltip content="优先复用已缓存底模，减少重复下载耗时" label="启用云端缓存说明" /></div>
@@ -211,7 +211,7 @@ export const Step3ComputeLaunch: React.FC<Step3ComputeLaunchProps> = ({
         <Card elevated className="min-w-0" data-testid="preflight-checklist">
           <CardHeader className="flex-wrap">
             <div className="flex items-center gap-2 min-w-0">
-              <ShieldCheck className="w-4 h-4 shrink-0" style={{ color: preflightSummary ? 'var(--nova-red)' : 'var(--nova-green)' }} />
+              <ShieldCheck className="w-4 h-4 shrink-0" style={{ color: preflightSummary ? 'var(--stelaxis-red)' : 'var(--stelaxis-green)' }} />
               <CardTitle>预检清单</CardTitle>
               <Badge tone={preflightSummary ? 'danger' : preflightHasWarn ? 'warning' : 'success'}>{preflightSummary ? '未通过' : preflightHasWarn ? '通过 · 有提醒' : '预检通过'}</Badge>
             </div>
@@ -225,10 +225,10 @@ export const Step3ComputeLaunch: React.FC<Step3ComputeLaunchProps> = ({
             {preflightReport.checks.map((c, idx) => (
               <div key={`${c.id}-${c.code ?? idx}`} data-testid={`preflight-check-${c.id}`} className="flex items-start gap-2 text-xs min-w-0">
                 {c.severity === 'error' || !c.ok
-                  ? <XCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--nova-red)' }} />
-                  : c.severity === 'warning' ? <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--nova-amber)' }} /> : <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--nova-green)' }} />}
+                  ? <XCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--stelaxis-red)' }} />
+                  : c.severity === 'warning' ? <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--stelaxis-amber)' }} /> : <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--stelaxis-green)' }} />}
                 <span className="font-medium shrink-0">{c.label}</span>
-                <span className="min-w-0 flex-1 break-words tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}>{sanitizePreflightReason(c.detail, c.ok ? '检查通过' : '存在阻断项')}</span>
+                <span className="min-w-0 flex-1 break-words tabular-nums" style={{ color: 'var(--stelaxis-text-secondary)' }}>{sanitizePreflightReason(c.detail, c.ok ? '检查通过' : '存在阻断项')}</span>
               </div>
             ))}
           </CardContent>
@@ -239,7 +239,7 @@ export const Step3ComputeLaunch: React.FC<Step3ComputeLaunchProps> = ({
         <div className="space-y-2" data-testid="step3-error-conflicts">
           {errorConflicts.map((c) => (
             <div key={c.id} style={ERR_BOX} className="rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2 min-w-0 flex-1"><XCircle className="w-4 h-4 shrink-0" style={{ color: 'var(--nova-red)' }} /><span className="break-words">{c.message}</span></div>
+              <div className="flex items-center gap-2 min-w-0 flex-1"><XCircle className="w-4 h-4 shrink-0" style={{ color: 'var(--stelaxis-red)' }} /><span className="break-words">{c.message}</span></div>
               {c.autoFixPatch && Object.keys(c.autoFixPatch).length > 0 && (
                 <Button variant="secondary" size="sm" onClick={() => onApplyAutoFix(c.autoFixPatch!)}><Zap className="w-3.5 h-3.5" />一键修复</Button>
               )}
@@ -251,7 +251,7 @@ export const Step3ComputeLaunch: React.FC<Step3ComputeLaunchProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Button variant="secondary" onClick={onPrev}><ArrowLeft className="w-3.5 h-3.5" />上一步</Button>
         <div className="flex flex-wrap items-center gap-2">
-          {disabledReason && <span className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>{disabledReason}</span>}
+          {disabledReason && <span className="text-xs" style={{ color: 'var(--stelaxis-text-secondary)' }}>{disabledReason}</span>}
           {onRunPreflight && (
             <Button type="button" variant="secondary" data-testid="btn-run-preflight" disabled={!canPreflight} onClick={onRunPreflight}>
               {preflighting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5" />}

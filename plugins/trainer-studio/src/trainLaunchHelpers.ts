@@ -5,7 +5,7 @@ import {
   VALID_GPU_TIERS, type AutoRelayCheckpoint, type ComputeProvider, type ComputeSession, type DatasetRecord, type GpuTier,
   type PluginContext, type RemoteFilePayload, type RemoteTrainContext, type RunRecord,
   type TrainingEngine, type TrainJobSpec,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import {
   computeWeightFingerprint, INTERNAL_RESUME_FINGERPRINT_KEY, normalizeArtifactRelPath,
   resolveResumeInputFingerprint, type WeightFingerprint,
@@ -118,7 +118,7 @@ export async function uploadRemoteFile(
   provider: ComputeProvider, session: ComputeSession, f: RemoteFilePayload,
   signal: AbortSignal, onUploaded?: () => void,
 ): Promise<void> {
-  const tmp = path.join(os.tmpdir(), `nova-f-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  const tmp = path.join(os.tmpdir(), `stelaxis-f-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
   fs.writeFileSync(tmp, f.content, 'utf8');
   try {
     await provider.uploadFile(session, tmp, f.remotePath, { signal });

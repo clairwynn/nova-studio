@@ -1,7 +1,7 @@
 import React from 'react';
 import { AlertTriangle, ArrowRight, Check, Database, RefreshCw, Sparkles, Trash2, Upload } from 'lucide-react';
-import type { ModelProfile, TrainingRecipe } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, Input, Select } from '@nova/ui';
+import type { ModelProfile, TrainingRecipe } from '@stelaxis/plugin-sdk';
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, Input, Select } from '@stelaxis/ui';
 import type {
   CatalogResponse,
   DatasetCatalogItem,
@@ -36,10 +36,10 @@ export interface Step1DatasetModelProps {
   onNext: () => void;
 }
 
-const WARN_BOX = { background: 'rgba(255,149,0,0.09)', borderColor: 'rgba(255,149,0,0.28)', color: 'var(--nova-amber)' };
+const WARN_BOX = { background: 'rgba(255,149,0,0.09)', borderColor: 'rgba(255,149,0,0.28)', color: 'var(--stelaxis-amber)' };
 const cardStyle = (selected: boolean) => ({
-  background: selected ? 'var(--nova-accent-soft)' : 'var(--nova-surface)',
-  borderColor: selected ? 'var(--nova-accent)' : 'var(--nova-border)',
+  background: selected ? 'var(--stelaxis-accent-soft)' : 'var(--stelaxis-surface)',
+  borderColor: selected ? 'var(--stelaxis-accent)' : 'var(--stelaxis-border)',
 });
 
 export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
@@ -61,7 +61,7 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
       <Card elevated className="min-w-0">
         <CardHeader>
           <div className="flex items-center gap-2 min-w-0">
-            <Database className="w-4 h-4 shrink-0" style={{ color: 'var(--nova-accent)' }} />
+            <Database className="w-4 h-4 shrink-0" style={{ color: 'var(--stelaxis-accent)' }} />
             <CardTitle>数据集</CardTitle>
             {catalog.datasets.length > 0 && <Badge tone="neutral" className="tabular-nums">{catalog.datasets.length} 个</Badge>}
           </div>
@@ -108,12 +108,12 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
                 return (
                   <div data-testid={`dataset-summary-${ds.id}`} data-dataset-provider={ds.providerId} key={`${ds.providerId}:${ds.id}`} style={cardStyle(selected)} className="relative min-w-0 space-y-2 rounded-xl border p-3.5 text-left transition-colors">
                     <button type="button" data-testid={`dataset-card-${ds.id}`} aria-label={origin ? `选择 ${ds.name}，${origin}` : `选择 ${ds.name}`} aria-pressed={selected}
-                      onClick={() => onSelectDataset(ds)} className="absolute inset-0 z-10 cursor-pointer rounded-xl focus-visible:outline-2 focus-visible:outline-[var(--nova-accent)]" />
+                      onClick={() => onSelectDataset(ds)} className="absolute inset-0 z-10 cursor-pointer rounded-xl focus-visible:outline-2 focus-visible:outline-[var(--stelaxis-accent)]" />
                     <div className="flex items-center justify-between gap-2 min-w-0">
                       <span className="text-sm font-semibold [overflow-wrap:anywhere]">{ds.name}</span>
-                      {selected && <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--nova-accent)' }} />}
+                      {selected && <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--stelaxis-accent)' }} />}
                     </div>
-                    {origin && <div data-testid="trainer-dataset-origin" className="text-xs [overflow-wrap:anywhere]" style={{ color: 'var(--nova-text-muted)' }}>{origin}</div>}
+                    {origin && <div data-testid="trainer-dataset-origin" className="text-xs [overflow-wrap:anywhere]" style={{ color: 'var(--stelaxis-text-muted)' }}>{origin}</div>}
                     <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
                       <Badge tone="neutral">{imgCount} 张</Badge>
                       {h?.status === 'ready' && <Badge tone="success">健康</Badge>}
@@ -133,7 +133,7 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
       <Card elevated className="min-w-0">
         <CardHeader className="flex-wrap">
           <div className="flex items-center gap-2 min-w-0">
-            <Sparkles className="w-4 h-4 shrink-0" style={{ color: 'var(--nova-accent)' }} />
+            <Sparkles className="w-4 h-4 shrink-0" style={{ color: 'var(--stelaxis-accent)' }} />
             <CardTitle>引擎与模型</CardTitle>
             {currentEngine && <Badge tone="neutral">{currentEngine.versionInfo.pinnedRef}</Badge>}
           </div>
@@ -174,7 +174,7 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
                   </Select>
                 </div>
               </div>
-              {updateMsg && <div className="text-xs px-3 py-2 rounded-xl" style={{ background: 'var(--nova-surface)' }}>{updateMsg}</div>}
+              {updateMsg && <div className="text-xs px-3 py-2 rounded-xl" style={{ background: 'var(--stelaxis-surface)' }}>{updateMsg}</div>}
               {profiles.length > 0 ? (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 min-w-0">
                   {profiles.map((prof) => {
@@ -190,12 +190,12 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
                         onClick={() => onSelectProfile(prof)}
                         onKeyDown={(e) => { if (e.target === e.currentTarget && !e.nativeEvent.isComposing && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onSelectProfile(prof); } }}
                         style={cardStyle(selected)}
-                        className="rounded-xl border p-3.5 space-y-2 transition cursor-pointer min-w-0 outline-none focus-visible:ring-2 focus-visible:ring-[var(--nova-accent)]"
+                        className="rounded-xl border p-3.5 space-y-2 transition cursor-pointer min-w-0 outline-none focus-visible:ring-2 focus-visible:ring-[var(--stelaxis-accent)]"
                       >
                         <div className="flex items-start justify-between gap-2 min-w-0">
                           <div className="min-w-0">
                             <div className="text-[13px] font-semibold truncate">{prof.name}</div>
-                            <div className="text-[11px] mt-0.5 tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}>
+                            <div className="text-[11px] mt-0.5 tabular-nums" style={{ color: 'var(--stelaxis-text-secondary)' }}>
                               {prof.family} · 最低 {prof.vram.minSupportedVramGb} GB · 推荐 {prof.vram.recommendedVramGb} GB
                             </div>
                           </div>
@@ -208,7 +208,7 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
                                 <Trash2 className="w-3.5 h-3.5" />
                               </Button>
                             )}
-                            {selected && <Check className="w-3.5 h-3.5" style={{ color: 'var(--nova-accent)' }} />}
+                            {selected && <Check className="w-3.5 h-3.5" style={{ color: 'var(--stelaxis-accent)' }} />}
                           </div>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -231,7 +231,7 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
                       >
                         <div className="flex items-center justify-between gap-2 min-w-0">
                           <span className="text-[13px] font-semibold truncate">{rec.name}</span>
-                          {selected && <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--nova-accent)' }} />}
+                          {selected && <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--stelaxis-accent)' }} />}
                         </div>
                         <div className="flex flex-wrap gap-1.5 tabular-nums">
                           <Badge tone="neutral">{rec.modelArch}</Badge>
@@ -246,19 +246,19 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
           )}
 
           {catalog.presets.length > 0 && (
-            <div className="pt-3 space-y-2.5" style={{ borderTop: '1px solid var(--nova-border)' }}>
-              <div className="text-xs font-medium" style={{ color: 'var(--nova-text-secondary)' }}>我的预设</div>
+            <div className="pt-3 space-y-2.5" style={{ borderTop: '1px solid var(--stelaxis-border)' }}>
+              <div className="text-xs font-medium" style={{ color: 'var(--stelaxis-text-secondary)' }}>我的预设</div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 min-w-0">
                 {catalog.presets.map((preset) => (
                   <div
                     key={preset.id} role="button" tabIndex={0} onClick={() => onSelectPreset(preset)}
                     onKeyDown={(e) => { if (e.target === e.currentTarget && !e.nativeEvent.isComposing && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onSelectPreset(preset); } }}
-                    style={{ background: 'var(--nova-surface)', borderColor: 'var(--nova-border)' }}
+                    style={{ background: 'var(--stelaxis-surface)', borderColor: 'var(--stelaxis-border)' }}
                     className="rounded-xl border px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer hover:opacity-90 min-w-0"
                   >
                     <div className="min-w-0">
                       <div className="text-xs font-semibold truncate">{preset.name}</div>
-                      <div className="text-[11px] truncate tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}>
+                      <div className="text-[11px] truncate tabular-nums" style={{ color: 'var(--stelaxis-text-secondary)' }}>
                         {preset.profileId}{preset.hardware ? ` · ${preset.hardware}` : ''}
                       </div>
                     </div>
@@ -278,7 +278,7 @@ export const Step1DatasetModel: React.FC<Step1DatasetModelProps> = ({
       </Card>
 
       <div className="flex items-center justify-between gap-3">
-        <span className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
+        <span className="text-xs" style={{ color: 'var(--stelaxis-text-secondary)' }}>
           {!state.datasetId && !state.localDatasetPath?.trim() ? '请选择训练数据' : !state.engineId ? '请启用训练引擎' : ''}
         </span>
         <Button variant="primary" disabled={!hasSelection} onClick={onNext}>

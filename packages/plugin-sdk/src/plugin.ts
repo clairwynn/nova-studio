@@ -1,10 +1,14 @@
 import type { ComputeProvider, ComputeSession } from './compute.js';
-import type { DatasetProvider } from './dataset.js';
+import type { DatasetCollectorProvider, DatasetProvider, DatasetTaggerProvider } from './dataset.js';
+import type { ComfyWorkloadPort, ResourceReference, ResourceRefProvider, SessionLockOwner } from './resources.js';
+import type { StelaxisEvent } from './events.js';
 import type { PluginCategory, PluginDescriptor, PluginGroup, PluginManifest, PluginNavItem } from './manifest.js';
 import type { CloudDownloadProgress, StorageCloudProvider } from './storage.js';
 import type { SampleImageEvent, TrainingEngine } from './training.js';
 import type { TrainingDiagnostic, TrainingLossState } from './trainingDiagnostics.js';
 import type { TrainingWorkloadPort, WorkflowAutomationPort } from './workflow.js';
+
+export type { StelaxisEvent, StelaxisEventV1, StelaxisEventV2Additions } from './events.js';
 
 export interface Disposable {
   dispose(): void | Promise<void>;
@@ -20,6 +24,7 @@ export type RunStatus =
   | 'uploading'
   | 'installing'
   | 'running'
+  | 'paused'
   | 'finishing'
   | 'cancelling'
   | 'completed'
@@ -67,6 +72,8 @@ export interface LossHistoryPoint {
 
 export interface RunRecord {
   id: string;
+  /** Imported history is display-only, regardless of its original status. */
+  readonly legacyReadOnly?: boolean;
   pluginId: string;
   kind: 'train' | 'comfyui' | 'workload' | (string & {});
   title: string;
@@ -114,27 +121,6 @@ export interface RunEventRecord {
   createdAt: number;
 }
 
-export type NovaEventV1 =
-  | { type: 'plugin.changed'; plugins: PluginDescriptor[]; revision?: number }
-  | { type: 'run.updated'; run: RunRecord }
-  | { type: 'run.log'; runId: string; entry: RunEventRecord }
-  | { type: 'compute.changed'; providerId: string }
-  | { type: 'dataset.changed' }
-  | { type: 'settings.changed'; scope: string }
-  | { type: 'notification'; level: 'info' | 'success' | 'warning' | 'error'; title: string; body?: string };
-
-export type NovaEventV2Additions =
-  | { type: 'storage.download.progress'; runId?: string; progress: CloudDownloadProgress }
-  | { type: 'storage.cache.changed' }
-  | { type: 'dataset.ready_for_train'; datasetId: string; datasetName: string }
-  | { type: 'train.checkpoint.saved'; runId: string; step: number; remotePath: string; syncedLocalPath?: string }
-  | { type: 'train.sample.ready'; runId: string; step: number; previewUrl: string }
-  | { type: 'train.artifact.delivered'; runId: string; jobName: string; loraFiles: string[]; comfyImported: boolean }
-  | { type: 'comfyui.ready'; runId: string; localUrl: string; sessionName: string }
-  | { type: 'workflow.queue.updated'; activeCount: number; queuedCount: number };
-
-export type NovaEvent = NovaEventV1 | NovaEventV2Additions;
-
 export interface ScopedLogger {
   info(msg: string, meta?: Record<string, unknown>): void;
   warn(msg: string, meta?: Record<string, unknown>): void;
@@ -142,10 +128,10 @@ export interface ScopedLogger {
 }
 
 export interface ScopedEventBus {
-  emit(event: NovaEvent): void;
-  on<T extends NovaEvent['type']>(
+  emit(event: StelaxisEvent): void;
+  on<T extends StelaxisEvent['type']>(
     type: T,
-    handler: (event: Extract<NovaEvent, { type: T }>) => void,
+    handler: (event: Extract<StelaxisEvent, { type: T }>) => void,
   ): Disposable;
 }
 
@@ -165,6 +151,18 @@ export interface PluginDiagnosticItem {
 }
 
 export interface CapabilityRegistry {
+  registerResourceRefProvider?(provider: ResourceRefProvider): Disposable;
+  listResourceRefs?(resourceType: ResourceReference['resourceType'], resourceId: string): Promise<ResourceReference[]>;
+  registerDatasetTaggerProvider?(provider: DatasetTaggerProvider): Disposable;
+  getDatasetTaggerProvider?(id?: string): DatasetTaggerProvider | null;
+  listDatasetTaggerProviders?(): DatasetTaggerProvider[];
+  registerDatasetCollectorProvider?(provider: DatasetCollectorProvider): Disposable;
+  getDatasetCollectorProvider?(id?: string): DatasetCollectorProvider | null;
+  listDatasetCollectorProviders?(): DatasetCollectorProvider[];
+  registerComfyWorkload?(port: ComfyWorkloadPort): Disposable;
+  getComfyWorkload?(id?: string): ComfyWorkloadPort | null;
+  listComfyWorkloads?(): ComfyWorkloadPort[];
+
   registerComputeProvider(provider: ComputeProvider): Disposable;
   getComputeProvider(id?: string): ComputeProvider | null;
   listComputeProviders(): ComputeProvider[];
@@ -191,7 +189,9 @@ export interface CapabilityRegistry {
 }
 
 export interface RunOrchestratorPort {
-  createRun(input: Omit<RunRecord, 'startedAt' | 'updatedAt' | 'finishedAt' | 'logOffset'>): RunRecord;
+  acquireSessionLock?(sessionKey: string, ownerRunId: string, label: string): Disposable | null;
+  getSessionLockOwner?(sessionKey: string): SessionLockOwner | null;
+  createRun(input: Omit<RunRecord, 'startedAt' | 'updatedAt' | 'finishedAt' | 'logOffset' | 'legacyReadOnly'>): RunRecord;
   getRun(id: string): RunRecord | null;
   listRuns(filter?: { kind?: RunRecord['kind']; pluginId?: string; limit?: number }): RunRecord[];
   updateRun(id: string, patch: Partial<Pick<RunRecord, 'status' | 'session' | 'remoteRunDir' | 'logOffset' | 'config' | 'metrics' | 'finishedAt'>>): RunRecord | null;
@@ -221,7 +221,7 @@ export interface PluginHttpResponse {
 }
 
 export interface PluginRouteDefinition {
-  method: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   path: string;
   rawBody?: boolean;
   handler: (req: PluginHttpRequest) => Promise<PluginHttpResponse> | PluginHttpResponse;

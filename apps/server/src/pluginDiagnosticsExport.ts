@@ -1,8 +1,8 @@
 import type { FastifyInstance } from 'fastify';
-import type { NovaDatabase, PluginManager } from '@nova/core';
-import type { PluginDescriptor } from '@nova/plugin-sdk';
+import type { StelaxisDatabase, PluginManager } from '@stelaxis/core';
+import type { PluginDescriptor } from '@stelaxis/plugin-sdk';
 
-type PluginSettingsReader = Pick<NovaDatabase, 'getScopeSchemaVersion' | 'getScopeSettingsBaseline'>;
+type PluginSettingsReader = Pick<StelaxisDatabase, 'getScopeSchemaVersion' | 'getScopeSettingsBaseline'>;
 type DiagnosticsPlugins = Pick<PluginManager, 'getPlugin' | 'getUpgradeHistory'>;
 
 export function pluginCompatibility(plugin: PluginDescriptor, db?: PluginSettingsReader) {
@@ -11,7 +11,8 @@ export function pluginCompatibility(plugin: PluginDescriptor, db?: PluginSetting
   const target = settingsSchemaVersion ?? 0;
   return {
     apiVersion,
-    api: apiVersion === '2' ? 'native-v2' as const : 'compat-v1' as const,
+    api: apiVersion === '3' ? 'native-v3' as const
+      : apiVersion === '2' ? 'native-v2' as const : 'compat-v1' as const,
     declaredSettingsVersion: target,
     storedSettingsVersion: stored ?? null,
     settings: stored === undefined ? 'unknown' as const
@@ -72,7 +73,7 @@ export function registerPluginDiagnosticsExport(
     if (!plugin || plugin.sourceType !== 'user') return reply.code(404).send({ ok: false, error: '找不到外部插件' });
     try {
       const report = await makeReport(plugin, plugins, db);
-      reply.header('Content-Disposition', 'attachment; filename="nova-' + plugin.manifest.id + '-diagnostics.json"');
+      reply.header('Content-Disposition', 'attachment; filename="stelaxis-' + plugin.manifest.id + '-diagnostics.json"');
       return report;
     } catch {
       return reply.code(503).send({ ok: false, error: '暂时无法导出插件诊断，请重试' });

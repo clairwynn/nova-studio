@@ -1,4 +1,4 @@
-import { StorageFavoriteIdentitySchema, TrainingDiagnosticSchema, type PluginContext, type RunRecord } from '@nova/plugin-sdk';
+import { StorageFavoriteIdentitySchema, TrainingDiagnosticSchema, type PluginContext, type RunRecord } from '@stelaxis/plugin-sdk';
 import { readRunDeliveryState } from './delivery.js';
 import { redactManifestConfig, redactManifestText } from './manifestRedaction.js';
 import { buildWizardPatchFromRunConfig } from './runHistory.js';

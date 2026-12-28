@@ -6,7 +6,7 @@ import {
   VALID_GPU_TIERS,
   type GpuTier,
   type ModelProfile,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { validateProfileAssets } from './urlGuard.js';
 import { assertNoForbiddenKeys, decodeStrictUtf8, parseYamlOrJson } from './yamlParser.js';
 

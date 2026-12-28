@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Clock, Copy, ExternalLink, Link2, Plus, Shield, ShieldCheck, Square, Terminal, X } from 'lucide-react';
-import type { ComputeAccount, ComputeSession, PluginClientHost, PortForwardInfo } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, StatusDot } from '@nova/ui';
+import type { ComputeAccount, ComputeSession, PluginClientHost, PortForwardInfo } from '@stelaxis/plugin-sdk';
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, StatusDot } from '@stelaxis/ui';
 import type { ActiveProvisionView, StoppedSessionView } from './types.js';
 import { ProviderActionDialog } from './ProviderActionDialog.js';
+import { isG4Tier, protectsSession } from '../sessionProtection.js';
 
 interface SessionsTabProps {
   host: PluginClientHost;
@@ -86,13 +87,13 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
   return (
     <div className="space-y-4">
       {activeProvisions.map((p) => (
-        <Card key={p.id} elevated style={{ borderColor: 'var(--nova-accent)' }}>
+        <Card key={p.id} elevated style={{ borderColor: 'var(--stelaxis-accent)' }}>
           <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <StatusDot tone="warning" pulse />
               <div className="min-w-0">
                 <div className="text-xs font-semibold tabular-nums">申请中 {p.hardware} · {p.sessionName}（{p.attempt}/{p.maxAttempts}）</div>
-                <div className="text-[11px] truncate" style={{ color: 'var(--nova-text-secondary)' }}>{p.message}</div>
+                <div className="text-[11px] truncate" style={{ color: 'var(--stelaxis-text-secondary)' }}>{p.message}</div>
               </div>
             </div>
             <Button variant="danger" size="sm" disabled={busyKey !== null} onClick={() => setProvisionTarget(p)}>取消开卡</Button>
@@ -123,6 +124,7 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
               const sForwards = acc.active ? forwards.filter((f) => f.sessionName === s.name) : [];
               const startedMs = s.startedAt ? Date.parse(s.startedAt) : NaN;
               const uptime = Number.isFinite(startedMs) ? formatDuration(nowMs - startedMs) : '未知';
+              const protectedSession = protectsSession(s);
               const autoStopRemain = typeof s.autoStopAt === 'number'
                 ? s.autoStopAt <= nowMs ? '即将停卡' : formatDuration(s.autoStopAt - nowMs)
                 : null;
@@ -137,13 +139,17 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
                       {s.highMem ? <Badge tone="neutral">高内存</Badge> : null}
                       {s.driveMounted ? <Badge tone="success">Drive</Badge> : null}
                       {s.unmanaged ? <Badge tone="warning">未纳管</Badge> : null}
+                      {s.reused && <Badge tone="neutral">复用</Badge>}
+                      {s.lockOwner && <Badge tone="warning">占用中 · {s.lockOwner.label}</Badge>}
                     </div>
                     <div className="flex items-center gap-1.5 flex-wrap">
                       {!s.unmanaged && acc.active ? (
                         <>
                           <Button variant="secondary" size="sm" onClick={() => onOpenQuickExec(s)}><Terminal className="w-3.5 h-3.5" />终端</Button>
                           <Button variant="secondary" size="sm" onClick={() => onOpenForward(s)}><Link2 className="w-3.5 h-3.5" />转发</Button>
-                          {s.autoStopAt ? (
+                          {protectedSession ? (s.watchdogArmed ?
+                            <Button variant="ghost" size="sm" disabled={busyKey !== null} onClick={() => setCancelWatchTarget(s)}>取消自停</Button>
+                            : null) : s.autoStopAt ? (
                             <>
                               <Button variant="secondary" size="sm" disabled={busyKey !== null} onClick={() => void act(`ext-${s.name}`, '/extend', { sessionName: s.name, endpoint: s.endpoint, accountId: s.accountId }, `已续期 +${defaultExtendMin} 分钟`)}>
                                 <Clock className="w-3.5 h-3.5" />续期
@@ -157,7 +163,7 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
                           )}
                         </>
                       ) : null}
-                      <Button variant="danger" size="sm" data-testid={`session-stop-${s.name}`} disabled={busyKey !== null || /(?:^|[^a-z0-9])(?:g4|rtx[\s_-]*pro[\s_-]*6000)(?:$|[^a-z0-9])/i.test(`${s.hardware} ${s.gpuName ?? ''}`)} onClick={() => setStopTarget(s)}><Square className="w-3 h-3" />停卡</Button>
+                      <Button variant="danger" size="sm" data-testid={`session-stop-${s.name}`} disabled={busyKey !== null || Boolean(s.lockOwner) || isG4Tier(s.hardware, s.gpuName)} onClick={() => setStopTarget(s)}><Square className="w-3 h-3" />停卡</Button>
                     </div>
                   </CardHeader>
                   <CardContent className="space-y-3">
@@ -167,26 +173,26 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
                       <StatCell label="运行时长" value={uptime} />
                       <StatCell label="速率" value={typeof s.estimatedRateCuPerHour === 'number' ? `${s.estimatedRateCuPerHour.toFixed(2)} CU/h` : '测算中'} />
                       <StatCell label="花费" value={!s.unmanaged && typeof s.estimatedSpendCu === 'number' ? `${s.estimatedSpendCu.toFixed(2)} CU` : '—'} />
-                      <StatCell label="自动停卡" value={autoStopRemain ? (
+                      <StatCell label="自动停卡" value={protectedSession ? (s.watchdogArmed ? '取消待核实' : '已禁用') : autoStopRemain ? (
                         <span className="inline-flex items-center gap-1">
-                          {s.watchdogArmed ? <ShieldCheck className="w-3 h-3" style={{ color: 'var(--nova-green)' }} /> : <Shield className="w-3 h-3" style={{ color: 'var(--nova-amber)' }} />}
+                          {s.watchdogArmed ? <ShieldCheck className="w-3 h-3" style={{ color: 'var(--stelaxis-green)' }} /> : <Shield className="w-3 h-3" style={{ color: 'var(--stelaxis-amber)' }} />}
                           {autoStopRemain}
                         </span>
                       ) : '未设置'} />
                     </div>
                     {(s.guardWarnings ?? []).map((w, idx) => (
-                      <div key={idx} style={{ background: 'rgba(255,149,0,0.09)', color: 'var(--nova-amber)' }} className="rounded-xl px-3 py-2 text-xs flex items-center gap-2">
+                      <div key={idx} style={{ background: 'color-mix(in srgb, var(--stelaxis-amber) 9%, transparent)', color: 'var(--stelaxis-amber)' }} className="rounded-xl px-3 py-2 text-xs flex items-center gap-2">
                         <AlertTriangle className="w-3.5 h-3.5 shrink-0" /><span>{w}</span>
                       </div>
                     ))}
                     {sForwards.length > 0 ? (
                       <div className="space-y-1.5">
                         {sForwards.map((f) => (
-                          <div key={f.localPort} style={{ background: 'var(--nova-surface)', border: '1px solid var(--nova-border)' }} className="rounded-lg px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                          <div key={f.localPort} style={{ background: 'var(--stelaxis-surface)', border: '1px solid var(--stelaxis-border)' }} className="rounded-lg px-3 py-2 flex items-center justify-between gap-2 text-xs">
                             <div className="flex flex-wrap items-center gap-2 font-mono min-w-0">
                               <StatusDot tone={f.state === 'up' ? 'active' : f.state === 'error' ? 'error' : 'warning'} />
                               <span className="[overflow-wrap:anywhere]">{f.url}</span>
-                              <span style={{ color: 'var(--nova-text-muted)' }}>→ :{f.remotePort}</span>
+                              <span style={{ color: 'var(--stelaxis-text-muted)' }}>→ :{f.remotePort}</span>
                               {f.health && f.health !== 'unknown' ? <Badge tone={f.health === 'healthy' ? 'success' : 'danger'}>{f.health}</Badge> : null}
                             </div>
                             <div className="flex items-center gap-1 shrink-0">
@@ -209,7 +215,7 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
       {recentlyEnded.length > 0 ? (
         <Card>
           <CardHeader><CardTitle className="tabular-nums">最近结束 {recentlyEnded.length}</CardTitle></CardHeader>
-          <CardContent className="p-0 divide-y" style={{ borderColor: 'var(--nova-border)' }}>
+          <CardContent className="p-0 divide-y" style={{ borderColor: 'var(--stelaxis-border)' }}>
             {recentlyEnded.slice(0, 8).map((r) => (
               <div key={`${r.endpoint}-${r.stoppedAtMs}`} className="px-5 py-2.5 flex items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-2 min-w-0">
@@ -217,7 +223,7 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
                   <Badge tone="neutral">{r.gpuName || r.hardware}</Badge>
                   <Badge tone={r.reason === 'cost_guard' ? 'warning' : 'neutral'}>{r.reason === 'cost_guard' ? '守卫自停' : r.reason === 'vanished' ? '已回收' : '已停卡'}</Badge>
                 </div>
-                <span className="tabular-nums shrink-0" style={{ color: 'var(--nova-text-muted)' }}>
+                <span className="tabular-nums shrink-0" style={{ color: 'var(--stelaxis-text-muted)' }}>
                   {r.estimatedSpendCu.toFixed(2)} CU · {new Date(r.stoppedAtMs).toLocaleTimeString('zh-CN', { hour12: false })}
                 </span>
               </div>
@@ -257,8 +263,8 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
 };
 
 const StatCell: React.FC<{ label: string; value: React.ReactNode }> = ({ label, value }) => (
-  <div style={{ background: 'var(--nova-surface)', border: '1px solid var(--nova-border)' }} className="rounded-xl px-2.5 py-2 min-w-0">
-    <div className="text-[10px]" style={{ color: 'var(--nova-text-muted)' }}>{label}</div>
+  <div style={{ background: 'var(--stelaxis-surface)', border: '1px solid var(--stelaxis-border)' }} className="rounded-xl px-2.5 py-2 min-w-0">
+    <div className="text-[10px]" style={{ color: 'var(--stelaxis-text-muted)' }}>{label}</div>
     <div className="text-xs font-semibold mt-0.5 truncate">{value}</div>
   </div>
 );

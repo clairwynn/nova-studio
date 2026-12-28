@@ -1,2 +1,2 @@
-# Build and test use the existing Nova checkout via NOVA_DEV_ROOT.
+# Build and test use the existing Stelaxis checkout via STELAXIS_DEV_ROOT.
 verifyDepsBeforeRun: false

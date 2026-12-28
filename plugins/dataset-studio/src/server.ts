@@ -4,7 +4,7 @@ import {
   defineServerPlugin,
   type DatasetProvider,
   type PluginContext,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import {
   getDatasetHealthCached,
   getDatasetItemsFresh,
@@ -101,7 +101,7 @@ export default defineServerPlugin({
         const { report, cached } = getDatasetHealthCached(resolved.dir);
         return {
           status: 200,
-          headers: { 'X-Nova-Cache': cached ? 'HIT' : 'MISS' },
+          headers: { 'X-Stelaxis-Cache': cached ? 'HIT' : 'MISS' },
           body: { ...report, name: resolved.name, undoAvailable: undoStore.hasUndo(resolved.dir) },
         };
       },
@@ -270,7 +270,7 @@ export default defineServerPlugin({
             ok: true,
             datasetId: rec.id,
             datasetName: rec.name,
-            targetPath: `/p/nova.trainer-studio?dataset=${encodeURIComponent(rec.id)}`,
+            targetPath: `/p/stelaxis.trainer-studio?dataset=${encodeURIComponent(rec.id)}`,
           },
         };
       },

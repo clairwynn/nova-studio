@@ -25,23 +25,23 @@ const BTN_SZ = {
 };
 
 const FIELD_S: CSSProperties = {
-  background: 'var(--nova-surface-elevated)',
-  color: 'var(--nova-text)',
-  borderColor: 'var(--nova-border)',
+  background: 'var(--stelaxis-surface-elevated)',
+  color: 'var(--stelaxis-text)',
+  borderColor: 'var(--stelaxis-border)',
 };
 
 const BTN_V: Record<NonNullable<ButtonProps['variant']>, CSSProperties> = {
-  primary: { background: 'var(--nova-primary-bg)', color: 'var(--nova-primary-fg)' },
-  ink: { background: 'var(--nova-ink)', color: 'var(--nova-ink-fg)' },
-  danger: { background: 'var(--nova-danger-bg)', color: 'var(--nova-danger-fg)' },
-  ghost: { background: 'transparent', color: 'var(--nova-text-secondary)' },
-  secondary: { ...FIELD_S, boxShadow: 'var(--nova-shadow-sm)' },
+  primary: { background: 'var(--stelaxis-primary-bg)', color: 'var(--stelaxis-primary-fg)' },
+  ink: { background: 'var(--stelaxis-ink)', color: 'var(--stelaxis-ink-fg)' },
+  danger: { background: 'var(--stelaxis-danger-bg)', color: 'var(--stelaxis-danger-fg)' },
+  ghost: { background: 'transparent', color: 'var(--stelaxis-text-secondary)' },
+  secondary: { ...FIELD_S, boxShadow: 'var(--stelaxis-shadow-sm)' },
 };
 
 const DISABLED_BUTTON: CSSProperties = {
-  background: 'var(--nova-surface-active)',
-  color: 'var(--nova-text-muted)',
-  borderColor: 'var(--nova-border)',
+  background: 'var(--stelaxis-surface-active)',
+  color: 'var(--stelaxis-text-muted)',
+  borderColor: 'var(--stelaxis-border)',
 };
 
 export const Button: FC<ButtonProps> = ({ variant = 'secondary', size = 'md', className, style, disabled, ...rest }) => (
@@ -61,9 +61,9 @@ export const Card: FC<HTMLAttributes<HTMLDivElement> & { elevated?: boolean }> =
   <div
     {...rest}
     style={{
-      background: elevated ? 'var(--nova-surface-elevated)' : 'var(--nova-surface)',
-      borderColor: 'var(--nova-border)',
-      boxShadow: elevated ? 'var(--nova-shadow-sm)' : undefined,
+      background: elevated ? 'var(--stelaxis-surface-elevated)' : 'var(--stelaxis-surface)',
+      borderColor: 'var(--stelaxis-border)',
+      boxShadow: elevated ? 'var(--stelaxis-shadow-sm)' : undefined,
       ...style,
     }}
     className={cn('rounded-2xl border transition', className)}
@@ -88,32 +88,32 @@ const mkEl =
   };
 
 export const CardHeader = mkEl('div', 'px-5 py-3.5 border-b flex items-center justify-between gap-3', {
-  borderColor: 'var(--nova-border)',
+  borderColor: 'var(--stelaxis-border)',
 });
 export const CardTitle = mkEl('h3', 'text-sm font-semibold tracking-tight');
 export const CardContent = mkEl('div', 'p-5');
 
 const FIELD_CLS =
   'w-full px-3 rounded-xl border text-[13px] transition disabled:cursor-not-allowed disabled:opacity-75';
-export const Input = mkEl('input', `${FIELD_CLS} h-9 placeholder:text-[color:var(--nova-text-muted)]`, FIELD_S);
-export const Textarea = mkEl('textarea', `${FIELD_CLS} py-2 placeholder:text-[color:var(--nova-text-muted)]`, FIELD_S);
+export const Input = mkEl('input', `${FIELD_CLS} h-9 placeholder:text-[color:var(--stelaxis-text-muted)]`, FIELD_S);
+export const Textarea = mkEl('textarea', `${FIELD_CLS} py-2 placeholder:text-[color:var(--stelaxis-text-muted)]`, FIELD_S);
 export const Select = mkEl('select', `${FIELD_CLS} h-9`, FIELD_S);
 
-const DOT_C = { idle: 'var(--nova-text-muted)', active: 'var(--nova-green-signal)', warning: 'var(--nova-amber-signal)', error: 'var(--nova-red-signal)' };
+const DOT_C = { idle: 'var(--stelaxis-text-muted)', active: 'var(--stelaxis-green-signal)', warning: 'var(--stelaxis-amber-signal)', error: 'var(--stelaxis-red-signal)' };
 
 export const StatusDot: FC<{ tone: keyof typeof DOT_C; pulse?: boolean; label?: string }> = ({ tone, pulse, label }) => (
   <span className="inline-flex items-center gap-1.5 text-xs font-medium">
     <span style={{ background: DOT_C[tone] }} className={cn('w-2 h-2 rounded-full shrink-0', pulse && 'animate-pulse')} />
-    {label && <span style={{ color: 'var(--nova-text-secondary)' }}>{label}</span>}
+    {label && <span style={{ color: 'var(--stelaxis-text-secondary)' }}>{label}</span>}
   </span>
 );
 
 const BADGE_S: Record<string, CSSProperties> = {
-  neutral: { background: 'var(--nova-surface-hover)', color: 'var(--nova-text-secondary)' },
-  accent: { background: 'var(--nova-accent-soft)', color: 'var(--nova-accent)' },
-  success: { background: 'var(--nova-green-soft)', color: 'var(--nova-green)' },
-  warning: { background: 'var(--nova-amber-soft)', color: 'var(--nova-amber)' },
-  danger: { background: 'var(--nova-red-soft)', color: 'var(--nova-red)' },
+  neutral: { background: 'var(--stelaxis-surface-hover)', color: 'var(--stelaxis-text-secondary)' },
+  accent: { background: 'var(--stelaxis-accent-soft)', color: 'var(--stelaxis-accent)' },
+  success: { background: 'var(--stelaxis-green-soft)', color: 'var(--stelaxis-green)' },
+  warning: { background: 'var(--stelaxis-amber-soft)', color: 'var(--stelaxis-amber)' },
+  danger: { background: 'var(--stelaxis-red-soft)', color: 'var(--stelaxis-red)' },
 };
 
 export const Badge: FC<{
@@ -143,15 +143,15 @@ export const Switch: FC<{ checked: boolean; onChange: (next: boolean) => void; d
     className="inline-flex items-center gap-2 shrink-0 cursor-pointer disabled:cursor-not-allowed select-none"
   >
     <span
-      style={{ background: disabled ? 'var(--nova-surface-active)' : checked ? 'var(--nova-primary-bg)' : 'var(--nova-control-track)' }}
+      style={{ background: disabled ? 'var(--stelaxis-surface-active)' : checked ? 'var(--stelaxis-primary-bg)' : 'var(--stelaxis-control-track)' }}
       className="inline-flex h-5 w-9 items-center rounded-full p-0.5 transition"
     >
       <span
-        style={{ background: disabled ? 'var(--nova-control-track)' : checked ? 'var(--nova-primary-fg)' : 'var(--nova-control-knob)' }}
+        style={{ background: disabled ? 'var(--stelaxis-control-track)' : checked ? 'var(--stelaxis-primary-fg)' : 'var(--stelaxis-control-knob)' }}
         className={cn('w-4 h-4 rounded-full shadow transition', checked && 'translate-x-4')}
       />
     </span>
-    {label && <span className="text-[13px]" style={disabled ? { color: 'var(--nova-text-muted)' } : undefined}>{label}</span>}
+    {label && <span className="text-[13px]" style={disabled ? { color: 'var(--stelaxis-text-muted)' } : undefined}>{label}</span>}
   </button>
 );
 
@@ -161,7 +161,7 @@ export const SegmentedControl: FC<{
   onChange: (value: string) => void;
   className?: string;
 }> = ({ options, value, onChange, className }) => (
-  <div style={{ background: 'var(--nova-surface-hover)', borderColor: 'var(--nova-border)' }} className={cn('inline-flex items-center p-0.5 border rounded-xl gap-0.5', className)}>
+  <div style={{ background: 'var(--stelaxis-surface-hover)', borderColor: 'var(--stelaxis-border)' }} className={cn('inline-flex items-center p-0.5 border rounded-xl gap-0.5', className)}>
     {options.map((o) => (
       <button
         key={o.value}
@@ -169,8 +169,8 @@ export const SegmentedControl: FC<{
         onClick={() => onChange(o.value)}
         style={
           o.value === value
-            ? { background: 'var(--nova-surface-elevated)', color: 'var(--nova-text)', boxShadow: 'var(--nova-shadow-sm)' }
-            : { color: 'var(--nova-text-secondary)' }
+            ? { background: 'var(--stelaxis-surface-elevated)', color: 'var(--stelaxis-text)', boxShadow: 'var(--stelaxis-shadow-sm)' }
+            : { color: 'var(--stelaxis-text-secondary)' }
         }
         className="px-3 py-1 rounded-lg text-xs font-medium transition cursor-pointer select-none"
       >
@@ -183,8 +183,8 @@ export const SegmentedControl: FC<{
 export const Tabs = SegmentedControl;
 
 export const ProgressBar: FC<{ value: number; max?: number; className?: string }> = ({ value, max = 100, className }) => (
-  <div style={{ background: 'var(--nova-surface-active)' }} className={cn('w-full h-1.5 rounded-full overflow-hidden', className)}>
-    <div style={{ width: `${max > 0 ? Math.max(0, Math.min(100, (value / max) * 100)) : 0}%`, background: 'var(--nova-accent)' }} className="h-full rounded-full transition" />
+  <div style={{ background: 'var(--stelaxis-surface-active)' }} className={cn('w-full h-1.5 rounded-full overflow-hidden', className)}>
+    <div style={{ width: `${max > 0 ? Math.max(0, Math.min(100, (value / max) * 100)) : 0}%`, background: 'var(--stelaxis-accent)' }} className="h-full rounded-full transition" />
   </div>
 );
 
@@ -196,11 +196,11 @@ export const MetricCard: FC<{ label: string; value: string | number; hint?: stri
 }) => (
   <Card elevated className="p-4">
     <div className="flex items-center justify-between mb-1.5">
-      <span className="text-xs font-medium" style={{ color: 'var(--nova-text-secondary)' }}>{label}</span>
+      <span className="text-xs font-medium" style={{ color: 'var(--stelaxis-text-secondary)' }}>{label}</span>
       {dot && <StatusDot tone={dot} pulse={dot === 'active'} />}
     </div>
     <div className="text-2xl font-semibold tracking-tight tabular-nums">{value}</div>
-    {hint && <div className="mt-1 text-xs [overflow-wrap:anywhere]" style={{ color: 'var(--nova-text-muted)' }}>{hint}</div>}
+    {hint && <div className="mt-1 text-xs [overflow-wrap:anywhere]" style={{ color: 'var(--stelaxis-text-muted)' }}>{hint}</div>}
   </Card>
 );
 
@@ -211,7 +211,7 @@ export const EmptyState: FC<{ title: string; description?: string; action?: Reac
   <div className="py-12 px-6 text-center flex flex-col items-center justify-center min-w-0">
     <div className="text-sm font-semibold">{title}</div>
     {description && (
-      <p data-nova-empty-description="" title={description} className="mt-1.5 w-full max-w-md text-xs [overflow-wrap:anywhere]" style={{ color: 'var(--nova-text-secondary)' }}>
+      <p data-stelaxis-empty-description="" title={description} className="mt-1.5 w-full max-w-md text-xs [overflow-wrap:anywhere]" style={{ color: 'var(--stelaxis-text-secondary)' }}>
         {description}
       </p>
     )}
@@ -225,7 +225,7 @@ export const Skeleton: FC<{ lines?: number; label?: string; className?: string }
   <div role="status" className={cn('min-w-0 space-y-2', className)}>
     <span className="sr-only">{label}</span>
     {Array.from({ length: lines }, (_, index) => (
-      <div key={index} aria-hidden="true" className={cn('nova-skeleton h-9 rounded-xl', index === lines - 1 && 'w-3/4')} />
+      <div key={index} aria-hidden="true" className={cn('stelaxis-skeleton h-9 rounded-xl', index === lines - 1 && 'w-3/4')} />
     ))}
   </div>
 );
@@ -256,7 +256,7 @@ export const TerminalLog: FC<{
         const o = e.currentTarget;
         pin.current = o.scrollHeight - o.scrollTop - o.clientHeight <= 40;
       }}
-      style={{ background: 'var(--nova-terminal-bg)', color: 'var(--nova-terminal-fg)', borderColor: 'var(--nova-border)' }}
+      style={{ background: 'var(--stelaxis-terminal-bg)', color: 'var(--stelaxis-terminal-fg)', borderColor: 'var(--stelaxis-border)' }}
       className={cn('rounded-xl border p-3.5 font-mono text-xs leading-relaxed overflow-y-auto space-y-0.5', maxHeightClass)}
     >
       {lines.length ? (

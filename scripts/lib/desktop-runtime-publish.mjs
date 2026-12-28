@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { readJsonFile } from './desktop-runtime-assets.mjs';
 
-const RUNTIME_NAME = 'nova-studio-runtime';
-const GENERATED_PATH = /^\.nova-stage-[A-Za-z0-9]+$/;
+const RUNTIME_NAME = 'stelaxis-runtime';
+const GENERATED_PATH = /^\.stelaxis-stage-[A-Za-z0-9]+$/;
 const WINDOWS_PERSONAL_PATH = /[A-Z]:[/\\]+(?:Users|Documents and Settings)[/\\]+[^/\\\s"'\x60*<>]+[/\\]+/i;
 const EMBEDDED_CREDENTIAL = /\b(?:ya29\.[A-Za-z0-9._-]{12,}|hf_[A-Za-z0-9]{25,}|ghp_[A-Za-z0-9]{30,})\b|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/u;
 const FORBIDDEN_PATH = /(?:^|\/)(?:node_modules|\.git|\.env|data|tests?|__pycache__)(?:\/|$)|\.(?:pdb|map|pyc|log|bak|db|sqlite|pem|key|tmp)$/i;
@@ -21,7 +21,7 @@ function existingRuntime(target) {
   const marker = path.join(target, 'package.json');
   const markerStat = fs.lstatSync(marker, { throwIfNoEntry: false });
   if (!markerStat?.isFile() || markerStat.isSymbolicLink() || readJsonFile(marker, 'runtime/package.json').name !== RUNTIME_NAME) {
-    throw new Error('目标目录不是已有 Nova runtime，禁止覆盖');
+    throw new Error('目标目录不是已有 Stelaxis runtime，禁止覆盖');
   }
   return true;
 }
@@ -56,7 +56,7 @@ function protectWork(pathToWork, parent) {
 export async function atomicRuntime(requested, populate) {
   const target = checkedOutput(requested);
   const parent = path.dirname(target);
-  const work = fs.mkdtempSync(path.join(parent, '.nova-stage-'));
+  const work = fs.mkdtempSync(path.join(parent, '.stelaxis-stage-'));
   const staged = path.join(work, 'next-runtime');
   const previous = path.join(work, 'previous-runtime');
   let preserveWork = false;

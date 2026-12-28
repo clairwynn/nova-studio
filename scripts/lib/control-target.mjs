@@ -13,7 +13,7 @@ class ControlClientError extends Error {
 
 export function publicControlError(error) {
   if (error instanceof ControlClientError) return { code: error.code, message: error.message };
-  return { code: 'connection_failed', message: '无法连接 Nova Studio 控制接口' };
+  return { code: 'connection_failed', message: '无法连接 Stelaxis 控制接口' };
 }
 
 function isPidAlive(pid) {
@@ -26,9 +26,9 @@ function isPidAlive(pid) {
 }
 
 function controlOwner() {
-  const explicit = process.env.NOVA_DATA_DIR;
+  const explicit = process.env.STELAXIS_DATA_DIR;
   const dirs = explicit ? [path.resolve(explicit)] : [path.resolve(scriptsDir, '../data')];
-  if (!explicit && process.env.LOCALAPPDATA) dirs.push(path.join(process.env.LOCALAPPDATA, 'NovaStudio', 'data'));
+  if (!explicit && process.env.LOCALAPPDATA) dirs.push(path.join(process.env.LOCALAPPDATA, 'Stelaxis', 'data'));
 
   let invalid = false;
   for (const dir of dirs) {
@@ -49,7 +49,7 @@ function controlOwner() {
     if (isPidAlive(owner.pid)) return owner;
   }
   if (invalid) throw new ControlClientError('invalid_token_file', '控制令牌文件缺少有效的运行实例标记');
-  throw new ControlClientError('not_running', 'Nova Studio 未运行');
+  throw new ControlClientError('not_running', 'Stelaxis 未运行');
 }
 
 export async function requestControl(endpoint, { method, body, timeoutMs }) {
@@ -69,7 +69,7 @@ export async function requestControl(endpoint, { method, body, timeoutMs }) {
   }
   if (health?.ok !== true || health.instance?.protocol !== 1
       || health.instance.pid !== owner.pid || health.instance.launchId !== owner.launchId) {
-    throw new ControlClientError('target_unverified', '无法确认本机 Nova Studio 运行实例');
+    throw new ControlClientError('target_unverified', '无法确认本机 Stelaxis 运行实例');
   }
 
   const response = await fetch(target + '/api/control/' + endpoint, {

@@ -15,9 +15,9 @@ export interface VramBudgetBarProps {
 }
 
 const TONE: Record<VramBudgetSegment['tone'], string> = {
-  accent: 'var(--nova-accent)',
-  neutral: 'var(--nova-border-strong)',
-  warning: 'var(--nova-amber)',
+  accent: 'var(--stelaxis-accent)',
+  neutral: 'var(--stelaxis-border-strong)',
+  warning: 'var(--stelaxis-amber)',
 };
 const pos = (v: number) => (v > 0 && isFinite(v) ? v : 0);
 const fx = (v: number) => v.toFixed(1);
@@ -34,7 +34,7 @@ export const VramBudgetBar: FC<VramBudgetBarProps> = ({ estimatedGb, capacityGb,
   return (
     <div className={cn('w-full min-w-0 space-y-1.5', className)}>
       <div className="flex items-center justify-between gap-2 text-xs font-medium">
-        <span style={{ color: 'var(--nova-text-secondary)' }}>预估显存</span>
+        <span style={{ color: 'var(--stelaxis-text-secondary)' }}>预估显存</span>
         <span className="flex items-center gap-2 whitespace-nowrap tabular-nums">
           {`${inf ? '∞' : fx(est)} / ${fx(cap)} GB`}
           <Badge tone={over ? 'danger' : warn ? 'warning' : 'success'}>
@@ -44,17 +44,17 @@ export const VramBudgetBar: FC<VramBudgetBarProps> = ({ estimatedGb, capacityGb,
       </div>
       <div role="meter" aria-label="预估显存" aria-valuemin={0} aria-valuemax={max} aria-valuenow={over ? max : est} className="h-2 rounded-full overflow-hidden">
         <svg viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden className="w-full h-full">
-          <rect width={100} height={8} fill="var(--nova-surface-active)" />
+          <rect width={100} height={8} fill="var(--stelaxis-surface-active)" />
           {bars.map((s, i) => {
             const w = Math.min(100 - x, (s.gb / denom) * 100), cx = x;
             if (w <= 0) return null;
             x += w;
-            return <rect key={i} x={cx} width={w} height={8} fill={over ? 'var(--nova-red)' : warn ? TONE.warning : TONE[s.tone ?? 'accent']} />;
+            return <rect key={i} x={cx} width={w} height={8} fill={over ? 'var(--stelaxis-red)' : warn ? TONE.warning : TONE[s.tone ?? 'accent']} />;
           })}
         </svg>
       </div>
       {segs.length > 0 && (
-        <div className="flex flex-wrap gap-2 text-[11px] tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}>
+        <div className="flex flex-wrap gap-2 text-[11px] tabular-nums" style={{ color: 'var(--stelaxis-text-secondary)' }}>
           {segs.map((s, i) => (
             <span key={i} className="flex items-center gap-1.5 min-w-0">
               <span style={{ background: TONE[s.tone] }} className="w-2 h-2 rounded-full shrink-0" />

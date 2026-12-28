@@ -1,10 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import type { PluginClientHost, PluginDescriptor } from '@nova/plugin-sdk';
-import { Button } from '@nova/ui';
+import type { PluginClientHost, PluginDescriptor } from '@stelaxis/plugin-sdk';
+import { Button } from '@stelaxis/ui';
 import type { ListedModelSource, ModelSourceEntry } from './types.js';
 
-const TRAINER_PLUGIN = 'nova.trainer-studio';
-const COMFY_PLUGIN = 'nova.workload-comfyui';
+const TRAINER_PLUGIN = 'stelaxis.trainer-studio';
+const COMFY_PLUGIN = 'stelaxis.workload-comfyui';
 const PRIMARY_ROLES: ReadonlySet<ModelSourceEntry['role']> = new Set(['transformer', 'unet', 'repo', 'lora_base']);
 const COMFY_ROLES: Partial<Record<ModelSourceEntry['category'], readonly ModelSourceEntry['role'][]>> = {
   base_model: ['transformer', 'unet', 'repo'], lora: ['lora_base'], vae: ['vae'],
@@ -52,7 +52,7 @@ export function SourceFavoriteActions(props: {
   const canTrain = targets.trainer && entry.category === 'base_model' && PRIMARY_ROLES.has(entry.role);
   const canComfy = targets.comfy && COMFY_ROLES[entry.category]?.includes(entry.role) && hasComfyWeight(entry);
   return <>
-    {canTrain ? <Button variant="secondary" size="sm" onClick={() => open(TRAINER_PLUGIN)}>用于炼丹</Button> : null}
+    {canTrain ? <Button variant="secondary" size="sm" onClick={() => open(TRAINER_PLUGIN)}>用于训练</Button> : null}
     {canComfy ? <Button variant="secondary" size="sm" onClick={() => open(COMFY_PLUGIN)}>用于 ComfyUI</Button> : null}
   </>;
 }

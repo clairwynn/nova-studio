@@ -2,10 +2,10 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { REDACTED_SECRET_PLACEHOLDER } from '@nova/core';
-import type { PluginCategory, PluginManifest, SettingsField } from '@nova/plugin-sdk';
+import { REDACTED_SECRET_PLACEHOLDER } from '@stelaxis/core';
+import type { PluginCategory, PluginManifest, SettingsField } from '@stelaxis/plugin-sdk';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createNovaServer, type NovaServerContext } from '../src/app.js';
+import { createStelaxisServer, type StelaxisServerContext } from '../src/app.js';
 
 interface RawSettingRow { key: string; value_json: string; is_secret: number }
 interface ScopeEntry { scope: string; values: Record<string, unknown> }
@@ -17,7 +17,7 @@ interface ErrorSurfaces { memErr: string; dbErr: string; httpErr: string; sseErr
 
 const HOST = { host: '127.0.0.1:8675' };
 const tmpDirs: string[] = [];
-const servers: NovaServerContext[] = [];
+const servers: StelaxisServerContext[] = [];
 const sseClients: SseCapture[] = [];
 
 const mkWorkspace = (prefix: string): { rootDir: string; dataDir: string; userDir: string } => {
@@ -34,20 +34,20 @@ const mkManifest = (id: string, opts: { version?: string; category?: PluginCateg
 function writePlugin(parentDir: string, manifest: PluginManifest, serverCode: string): void {
   const dir = path.join(parentDir, manifest.id);
   fs.mkdirSync(path.join(dir, 'dist'), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'nova.plugin.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(path.join(dir, 'stelaxis.plugin.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
   fs.writeFileSync(path.join(dir, manifest.entry.server ?? './dist/server.mjs'), serverCode, 'utf8');
 }
-const rawSetting = (ctx: NovaServerContext, scope: string, key: string): RawSettingRow | undefined =>
+const rawSetting = (ctx: StelaxisServerContext, scope: string, key: string): RawSettingRow | undefined =>
   ctx.db.db.prepare('SELECT key, value_json, is_secret FROM settings WHERE scope = ? AND key = ?').get(scope, key) as unknown as RawSettingRow | undefined;
-const rawLastError = (ctx: NovaServerContext, id: string): string | null =>
+const rawLastError = (ctx: StelaxisServerContext, id: string): string | null =>
   (ctx.db.db.prepare('SELECT last_error FROM plugins WHERE id = ?').get(id) as { last_error: string | null } | undefined)?.last_error ?? null;
-async function startServer(rootDir: string, dataDir: string, userPluginsDir: string, autoLoad: boolean): Promise<NovaServerContext> {
-  const ctx = await createNovaServer({ rootDir, dataDir, userPluginsDir });
+async function startServer(rootDir: string, dataDir: string, userPluginsDir: string, autoLoad: boolean): Promise<StelaxisServerContext> {
+  const ctx = await createStelaxisServer({ rootDir, dataDir, userPluginsDir });
   servers.push(ctx);
   if (autoLoad) await ctx.plugins.discoverAndLoadAll();
   return ctx;
 }
-async function closeServer(ctx: NovaServerContext): Promise<void> { const idx = servers.indexOf(ctx); if (idx !== -1) servers.splice(idx, 1); await ctx.close(); }
+async function closeServer(ctx: StelaxisServerContext): Promise<void> { const idx = servers.indexOf(ctx); if (idx !== -1) servers.splice(idx, 1); await ctx.close(); }
 function closeSse(sse: SseCapture): void { const idx = sseClients.indexOf(sse); if (idx !== -1) sseClients.splice(idx, 1); sse.close(); }
 
 function openPluginSse(baseUrl: string): Promise<SseCapture> {
@@ -69,7 +69,7 @@ function openPluginSse(baseUrl: string): Promise<SseCapture> {
           const evName = lines.find((l) => l.startsWith('event: '))?.slice(7).trim() ?? '';
           const dataLine = lines.find((l) => l.startsWith('data: '));
           if (evName === 'connected' && !ready) { ready = true; sseClients.push(capture); resolve(capture); continue; }
-          if (evName !== 'nova' || !dataLine) continue;
+          if (evName !== 'stelaxis' || !dataLine) continue;
           const data = JSON.parse(dataLine.slice(6)) as { type?: string; plugins?: PluginBrief[] };
           if (data.type !== 'plugin.changed' || !Array.isArray(data.plugins)) continue;
           const frame: SseFrame = { raw, plugins: data.plugins };
@@ -113,7 +113,7 @@ const stripPluginEntryServers = (raw: string): string => {
   return raw.split('\n').map((l) => (l.startsWith('data: ') ? `data: ${scrubJson(l.slice(6))}` : l)).join('\n');
 };
 
-async function collectErrorSurfaces(ctx: NovaServerContext, id: string, frame: SseFrame): Promise<ErrorSurfaces> {
+async function collectErrorSurfaces(ctx: StelaxisServerContext, id: string, frame: SseFrame): Promise<ErrorSurfaces> {
   const mem = ctx.plugins.getPlugin(id);
   expect(mem?.status).toBe('error');
   const dbErr = rawLastError(ctx, id);
@@ -132,7 +132,7 @@ async function collectErrorSurfaces(ctx: NovaServerContext, id: string, frame: S
 }
 
 async function assertSafeActivationSummary(
-  ctx: NovaServerContext, id: string, frame: SseFrame, expectedCategory: string, forbidden: readonly string[],
+  ctx: StelaxisServerContext, id: string, frame: SseFrame, expectedCategory: string, forbidden: readonly string[],
 ): Promise<void> {
   const s = await collectErrorSurfaces(ctx, id, frame);
   for (const errText of [s.memErr, s.dbErr, s.httpErr, s.sseErr]) {
@@ -144,7 +144,7 @@ async function assertSafeActivationSummary(
   for (const text of [s.memErr, s.dbErr, s.httpErr, s.sseErr, stripPluginEntryServers(s.httpBody), stripPluginEntryServers(s.sseRaw)]) assertNoTokens(text, forbidden);
 }
 
-async function assertSettingMasked(ctx: NovaServerContext, scope: string, key: string, secret: string): Promise<void> {
+async function assertSettingMasked(ctx: StelaxisServerContext, scope: string, key: string, secret: string): Promise<void> {
   const res = await ctx.app.inject({ method: 'GET', url: '/api/core/settings', headers: HOST });
   expect(res.statusCode).toBe(200);
   expect(res.body).not.toContain(secret);
@@ -160,7 +160,7 @@ afterEach(async () => {
 
 describe('P02 activation error boundaries for secret history, getCore, and non-sensitive compatibility', () => {
   it('enforces safe activation summaries across restart when DB keeps historical is_secret=1 after field changes to text', async () => {
-    const { rootDir, dataDir, userDir } = mkWorkspace('nova-p02-hist-sec-');
+    const { rootDir, dataDir, userDir } = mkWorkspace('stelaxis-p02-hist-sec-');
     const id = 'ext.hist-secret-act';
     const histSecret = 'HIST-DEMO-SECRET-7391-NONJSON';
 
@@ -209,7 +209,7 @@ describe('P02 activation error boundaries for secret history, getCore, and non-s
   });
 
   it('forces safe error summary when a settings-free plugin reads core.hfToken via ctx.settings.getCore', async () => {
-    const { rootDir, dataDir, userDir } = mkWorkspace('nova-p02-core-read-');
+    const { rootDir, dataDir, userDir } = mkWorkspace('stelaxis-p02-core-read-');
     const readerId = 'ext.core-token-reader';
     const siblingId = 'ext.core-plain-sibling';
     const coreHfSecret = 'CORE-CRED-MOCK-8420-NO-PREFIX';
@@ -238,7 +238,7 @@ describe('P02 activation error boundaries for secret history, getCore, and non-s
   });
 
   it('preserves sanitized messages for non-sensitive plugins and trusted host conflict hints without secret leaks', async () => {
-    const { rootDir, dataDir, userDir } = mkWorkspace('nova-p02-plain-compat-');
+    const { rootDir, dataDir, userDir } = mkWorkspace('stelaxis-p02-plain-compat-');
     const harmlessId = 'ext.plain-harmless';
     const urlStackId = 'ext.plain-url-stack';
     const ownerId = 'ext.cap-owner';

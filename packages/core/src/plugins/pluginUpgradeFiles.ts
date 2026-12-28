@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { NovaDatabase } from '../db/database.js';
+import type { StelaxisDatabase } from '../db/database.js';
 import type { StagedUserPlugin } from './pluginInstaller.js';
 import { validatePluginDir } from './pluginInstaller.js';
 import { assertExternalRelease } from './pluginRelease.js';
@@ -207,7 +207,7 @@ export function findPendingDisabledUpgrade(
 }
 
 /** SQLite's committed descriptor version disambiguates a process interruption during a directory swap. */
-export function recoverPendingUpgrades(userPluginsDir: string, appDataRoot: string, storage: NovaDatabase): Set<string> {
+export function recoverPendingUpgrades(userPluginsDir: string, appDataRoot: string, storage: StelaxisDatabase): Set<string> {
   const blocked = new Set<string>();
   if (!fs.existsSync(userPluginsDir)) return blocked;
   const root = fs.realpathSync(userPluginsDir);

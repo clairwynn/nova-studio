@@ -1,4 +1,4 @@
-import type { GpuTier, ModelAssetSource, RunRecord } from '@nova/plugin-sdk';
+import type { GpuTier, ModelAssetSource, RunRecord } from '@stelaxis/plugin-sdk';
 import { parseDeliverySelection, type ComfyLinkedSelection } from '../comfySelectionTypes.js';
 import {
   makeIdempotencyKey,

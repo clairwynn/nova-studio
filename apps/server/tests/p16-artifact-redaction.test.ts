@@ -2,8 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { EventBus, NovaDatabase, RunOrchestrator } from '@nova/core';
-import type { ComputeProvider, ComputeSession, NovaEvent, PluginContext, TrainingEngine } from '@nova/plugin-sdk';
+import { EventBus, StelaxisDatabase, RunOrchestrator } from '@stelaxis/core';
+import type { ComputeProvider, ComputeSession, StelaxisEvent, PluginContext, TrainingEngine } from '@stelaxis/plugin-sdk';
 import { expect, it } from 'vitest';
 import { analyzeTrainingDiagnostic } from '../../../plugins/engine-headless-lora/src/diagnostics.js';
 import { parseHeadlessTelemetryLine } from '../../../plugins/engine-headless-lora/src/telemetryParser.js';
@@ -13,10 +13,10 @@ it('P16 keeps credential-bearing artifact paths and transfer failures out of SQL
   const marker = 'LOCAL_PRIVATE_MARKER';
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p16-artifact-redaction-'));
   const dbPath = path.join(dir, 'runs.db');
-  const db = new NovaDatabase(dbPath);
+  const db = new StelaxisDatabase(dbPath);
   let dbOpen = true;
   try {
-    const events: NovaEvent[] = [];
+    const events: StelaxisEvent[] = [];
     const bus = new EventBus();
     bus.subscribeAll((event) => events.push(event));
     const runs = new RunOrchestrator(db, bus);
@@ -24,7 +24,7 @@ it('P16 keeps credential-bearing artifact paths and transfer failures out of SQL
     const session: ComputeSession = { id: 'local', name: 'local', providerId: 'test', hardware: 'L4', status: 'running' };
     const run = runs.createRun({
       id: 'p16-artifacts', title: 'offline artifacts', status: 'running', kind: 'train',
-      pluginId: 'nova.trainer-studio', engineId: 'test-engine', providerId: 'test',
+      pluginId: 'stelaxis.trainer-studio', engineId: 'test-engine', providerId: 'test',
       session, remoteRunDir: '/run', config: {}, metrics: {}, autoStop: false,
     });
     const ctrl: ActiveRunControl = { runId: run.id, abort: new AbortController(), cancelled: false, stopSessionRequested: false };
@@ -52,17 +52,17 @@ it('P16 keeps credential-bearing artifact paths and transfer failures out of SQL
     const provider = {
       extend: async () => ({ ok: true }),
       exec: async (_session: ComputeSession, command: string) => {
-        if (command.includes('NOVA_POLL:')) {
+        if (command.includes('STELAXIS_POLL:')) {
           if (polls++ > 0) {
             ctrl.pluginDisposing = true;
             return { ok: false, exitCode: 1, stdout: '', stderr: '' };
           }
-          return { ok: true, exitCode: 0, stderr: '', stdout: 'NOVA_POLL:' + JSON.stringify({
+          return { ok: true, exitCode: 0, stderr: '', stdout: 'STELAXIS_POLL:' + JSON.stringify({
             alive: true, rc: null, chunk, offset: Buffer.byteLength(chunk), size: Buffer.byteLength(chunk),
           }) };
         }
         commands.push(command);
-        return { ok: true, exitCode: 0, stderr: '', stdout: 'NOVA_CKPT_META:' + JSON.stringify({ exists: true, size: weight.length, sha256: hash }) };
+        return { ok: true, exitCode: 0, stderr: '', stdout: 'STELAXIS_CKPT_META:' + JSON.stringify({ exists: true, size: weight.length, sha256: hash }) };
       },
       downloadFile: async (_session: ComputeSession, remote: string, local: string) => {
         downloads.push(remote);
@@ -84,7 +84,7 @@ it('P16 keeps credential-bearing artifact paths and transfer failures out of SQL
     expect(JSON.stringify(events)).not.toContain(marker);
     db.close();
     dbOpen = false;
-    const reopened = new NovaDatabase(dbPath);
+    const reopened = new StelaxisDatabase(dbPath);
     try {
       const reader = new RunOrchestrator(reopened, new EventBus());
       const persisted = reader.getRun(run.id)!;

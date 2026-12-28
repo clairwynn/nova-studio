@@ -19,7 +19,7 @@ function runTar(args: string[]): Promise<{ ok: boolean; stdout: string; stderr: 
 export async function extractTarArchiveSafely(buf: Buffer, filename: string, dst: string): Promise<number> {
   const tmpFile = path.join(
     os.tmpdir(),
-    `nova-ds-${Date.now()}-${Math.random().toString(36).slice(2, 6)}${path.extname(filename) || '.tar'}`,
+    `stelaxis-ds-${Date.now()}-${Math.random().toString(36).slice(2, 6)}${path.extname(filename) || '.tar'}`,
   );
   fs.writeFileSync(tmpFile, buf);
   try {

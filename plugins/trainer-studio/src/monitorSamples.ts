@@ -7,7 +7,7 @@ import type {
   PluginContext,
   SampleImageEvent,
   TrainingEngine,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { isSafeArtifactPathForRecord, readTrainingSecrets, redactManifestText } from './manifestRedaction.js';
 import { parseEngineTelemetryLine } from './monitorTelemetry.js';
 

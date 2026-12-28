@@ -16,8 +16,8 @@ import {
   type Disposable, type EnsureAssetsRequest, type EnsureAssetsResult,
   type ModelAssetRole, type ModelAssetSource, type ModelAssetSourceType, type ModelProfile,
   type ModelProfileCapabilities, type ModelProfileDefaults, type ModelProfileDtype,
-  type ModelProfileInput, type ModelProfileOutputFormat, type NovaEvent, type NovaEventV1,
-  type NovaEventV2Additions, type ParamConflictRule, type ParamConflictSeverity,
+  type ModelProfileInput, type ModelProfileOutputFormat, type StelaxisEvent, type StelaxisEventV1,
+  type StelaxisEventV2Additions, type StelaxisEventV3Additions, type ParamConflictRule, type ParamConflictSeverity,
   type PluginApiVersion, type PluginCategory, type PluginClientHost, type PluginDescriptor,
   type PluginGroup, type PluginManifestInput, type PreflightCheckId, type PreflightCheckItem,
   type PreflightCheckSeverity, type PreflightReport, type RunEventRecord, type RunRecord,
@@ -28,24 +28,24 @@ import {
   type WorkflowAutomationPort,
 } from '../src/index.js';
 
-function isEventOfType<T extends NovaEvent['type']>(
-  ev: NovaEvent,
+function isEventOfType<T extends StelaxisEvent['type']>(
+  ev: StelaxisEvent,
   type: T,
-): ev is Extract<NovaEvent, { type: T }> {
+): ev is Extract<StelaxisEvent, { type: T }> {
   return ev.type === type;
 }
 
 function createScopedBus(): ScopedEventBus {
-  const listeners = new Set<(event: NovaEvent) => void>();
+  const listeners = new Set<(event: StelaxisEvent) => void>();
   return {
-    emit(event: NovaEvent): void {
+    emit(event: StelaxisEvent): void {
       for (const fn of listeners) fn(event);
     },
-    on<T extends NovaEvent['type']>(
+    on<T extends StelaxisEvent['type']>(
       type: T,
-      handler: (event: Extract<NovaEvent, { type: T }>) => void,
+      handler: (event: Extract<StelaxisEvent, { type: T }>) => void,
     ): Disposable {
-      const wrapped = (event: NovaEvent): void => {
+      const wrapped = (event: StelaxisEvent): void => {
         if (isEventOfType(event, type)) handler(event);
       };
       listeners.add(wrapped);
@@ -54,7 +54,7 @@ function createScopedBus(): ScopedEventBus {
   };
 }
 
-function summarizeNovaEvent(ev: NovaEvent): string {
+function summarizeStelaxisEvent(ev: StelaxisEvent): string {
   switch (ev.type) {
     case 'plugin.changed': return `plugin.changed:${ev.plugins.length}`;
     case 'run.updated': return `run.updated:${ev.run.id}:${ev.run.status}`;
@@ -71,6 +71,16 @@ function summarizeNovaEvent(ev: NovaEvent): string {
     case 'train.artifact.delivered': return `train.artifact.delivered:${ev.runId}:${ev.loraFiles.length}:${ev.comfyImported}`;
     case 'comfyui.ready': return `comfyui.ready:${ev.runId}:${ev.localUrl}:${ev.sessionName}`;
     case 'workflow.queue.updated': return `workflow.queue.updated:${ev.activeCount}/${ev.queuedCount}`;
+    case 'train.health.alert': return `${ev.code}:${ev.step}:${ev.fact}`;
+    case 'train.paused': return `paused:${ev.step}:${ev.checkpointPath}`;
+    case 'train.resumed': return `resumed:${ev.fromStep}`;
+    case 'train.param.patched': return `patched:${ev.appliedAtStep}:${ev.patch.lr}`;
+    case 'train.model_pack.changed': return ev.type;
+    case 'storage.queue.updated': return `storage.queue:${ev.activeCount}/${ev.queuedCount}`;
+    case 'storage.artifact.changed': return ev.type;
+    case 'comfyui.backup.status': return `backup:${ev.dirtyWorkflows}/${ev.dirtyNodes}`;
+    case 'dataset.tagger.progress': return `tags:${ev.datasetId}:${ev.done}/${ev.total}`;
+    case 'dataset.collector.progress': return `collect:${ev.jobId}:${ev.done}/${ev.total}`;
     default: {
       const unreachable: never = ev;
       return unreachable;
@@ -78,7 +88,7 @@ function summarizeNovaEvent(ev: NovaEvent): string {
   }
 }
 
-function handleLegacyV1Event(ev: NovaEvent): string | null {
+function handleLegacyV1Event(ev: StelaxisEvent): string | null {
   switch (ev.type) {
     case 'plugin.changed': return `v1:plugins:${ev.plugins.length}`;
     case 'run.updated': return `v1:run:${ev.run.id}`;
@@ -94,7 +104,7 @@ function handleLegacyV1Event(ev: NovaEvent): string | null {
 function assertExhaustiveRunStatus(status: RunStatus): RunStatus {
   switch (status) {
     case 'idle': case 'preflight': case 'downloading': case 'grabbing': case 'mounting':
-    case 'awaiting_auth': case 'uploading': case 'installing': case 'running':
+    case 'awaiting_auth': case 'uploading': case 'installing': case 'running': case 'paused':
     case 'finishing': case 'cancelling': case 'completed': case 'stopped': case 'failed':
       return status;
     default: {
@@ -105,13 +115,13 @@ function assertExhaustiveRunStatus(status: RunStatus): RunStatus {
 }
 
 const SAMPLE_RUN: RunRecord = {
-  id: 'run-1', pluginId: 'nova.trainer-studio', kind: 'train', title: 'Anima v2',
-  status: 'preflight', providerId: 'nova.provider-colab', session: null, logOffset: 0,
+  id: 'run-1', pluginId: 'stelaxis.trainer-studio', kind: 'train', title: 'Anima v2',
+  status: 'preflight', providerId: 'stelaxis.provider-colab', session: null, logOffset: 0,
   config: {}, metrics: {}, autoStop: true, startedAt: 1, updatedAt: 1, finishedAt: null,
 };
 const SAMPLE_LOG: RunEventRecord = { id: 1, runId: 'run-1', seq: 1, level: 'info', message: 'started', createdAt: 1 };
 
-describe('@nova/plugin-sdk public barrel exports', () => {
+describe('@stelaxis/plugin-sdk public barrel exports', () => {
   it('exposes all v2 schemas, constants, runtime helpers, and strict types from the public entry', () => {
     const apiVer: PluginApiVersion = PluginApiVersionSchema.parse('2');
     const category: PluginCategory = PluginCategorySchema.parse('storage');
@@ -177,18 +187,18 @@ describe('@nova/plugin-sdk public barrel exports', () => {
   });
 });
 
-describe('NovaEvent 15-variant discriminated union & v1 compatibility', () => {
-  const v1Events: readonly NovaEventV1[] = [
+describe('StelaxisEvent 25-variant discriminated union & v1 compatibility', () => {
+  const v1Events: readonly StelaxisEventV1[] = [
     { type: 'plugin.changed', plugins: [] },
     { type: 'run.updated', run: SAMPLE_RUN },
     { type: 'run.log', runId: 'run-1', entry: SAMPLE_LOG },
-    { type: 'compute.changed', providerId: 'nova.provider-colab' },
+    { type: 'compute.changed', providerId: 'stelaxis.provider-colab' },
     { type: 'dataset.changed' },
     { type: 'settings.changed', scope: 'core' },
     { type: 'notification', level: 'info', title: 'ready', body: 'ok' },
   ];
 
-  const v2Events: readonly NovaEventV2Additions[] = [
+  const v2Events: readonly StelaxisEventV2Additions[] = [
     {
       type: 'storage.download.progress', runId: 'run-1',
       progress: { taskId: 'dl-1', assetRole: 'transformer', sourceLabel: 'hf', downloadedBytes: 50, totalBytes: 100, speedBytesPerSec: 25, cacheHit: false, stage: 'downloading' },
@@ -202,19 +212,36 @@ describe('NovaEvent 15-variant discriminated union & v1 compatibility', () => {
     { type: 'workflow.queue.updated', activeCount: 1, queuedCount: 4 },
   ];
 
-  it('narrows all 7 v1 + 8 v2 = 15 variants exhaustively via switch and ScopedEventBus.on', () => {
-    const allEvents: readonly NovaEvent[] = [...v1Events, ...v2Events];
+  const v3Events: readonly StelaxisEventV3Additions[] = [
+    { type: 'train.health.alert', runId: 'run-1', code: 'GRAD_ZERO', step: 50, fact: 'ratio=0' },
+    { type: 'train.paused', runId: 'run-1', step: 51, checkpointPath: '/output/51' },
+    { type: 'train.resumed', runId: 'run-1', fromStep: 51 },
+    { type: 'train.param.patched', runId: 'run-1', patch: { lr: 0.001 }, appliedAtStep: 52 },
+    { type: 'train.model_pack.changed' },
+    { type: 'storage.queue.updated', activeCount: 2, queuedCount: 3 },
+    { type: 'storage.artifact.changed' },
+    { type: 'comfyui.backup.status', runId: 'run-2', dirtyWorkflows: 5, dirtyNodes: 1 },
+    { type: 'dataset.tagger.progress', datasetId: 'ds-1', done: 1, total: 8, stage: 'writing' },
+    { type: 'dataset.collector.progress', jobId: 'job-1', done: 3, total: 4, stage: 'fetching' },
+  ];
+  const allEvents: readonly StelaxisEvent[] = [...v1Events, ...v2Events, ...v3Events];
+
+  it('narrows all 7 v1 + 8 v2 + 10 v3 variants exhaustively via switch and ScopedEventBus.on', () => {
     expect(v1Events).toHaveLength(7);
     expect(v2Events).toHaveLength(8);
-    expect(allEvents).toHaveLength(15);
-    expect(new Set(allEvents.map((e) => e.type)).size).toBe(15);
-    expect(allEvents.map(summarizeNovaEvent)).toEqual([
+    expect(v3Events).toHaveLength(10);
+    expect(allEvents).toHaveLength(25);
+    expect(new Set(allEvents.map((e) => e.type)).size).toBe(25);
+    expect(allEvents.map(summarizeStelaxisEvent)).toEqual([
       'plugin.changed:0', 'run.updated:run-1:preflight', 'run.log:run-1:1',
-      'compute.changed:nova.provider-colab', 'dataset.changed', 'settings.changed:core',
+      'compute.changed:stelaxis.provider-colab', 'dataset.changed', 'settings.changed:core',
       'notification:info:ready', 'storage.download.progress:dl-1:downloading', 'storage.cache.changed',
       'dataset.ready_for_train:ds-1:portraits', 'train.checkpoint.saved:run-1:250:/out/s250',
       'train.sample.ready:run-1:500:/samples/500.png', 'train.artifact.delivered:run-1:1:true',
       'comfyui.ready:run-2:http://127.0.0.1:8188:gpu-l4', 'workflow.queue.updated:1/4',
+      'GRAD_ZERO:50:ratio=0', 'paused:51:/output/51', 'resumed:51', 'patched:52:0.001',
+      'train.model_pack.changed', 'storage.queue:2/3', 'storage.artifact.changed',
+      'backup:5/1', 'tags:ds-1:1/8', 'collect:job-1:3/4',
     ]);
 
     const bus = createScopedBus();
@@ -228,19 +255,21 @@ describe('NovaEvent 15-variant discriminated union & v1 compatibility', () => {
       bus.on('train.artifact.delivered', (ev) => received.push(`${ev.jobName}:${ev.comfyImported}`)),
       bus.on('comfyui.ready', (ev) => received.push(`${ev.localUrl}@${ev.sessionName}`)),
       bus.on('workflow.queue.updated', (ev) => received.push(`${ev.activeCount}+${ev.queuedCount}`)),
+      bus.on('train.paused', (ev) => received.push(`${ev.step}:${ev.checkpointPath}`)),
+      bus.on('dataset.collector.progress', (ev) => received.push(ev.jobId)),
     ];
     for (const ev of allEvents) bus.emit(ev);
     expect(received).toEqual([
       'run-1:50/100', 'storage.cache.changed', 'ds-1:portraits', '250:/local/s250',
       '500:/samples/500.png', 'anima:true', 'http://127.0.0.1:8188@gpu-l4', '1+4',
+      '51:/output/51', 'job-1',
     ]);
     for (const d of subs) d.dispose();
     for (const ev of allEvents) bus.emit(ev);
-    expect(received).toHaveLength(8);
+    expect(received).toHaveLength(10);
   });
 
-  it('keeps legacy v1-only consumers compiling and running cleanly when v2 events are emitted', () => {
-    const allEvents: readonly NovaEvent[] = [...v1Events, ...v2Events];
+  it('keeps legacy v1-only consumers working when v2 and v3 events are emitted', () => {
     expect(allEvents.map(handleLegacyV1Event).filter((v): v is string => v !== null)).toHaveLength(7);
 
     const bus = createScopedBus();
@@ -249,21 +278,22 @@ describe('NovaEvent 15-variant discriminated union & v1 compatibility', () => {
     const subNotify = bus.on('notification', (ev) => legacySeen.push(ev.title));
     for (const ev of v1Events) bus.emit(ev);
     for (const ev of v2Events) bus.emit(ev);
+    for (const ev of v3Events) bus.emit(ev);
     expect(legacySeen).toEqual(['preflight', 'ready']);
     subRun.dispose();
     subNotify.dispose();
   });
 });
 
-describe('RunStatus 14-state classification helpers', () => {
+describe('RunStatus 15-state classification helpers', () => {
   const ALL_RUN_STATUSES: readonly RunStatus[] = [
     'idle', 'preflight', 'downloading', 'grabbing', 'mounting', 'awaiting_auth', 'uploading',
-    'installing', 'running', 'finishing', 'cancelling', 'completed', 'stopped', 'failed',
+    'installing', 'running', 'paused', 'finishing', 'cancelling', 'completed', 'stopped', 'failed',
   ];
 
-  it('partitions all 14 statuses into 10 active, 3 terminal, and idle with strict mutual exclusion', () => {
-    expect(ALL_RUN_STATUSES).toHaveLength(14);
-    expect(new Set(ALL_RUN_STATUSES).size).toBe(14);
+  it('keeps paused and idle out of the 10 active and 3 terminal statuses', () => {
+    expect(ALL_RUN_STATUSES).toHaveLength(15);
+    expect(new Set(ALL_RUN_STATUSES).size).toBe(15);
     for (const status of ALL_RUN_STATUSES) expect(assertExhaustiveRunStatus(status)).toBe(status);
 
     expect(Object.isFrozen(ACTIVE_RUN_STATUSES)).toBe(true);
@@ -275,6 +305,8 @@ describe('RunStatus 14-state classification helpers', () => {
     expect(TERMINAL_RUN_STATUSES).toEqual(['completed', 'stopped', 'failed']);
     expect(isActiveRunStatus('idle')).toBe(false);
     expect(isTerminalRunStatus('idle')).toBe(false);
+    expect(isActiveRunStatus('paused')).toBe(false);
+    expect(isTerminalRunStatus('paused')).toBe(false);
     expect(isActiveRunStatus('preflight')).toBe(true);
     expect(isActiveRunStatus('downloading')).toBe(true);
 
@@ -291,6 +323,6 @@ describe('RunStatus 14-state classification helpers', () => {
       else if (terminal) terminalCount += 1;
       else neutralCount += 1;
     }
-    expect({ activeCount, terminalCount, neutralCount }).toEqual({ activeCount: 10, terminalCount: 3, neutralCount: 1 });
+    expect({ activeCount, terminalCount, neutralCount }).toEqual({ activeCount: 10, terminalCount: 3, neutralCount: 2 });
   });
 });

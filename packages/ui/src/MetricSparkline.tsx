@@ -21,7 +21,7 @@ const fmt = (y: number) => `${+y.toPrecision(4)}`;
 export const MetricSparkline: FC<MetricSparklineProps> = ({
   points,
   height = 64,
-  accentColor = 'var(--nova-accent)',
+  accentColor = 'var(--stelaxis-accent)',
   valueFormatter = fmt,
   emptyText = '暂无数据',
   className,
@@ -72,20 +72,20 @@ export const MetricSparkline: FC<MetricSparklineProps> = ({
         const k = e.key, m = !n ? -2 : k === 'Home' ? 0 : k === 'End' ? last : k === 'ArrowRight' ? di + 1 : k === 'ArrowLeft' ? di - 1 : -2;
         if (m > -2) { e.preventDefault(); setIdx(Math.max(0, Math.min(last, m))); }
       }}
-      style={{ height: h, background: 'var(--nova-surface)', borderColor: 'var(--nova-border)', color: n ? undefined : 'var(--nova-text-muted)' }}
+      style={{ height: h, background: 'var(--stelaxis-surface)', borderColor: 'var(--stelaxis-border)', color: n ? undefined : 'var(--stelaxis-text-muted)' }}
       className={cn('relative w-full rounded-xl border overflow-hidden select-none', !n && 'flex items-center justify-center text-[11px]', className)}
     >
       {!n ? emptyText : (
         <>
           <svg viewBox={`0 0 ${w} ${h}`} aria-hidden className="w-full h-full">
-            <line x1={8} y1={base} x2={w - 8} y2={base} stroke={hy ? 'var(--nova-border)' : 'var(--nova-border-strong)'} strokeDasharray={hy ? undefined : '3 3'} />
+            <line x1={8} y1={base} x2={w - 8} y2={base} stroke={hy ? 'var(--stelaxis-border)' : 'var(--stelaxis-border-strong)'} strokeDasharray={hy ? undefined : '3 3'} />
             {d && <path d={d} fill="none" stroke={accentColor} strokeWidth={1.5} />}
-            {act !== null && n > 1 && <line x1={dc![0]} y1={py} x2={dc![0]} y2={by} stroke="var(--nova-border-strong)" strokeDasharray="3 3" />}
+            {act !== null && n > 1 && <line x1={dc![0]} y1={py} x2={dc![0]} y2={by} stroke="var(--stelaxis-border-strong)" strokeDasharray="3 3" />}
             {hi && <circle cx={dc![0]} cy={dc![1]} r={6} fill={accentColor} fillOpacity={0.18} />}
-            <circle cx={dc![0]} cy={dc![1]} r={hi ? 3.5 : 2.5} fill={accentColor} stroke="var(--nova-surface)" strokeWidth={hi ? 1.5 : 0} />
+            <circle cx={dc![0]} cy={dc![1]} r={hi ? 3.5 : 2.5} fill={accentColor} stroke="var(--stelaxis-surface)" strokeWidth={hi ? 1.5 : 0} />
           </svg>
           <span
-            style={{ background: 'var(--nova-surface-elevated)', color: hi ? 'var(--nova-text)' : 'var(--nova-text-secondary)', borderColor: act !== null ? 'var(--nova-border-strong)' : 'var(--nova-border)' }}
+            style={{ background: 'var(--stelaxis-surface-elevated)', color: hi ? 'var(--stelaxis-text)' : 'var(--stelaxis-text-secondary)', borderColor: act !== null ? 'var(--stelaxis-border-strong)' : 'var(--stelaxis-border)' }}
             className="pointer-events-none absolute right-1 top-1 px-1.5 py-0.5 rounded border text-[11px] tabular-nums"
           >
             {val}

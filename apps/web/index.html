@@ -3,10 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>星枢 · Nova Studio</title>
+    <link rel="icon" type="image/svg+xml" href="/stelaxis.svg" />
+    <script src="/first-paint.js"></script>
+    <link rel="stylesheet" href="/src/launch.css" />
+    <title>Stelaxis</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="launch" role="status" aria-live="polite">
+      <!-- stelaxis-brand -->
+      <strong>Stelaxis</strong>
+      <button type="button" hidden>暂时无法连接本机服务，点击重试</button>
+    </div>
+    <div id="root" inert></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

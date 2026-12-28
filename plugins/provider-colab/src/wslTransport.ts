@@ -125,11 +125,11 @@ export function buildColabCmdSnippet(
 ): string {
   const safeSess = shellQuote(sessionName);
   const accLine = accountId
-    ? `CFG="\${XDG_DATA_HOME:-$HOME/.local/share}/nova-studio/accounts/${assertAccountId(accountId)}/sessions.json"`
-    : `CFG="$(grep -rl -- ${safeSess} "\${XDG_DATA_HOME:-$HOME/.local/share}/nova-studio/accounts" 2>/dev/null | head -n 1 || true)"`;
+    ? `CFG="\${XDG_DATA_HOME:-$HOME/.local/share}/stelaxis/accounts/${assertAccountId(accountId)}/sessions.json"`
+    : `CFG="$(grep -rl -- ${safeSess} "\${XDG_DATA_HOME:-$HOME/.local/share}/stelaxis/accounts" 2>/dev/null | head -n 1 || true)"`;
   const binLine = colabPath?.trim() ? `COLAB_BIN=${shellQuote(colabPath.trim())}` : `COLAB_BIN="$(command -v colab)"`;
   const proxyLine = proxyUrl?.trim()
-    ? `NOVA_PROXY=${shellQuote(proxyUrl.trim())}\nexport HTTP_PROXY="$NOVA_PROXY" HTTPS_PROXY="$NOVA_PROXY" ALL_PROXY="$NOVA_PROXY" http_proxy="$NOVA_PROXY" https_proxy="$NOVA_PROXY" all_proxy="$NOVA_PROXY"`
+    ? `STELAXIS_PROXY=${shellQuote(proxyUrl.trim())}\nexport HTTP_PROXY="$STELAXIS_PROXY" HTTPS_PROXY="$STELAXIS_PROXY" ALL_PROXY="$STELAXIS_PROXY" http_proxy="$STELAXIS_PROXY" https_proxy="$STELAXIS_PROXY" all_proxy="$STELAXIS_PROXY"`
     : '';
   return `
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
@@ -175,10 +175,10 @@ export async function extractPaxTarToDir(
     `set -euo pipefail
 FILE_COUNT=$(tar -tvf ${shellQuote(wslTar)} | awk '/^[-h]/ {c++} END {print c+0}')
 tar -xf ${shellQuote(wslTar)} -C ${shellQuote(wslDest)}
-echo "NOVA_EXTRACTED_FILES:$FILE_COUNT"`,
+echo "STELAXIS_EXTRACTED_FILES:$FILE_COUNT"`,
     { timeoutMs: 300_000, signal },
   );
   if (!r.ok) throw new Error(`解包产物失败：${r.stderr || r.stdout}`);
-  const m = r.stdout.match(/NOVA_EXTRACTED_FILES:(\d+)/);
+  const m = r.stdout.match(/STELAXIS_EXTRACTED_FILES:(\d+)/);
   return { fileCount: m ? Number(m[1]) : 0 };
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { GpuTier, ModelAssetSource, PluginClientHost, RunEventRecord, RunRecord } from '@nova/plugin-sdk';
+import type { GpuTier, ModelAssetSource, PluginClientHost, RunEventRecord, RunRecord } from '@stelaxis/plugin-sdk';
 import type { ComfyLinkedSelection, DeliverySelection } from '../comfySelectionTypes.js';
 import { canUseComfyLinks, isComfyPluginAvailable } from './useComfyLinkedSelection.js';
 import {
@@ -102,7 +102,7 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
       ]);
       if (seq !== metaSeqRef.current || !isComfyPluginAvailable(host, pluginId)) return;
       setMeta(m); setMetaError(false); setPresets(p.presets ?? []);
-      setRecentTrainedLoras(isComfyPluginAvailable(host, 'nova.trainer-studio') ? m.recentTrainedLoras ?? [] : []);
+      setRecentTrainedLoras(isComfyPluginAvailable(host, 'stelaxis.trainer-studio') ? m.recentTrainedLoras ?? [] : []);
       const wfSet = new Set((m.workflows ?? []).map((w) => w.relPath));
       if (!initAssetsRef.current) { initAssetsRef.current = true; setSelectedWorkflows((m.workflows ?? []).map((w) => w.relPath)); }
       else setSelectedWorkflows((prev) => prev.filter((x) => wfSet.has(x)));
@@ -142,7 +142,7 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
         const cur = activeRunRef.current;
         if (cur && cur.id === ev.runId && cur.status === 'running' && !supersededRunIdsRef.current.has(ev.runId)) setReadyUrl(ev.localUrl);
       } else if (ev.type === 'train.artifact.delivered') {
-        if (!isComfyPluginAvailable(host, 'nova.trainer-studio')) return;
+        if (!isComfyPluginAvailable(host, 'stelaxis.trainer-studio')) return;
         if (ev.loraFiles.length > 0) {
           if (!host.isPluginActive) setRecentTrainedLoras((prev) => mergeDeliveredTrainedLoras(prev, ev));
           setDismissedBanner(false);
@@ -158,7 +158,7 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
 
   const executeLaunch = async (payload: ComfyLaunchPayload) => {
     if (isControlLocked()) return;
-    if (payload.cloudModelAssets?.length && !isComfyPluginAvailable(host, 'nova.storage-cloud')) {
+    if (payload.cloudModelAssets?.length && !isComfyPluginAvailable(host, 'stelaxis.storage-cloud')) {
       host.toast('warning', '已选云端模型不可用', '请恢复存储或重新选择');
       return;
     }
@@ -235,7 +235,7 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
   const handleSyncLoras = async (loraPaths: string[], deliveries: DeliverySelection[] = []) => {
     const targetRunId = normalizeOptionalRunId((activeRunRef.current ?? activeRun)?.id);
     if (!targetRunId || syncing || isControlLocked() || (!loraPaths.length && !deliveries.length)) return false;
-    if (deliveries.length && !isComfyPluginAvailable(host, 'nova.trainer-studio')) return false;
+    if (deliveries.length && !isComfyPluginAvailable(host, 'stelaxis.trainer-studio')) return false;
     setSyncing(true);
     try {
       const n = await syncComfyLoras(host, pluginId, targetRunId, loraPaths, deliveries);

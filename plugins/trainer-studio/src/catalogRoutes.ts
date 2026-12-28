@@ -2,7 +2,7 @@ import {
   isActiveRunStatus, TrainingRecipeSchema,
   type DatasetRecord, type Disposable, type ModelProfile,
   type PluginContext, type PluginDescriptor, type TrainingEngine, type TrainingRecipe,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { readDatasetHealth, resolveEngineProfile, type DatasetHealthSummary } from './datasetHealth.js';
 import { isSafeEntityId, parseModelProfileInput, type UserPresetStore } from './profileImport.js';
 import { listSmokeSeenProfileIds, resolveEngineSmokeSupport } from './preflight.js';
@@ -10,7 +10,7 @@ import { EstimateRequestSchema, evaluateTrainingEstimate, GPU_TIER_CATALOG, reci
 
 export { readDatasetHealth, resolveEngineProfile, type DatasetHealthSummary } from './datasetHealth.js';
 
-const COMFY_PLUGIN_ID = 'nova.workload-comfyui';
+const COMFY_PLUGIN_ID = 'stelaxis.workload-comfyui';
 
 type CatalogProfileWithSmoke = ModelProfile & {
   supportsOneStepSmoke: boolean;

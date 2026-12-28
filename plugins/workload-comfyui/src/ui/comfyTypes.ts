@@ -1,4 +1,4 @@
-import type { CachedModelEntry, GpuTier, ModelAssetSource, RunRecord, RunStatus } from '@nova/plugin-sdk';
+import type { CachedModelEntry, GpuTier, ModelAssetSource, RunRecord, RunStatus } from '@stelaxis/plugin-sdk';
 
 import type { ComfyLinkedSelection } from '../comfySelectionTypes.js';
 

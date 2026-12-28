@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { AutoRelayCheckpointSchema, isTrainingDiagnosticCode, type AutoRelayCheckpoint, type TrainingDiagnosticCode, type PluginContext, type RunRecord } from '@nova/plugin-sdk';
+import { AutoRelayCheckpointSchema, isTrainingDiagnosticCode, type AutoRelayCheckpoint, type TrainingDiagnosticCode, type PluginContext, type RunRecord } from '@stelaxis/plugin-sdk';
 import { z } from 'zod';
 import {
   GridParamsSchema,

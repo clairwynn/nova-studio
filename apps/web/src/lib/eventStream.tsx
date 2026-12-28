@@ -1,11 +1,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import type { NovaEvent, RunEventRecord } from '@nova/plugin-sdk';
+import type { StelaxisEvent, RunEventRecord } from '@stelaxis/plugin-sdk';
 import { getApiBase, sendDesktopNotification } from './desktopBridge.js';
 import { useToast } from './toast.js';
 import type { PluginsApiResponse } from './hostDiscovery.js';
 
-type EventListener = (event: NovaEvent) => void;
+type EventListener = (event: StelaxisEvent) => void;
 
 interface EventStreamCtxValue {
   connected: boolean;
@@ -73,10 +73,10 @@ export const EventStreamProvider: React.FC<{ children: React.ReactNode }> = ({ c
         }
         hasConnectedOnce = true;
       });
-      stream.addEventListener('nova', (ev) => {
+      stream.addEventListener('stelaxis', (ev) => {
         if (closed || es !== stream) return;
         try {
-          const parsed = JSON.parse((ev as MessageEvent).data) as NovaEvent;
+          const parsed = JSON.parse((ev as MessageEvent).data) as StelaxisEvent;
           if (parsed.type === 'plugin.changed') {
             if (!Array.isArray(parsed.plugins)) return;
             if (typeof parsed.revision === 'number' && Number.isSafeInteger(parsed.revision)) {

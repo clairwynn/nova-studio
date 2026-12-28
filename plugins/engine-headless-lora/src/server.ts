@@ -5,7 +5,7 @@ import {
   type PluginContext,
   type RemoteFilePayload,
   type TrainingEngine,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { analyzeTrainingDiagnostic } from './diagnostics.js';
 import {
   buildHeadlessYamlConfig,
@@ -102,7 +102,7 @@ export default defineServerPlugin({
         }
         const apiUrl = `https://api.github.com/repos/${encodeURIComponent(m[1]!)}/${encodeURIComponent(m[2]!)}/commits/main`;
         const resp = await fetch(apiUrl, {
-          headers: { 'User-Agent': 'Nova-Studio-2.0' },
+          headers: { 'User-Agent': 'Stelaxis/3.0' },
           signal: AbortSignal.timeout(10_000),
         });
         if (!resp.ok) {

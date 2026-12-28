@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Play } from 'lucide-react';
-import type { GpuTier, PluginClientHost } from '@nova/plugin-sdk';
-import { Button, InfoTooltip, Input, Modal, SegmentedControl, Select, Switch } from '@nova/ui';
+import type { GpuTier, PluginClientHost } from '@stelaxis/plugin-sdk';
+import { Button, InfoTooltip, Input, Modal, SegmentedControl, Select, Switch } from '@stelaxis/ui';
 import { HARDWARE_CHOICES, type ColabDefaultsView } from './types.js';
 
 interface NewSessionModalProps {
@@ -68,7 +68,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     return gb * 1024;
   };
 
-  const runtimeTrim = maxRuntimeMin.trim();
+  const runtimeTrim = hardware === 'G4' ? '' : maxRuntimeMin.trim();
   const runtimeVal = runtimeTrim ? Number(runtimeTrim) : null;
   const runtimeErr = runtimeVal !== null && (!Number.isFinite(runtimeVal) || runtimeVal < 5 || runtimeVal > 1440) ? '需在 5–1440 分钟之间' : null;
 
@@ -122,7 +122,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                 <span>目标硬件</span>
                 <InfoTooltip side="bottom" content="选择 GPU 或 TPU 档位，费率仅供参考" />
               </span>
-              <span className="tabular-nums text-[11px]" style={{ color: 'var(--nova-text-muted)' }}>{hwMeta.rate}</span>
+              <span className="tabular-nums text-[11px]" style={{ color: 'var(--stelaxis-text-muted)' }}>{hwMeta.rate}</span>
             </div>
             <Select value={hardware} onChange={(e) => setHardware(e.target.value as GpuTier)}>
               {HARDWARE_CHOICES.map((h) => (
@@ -136,7 +136,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
               <span>会话名称</span>
               <InfoTooltip content="留空自动生成唯一名称" />
             </div>
-            <Input value={sessionName} onChange={(e) => setSessionName(e.target.value)} placeholder="nova-l4-dev" className="font-mono" />
+            <Input value={sessionName} onChange={(e) => setSessionName(e.target.value)} placeholder="stelaxis-l4-dev" className="font-mono" />
           </div>
 
           <div className="flex items-end gap-4 pb-1.5 flex-wrap">
@@ -160,9 +160,10 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
             </div>
           ) : null}
 
+          {hardware === 'G4' ? <p className="text-xs">G4 不自动停卡，达到上限时仅提醒。连接期间持续计费。</p> :
           <ModalNumField label="自动停卡" unit="分钟" tip="留空不限时，VM 看门狗独立生效" error={runtimeErr}>
             <Input type="number" min={5} className="tabular-nums" value={maxRuntimeMin} onChange={(e) => setMaxRuntimeMin(e.target.value)} placeholder="120" />
-          </ModalNumField>
+          </ModalNumField>}
 
           <ModalNumField label="CU 上限" unit="CU" tip="单次估算消费上限，留空不限" error={spendErr}>
             <Input type="number" step="0.5" className="tabular-nums" value={maxSpendCu} onChange={(e) => setMaxSpendCu(e.target.value)} placeholder="不限" />
@@ -198,9 +199,9 @@ const ModalNumField: React.FC<{ label: string; unit: string; tip: string; error:
         <span>{label}</span>
         <InfoTooltip content={tip} />
       </span>
-      <span className="text-[11px] tabular-nums" style={{ color: 'var(--nova-text-muted)' }}>{unit}</span>
+      <span className="text-[11px] tabular-nums" style={{ color: 'var(--stelaxis-text-muted)' }}>{unit}</span>
     </div>
     {children}
-    {error ? <div className="text-[11px]" style={{ color: 'var(--nova-red)' }}>{error}</div> : null}
+    {error ? <div className="text-[11px]" style={{ color: 'var(--stelaxis-red)' }}>{error}</div> : null}
   </div>
 );

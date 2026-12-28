@@ -2,7 +2,7 @@
 /**
  * Builds every plugin under `plugins/*` into runtime-loadable ESM bundles:
  *   - `dist/server.mjs` (loaded dynamically by PluginManager via Node `import()`)
- *   - `dist/client.mjs` (loaded dynamically by Web PluginHost, sharing host React / @nova/ui / lucide-react)
+ *   - `dist/client.mjs` (loaded dynamically by Web PluginHost, sharing host React / @stelaxis/ui / lucide-react)
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -18,12 +18,12 @@ const HOST_EXTERNALS = {
   'react/jsx-runtime': 'jsxRuntime',
   'react/jsx-dev-runtime': 'jsxRuntime',
   'react-dom': 'ReactDOM',
-  '@nova/ui': 'ui',
+  '@stelaxis/ui': 'ui',
   'lucide-react': 'icons',
 };
 
 export const hostExternalsPlugin = {
-  name: 'nova-host-externals',
+  name: 'stelaxis-host-externals',
   setup(build) {
     const filter = new RegExp(
       `^(${Object.keys(HOST_EXTERNALS)
@@ -32,43 +32,43 @@ export const hostExternalsPlugin = {
     );
     build.onResolve({ filter }, (args) => ({
       path: args.path,
-      namespace: 'nova-host',
+      namespace: 'stelaxis-host',
     }));
-    build.onLoad({ filter: /.*/, namespace: 'nova-host' }, (args) => {
+    build.onLoad({ filter: /.*/, namespace: 'stelaxis-host' }, (args) => {
       const prop = HOST_EXTERNALS[args.path];
       if (!prop) return null;
       if (args.path === 'react') {
         return {
-          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod; export const { useState, useEffect, useMemo, useCallback, useRef, useContext, createContext, Fragment, memo, forwardRef, useReducer, useLayoutEffect, useId, Suspense, createElement, Component, cloneElement, useTransition, useSyncExternalStore } = mod;`,
+          contents: `const mod = globalThis.__STELAXIS_HOST__.${prop}; export default mod; export const { useState, useEffect, useMemo, useCallback, useRef, useContext, createContext, Fragment, memo, forwardRef, useReducer, useLayoutEffect, useId, Suspense, createElement, Component, cloneElement, useTransition, useSyncExternalStore } = mod;`,
           loader: 'js',
         };
       }
       if (args.path === 'react-dom') {
         return {
-          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod; export const { createPortal, flushSync } = mod;`,
+          contents: `const mod = globalThis.__STELAXIS_HOST__.${prop}; export default mod; export const { createPortal, flushSync } = mod;`,
           loader: 'js',
         };
       }
       if (args.path === 'react/jsx-runtime' || args.path === 'react/jsx-dev-runtime') {
         return {
-          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export const jsx = mod.jsx; export const jsxs = mod.jsxs; export const Fragment = mod.Fragment; export const jsxDEV = mod.jsxDEV || mod.jsx; export default mod;`,
+          contents: `const mod = globalThis.__STELAXIS_HOST__.${prop}; export const jsx = mod.jsx; export const jsxs = mod.jsxs; export const Fragment = mod.Fragment; export const jsxDEV = mod.jsxDEV || mod.jsx; export default mod;`,
           loader: 'js',
         };
       }
-      if (args.path === '@nova/ui') {
+      if (args.path === '@stelaxis/ui') {
         return {
-          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod; export const { Button, Card, CardHeader, CardTitle, CardContent, Badge, StatusDot, Input, PathPickerInput, Textarea, Select, Switch, SegmentedControl, Tabs, InspectorDrawer, Modal, EmptyState, Skeleton, ErrorState, useOverlayLayer, hasActiveOverlay, hasLockedOverlay, isTopOverlay, renderOverlayPortal, TerminalLog, MetricCard, SchemaForm, ProgressBar, cn, MetricSparkline, VramBudgetBar, StepWizard, InfoTooltip } = mod;`,
+          contents: `const mod = globalThis.__STELAXIS_HOST__.${prop}; export default mod; export const { Button, Card, CardHeader, CardTitle, CardContent, Badge, StatusDot, Input, PathPickerInput, Textarea, Select, Switch, SegmentedControl, Tabs, InspectorDrawer, Modal, EmptyState, Skeleton, ErrorState, useOverlayLayer, hasActiveOverlay, hasLockedOverlay, isTopOverlay, renderOverlayPortal, TerminalLog, MetricCard, SchemaForm, ProgressBar, cn, MetricSparkline, VramBudgetBar, StepWizard, InfoTooltip } = mod;`,
           loader: 'js',
         };
       }
       if (args.path === 'lucide-react') {
         return {
-          contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod; export const { Cpu, Cloud, Play, Square, RefreshCw, Plus, Trash2, FolderOpen, FolderPlus, Upload, UploadCloud, Download, Check, X, AlertTriangle, Settings, Terminal, ExternalLink, Sparkles, Database, Layers, Sliders, Puzzle, Search, ChevronLeft, ChevronRight, ChevronDown, Clock, HardDrive, Shield, ShieldCheck, Zap, Copy, RotateCcw, RotateCw, Eye, FileCode, Image, Images, Pause, ArrowRight, ArrowLeft, Info, Key, Link2, CheckCircle2, XCircle, Loader2, Activity, Globe, Wrench, Monitor, Flame, LayoutGrid, Save, Sun, Moon, Server, Package } = mod;`,
+          contents: `const mod = globalThis.__STELAXIS_HOST__.${prop}; export default mod; export const { Cpu, Cloud, Play, Square, RefreshCw, Plus, Trash2, FolderOpen, FolderPlus, Upload, UploadCloud, Download, Check, X, AlertTriangle, Settings, Terminal, ExternalLink, Sparkles, Database, Layers, Sliders, Puzzle, Search, ChevronLeft, ChevronRight, ChevronDown, Clock, HardDrive, Shield, ShieldCheck, Zap, Copy, RotateCcw, RotateCw, Eye, FileCode, Image, Images, Pause, ArrowRight, ArrowLeft, Info, Key, Link2, CheckCircle2, XCircle, Loader2, Activity, Globe, Wrench, Monitor, Flame, LayoutGrid, Save, Sun, Moon, Server, Package } = mod;`,
           loader: 'js',
         };
       }
       return {
-        contents: `const mod = globalThis.__NOVA_HOST__.${prop}; export default mod;`,
+        contents: `const mod = globalThis.__STELAXIS_HOST__.${prop}; export default mod;`,
         loader: 'js',
       };
     });
@@ -78,8 +78,8 @@ export const hostExternalsPlugin = {
 export async function buildPluginEntry({ role, source, output, manifest }, { projectRoot, sourcemap = true, minifyServerWhitespace = false, serverPlugins = [] } = {}) {
   const server = role === 'server';
   const label = server ? 'Server' : 'Client';
-  const identity = `// Nova Studio Plugin ${label} Bundle: ${manifest.id}@${manifest.version}`;
-  const serverRequire = "import { createRequire as __novaCreateRequire } from 'node:module'; const require = __novaCreateRequire(import.meta.url);";
+  const identity = `// Stelaxis Plugin ${label} Bundle: ${manifest.id}@${manifest.version}`;
+  const serverRequire = "import { createRequire as __stelaxisCreateRequire } from 'node:module'; const require = __stelaxisCreateRequire(import.meta.url);";
   return esbuild.build({
     ...(projectRoot && { absWorkingDir: projectRoot, metafile: true }),
     entryPoints: [source],
@@ -96,7 +96,7 @@ export async function buildPluginEntry({ role, source, output, manifest }, { pro
 }
 
 async function buildPlugin(pluginDir, productDir, { clientsOnly, serversOnly }) {
-  const manifestPath = path.join(pluginDir, 'nova.plugin.json');
+  const manifestPath = path.join(pluginDir, 'stelaxis.plugin.json');
   if (!fs.existsSync(manifestPath)) return;
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   const distDir = path.join(productDir, 'dist');

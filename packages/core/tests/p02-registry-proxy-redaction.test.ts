@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { PluginDiagnosticItem } from '@nova/plugin-sdk';
+import type { PluginDiagnosticItem } from '@stelaxis/plugin-sdk';
 import { CoreCapabilityRegistry } from '../src/index.js';
 
 const MAX_DETAIL_LEN = 240;

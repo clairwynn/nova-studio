@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ArchiveArtifactDestination, ArchiveArtifactRequest, ArchiveArtifactResult, ScopedLogger } from '@nova/plugin-sdk';
+import type { ArchiveArtifactDestination, ArchiveArtifactRequest, ArchiveArtifactResult, ScopedLogger } from '@stelaxis/plugin-sdk';
 import {
   ARCHIVE_MANIFEST_FILENAME, ARCHIVE_WEIGHT_EXTENSIONS, CTRL_RE, MAX_SCAN_DEPTH, STAGE_PREFIX,
   TargetArchiveError, errMsg, isCountedWeightName, isPathWithin, lstatOrNull, matchWeightExt,
@@ -220,7 +220,7 @@ export async function archiveArtifacts(req: ArchiveArtifactRequest, opts: Archiv
     addPlan('localOutputDir', () => { const b = validateAbsDirPath(targets.localOutputDir ?? '', '本机输出目录'); return { target: 'localOutputDir', baseDir: b, subSegments: [], createBase: true, finalDir: path.join(b, safeJobName) }; });
   }
   if (useComfy) {
-    addPlan('comfyLoraDir', () => { const b = validateAbsDirPath(targets.comfyLoraDir !== undefined ? targets.comfyLoraDir : (opts.defaultComfyLoraDir ?? ''), 'ComfyUI LoRA 目录'); return { target: 'comfyLoraDir', baseDir: b, subSegments: ['nova'], createBase: true, finalDir: path.join(b, 'nova', safeJobName) }; });
+    addPlan('comfyLoraDir', () => { const b = validateAbsDirPath(targets.comfyLoraDir !== undefined ? targets.comfyLoraDir : (opts.defaultComfyLoraDir ?? ''), 'ComfyUI LoRA 目录'); return { target: 'comfyLoraDir', baseDir: b, subSegments: ['stelaxis'], createBase: true, finalDir: path.join(b, 'stelaxis', safeJobName) }; });
   }
   if (targets.cloudDriveSubdir !== undefined) {
     addPlan('cloudDriveSubdir', () => {

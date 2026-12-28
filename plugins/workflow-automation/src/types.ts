@@ -1,7 +1,7 @@
 import { z } from 'zod';
-import type { AutoRelayCheckpoint, AutomationJobKind, AutomationQueueItemStatus, NovaEvent, RelayCheckpointValidation, RunRecord, TrainingDiagnosticCode } from '@nova/plugin-sdk';
+import type { AutoRelayCheckpoint, AutomationJobKind, AutomationQueueItemStatus, StelaxisEvent, RelayCheckpointValidation, RunRecord, TrainingDiagnosticCode } from '@stelaxis/plugin-sdk';
 
-export const WORKFLOW_PLUGIN_ID = 'nova.workflow-automation';
+export const WORKFLOW_PLUGIN_ID = 'stelaxis.workflow-automation';
 export const MAX_GRID_COMBINATIONS = 12;
 export const MAX_GRID_LR_ITEMS = 4;
 export const MAX_GRID_RANK_ITEMS = 4;
@@ -251,7 +251,7 @@ export interface NotifySendResult {
 }
 
 export interface WorkflowNotifierOptions {
-  emitEvent: (event: NovaEvent) => void;
+  emitEvent: (event: StelaxisEvent) => void;
   getSettings: () => Pick<WorkflowSettings, 'webhookUrl' | 'webhookSecret' | 'webhookFormat'>;
   transport?: WebhookTransport;
   allowDefaultFetch?: boolean;

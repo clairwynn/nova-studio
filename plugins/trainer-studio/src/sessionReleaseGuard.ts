@@ -1,5 +1,5 @@
-import type { ComputeProvider, ComputeSession } from '@nova/plugin-sdk';
-import { shouldAutoStopAfterFinish } from './policy.js';
+import type { ComputeProvider, ComputeSession } from '@stelaxis/plugin-sdk';
+import { shouldReleaseOnPrelaunchFailure } from './policy.js';
 
 const G4_HARDWARE_TOKEN_RE = /(?:^|[^a-z0-9])g4(?:$|[^a-z0-9])/i;
 const RTX_PRO_6000_RE = /(?:^|[^a-z0-9])rtx[\s_-]*pro[\s_-]*6000(?:$|[^a-z0-9])/i;
@@ -68,16 +68,10 @@ export function evaluateCatchSessionRelease(input: CatchReleaseDecisionInput): C
     };
   }
 
-  const baseShouldRelease = input.cancelledByUser
-    ? shouldAutoStopAfterFinish({
-        autoStop: input.autoStop,
-        reused: Boolean(input.session.reused),
-        downloadedLocal: false,
-        syncedDrive: false,
-        cancelledByUser: true,
-        stopSessionOnCancel: input.stopSessionOnCancel,
-      })
-    : Boolean(!input.session.reused && !input.trainingLaunched && input.autoStop);
+  const baseShouldRelease = !input.session.unmanaged && shouldReleaseOnPrelaunchFailure({
+    ...input, reused: Boolean(input.session.reused),
+    hardware: input.session.hardware, gpuName: input.session.gpuName,
+  });
 
   const protectedHardwareLabel = detectProtectedG4Hardware({
     session: input.session,
@@ -87,7 +81,7 @@ export function evaluateCatchSessionRelease(input: CatchReleaseDecisionInput): C
   if (protectedHardwareLabel) {
     return {
       shouldRelease: false,
-      blockedByG4Guard: baseShouldRelease,
+      blockedByG4Guard: input.cancelledByUser ? input.stopSessionOnCancel : input.autoStop,
       protectedHardwareLabel,
     };
   }
@@ -138,6 +132,7 @@ export function createG4GuardedProvider(
               `已触发 G4 保护：拒绝自动释放受保护 G4 会话 ${targetSession.name}（${protectedLabel}）`,
             );
           }
+          if (targetSession.reused || targetSession.unmanaged) throw new Error('保留复用或未托管的会话');
           return target.release(targetSession);
         };
       }

@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, type MutableRefObject } from 'react';
-import type { ModelProfile, PluginClientHost, RunRecord, TrainingRecipe } from '@nova/plugin-sdk';
+import type { ModelProfile, PluginClientHost, RunRecord, TrainingRecipe } from '@stelaxis/plugin-sdk';
 import type { CatalogResponse, DatasetCatalogItem } from './wizardTypes.js';
 
 const key = (value: unknown): string => typeof value === 'string' && value.length <= 256 && !/[\0-\x1f]/.test(value) ? value.trim() : '';

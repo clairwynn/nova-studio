@@ -17,7 +17,7 @@ import type {
   ExecOptions,
   ExecResult,
   ModelProfile,
-  NovaEvent,
+  StelaxisEvent,
   PluginContext,
   PluginManifest,
   PluginRouteDefinition,
@@ -33,7 +33,7 @@ import type {
   TrainingEngine,
   TrainJobSpec,
   WorkflowAutomationPort,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { buildDriveSyncScript, syncOutputsToDrive } from '../src/driveSync.js';
 import type { ActiveRunControl } from '../src/monitor.js';
 import { finishCompletedOrGracefulRun } from '../src/monitorFinish.js';
@@ -50,7 +50,7 @@ import trainerPlugin from '../src/server.js';
 import { parseAndVerifySmokeCompletion } from '../src/smokeRecordParser.js';
 import { executeCloudSmokeTest } from '../src/smokeTest.js';
 
-const TMP_PREFIX = 'nova-p14-iso-';
+const TMP_PREFIX = 'stelaxis-p14-iso-';
 const TRAINER_PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WORKSPACE_PLUGINS_ROOT = path.resolve(TRAINER_PLUGIN_ROOT, '..');
 
@@ -208,7 +208,7 @@ async function loadRealSiblingPlugin(dirName: string): Promise<{
   plugin: PluginServerModule;
 }> {
   const rootDir = path.join(WORKSPACE_PLUGINS_ROOT, dirName);
-  const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'nova.plugin.json'), 'utf8')) as PluginManifest;
+  const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'stelaxis.plugin.json'), 'utf8')) as PluginManifest;
   const entryPath = path.join(rootDir, 'src', 'server.ts');
   const loaded = (await import(pathToFileURL(entryPath).href)) as { default: PluginServerModule };
   return { rootDir, manifest, plugin: loaded.default };
@@ -405,7 +405,7 @@ _state = {
 }
 
 def _update_telemetry(patch):
-    path = os.environ.get('NOVA_SHIM_TELEMETRY_FILE', '').strip()
+    path = os.environ.get('STELAXIS_SHIM_TELEMETRY_FILE', '').strip()
     if not path:
         return
     data = {}
@@ -427,7 +427,7 @@ def _update_telemetry(patch):
 _update_telemetry({
     'pythonIsolated': bool(getattr(sys.flags, 'isolated', 0)),
     'pythonNoSite': bool(getattr(sys.flags, 'no_site', 0)),
-    'torchVariant': os.environ.get('NOVA_SHIM_TORCH_VARIANT', 'pytorch2').strip() or 'pytorch2',
+    'torchVariant': os.environ.get('STELAXIS_SHIM_TORCH_VARIANT', 'pytorch2').strip() or 'pytorch2',
 })
 
 def _set_current_step_index(idx):
@@ -444,7 +444,7 @@ class _CudaModule:
 
     @staticmethod
     def is_available():
-        return os.environ.get('NOVA_SHIM_CUDA_AVAILABLE', '1') != '0'
+        return os.environ.get('STELAXIS_SHIM_CUDA_AVAILABLE', '1') != '0'
 
     @staticmethod
     def device_count():
@@ -461,7 +461,7 @@ class _CudaModule:
     @staticmethod
     def get_device_properties(device=0):
         _update_telemetry({'totalMemoryQueried': True})
-        total_gb = float(os.environ.get('NOVA_SHIM_TOTAL_MEM_GB', '${TOTAL_MEMORY_GB}'))
+        total_gb = float(os.environ.get('STELAXIS_SHIM_TOTAL_MEM_GB', '${TOTAL_MEMORY_GB}'))
         return types.SimpleNamespace(name='NVIDIA L4 (Offline Shim)', total_memory=int(total_gb * (1024 ** 3)))
 
     @staticmethod
@@ -499,7 +499,7 @@ class _CudaModule:
 
     @staticmethod
     def mem_get_info(device=0):
-        total = int(float(os.environ.get('NOVA_SHIM_TOTAL_MEM_GB', '${TOTAL_MEMORY_GB}')) * (1024 ** 3))
+        total = int(float(os.environ.get('STELAXIS_SHIM_TOTAL_MEM_GB', '${TOTAL_MEMORY_GB}')) * (1024 ** 3))
         used = _state['peak_reserved_bytes']
         return (max(0, total - used), total)
 
@@ -520,7 +520,7 @@ cuda = _CudaModule()
 def manual_seed(seed):
     return None
 
-if os.environ.get('NOVA_SHIM_TORCH_VARIANT', 'pytorch2').strip() != 'minimal_no_hooks':
+if os.environ.get('STELAXIS_SHIM_TORCH_VARIANT', 'pytorch2').strip() != 'minimal_no_hooks':
     def is_grad_enabled():
         return bool(_state['grad_enabled'])
 
@@ -655,7 +655,7 @@ class BaseSDTrainProcess:
         self.executed_step_numbers = []
 
     def load_weights(self):
-        raw = os.environ.get('NOVA_SHIM_KERNEL_START_STEP', '').strip()
+        raw = os.environ.get('STELAXIS_SHIM_KERNEL_START_STEP', '').strip()
         if raw != '':
             self.step_num = int(raw)
         torch._update_telemetry({'kernelLoadedStepNum': self.step_num})
@@ -663,9 +663,9 @@ class BaseSDTrainProcess:
     def hook_train_loop(self):
         next_step = self.step_num + 1
         torch._set_current_step_index(len(self.executed_step_numbers) + 1)
-        alloc_gb = float(os.environ.get('NOVA_SHIM_PEAK_ALLOC_GB', '${REAL_PEAK_ALLOC_GB}'))
-        reserved_gb = float(os.environ.get('NOVA_SHIM_PEAK_RESERVED_GB', '${REAL_PEAK_RESERVED_GB}'))
-        step_sleep = float(os.environ.get('NOVA_SHIM_STEP_SLEEP_SEC', '0.02'))
+        alloc_gb = float(os.environ.get('STELAXIS_SHIM_PEAK_ALLOC_GB', '${REAL_PEAK_ALLOC_GB}'))
+        reserved_gb = float(os.environ.get('STELAXIS_SHIM_PEAK_RESERVED_GB', '${REAL_PEAK_RESERVED_GB}'))
+        step_sleep = float(os.environ.get('STELAXIS_SHIM_STEP_SLEEP_SEC', '0.02'))
         torch._shim_record_peak(int(alloc_gb * (1024 ** 3)), int(reserved_gb * (1024 ** 3)))
         self.optimizer.zero_grad()
         loss = self.model(torch.Tensor(0.5))
@@ -726,7 +726,7 @@ def main():
     save_cfg = proc.get('save', {}) or {}
     target_steps = int(train_cfg.get('steps', 0))
     save_every = int(save_cfg.get('save_every', 999999999))
-    mode = os.environ.get('NOVA_SHIM_MODE', 'normal').strip()
+    mode = os.environ.get('STELAXIS_SHIM_MODE', 'normal').strip()
 
     torch._update_telemetry({
         'runPyInvoked': 1,
@@ -736,7 +736,7 @@ def main():
         'cfgStepsInYaml': target_steps,
         'cwdAtRunPy': os.getcwd(),
         'hfTokenSeen': os.environ.get('HF_TOKEN', ''),
-        'envResumeStep': os.environ.get('NOVA_SMOKE_RESUME_STEP', ''),
+        'envResumeStep': os.environ.get('STELAXIS_SMOKE_RESUME_STEP', ''),
         'mode': mode,
         'forwardCalls': 0,
         'backwardCalls': 0,
@@ -764,7 +764,7 @@ def main():
             os.makedirs(os.path.join(training_folder, str(job_name or 'smoke')), exist_ok=True)
             with open(os.path.join(training_folder, str(job_name or 'smoke'), 'in_flight.tmp'), 'wb') as tf:
                 tf.write(b'IN_FLIGHT_TEMP')
-        ready_file = os.environ.get('NOVA_SHIM_READY_FILE', '').strip()
+        ready_file = os.environ.get('STELAXIS_SHIM_READY_FILE', '').strip()
         if ready_file:
             with open(ready_file, 'w', encoding='utf-8') as rf:
                 rf.write('READY\\n')
@@ -780,7 +780,7 @@ def main():
         return
 
     if mode == 'explicit_zero':
-        globals()['__nova_smoke_executed_steps__'] = 0
+        globals()['__stelaxis_smoke_executed_steps__'] = 0
         torch._update_telemetry({'hasFakeExecutedStepsVar': True})
         return
 
@@ -789,7 +789,7 @@ def main():
 
     if mode == 'forged_var':
         torch._shim_record_peak(int(1.0 * (1024 ** 3)), int(1.0 * (1024 ** 3)))
-        globals()['__nova_smoke_executed_steps__'] = 1
+        globals()['__stelaxis_smoke_executed_steps__'] = 1
         torch._update_telemetry({'hasFakeExecutedStepsVar': True})
         return
 
@@ -800,9 +800,9 @@ def main():
         trainer.run()
         return
 
-    alloc_gb = float(os.environ.get('NOVA_SHIM_PEAK_ALLOC_GB', '${REAL_PEAK_ALLOC_GB}'))
-    reserved_gb = float(os.environ.get('NOVA_SHIM_PEAK_RESERVED_GB', '${REAL_PEAK_RESERVED_GB}'))
-    step_sleep = float(os.environ.get('NOVA_SHIM_STEP_SLEEP_SEC', '0.02'))
+    alloc_gb = float(os.environ.get('STELAXIS_SHIM_PEAK_ALLOC_GB', '${REAL_PEAK_ALLOC_GB}'))
+    reserved_gb = float(os.environ.get('STELAXIS_SHIM_PEAK_RESERVED_GB', '${REAL_PEAK_RESERVED_GB}'))
+    step_sleep = float(os.environ.get('STELAXIS_SHIM_STEP_SLEEP_SEC', '0.02'))
     planned_loops = 2 if mode == 'two_steps' else target_steps
 
     model = _DirectTinyLoraNet()
@@ -927,7 +927,7 @@ function createOfflineSmokeSandbox(tag = 'sandbox'): OfflineSmokeSandbox {
   const realPythonExe = findRealPythonExe();
   const rootDir = makeTmpDir(tag);
   const contentDir = path.join(rootDir, 'c');
-  const kernelDir = path.join(contentDir, 'nova_trainer_kernel');
+  const kernelDir = path.join(contentDir, 'stelaxis_trainer_kernel');
   const kernelJobsProcessDir = path.join(kernelDir, 'jobs', 'process');
   const venvBinDir = path.join(kernelDir, '.venv', 'bin');
   const shimsDir = path.join(rootDir, 'shims');
@@ -1047,12 +1047,12 @@ function createOfflineSmokeSandbox(tag = 'sandbox'): OfflineSmokeSandbox {
     const binPosix = toMsysPosixPath(binDir);
     return {
       ...process.env,
-      NOVA_SANDBOX_BIN: binPosix,
-      NOVA_SHIM_TELEMETRY_FILE: toForwardPath(telemetryPath),
-      NOVA_SHIM_TOTAL_MEM_GB: String(TOTAL_MEMORY_GB),
-      NOVA_SHIM_PEAK_ALLOC_GB: String(REAL_PEAK_ALLOC_GB),
-      NOVA_SHIM_PEAK_RESERVED_GB: String(REAL_PEAK_RESERVED_GB),
-      NOVA_SHIM_STEP_SLEEP_SEC: '0.02',
+      STELAXIS_SANDBOX_BIN: binPosix,
+      STELAXIS_SHIM_TELEMETRY_FILE: toForwardPath(telemetryPath),
+      STELAXIS_SHIM_TOTAL_MEM_GB: String(TOTAL_MEMORY_GB),
+      STELAXIS_SHIM_PEAK_ALLOC_GB: String(REAL_PEAK_ALLOC_GB),
+      STELAXIS_SHIM_PEAK_RESERVED_GB: String(REAL_PEAK_RESERVED_GB),
+      STELAXIS_SHIM_STEP_SLEEP_SEC: '0.02',
       ...extra,
     };
   };
@@ -1067,11 +1067,11 @@ function createOfflineSmokeSandbox(tag = 'sandbox'): OfflineSmokeSandbox {
     const torchVariant: TorchShimVariant = opts.torchVariant ?? 'pytorch2';
     const readyFile = path.join(rootDir, `sigterm_ready_${Date.now()}.flag`);
     const env = buildChildEnv({
-      NOVA_SHIM_MODE: mode,
-      NOVA_SHIM_TORCH_VARIANT: torchVariant,
-      NOVA_SHIM_CUDA_AVAILABLE: opts.cudaAvailable === false ? '0' : '1',
-      ...(opts.kernelStartStep !== undefined ? { NOVA_SHIM_KERNEL_START_STEP: String(opts.kernelStartStep) } : {}),
-      ...(mode === 'sigterm' ? { NOVA_SHIM_READY_FILE: toForwardPath(readyFile) } : {}),
+      STELAXIS_SHIM_MODE: mode,
+      STELAXIS_SHIM_TORCH_VARIANT: torchVariant,
+      STELAXIS_SHIM_CUDA_AVAILABLE: opts.cudaAvailable === false ? '0' : '1',
+      ...(opts.kernelStartStep !== undefined ? { STELAXIS_SHIM_KERNEL_START_STEP: String(opts.kernelStartStep) } : {}),
+      ...(mode === 'sigterm' ? { STELAXIS_SHIM_READY_FILE: toForwardPath(readyFile) } : {}),
       ...(opts.extraEnv ?? {}),
     });
 
@@ -1082,7 +1082,7 @@ function createOfflineSmokeSandbox(tag = 'sandbox'): OfflineSmokeSandbox {
       const driverContent = [
         '#!/usr/bin/env bash',
         'set -u',
-        'export PATH="$NOVA_SANDBOX_BIN:$PATH"',
+        'export PATH="$STELAXIS_SANDBOX_BIN:$PATH"',
         `bash ${shSingleQuote(scriptPosix)} &`,
         'cpid=$!',
         'for _i in $(seq 1 160); do',
@@ -1128,7 +1128,7 @@ function createOfflineSmokeSandbox(tag = 'sandbox'): OfflineSmokeSandbox {
       });
     }
 
-    const runnerSnippet = `export PATH="$NOVA_SANDBOX_BIN:$PATH"; exec bash ${shSingleQuote(toMsysPosixPath(scriptFile))}`;
+    const runnerSnippet = `export PATH="$STELAXIS_SANDBOX_BIN:$PATH"; exec bash ${shSingleQuote(toMsysPosixPath(scriptFile))}`;
     const res = spawnSync(bashBin, ['--noprofile', '--norc', '-c', runnerSnippet], {
       cwd: rootDir,
       env,
@@ -1155,7 +1155,7 @@ function createOfflineSmokeSandbox(tag = 'sandbox'): OfflineSmokeSandbox {
           opts.flushFail ? 'raise OSError("Mock flush failed")' : 'pass'
         }`,
       );
-    const runner = `export PATH="$NOVA_SANDBOX_BIN:$PATH"\n${mapped}`;
+    const runner = `export PATH="$STELAXIS_SANDBOX_BIN:$PATH"\n${mapped}`;
     // Pass the full receipt and flush script by file to avoid Windows -c truncation.
     const scriptFile = path.join(rootDir, 'artifact_exec.sh');
     fs.writeFileSync(scriptFile, runner, { encoding: 'utf8', mode: 0o755 });
@@ -1197,9 +1197,9 @@ function createOfflineSmokeSandbox(tag = 'sandbox'): OfflineSmokeSandbox {
 function isSmokeScript(script: string): boolean {
   return (
     script.includes(SMOKE_RESULT_PREFIX) ||
-    script.includes('NOVA_SMOKE_TEST_OK') ||
+    script.includes('STELAXIS_SMOKE_TEST_OK') ||
     script.includes('smoke_config.yaml') ||
-    script.includes('.nova_smoke_')
+    script.includes('.stelaxis_smoke_')
   );
 }
 
@@ -1208,7 +1208,7 @@ function isLaunchScript(script: string): boolean {
 }
 
 function isDriveSyncScript(script: string): boolean {
-  return script.includes('NOVA_DRIVE_') && script.includes('nova_is_model_rel');
+  return script.includes('STELAXIS_DRIVE_') && script.includes('stelaxis_is_model_rel');
 }
 
 function isDiskCheckScript(script: string): boolean {
@@ -1282,8 +1282,8 @@ async function createIsolationWorld(opts: IsolationWorldOptions): Promise<Isolat
   const appDataRoot = path.join(rootDir, 'app-data');
   const datasetsRoot = path.join(appDataRoot, 'datasets');
   const localOutputRoot = path.join(appDataRoot, 'output');
-  const trainerDataDir = path.join(appDataRoot, 'plugins', 'nova.trainer-studio');
-  const headlessDataDir = path.join(appDataRoot, 'plugins', 'nova.engine-headless-lora');
+  const trainerDataDir = path.join(appDataRoot, 'plugins', 'stelaxis.trainer-studio');
+  const headlessDataDir = path.join(appDataRoot, 'plugins', 'stelaxis.engine-headless-lora');
   for (const d of [datasetsRoot, localOutputRoot, trainerDataDir, headlessDataDir]) {
     fs.mkdirSync(d, { recursive: true });
   }
@@ -1320,7 +1320,7 @@ async function createIsolationWorld(opts: IsolationWorldOptions): Promise<Isolat
   };
 
   const deliveredEvents: Array<{ runId: string; jobName: string; loraFiles: string[] }> = [];
-  const listeners = new Map<NovaEvent['type'], Set<(ev: NovaEvent) => void>>();
+  const listeners = new Map<StelaxisEvent['type'], Set<(ev: StelaxisEvent) => void>>();
   const events: ScopedEventBus = {
     emit(ev) {
       if (ev.type === 'train.artifact.delivered') {
@@ -1329,10 +1329,10 @@ async function createIsolationWorld(opts: IsolationWorldOptions): Promise<Isolat
       for (const fn of listeners.get(ev.type) ?? []) fn(ev);
     },
     on(type, handler) {
-      const wrapped = (ev: NovaEvent) => {
-        if (ev.type === type) handler(ev as Extract<NovaEvent, { type: typeof type }>);
+      const wrapped = (ev: StelaxisEvent) => {
+        if (ev.type === type) handler(ev as Extract<StelaxisEvent, { type: typeof type }>);
       };
-      const set = listeners.get(type) ?? new Set<(ev: NovaEvent) => void>();
+      const set = listeners.get(type) ?? new Set<(ev: StelaxisEvent) => void>();
       set.add(wrapped);
       listeners.set(type, set);
       return { dispose: () => { set.delete(wrapped); } };
@@ -1454,7 +1454,7 @@ async function createIsolationWorld(opts: IsolationWorldOptions): Promise<Isolat
     },
     extend: async () => ({ ok: true }),
     exec: async (session, script, execOpts): Promise<ExecResult> => {
-      if (script.includes('NOVA_DELIVERY_INVENTORY:BEGIN')) return sandbox.execDriveSyncScript(script);
+      if (script.includes('STELAXIS_DELIVERY_INVENTORY:BEGIN')) return sandbox.execDriveSyncScript(script);
       if (isVramProbeScript(script)) {
         const vramMib = session.vramMib ?? defaultVramMibForHardware(session.hardware, session.gpuName);
         return { ok: true, exitCode: 0, stdout: `${vramMib}\n`, stderr: '' };
@@ -1486,7 +1486,7 @@ async function createIsolationWorld(opts: IsolationWorldOptions): Promise<Isolat
             ? { exists: true, sha256: sha256File(localSecrets) }
             : { exists: false, sha256: null };
           smokeDirsAtLaunchSnapshot = fs.existsSync(localRunDir)
-            ? fs.readdirSync(localRunDir).filter((n) => n.startsWith('.nova_smoke_'))
+            ? fs.readdirSync(localRunDir).filter((n) => n.startsWith('.stelaxis_smoke_'))
             : [];
           const formalOutFile = `${vRunDir}/output/${formalProducedFileName}`;
           sandbox.writeVirtualFile(formalOutFile, makeMiniSafetensors(96, formalProducedFillByte));
@@ -1519,7 +1519,7 @@ async function createIsolationWorld(opts: IsolationWorldOptions): Promise<Isolat
         driveSyncExecCalls.push({ script, opts: execOpts });
         return sandbox.execDriveSyncScript(script);
       }
-      if (script.includes('NOVA_POLL:')) {
+      if (script.includes('STELAXIS_POLL:')) {
         const runDir = /\/content\/runs\/[^/\s'"]+/.exec(script)?.[0];
         if (!runDir) return { ok: false, exitCode: 1, stdout: '', stderr: 'Missing sandbox run directory' };
         const chunk = fs.readFileSync(sandbox.toLocalPath(`${runDir}/train.log`), 'utf8');
@@ -1531,7 +1531,7 @@ async function createIsolationWorld(opts: IsolationWorldOptions): Promise<Isolat
           chunk,
           partial: false,
         };
-        return { ok: true, exitCode: 0, stdout: `NOVA_POLL:${JSON.stringify(payload)}`, stderr: '' };
+        return { ok: true, exitCode: 0, stdout: `STELAXIS_POLL:${JSON.stringify(payload)}`, stderr: '' };
       }
       return { ok: true, exitCode: 0, stdout: '', stderr: '' };
     },
@@ -1617,7 +1617,7 @@ async function createIsolationWorld(opts: IsolationWorldOptions): Promise<Isolat
   allDisposables.push(registry.registerComputeProvider(provider));
   allDisposables.push(
     registry.registerStorageProvider({
-      id: 'nova.storage-cloud',
+      id: 'stelaxis.storage-cloud',
       displayName: 'Offline Storage Cloud',
       ensureAssetsOnSession: async (req: EnsureAssetsRequest): Promise<EnsureAssetsResult> => {
         const resolvedPaths: Record<string, string> = {};
@@ -1641,7 +1641,7 @@ async function createIsolationWorld(opts: IsolationWorldOptions): Promise<Isolat
   const headless = await loadRealSiblingPlugin('engine-headless-lora');
   await headless.plugin.activate(makePluginCtx(headless.manifest, headless.rootDir, headlessDataDir, false));
 
-  const trainerManifest = JSON.parse(fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'nova.plugin.json'), 'utf8')) as PluginManifest;
+  const trainerManifest = JSON.parse(fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'stelaxis.plugin.json'), 'utf8')) as PluginManifest;
   await trainerPlugin.activate(makePluginCtx(trainerManifest, TRAINER_PLUGIN_ROOT, trainerDataDir, true));
 
   const invokeTrainer = async <T = Record<string, unknown>>(
@@ -1736,7 +1736,7 @@ async function createIsolationWorld(opts: IsolationWorldOptions): Promise<Isolat
 function baseStartPayload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     jobName: 'smoke_iso_job',
-    engineId: 'nova.engine-headless-lora',
+    engineId: 'stelaxis.engine-headless-lora',
     profileId: 'anima',
     datasetId: 'iso_ds',
     providerId: 'mock.compute',
@@ -1785,7 +1785,7 @@ async function prepareHeadlessEngineForDirectExec(sandbox: OfflineSmokeSandbox):
   } as unknown as PluginContext;
   await loaded.plugin.activate(fakeCtx);
   activeCleanups.push(() => { while (subs.length > 0) subs.pop()?.dispose(); });
-  if (!registered) throw new Error('Failed to register nova.engine-headless-lora');
+  if (!registered) throw new Error('Failed to register stelaxis.engine-headless-lora');
   const engine = registered as TrainingEngine;
   const profiles = await engine.listModelProfiles!();
   const profile = profiles.find((p) => p.id === 'anima') ?? profiles[0]!;
@@ -1888,7 +1888,7 @@ function makeDirectSpec(engineId: string, profileId: string, runId: string, data
 
 describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I -S + countable PyTorch/BaseSDTrainProcess shims)', () => {
   it(
-    '1) real 1-step positive (start=0): genuine countable forward+backward+optimizer hooks under python -I -S, zero fake variable, executedSteps=1 totalSteps=1, isolated .nova_smoke_<id>, real cuda_max_memory peak',
+    '1) real 1-step positive (start=0): genuine countable forward+backward+optimizer hooks under python -I -S, zero fake variable, executedSteps=1 totalSteps=1, isolated .stelaxis_smoke_<id>, real cuda_max_memory peak',
     async () => {
       const sandbox = createOfflineSmokeSandbox('real-1step-0');
       const { engine, profile } = await prepareHeadlessEngineForDirectExec(sandbox);
@@ -1948,7 +1948,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
       expect(spec.extraConfig).toEqual(specExtraBefore);
       expect(spec.extraConfig?.[INTERNAL_SMOKE_PROBE_ID_KEY]).toBeUndefined();
 
-      expect(capturedRawScript).toContain('.nova_smoke_');
+      expect(capturedRawScript).toContain('.stelaxis_smoke_');
       expect(capturedRawScript).toContain(SMOKE_RESULT_PREFIX);
       expect(capturedRawScript).toMatch(/trap\s+\S+\s+.*\bEXIT\b.*\bINT\b.*\bTERM\b|trap\s+\S+\s+.*\bTERM\b/);
 
@@ -1965,7 +1965,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
       expect(smokeRes.peakVramGb!).toBeCloseTo(REAL_PEAK_RESERVED_GB, 1);
       expect(smokeRes.peakVramGb!).not.toBeCloseTo(TOTAL_MEMORY_GB, 1);
       expect(smokeRes.stepDurationSec).toBeGreaterThan(0);
-      expect(smokeRes.isolatedOutputDir).toContain(`.nova_smoke_${smokeRes.probeId!}`);
+      expect(smokeRes.isolatedOutputDir).toContain(`.stelaxis_smoke_${smokeRes.probeId!}`);
       expect(smokeRes.isolatedOutputDir).not.toContain(formalRunCtx.remoteOutputDir);
 
       const records = extractSmokeRecords(capturedStdout);
@@ -2015,11 +2015,11 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
       expect(telemetry.hfTokenSeen).toBe('hf_smoke_ephemeral_token_0034');
 
       const smokeDoc = telemetry.loadedConfig!;
-      expect(smokeDoc.config?.name).toMatch(/^__nova_smoke__/);
+      expect(smokeDoc.config?.name).toMatch(/^__stelaxis_smoke__/);
       expect(smokeDoc.config?.name).toContain(smokeRes.probeId!);
       expect(smokeDoc.config?.name).not.toBe(spec.jobName);
       const proc = smokeDoc.config?.process?.[0]!;
-      expect(proc.training_folder).toContain(`.nova_smoke_${smokeRes.probeId!}`);
+      expect(proc.training_folder).toContain(`.stelaxis_smoke_${smokeRes.probeId!}`);
       expect(proc.training_folder).not.toBe(formalRunCtx.remoteOutputDir);
       expect(proc.train?.steps).toBe(1);
       expect(proc.save?.save_every).toBe(1_000_000);
@@ -2033,7 +2033,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
       expect(proc.resume_from_checkpoint ?? proc.train?.resume_from_checkpoint).toBeFalsy();
 
       const localRunDir = sandbox.toLocalPath(remoteRunDir);
-      expect(fs.readdirSync(localRunDir).filter((n) => n.startsWith('.nova_smoke_'))).toEqual([]);
+      expect(fs.readdirSync(localRunDir).filter((n) => n.startsWith('.stelaxis_smoke_'))).toEqual([]);
       expect(fs.existsSync(staged.smokeSecretsPath)).toBe(false);
       expect(fs.existsSync(staged.mainSecretsPath)).toBe(true);
       expect(sha256File(staged.mainSecretsPath)).toBe(staged.mainSecretsSha);
@@ -2052,14 +2052,14 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
   const fakeRejectionCases: ReadonlyArray<{ mode: SmokeShimMode; label: string }> = [
     { mode: 'alloc_only', label: '1GiB VRAM alloc only without training' },
     { mode: 'pass_no_report', label: 'no-op pass without report' },
-    { mode: 'explicit_zero', label: 'explicit __nova_smoke_executed_steps__ = 0' },
+    { mode: 'explicit_zero', label: 'explicit __stelaxis_smoke_executed_steps__ = 0' },
     { mode: 'early_exit_0', label: 'early raise SystemExit(0)' },
-    { mode: 'forged_var', label: 'forged __nova_smoke_executed_steps__ = 1 without training' },
+    { mode: 'forged_var', label: 'forged __stelaxis_smoke_executed_steps__ = 1 without training' },
   ];
 
   for (const { mode, label } of fakeRejectionCases) {
     it(
-      `2-${mode}) fake/zero/no-train rejection (${label}): blocked end-to-end with launch=0, delivery=0, smokeSeen=false, L4 release=1, G4/RTX PRO 6000/reused release=0`,
+      `2-${mode}) fake/zero/no-train rejection (${label}): blocked end-to-end with launch=0, delivery=0, smokeSeen=false, L4 release=0, G4/RTX PRO 6000/reused release=0`,
       async () => {
         const sandbox = createOfflineSmokeSandbox(`rej-${mode.slice(0, 6)}`);
         const g4Session: ComputeSession = {
@@ -2094,7 +2094,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
         expect(world.smokeExecCalls.length, `${label} L4 smokeExec`).toBe(1);
         expect(world.launchExecCalls.length, `${label} L4 launch`).toBe(0);
         expect(world.deliveredEvents.length, `${label} L4 delivery`).toBe(0);
-        expect(world.releaseCalls, `${label} L4 release`).toBe(1);
+        expect(world.releaseCalls, `${label} L4 release`).toBe(0);
 
         const telL4 = sandbox.readTelemetry();
         expect(telL4.pythonIsolated, `${label} python -I`).toBe(true);
@@ -2151,7 +2151,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
   }
 
   it(
-    '3) twoSteps attempt: intercepts step 2 BEFORE execution (step2Backward=0, step2Optimizer=0, totalParamUpdates=1), returns SMOKE_EXTRA_STEPS, blocks launch/delivery/smokeSeen (L4 release=1, G4/reused release=0)',
+    '3) twoSteps attempt: intercepts step 2 BEFORE execution (step2Backward=0, step2Optimizer=0, totalParamUpdates=1), returns SMOKE_EXTRA_STEPS, blocks launch/delivery/smokeSeen (L4 release=0, G4/reused release=0)',
     async () => {
       const sandbox = createOfflineSmokeSandbox('two-steps');
       const { engine, profile } = await prepareHeadlessEngineForDirectExec(sandbox);
@@ -2200,7 +2200,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
       expect(telDirect.totalParamUpdates).toBe(1);
       expect(telDirect.executedStepNumbers).toEqual([1]);
 
-      expect(fs.readdirSync(sandbox.toLocalPath(remoteRunDir)).filter((n) => n.startsWith('.nova_smoke_'))).toEqual([]);
+      expect(fs.readdirSync(sandbox.toLocalPath(remoteRunDir)).filter((n) => n.startsWith('.stelaxis_smoke_'))).toEqual([]);
       expect(sha256File(staged.mainSecretsPath)).toBe(staged.mainSecretsSha);
       expect(sha256File(staged.formalCkptPath)).toBe(staged.formalCkptSha);
 
@@ -2230,7 +2230,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
       expect(world.smokeExecCalls.length).toBe(1);
       expect(world.launchExecCalls.length).toBe(0);
       expect(world.deliveredEvents.length).toBe(0);
-      expect(world.releaseCalls).toBe(1);
+      expect(world.releaseCalls).toBe(0);
       const mL4 = runL4.metrics as { smokeSummary?: SmokeTestResult };
       expect(mL4.smokeSummary?.ok).toBe(false);
       expect(mL4.smokeSummary?.code).toBe('SMOKE_EXTRA_STEPS');
@@ -2348,7 +2348,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
         expect(sha256File(staged.formalCkptPath)).toBe(staged.formalCkptSha);
         expect(sha256File(staged.formalCfgPath)).toBe(staged.formalCfgSha);
         expect(fs.existsSync(staged.smokeSecretsPath)).toBe(false);
-        expect(fs.readdirSync(sandbox.toLocalPath(remoteRunDir)).filter((n) => n.startsWith('.nova_smoke_'))).toEqual([]);
+        expect(fs.readdirSync(sandbox.toLocalPath(remoteRunDir)).filter((n) => n.startsWith('.stelaxis_smoke_'))).toEqual([]);
       };
 
       // Group 1: start=0 (no resume)
@@ -2501,14 +2501,14 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
         expect(sha256File(staged.mainSecretsPath)).toBe(staged.mainSecretsSha);
         expect(sha256File(staged.formalCkptPath)).toBe(staged.formalCkptSha);
         expect(fs.existsSync(staged.smokeSecretsPath)).toBe(false);
-        expect(fs.readdirSync(sandbox.toLocalPath(remoteRunDir)).filter((n) => n.startsWith('.nova_smoke_'))).toEqual([]);
+        expect(fs.readdirSync(sandbox.toLocalPath(remoteRunDir)).filter((n) => n.startsWith('.stelaxis_smoke_'))).toEqual([]);
       }
     },
     120_000,
   );
 
   it(
-    '6) missing PyTorch hook capability (minimal_no_hooks): returns SMOKE_UNSUPPORTED + disable_smoke without running unprotected run.py, blocks launch/delivery/smokeSeen (L4 release=1, G4/reused release=0)',
+    '6) missing PyTorch hook capability (minimal_no_hooks): returns SMOKE_UNSUPPORTED + disable_smoke without running unprotected run.py, blocks launch/delivery/smokeSeen (L4 release=0, G4/reused release=0)',
     async () => {
       const sandbox = createOfflineSmokeSandbox('no-hooks');
       const { engine, profile } = await prepareHeadlessEngineForDirectExec(sandbox);
@@ -2555,7 +2555,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
       expect(telDirect.torchVariant).toBe('minimal_no_hooks');
       expect(telDirect.runPyInvoked).toBeUndefined();
       expect(sha256File(staged.mainSecretsPath)).toBe(staged.mainSecretsSha);
-      expect(fs.readdirSync(sandbox.toLocalPath(remoteRunDir)).filter((n) => n.startsWith('.nova_smoke_'))).toEqual([]);
+      expect(fs.readdirSync(sandbox.toLocalPath(remoteRunDir)).filter((n) => n.startsWith('.stelaxis_smoke_'))).toEqual([]);
 
       // 2) Full trainer-studio POST /start (L4 disposable vs G4/RTX PRO 6000/reused)
       const g4Session: ComputeSession = {
@@ -2584,7 +2584,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
       expect(world.smokeExecCalls.length).toBe(1);
       expect(world.launchExecCalls.length).toBe(0);
       expect(world.deliveredEvents.length).toBe(0);
-      expect(world.releaseCalls).toBe(1);
+      expect(world.releaseCalls).toBe(0);
       const mL4 = runL4.metrics as { smokeSummary?: SmokeTestResult; preflightAction?: PreflightActionHint };
       expect(mL4.smokeSummary?.code).toBe('SMOKE_UNSUPPORTED');
       expect(mL4.smokeSummary?.unsupported).toBe(true);
@@ -2628,7 +2628,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
     { mode: 'sigterm' as const, label: 'SIGTERM mid-run cancellation (with main secrets protection)', useMainSecretsDirectly: true },
   ]) {
     it(
-      `7-${modeCase.mode}) cleanup integrity on ${modeCase.label}: removes .nova_smoke_<id> and preserves formal checkpoints, resume input, Drive, and main secrets.env 100% intact`,
+      `7-${modeCase.mode}) cleanup integrity on ${modeCase.label}: removes .stelaxis_smoke_<id> and preserves formal checkpoints, resume input, Drive, and main secrets.env 100% intact`,
       async () => {
         const sandbox = createOfflineSmokeSandbox(`cleanup-${modeCase.mode}`);
         const { engine, profile } = await prepareHeadlessEngineForDirectExec(sandbox);
@@ -2695,7 +2695,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
         expect(smokeRes.detail).not.toContain('hf_main_credentials_must_survive_0034');
 
         const localRunDir = sandbox.toLocalPath(remoteRunDir);
-        expect(fs.readdirSync(localRunDir).filter((n) => n.startsWith('.nova_smoke_'))).toEqual([]);
+        expect(fs.readdirSync(localRunDir).filter((n) => n.startsWith('.stelaxis_smoke_'))).toEqual([]);
         if (!modeCase.useMainSecretsDirectly) {
           expect(fs.existsSync(staged.smokeSecretsPath)).toBe(false);
         }
@@ -2817,7 +2817,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
   );
 
   it(
-    '9) defense-in-depth: even if a .nova_smoke_<id> directory exists beside formal outputs, Drive sync, runHistory, and P09 monitorFinish strictly ignore smoke files',
+    '9) defense-in-depth: even if a .stelaxis_smoke_<id> directory exists beside formal outputs, Drive sync, runHistory, and P09 monitorFinish strictly ignore smoke files',
     async () => {
       const sandbox = createOfflineSmokeSandbox('defense-depth');
       const runId = 'run-defense-smoke-ignore';
@@ -2828,7 +2828,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
       sandbox.writeVirtualFile(`${remoteOutputDir}/formal_step_0200.safetensors`, makeMiniSafetensors(64, 0x19));
       sandbox.writeVirtualFile(`/content/runs/${runId}/train.log`, '200/200 loss: 0.031\n');
       sandbox.writeVirtualFile(
-        `${remoteOutputDir}/.nova_smoke_deadbeef/output/__nova_smoke__step_0999.safetensors`,
+        `${remoteOutputDir}/.stelaxis_smoke_deadbeef/output/__stelaxis_smoke__step_0999.safetensors`,
         makeMiniSafetensors(64, 0x99),
       );
 
@@ -2836,12 +2836,12 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
       let finalStatus: RunRecord['status'] = 'running';
       const runRec: RunRecord = {
         id: runId,
-        pluginId: 'nova.trainer-studio',
+        pluginId: 'stelaxis.trainer-studio',
         kind: 'train',
         title: 'def_job',
         status: 'running',
         providerId: 'mock.compute',
-        engineId: 'nova.engine-headless-lora',
+        engineId: 'stelaxis.engine-headless-lora',
         session: { id: 's-def', name: 'gpu-def', providerId: 'mock.compute', hardware: 'L4', status: 'running' },
         remoteRunDir: `/content/runs/${runId}`,
         logOffset: 0,
@@ -2853,7 +2853,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
         finishedAt: null,
       };
       const fakeCtx = {
-        pluginId: 'nova.trainer-studio',
+        pluginId: 'stelaxis.trainer-studio',
         runs: {
           getRun: () => runRec,
           appendLog: () => undefined,
@@ -2864,7 +2864,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
           },
         },
         events: {
-          emit: (ev: NovaEvent) => {
+          emit: (ev: StelaxisEvent) => {
             if (ev.type === 'train.artifact.delivered') deliveredEvents.push({ loraFiles: [...ev.loraFiles] });
           },
         },
@@ -2902,7 +2902,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
       expect(driveRes.syncedDrive).toBe(true);
       expect(driveRes.driveWeights).toEqual(['formal_step_0200.safetensors']);
       expect(listFilesRecursive(sandbox.toLocalPath(driveOutputDir))).toEqual(['formal_step_0200.safetensors']);
-      expect(buildDriveSyncScript({ remoteOutputDir, driveOutputDir, reusedSession: false })).toContain('nova_is_model_rel');
+      expect(buildDriveSyncScript({ remoteOutputDir, driveOutputDir, reusedSession: false })).toContain('stelaxis_is_model_rel');
 
       await finishCompletedOrGracefulRun({
         ctx: fakeCtx,
@@ -2923,7 +2923,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
 
       const scan = scanRunLocalArtifacts(runRec);
       expect(scan.latestCheckpoint?.fileName).toBe('formal_step_0200.safetensors');
-      expect(scan.latestCheckpoint?.path).not.toContain('.nova_smoke_');
+      expect(scan.latestCheckpoint?.path).not.toContain('.stelaxis_smoke_');
     },
     45_000,
   );
@@ -2957,7 +2957,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
       expect(world.smokeExecCalls.length).toBe(1);
       expect(world.launchExecCalls.length).toBe(0);
       expect(world.deliveredEvents.length).toBe(0);
-      expect(world.releaseCalls).toBe(1);
+      expect(world.releaseCalls).toBe(0);
       const m1 = r1.metrics as { smokeSummary?: SmokeTestResult; preflightReport?: TrainerPreflightReport };
       expect(m1.smokeSummary?.ok).toBe(false);
       expect(m1.smokeSummary?.oomDetected).toBe(true);

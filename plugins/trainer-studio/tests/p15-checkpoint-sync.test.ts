@@ -10,7 +10,7 @@ import type {
   ComputeSession,
   ExecOptions,
   ExecResult,
-  NovaEvent,
+  StelaxisEvent,
   PluginContext,
   PluginManifest,
   PluginSettingsStore,
@@ -20,7 +20,7 @@ import type {
   ScopedEventBus,
   TrainingEngine,
   TransferOptions,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import {
   computeFileSha256,
   computeWeightFingerprint,
@@ -45,7 +45,7 @@ type CheckpointMetricsView = RunRecord['metrics'] & {
   latestCheckpoint?: string;
 };
 
-type CheckpointSavedEvent = Extract<NovaEvent, { type: 'train.checkpoint.saved' }>;
+type CheckpointSavedEvent = Extract<StelaxisEvent, { type: 'train.checkpoint.saved' }>;
 
 interface RemoteFileEntry {
   content: Buffer;
@@ -87,7 +87,7 @@ interface TestHarness {
   provider: ComputeProvider;
   session: ComputeSession;
   remoteFiles: Map<string, RemoteFileEntry>;
-  emittedEvents: NovaEvent[];
+  emittedEvents: StelaxisEvent[];
   checkpointEvents: () => CheckpointSavedEvent[];
   logs: RunEventRecord[];
   downloadCalls: Array<{ remotePath: string; localPath: string }>;
@@ -228,7 +228,7 @@ function hasForbiddenArchiveStageDir(dir: string): boolean {
   let found = false;
   const walk = (cur: string): void => {
     for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
-      if (ent.name.startsWith('.nova-archive-stage-')) {
+      if (ent.name.startsWith('.stelaxis-archive-stage-')) {
         found = true;
         return;
       }
@@ -263,8 +263,8 @@ function createTestHarness(opts: HarnessOptions = {}): TestHarness {
 
   const enableRemoteProbe = opts.enableRemoteProbe ?? true;
   const remoteFiles = new Map<string, RemoteFileEntry>();
-  const emittedEvents: NovaEvent[] = [];
-  const listeners = new Map<NovaEvent['type'], Set<(ev: NovaEvent) => void>>();
+  const emittedEvents: StelaxisEvent[] = [];
+  const listeners = new Map<StelaxisEvent['type'], Set<(ev: StelaxisEvent) => void>>();
   const logs: RunEventRecord[] = [];
   const downloadCalls: Array<{ remotePath: string; localPath: string }> = [];
   const execCalls: string[] = [];
@@ -284,12 +284,12 @@ function createTestHarness(opts: HarnessOptions = {}): TestHarness {
 
   let storedRun: RunRecord = {
     id: 'run-ckpt-1',
-    pluginId: 'nova.trainer-studio',
+    pluginId: 'stelaxis.trainer-studio',
     kind: 'train',
     title: 'Checkpoint Sync Test Run',
     status: 'running',
     providerId: 'mock.compute',
-    engineId: 'nova.engine-headless-lora',
+    engineId: 'stelaxis.engine-headless-lora',
     session,
     remoteRunDir: '/content/runs/run-ckpt-1',
     logOffset: 0,
@@ -312,10 +312,10 @@ function createTestHarness(opts: HarnessOptions = {}): TestHarness {
       }
     },
     on(type, handler) {
-      const wrapped = (ev: NovaEvent) => {
-        if (ev.type === type) handler(ev as Extract<NovaEvent, { type: typeof type }>);
+      const wrapped = (ev: StelaxisEvent) => {
+        if (ev.type === type) handler(ev as Extract<StelaxisEvent, { type: typeof type }>);
       };
-      const set = listeners.get(type) ?? new Set<(ev: NovaEvent) => void>();
+      const set = listeners.get(type) ?? new Set<(ev: StelaxisEvent) => void>();
       set.add(wrapped);
       listeners.set(type, set);
       return { dispose: () => { set.delete(wrapped); } };
@@ -396,7 +396,7 @@ function createTestHarness(opts: HarnessOptions = {}): TestHarness {
   };
 
   const manifest: PluginManifest = {
-    id: 'nova.trainer-studio',
+    id: 'stelaxis.trainer-studio',
     name: 'Trainer Studio',
     version: '2.0.0',
     apiVersion: '2',
@@ -413,7 +413,7 @@ function createTestHarness(opts: HarnessOptions = {}): TestHarness {
   };
 
   const ctx: PluginContext = {
-    pluginId: 'nova.trainer-studio',
+    pluginId: 'stelaxis.trainer-studio',
     manifest,
     rootDir,
     dataDir: path.join(rootDir, 'data'),
@@ -571,7 +571,7 @@ describe('P15 checkpointSync — 独立非作者故障优先与正常路径核�
         observedStagePaths.push(localPath);
         expect(path.dirname(localPath)).toBe(h.stageDir);
         expect(localPath.endsWith('.part')).toBe(true);
-        expect(localPath).not.toContain('.nova-archive-stage-');
+        expect(localPath).not.toContain('.stelaxis-archive-stage-');
 
         if (remotePath.endsWith('last.safetensors') && entry?.content === v2Buf) {
           // 模拟写半截后云卡突然断开
@@ -759,7 +759,7 @@ describe('P15 checkpointSync — 独立非作者故障优先与正常路径核�
         fs.writeFileSync(localPath, entry.content);
       },
       onExec: async (script) => {
-        // 对 silent_missing 模拟 probe 不可用（无 NOVA_CKPT_META），验证落盘后缺失拦截
+        // 对 silent_missing 模拟 probe 不可用（无 STELAXIS_CKPT_META），验证落盘后缺失拦截
         if (script.includes('silent_missing.safetensors')) {
           return { ok: true, exitCode: 0, stdout: '', stderr: '' };
         }

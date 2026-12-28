@@ -73,7 +73,7 @@ function updateStack(entry: OverlayEntry, open: boolean): void {
   if (open) stack.push(entry);
 
   for (const [index, layer] of stack.entries()) {
-    const wrapper = layer.options.containerRef.current?.closest?.<HTMLElement>('[data-nova-overlay]');
+    const wrapper = layer.options.containerRef.current?.closest?.<HTMLElement>('[data-stelaxis-overlay]');
     wrapper?.style?.setProperty?.('z-index', String(100 + index));
   }
 
@@ -146,9 +146,9 @@ function isBlockedEnter(target: EventTarget | null): boolean {
 
 function findCancel(root: HTMLElement): HTMLElement | null {
   const buttons = [...root.querySelectorAll<HTMLButtonElement>('button')].filter(navigable);
-  return buttons.find((button) => button.hasAttribute('data-nova-cancel'))
+  return buttons.find((button) => button.hasAttribute('data-stelaxis-cancel'))
     ?? buttons.find((button) => (button.textContent ?? '').trim() === '取消')
-    ?? buttons.find((button) => button.hasAttribute('data-nova-dismiss'))
+    ?? buttons.find((button) => button.hasAttribute('data-stelaxis-dismiss'))
     ?? null;
 }
 
@@ -216,8 +216,8 @@ function useDialog({
       role="dialog"
       aria-modal="true"
       aria-label={title}
-      data-nova-overlay=""
-      className={`nova-overlay fixed inset-0 flex ${drawer ? 'justify-end' : 'items-center justify-center p-4'}`}
+      data-stelaxis-overlay=""
+      className={`stelaxis-overlay fixed inset-0 flex ${drawer ? 'justify-end' : 'items-center justify-center p-4'}`}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) close();
       }}
@@ -226,27 +226,27 @@ function useDialog({
         ref={panel as RefObject<HTMLDivElement>}
         tabIndex={-1}
         style={{
-          background: 'var(--nova-surface-elevated)',
-          borderColor: 'var(--nova-border)',
-          boxShadow: 'var(--nova-shadow-md)',
+          background: 'var(--stelaxis-surface-elevated)',
+          borderColor: 'var(--stelaxis-border)',
+          boxShadow: 'var(--stelaxis-shadow-md)',
         }}
-        className={`flex w-full min-w-0 flex-col outline-none ${drawer ? 'h-full max-w-[380px] border-l' : `nova-modal-panel rounded-2xl border ${maxWidthClass}`}`}
+        className={`flex w-full min-w-0 flex-col outline-none ${drawer ? 'h-full max-w-[380px] border-l' : `stelaxis-modal-panel rounded-2xl border ${maxWidthClass}`}`}
       >
         <div
-          style={{ borderColor: 'var(--nova-border)' }}
+          style={{ borderColor: 'var(--stelaxis-border)' }}
           className="flex shrink-0 items-center justify-between gap-3 border-b px-5 py-3.5"
         >
           <div className="min-w-0 [overflow-wrap:anywhere]">
             <h3 className="text-sm font-semibold">{title}</h3>
-            {drawer && subtitle && <p className="mt-0.5 text-xs" style={{ color: 'var(--nova-text-secondary)' }}>{subtitle}</p>}
+            {drawer && subtitle && <p className="mt-0.5 text-xs" style={{ color: 'var(--stelaxis-text-secondary)' }}>{subtitle}</p>}
           </div>
           <button
             type="button"
-            data-nova-dismiss=""
+            data-stelaxis-dismiss=""
             disabled={closeDisabled}
             onClick={close}
             aria-label={drawer ? '关闭检查器' : '关闭弹窗'}
-            className="nova-overlay-close inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition"
+            className="stelaxis-overlay-close inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition"
           >
             <X className="h-4 w-4" />
           </button>

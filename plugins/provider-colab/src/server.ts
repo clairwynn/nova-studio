@@ -1,128 +1,12 @@
-import { defineServerPlugin, type ComputeProvider, type ComputeSession, type PluginContext } from '@nova/plugin-sdk';
+import { defineServerPlugin, type PluginContext } from '@stelaxis/plugin-sdk';
 import { WslColabDriver, type ColabDriver } from './driver.js';
-import { ComputeSessionChangedError } from './costGuard.js';
-import { ColabLedgerStore, type ColabDefaults } from './ledger.js';
-import { formatPendingAllocationBlockError, listPendingAllocations, type PendingAllocationRecord } from './pendingAllocStore.js';
-import { isExplicitNonG4Hardware, isG4Tier } from './provisionerGuards.js';
+import type { ColabDefaults } from './ledger.js';
+import { createColabComputeProvider } from './computeProvider.js';
+import { claimManualSession } from './sessionOwnership.js';
 import { optionalAccountId, parseStartSessionPayload } from './routeValidators.js';
 import { registerCoreAndAccountRoutes } from './serverRoutes.js';
 import { assertOptionalHealthPath, isValidSessionName, parseFiniteNumber } from './validators.js';
-
-export const G4_AUTO_RELEASE_PROTECTED_CODE = 'G4_AUTO_RELEASE_PROTECTED';
-
-export class G4ReleaseProtectedError extends Error {
-  readonly code = G4_AUTO_RELEASE_PROTECTED_CODE;
-  readonly sessionName: string;
-  readonly endpoint?: string;
-  readonly accountId?: string;
-  constructor(session: Pick<ComputeSession, 'name' | 'endpoint' | 'accountId' | 'hardware' | 'gpuName'>) {
-    const label = session.endpoint ? `${session.name}（${session.endpoint}）` : session.name;
-    super(`已触发 G4 提供方自动释放保护：拒绝通过自动 release() 停卡或释放 G4 会话 ${label}；如需停卡请通过人工手动停卡路由 POST /stop 确认执行`);
-    this.name = 'G4ReleaseProtectedError';
-    this.sessionName = session.name;
-    this.endpoint = session.endpoint;
-    this.accountId = session.accountId;
-  }
-}
-
-type ReleaseSessionRef = Pick<ComputeSession, 'name' | 'endpoint' | 'accountId' | 'hardware' | 'gpuName'>;
-
-function findMatchingPendingForRelease(ledger: ColabLedgerStore, session: ReleaseSessionRef, allowUnknownG4: boolean): PendingAllocationRecord | null {
-  const accId = session.accountId?.trim() || undefined, ep = session.endpoint?.trim() || undefined, name = session.name?.trim() || undefined;
-  if (!ep && !name) return null;
-  let fallbackUnknownG4: PendingAllocationRecord | null = null;
-  const all = listPendingAllocations(ledger);
-  for (let i = all.length - 1; i >= 0; i -= 1) {
-    const p = all[i]!;
-    if (accId && p.accountId !== accId) continue;
-    if ((ep && p.endpoint === ep) || (name && (p.sessionName === name || p.endpoint === name))) return p;
-    if (allowUnknownG4 && !fallbackUnknownG4 && p.endpoint === null && isG4Tier(p.hardware)) fallbackUnknownG4 = p;
-  }
-  return fallbackUnknownG4;
-}
-
-function inspectPersistedReleaseGuard(session: ReleaseSessionRef, dataDir?: string): { isG4: boolean; pending: PendingAllocationRecord | null } {
-  if (!dataDir) return { isG4: false, pending: null };
-  try {
-    const ledger = new ColabLedgerStore(dataDir);
-    const accId = session.accountId?.trim() || undefined;
-    const keys = Array.from(new Set([session.endpoint?.trim(), session.name?.trim()].filter((k): k is string => Boolean(k))));
-    let isG4 = false, managedNonG4 = false;
-    for (const key of keys) {
-      const managed = ledger.getManaged(key, accId);
-      if (!managed) continue;
-      if (isG4Tier(managed.hardware, managed.gpuName)) { isG4 = true; break; }
-      managedNonG4 = true;
-    }
-    const pending = findMatchingPendingForRelease(ledger, session, !managedNonG4 && !isExplicitNonG4Hardware(session.hardware, session.gpuName));
-    if (pending && isG4Tier(pending.hardware)) isG4 = true;
-    return { isG4, pending };
-  } catch { return { isG4: false, pending: null }; }
-}
-
-export function isProtectedG4ReleaseSession(session: ReleaseSessionRef, dataDir?: string): boolean {
-  if (isG4Tier(session.hardware, session.gpuName)) return true;
-  return inspectPersistedReleaseGuard(session, dataDir).isG4;
-}
-
-export function createColabComputeProvider(
-  ctx: Pick<PluginContext, 'pluginId' | 'events'> & { dataDir?: string },
-  driver: ColabDriver,
-): ComputeProvider {
-  return {
-    id: ctx.pluginId,
-    displayName: 'Google Colab（星枢原生引擎）',
-    supportsAccountBoundAcquire: true,
-    getOverview: async (o) => {
-      const knownEmpty = o?.bypassCache && driver.getKnownEmptySessionsOverview?.();
-      return knownEmpty || driver.getOverview(Boolean(o?.bypassCache));
-    },
-    switchAccount: async (accountId) => {
-      try {
-        const acc = await driver.switchAccount(accountId);
-        return { ok: true, message: `已切换至账号 ${acc.email}` };
-      } catch (err) {
-        return { ok: false, message: err instanceof Error ? err.message : String(err) };
-      }
-    },
-    checkHealth: () => driver.checkHealth(),
-    acquire: (req, onEvent, signal) => driver.acquire(req, onEvent, signal),
-    releaseConfirmedSession: driver.stopConfirmedSession ? async (request) => {
-      const { session } = request;
-      const persisted = inspectPersistedReleaseGuard(session, ctx.dataDir);
-      if (session.unmanaged || session.reused || isG4Tier(session.hardware, session.gpuName) || persisted.isG4 || persisted.pending) {
-        throw new ComputeSessionChangedError();
-      }
-      await driver.stopConfirmedSession!(request);
-    } : undefined,
-    release: async (session) => {
-      const persisted = inspectPersistedReleaseGuard(session, ctx.dataDir);
-      if (isG4Tier(session.hardware, session.gpuName) || persisted.isG4) {
-        const err = new G4ReleaseProtectedError(session);
-        ctx.events.emit({ type: 'notification', level: 'warning', title: `已拦截 G4 自动释放：${session.name}`, body: err.message });
-        throw err;
-      }
-      if (persisted.pending) {
-        const msg = formatPendingAllocationBlockError(persisted.pending, session.accountId);
-        ctx.events.emit({ type: 'notification', level: 'warning', title: `已拦截待核清会话自动释放：${session.name}`, body: msg });
-        throw new Error(msg);
-      }
-      return driver.stopSession(session, 'user');
-    },
-    extend: async (session) => {
-      const res = await driver.extendSession(session.endpoint || session.name, session.accountId, undefined, 'sliding');
-      return { ok: res.ok, message: res.message };
-    },
-    exec: (session, script, opts) => driver.exec(session, script, opts, 'bash'),
-    uploadFile: (s, l, r, t) => driver.uploadFile(s, l, r, t),
-    downloadFile: (s, r, l, t) => driver.downloadFile(s, r, l, t),
-    packAndUploadDir: (s, l, r, t) => driver.packAndUploadDir(s, l, r, t),
-    downloadAndExtractDir: (s, r, l, t) => driver.downloadAndExtractDir(s, r, l, t),
-    mountStorage: (s, req, hooks) => driver.mountStorage(s, req, hooks),
-    openPortForward: (s, rp, lp, hp) => driver.openPortForward(s, rp, lp, hp),
-    closePortForward: (lp) => driver.closePortForward(lp),
-  };
-}
+export * from './computeProvider.js';
 
 export function registerColabRoutes(ctx: PluginContext, driver: ColabDriver): void {
   registerCoreAndAccountRoutes(ctx, driver);
@@ -137,7 +21,12 @@ export function registerColabRoutes(ctx: PluginContext, driver: ColabDriver): vo
       }
       const pre = await driver.validateStartRequest(startReq);
       if (!pre.ok) return { status: pre.status, body: { ok: false, error: pre.error } };
-      void driver.acquire(startReq, () => {})
+      const claim = startReq.reuseSession
+        ? await claimManualSession(ctx, driver, { name: startReq.reuseSession, accountId: startReq.expectedAccountId }, '复用会话')
+        : { ok: true as const, lock: undefined, session: undefined };
+      if (!claim.ok) return { status: claim.status, body: claim.body };
+      const approved = claim.session ? { ...startReq, expectedAccountId: claim.session.accountId, reuseSession: claim.session.endpoint } : startReq;
+      void driver.acquire(approved, () => {})
         .then((sess) => {
           ctx.events.emit({
             type: 'notification', level: 'success', title: `云卡已就绪：${sess.name}`,
@@ -146,7 +35,7 @@ export function registerColabRoutes(ctx: PluginContext, driver: ColabDriver): vo
         })
         .catch((err) => {
           ctx.events.emit({ type: 'notification', level: 'error', title: '开卡未成功', body: err instanceof Error ? err.message : String(err) });
-        });
+        }).finally(() => claim.lock?.dispose());
       return { body: { ok: true, started: true } };
     },
   });
@@ -169,7 +58,14 @@ export function registerColabRoutes(ctx: PluginContext, driver: ColabDriver): vo
       try { accountId = optionalAccountId(body.accountId); } catch (err) {
         return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
       }
-      await driver.stopSession({ name: sessionName || endpoint, endpoint: endpoint || undefined, accountId }, 'user');
+      const target = { name: sessionName || endpoint, endpoint: endpoint || undefined, accountId };
+      const claim = await claimManualSession(ctx, driver, target, '手动停卡');
+      if (!claim.ok) return { status: claim.status, body: claim.body };
+      try {
+        await driver.stopSession(claim.session ?? target, 'user');
+      } finally {
+        await claim.lock?.dispose();
+      }
       return { body: { ok: true } };
     },
   });

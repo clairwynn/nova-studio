@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import type { CachedModelEntry, ModelAssetSource } from '@nova/plugin-sdk';
+import type { CachedModelEntry, ModelAssetSource } from '@stelaxis/plugin-sdk';
 import { CloudSourceTypeSchema, DEFAULT_REMOTE_CACHE_DIR, type CloudSourceType } from './types.js';
 import {
   SourceValidationError,

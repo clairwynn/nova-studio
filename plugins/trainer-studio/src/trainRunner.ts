@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import {
   isTerminalRunStatus, VALID_GPU_TIERS,
   type ComputeProvider, type GpuTier, type PluginContext, type RunRecord, type TrainingWorkloadStartOptions,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { INTERNAL_RESUME_FINGERPRINT_KEY, validateResumeCheckpointFile, type WeightFingerprint } from './artifactPolicy.js';
 import { resolveEngineProfile } from './datasetHealth.js';
 import { resolveTrainingDataset } from './trainingDataset.js';
@@ -245,7 +245,7 @@ export function createTrainStartController(
             providerId: provider.id, engineId: engine.id, session: null, remoteRunDir,
             config: {
               ...effectiveBody, ...rc, extraConfig, useDrive: effectiveUseDrive, jobName: safeJobName, localOutputDir, driveOutputDir,
-              __novaStorageProviderId: modelSource.favorite ? modelSource.storageProvider?.id : undefined,
+              __stelaxisStorageProviderId: modelSource.favorite ? modelSource.storageProvider?.id : undefined,
               autoStop: effectiveAutoStop, autoStopOnFinish: effectiveAutoStop, enableSmokeTest: effectiveEnableSmokeTest, protectedG4,
               ...(body.reuseSession ? { reuseSession: body.reuseSession } : {}), ...(queueId ? { queueId } : {}),
               ...(autoRelayOnDisconnect !== undefined ? { autoRelayOnDisconnect } : {}),

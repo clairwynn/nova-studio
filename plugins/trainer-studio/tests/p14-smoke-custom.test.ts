@@ -14,7 +14,7 @@ import type {
   Disposable,
   ExecOptions,
   ExecResult,
-  NovaEvent,
+  StelaxisEvent,
   PluginContext,
   PluginManifest,
   PluginRouteDefinition,
@@ -28,7 +28,7 @@ import type {
   TrainingEngine,
   TrainJobSpec,
   WorkflowAutomationPort,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import {
   INTERNAL_SMOKE_PROBE_ID_KEY,
   SMOKE_RESULT_PREFIX,
@@ -41,10 +41,10 @@ import { executeCloudSmokeTest } from '../src/smokeTest.js';
 import { recipeToSyntheticProfile } from '../src/validator.js';
 import trainerPlugin from '../src/server.js';
 
-const TMP_PREFIX = 'nova-p14-custom-e2e-';
+const TMP_PREFIX = 'stelaxis-p14-custom-e2e-';
 const TRAINER_PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WORKSPACE_PLUGINS_ROOT = path.resolve(TRAINER_PLUGIN_ROOT, '..');
-const CUSTOM_ENGINE_ID = 'nova.engine-custom-script';
+const CUSTOM_ENGINE_ID = 'stelaxis.engine-custom-script';
 const CUSTOM_PROFILE_ID = 'custom-script-default';
 const TEST_HF_SECRET = 'hf_FakeCustomSmokeSecretToken_9876543210';
 
@@ -151,7 +151,7 @@ async function loadRealSiblingPlugin(dirName: string): Promise<{
 }> {
   const rootDir = path.join(WORKSPACE_PLUGINS_ROOT, dirName);
   const manifest = JSON.parse(
-    fs.readFileSync(path.join(rootDir, 'nova.plugin.json'), 'utf8'),
+    fs.readFileSync(path.join(rootDir, 'stelaxis.plugin.json'), 'utf8'),
   ) as PluginManifest;
   const entryPath = path.join(rootDir, 'src', 'server.ts');
   const loaded = (await import(pathToFileURL(entryPath).href)) as { default: PluginServerModule };
@@ -162,7 +162,7 @@ function buildPythonShimBootstrapCode(): string {
   return [
     'import os, runpy, sys, types',
     'assert sys.flags.isolated == 1 and sys.flags.no_site == 1, "python must run with -I -S"',
-    'mode = os.environ.get("NOVA_TEST_PY_MODE", "no_torch")',
+    'mode = os.environ.get("STELAXIS_TEST_PY_MODE", "no_torch")',
     'if mode in ("cuda_false", "cuda_ok"):',
     '    gib = 1024 ** 3',
     '    state = {"alloc": 0, "reserved": 0}',
@@ -211,7 +211,7 @@ function buildPythonShimBootstrapCode(): string {
     '    torch_mod.randn = _make_tensor',
     '    torch_mod.zeros = _make_tensor',
     '    torch_mod.ones = _make_tensor',
-    '    torch_mod._nova_record_step_mem = _record_step',
+    '    torch_mod._stelaxis_record_step_mem = _record_step',
     '    sys.modules["torch"] = torch_mod',
     'args = list(sys.argv[1:])',
     'while args and args[0] in ("-I", "-S", "-u", "-B", "-E", "-s"):',
@@ -239,7 +239,7 @@ function buildPythonShimBash(bootPyPath: string): string {
   const qBoot = shQuote(toSlashPath(bootPyPath));
   return [
     '#!/usr/bin/env bash',
-    'if [ "${NOVA_TEST_PY_MODE:-no_torch}" = "no_torch" ]; then',
+    'if [ "${STELAXIS_TEST_PY_MODE:-no_torch}" = "no_torch" ]; then',
     `  exec ${qPy} -I -S "$@"`,
     'else',
     `  exec ${qPy} -I -S ${qBoot} "$@"`,
@@ -274,10 +274,10 @@ function isSmokeShellScript(script: string): boolean {
   if (isLaunchShellCommand(script)) return false;
   return (
     script.includes(SMOKE_RESULT_PREFIX) ||
-    script.includes('NOVA_SMOKE_ID') ||
-    script.includes('NOVA_SMOKE_MODE') ||
-    script.includes('.nova_smoke_') ||
-    script.includes('NOVA_SMOKE_TEST_OK') ||
+    script.includes('STELAXIS_SMOKE_ID') ||
+    script.includes('STELAXIS_SMOKE_MODE') ||
+    script.includes('.stelaxis_smoke_') ||
+    script.includes('STELAXIS_SMOKE_TEST_OK') ||
     script.includes('[smoke]')
   );
 }
@@ -495,7 +495,7 @@ function createSandboxComputeHarness(rootDir: string, initial: Partial<MockCompu
       env: {
         ...process.env,
         PATH: mergedPath,
-        NOVA_TEST_PY_MODE: behavior.pyMode,
+        STELAXIS_TEST_PY_MODE: behavior.pyMode,
         ...(behavior.extraBashEnv ?? {}),
         ...extraEnv,
       },
@@ -634,7 +634,7 @@ function createSandboxComputeHarness(rootDir: string, initial: Partial<MockCompu
         return res;
       }
 
-      if (script.includes('NOVA_POLL:')) {
+      if (script.includes('STELAXIS_POLL:')) {
         const remoteRunDir = extractRunDirFromScript(script);
         if (!remoteRunDir) {
           return { ok: false, exitCode: 1, stdout: '', stderr: 'Cannot locate remoteRunDir in poll script' };
@@ -654,7 +654,7 @@ function createSandboxComputeHarness(rootDir: string, initial: Partial<MockCompu
           chunk: fullLog,
           partial: false,
         };
-        return { ok: true, exitCode: 0, stdout: `NOVA_POLL:${JSON.stringify(payload)}`, stderr: '' };
+        return { ok: true, exitCode: 0, stdout: `STELAXIS_POLL:${JSON.stringify(payload)}`, stderr: '' };
       }
 
       return { ok: true, exitCode: 0, stdout: 'install-ok\n', stderr: '' };
@@ -719,7 +719,7 @@ async function createCustomSmokeE2EWorld(opts: {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
   const appDataRoot = path.join(rootDir, 'app-data');
   const datasetsRoot = path.join(appDataRoot, 'datasets');
-  const trainerDataDir = path.join(appDataRoot, 'plugins', 'nova.trainer-studio');
+  const trainerDataDir = path.join(appDataRoot, 'plugins', 'stelaxis.trainer-studio');
   const customEngineDataDir = path.join(appDataRoot, 'plugins', CUSTOM_ENGINE_ID);
   fs.mkdirSync(datasetsRoot, { recursive: true });
   fs.mkdirSync(trainerDataDir, { recursive: true });
@@ -771,7 +771,7 @@ async function createCustomSmokeE2EWorld(opts: {
     listWorkflowPorts: () => Array.from(workflowPorts.values()),
   };
 
-  const listeners = new Map<NovaEvent['type'], Set<(ev: NovaEvent) => void>>();
+  const listeners = new Map<StelaxisEvent['type'], Set<(ev: StelaxisEvent) => void>>();
   const deliveredEvents: Array<{ runId: string; jobName: string; loraFiles: string[] }> = [];
   const events: ScopedEventBus = {
     emit(ev) {
@@ -785,10 +785,10 @@ async function createCustomSmokeE2EWorld(opts: {
       for (const fn of listeners.get(ev.type) ?? []) fn(ev);
     },
     on(type, handler) {
-      const wrapped = (ev: NovaEvent) => {
-        if (ev.type === type) handler(ev as Extract<NovaEvent, { type: typeof type }>);
+      const wrapped = (ev: StelaxisEvent) => {
+        if (ev.type === type) handler(ev as Extract<StelaxisEvent, { type: typeof type }>);
       };
-      const set = listeners.get(type) ?? new Set<(ev: NovaEvent) => void>();
+      const set = listeners.get(type) ?? new Set<(ev: StelaxisEvent) => void>();
       set.add(wrapped);
       listeners.set(type, set);
       return { dispose: () => { set.delete(wrapped); } };
@@ -921,7 +921,7 @@ async function createCustomSmokeE2EWorld(opts: {
   );
 
   const trainerManifest = JSON.parse(
-    fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'nova.plugin.json'), 'utf8'),
+    fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'stelaxis.plugin.json'), 'utf8'),
   ) as PluginManifest;
   await trainerPlugin.activate(makePluginCtx(trainerManifest, TRAINER_PLUGIN_ROOT, trainerDataDir, trainerRoutes));
 
@@ -1001,18 +1001,18 @@ function buildFormalWeightPythonScript(opts: {
   return [
     'import json, os, pathlib, sys',
     'assert sys.flags.isolated == 1 and sys.flags.no_site == 1, "formal train must run under python -I -S"',
-    `out_dir = pathlib.Path(os.environ["NOVA_OUTPUT_DIR"])`,
+    `out_dir = pathlib.Path(os.environ["STELAXIS_OUTPUT_DIR"])`,
     'out_dir.mkdir(parents=True, exist_ok=True)',
     ...(opts.markerFilePath
       ? [`pathlib.Path(${JSON.stringify(toSlashPath(opts.markerFilePath))}).write_text("FORMAL_CUSTOM_SCRIPT_RAN", encoding="utf-8")`]
       : []),
     ...(opts.auditFilePath
       ? [
-          `run_dir = pathlib.Path(os.environ["NOVA_RUN_DIR"])`,
-          'smoke_leftovers = [p.name for p in run_dir.glob(".nova_smoke_*")] if run_dir.exists() else []',
+          `run_dir = pathlib.Path(os.environ["STELAXIS_RUN_DIR"])`,
+          'smoke_leftovers = [p.name for p in run_dir.glob(".stelaxis_smoke_*")] if run_dir.exists() else []',
           `audit = {`,
-          '    "outputDir": os.environ.get("NOVA_OUTPUT_DIR", ""),',
-          '    "smokeMode": os.environ.get("NOVA_SMOKE_MODE", ""),',
+          '    "outputDir": os.environ.get("STELAXIS_OUTPUT_DIR", ""),',
+          '    "smokeMode": os.environ.get("STELAXIS_SMOKE_MODE", ""),',
           '    "smokeLeftovers": smoke_leftovers,',
           ...(opts.expectHfSecret
             ? [`    "hfTokenMatched": os.environ.get("HF_TOKEN", "") == ${JSON.stringify(opts.expectHfSecret)},`]
@@ -1021,10 +1021,10 @@ function buildFormalWeightPythonScript(opts: {
           `pathlib.Path(${JSON.stringify(toSlashPath(opts.auditFilePath))}).write_text(json.dumps(audit, indent=2), encoding="utf-8")`,
         ]
       : []),
-    'print("__NOVA_TELEMETRY__ " + json.dumps({"step": 1, "totalSteps": 2, "loss": 0.245, "speedText": "1.1s/it"}), flush=True)',
+    'print("__STELAXIS_TELEMETRY__ " + json.dumps({"step": 1, "totalSteps": 2, "loss": 0.245, "speedText": "1.1s/it"}), flush=True)',
     `weight_path = out_dir / ${JSON.stringify(opts.outputFileName)}`,
     `weight_path.write_bytes(bytes.fromhex(${JSON.stringify(safeBytesHex)}))`,
-    'print("__NOVA_TELEMETRY__ " + json.dumps({"step": 2, "totalSteps": 2, "loss": 0.082, "checkpointPath": str(weight_path).replace("\\\\", "/")}), flush=True)',
+    'print("__STELAXIS_TELEMETRY__ " + json.dumps({"step": 2, "totalSteps": 2, "loss": 0.082, "checkpointPath": str(weight_path).replace("\\\\", "/")}), flush=True)',
     '',
   ].join('\n');
 }
@@ -1041,7 +1041,7 @@ function buildControlledOneStepSmokePython(opts: {
     'assert torch.cuda.is_available(), "CUDA unavailable inside controlled smoke"',
     't0 = time.monotonic()',
     'torch.cuda.reset_peak_memory_stats(0)',
-    'out_dir = pathlib.Path(os.environ["NOVA_OUTPUT_DIR"])',
+    'out_dir = pathlib.Path(os.environ["STELAXIS_OUTPUT_DIR"])',
     'out_dir.mkdir(parents=True, exist_ok=True)',
     ...(opts.writeScratchInSmokeOut
       ? ['(out_dir / "smoke_scratch_temp.txt").write_text("TEMP_SMOKE_ONLY", encoding="utf-8")']
@@ -1049,14 +1049,14 @@ function buildControlledOneStepSmokePython(opts: {
     'audit = {',
     '    "isolated": sys.flags.isolated,',
     '    "noSite": sys.flags.no_site,',
-    '    "runId": os.environ.get("NOVA_RUN_ID", ""),',
-    '    "smokeMode": os.environ.get("NOVA_SMOKE_MODE", ""),',
-    '    "smokeId": os.environ.get("NOVA_SMOKE_ID", ""),',
-    '    "outputDir": os.environ.get("NOVA_OUTPUT_DIR", ""),',
-    '    "steps": os.environ.get("NOVA_STEPS", ""),',
-    '    "saveEvery": os.environ.get("NOVA_SAVE_EVERY", ""),',
-    '    "disableSampling": os.environ.get("NOVA_DISABLE_SAMPLING", ""),',
-    '    "gracefulStopFile": os.environ.get("NOVA_GRACEFUL_STOP_FILE", ""),',
+    '    "runId": os.environ.get("STELAXIS_RUN_ID", ""),',
+    '    "smokeMode": os.environ.get("STELAXIS_SMOKE_MODE", ""),',
+    '    "smokeId": os.environ.get("STELAXIS_SMOKE_ID", ""),',
+    '    "outputDir": os.environ.get("STELAXIS_OUTPUT_DIR", ""),',
+    '    "steps": os.environ.get("STELAXIS_STEPS", ""),',
+    '    "saveEvery": os.environ.get("STELAXIS_SAVE_EVERY", ""),',
+    '    "disableSampling": os.environ.get("STELAXIS_DISABLE_SAMPLING", ""),',
+    '    "gracefulStopFile": os.environ.get("STELAXIS_GRACEFUL_STOP_FILE", ""),',
     '}',
     `pathlib.Path(${JSON.stringify(toSlashPath(opts.auditFilePath))}).write_text(json.dumps(audit, indent=2), encoding="utf-8")`,
     ...(opts.mode === 'one_step_ok'
@@ -1068,15 +1068,15 @@ function buildControlledOneStepSmokePython(opts: {
           'time.sleep(0.02)',
           'dur = max(0.02, round(time.monotonic() - t0, 4))',
           'peak_gb = round(max(torch.cuda.max_memory_allocated(0), torch.cuda.max_memory_reserved(0)) / (1024 ** 3), 2)',
-          'start_step = int(os.environ.get("NOVA_SMOKE_RESUME_STEP", "0") or "0")',
+          'start_step = int(os.environ.get("STELAXIS_SMOKE_RESUME_STEP", "0") or "0")',
           'end_step = start_step + 1',
           'rec = {',
           '    "version": 1,',
           '    "kind": "one_step_train",',
           '    "status": "ok",',
-          '    "engine": "nova.engine-custom-script",',
-          '    "runId": os.environ.get("NOVA_RUN_ID", ""),',
-          '    "probeId": os.environ.get("NOVA_SMOKE_ID", ""),',
+          '    "engine": "stelaxis.engine-custom-script",',
+          '    "runId": os.environ.get("STELAXIS_RUN_ID", ""),',
+          '    "probeId": os.environ.get("STELAXIS_SMOKE_ID", ""),',
           '    "cuda": True,',
           '    "executedSteps": 1,',
           '    "startStep": start_step,',
@@ -1084,10 +1084,10 @@ function buildControlledOneStepSmokePython(opts: {
           '    "peakVramGb": peak_gb,',
           '    "peakVramSource": "cuda_max_memory",',
           '    "stepDurationSec": dur,',
-          '    "isolatedOutputDir": os.environ.get("NOVA_OUTPUT_DIR", ""),',
+          '    "isolatedOutputDir": os.environ.get("STELAXIS_OUTPUT_DIR", ""),',
           '    "savedCheckpoints": 0,',
           '}',
-          'print("__NOVA_TELEMETRY__ " + json.dumps({"step": end_step, "totalSteps": end_step, "loss": 0.125}), flush=True)',
+          'print("__STELAXIS_TELEMETRY__ " + json.dumps({"step": end_step, "totalSteps": end_step, "loss": 0.125}), flush=True)',
           `print(${JSON.stringify(SMOKE_RESULT_PREFIX)} + " " + json.dumps(rec), flush=True)`,
         ]
       : [
@@ -1095,15 +1095,15 @@ function buildControlledOneStepSmokePython(opts: {
           '    "version": 1,',
           '    "kind": "env_check",',
           '    "status": "ok",',
-          '    "engine": "nova.engine-custom-script",',
-          '    "runId": os.environ.get("NOVA_RUN_ID", ""),',
-          '    "probeId": os.environ.get("NOVA_SMOKE_ID", ""),',
+          '    "engine": "stelaxis.engine-custom-script",',
+          '    "runId": os.environ.get("STELAXIS_RUN_ID", ""),',
+          '    "probeId": os.environ.get("STELAXIS_SMOKE_ID", ""),',
           '    "cuda": True,',
           '    "executedSteps": 0,',
-          '    "isolatedOutputDir": os.environ.get("NOVA_OUTPUT_DIR", ""),',
+          '    "isolatedOutputDir": os.environ.get("STELAXIS_OUTPUT_DIR", ""),',
           '    "savedCheckpoints": 0,',
           '}',
-          'print("__NOVA_TELEMETRY__ " + json.dumps({"step": 0, "totalSteps": 1000}), flush=True)',
+          'print("__STELAXIS_TELEMETRY__ " + json.dumps({"step": 0, "totalSteps": 1000}), flush=True)',
           `print(${JSON.stringify(SMOKE_RESULT_PREFIX)} + " " + json.dumps(rec), flush=True)`,
         ]),
     '',
@@ -1156,7 +1156,7 @@ async function registerControlledTemplate(
 
 describe('0033 P14 custom-engine smoke E2E (isolated python -I -S + Git Bash)', () => {
   describe('1. Controller original cases: missing torch, CUDA unavailable, step=0 all blocked with GPU release guard', () => {
-    it('blocks missing torch (pure python -I -S) end-to-end: zero launch, zero smokeSeen, L4 released once', async () => {
+    it('blocks missing torch (pure python -I -S) end-to-end: zero launch, zero smokeSeen, L4 retained', async () => {
       const world = await createCustomSmokeE2EWorld({ computeBehavior: { pyMode: 'no_torch' } });
       const smokeAuditPath = path.join(world.rootDir, 'missing-torch-audit.json');
       const smokePyPath = path.join(world.rootDir, 'controlled_smoke_ok.py');
@@ -1186,14 +1186,14 @@ describe('0033 P14 custom-engine smoke E2E (isolated python -I -S + Git Bash)', 
 
       const metrics = terminal.metrics as SmokeRunMetrics;
       expect(metrics.smokeSummary?.ok).toBe(false);
-      expect(world.compute.releaseCalls).toBe(1);
-      expect(world.compute.releasedSessions[0]?.hardware).toBe('L4');
+      expect(world.compute.releaseCalls).toBe(0);
+      expect(world.compute.releasedSessions).toEqual([]);
 
       const catalog = await world.invokeTrainer<{ smokeSeenProfileIds?: string[] }>('GET', '/catalog');
       expect(catalog.body.smokeSeenProfileIds ?? []).not.toContain(CUSTOM_PROFILE_ID);
     }, 30_000);
 
-    it('blocks CUDA unavailable (torch.cuda.is_available() == False) end-to-end: zero launch, zero smokeSeen, L4 released once', async () => {
+    it('blocks CUDA unavailable (torch.cuda.is_available() == False) end-to-end: zero launch, zero smokeSeen, L4 retained', async () => {
       const world = await createCustomSmokeE2EWorld({ computeBehavior: { pyMode: 'cuda_false' } });
       const smokeAuditPath = path.join(world.rootDir, 'cuda-false-audit.json');
       const smokePyPath = path.join(world.rootDir, 'controlled_smoke_cuda_false.py');
@@ -1221,13 +1221,13 @@ describe('0033 P14 custom-engine smoke E2E (isolated python -I -S + Git Bash)', 
 
       const metrics = terminal.metrics as SmokeRunMetrics;
       expect(metrics.smokeSummary?.ok).toBe(false);
-      expect(world.compute.releaseCalls).toBe(1);
+      expect(world.compute.releaseCalls).toBe(0);
 
       const catalog = await world.invokeTrainer<{ smokeSeenProfileIds?: string[] }>('GET', '/catalog');
       expect(catalog.body.smokeSeenProfileIds ?? []).not.toContain(CUSTOM_PROFILE_ID);
     }, 30_000);
 
-    it('blocks step=0 (both 0032 controller customOut and zero-step controlled script) with zero launch, zero smokeSeen, L4 released once', async () => {
+    it('blocks step=0 (both 0032 controller customOut and zero-step controlled script) with zero launch, zero smokeSeen, L4 retained', async () => {
       const world = await createCustomSmokeE2EWorld({ computeBehavior: { pyMode: 'cuda_ok' } });
       const engine = world.registry.getTrainingEngine(CUSTOM_ENGINE_ID)!;
       const runCtx: RemoteTrainContext = {
@@ -1270,7 +1270,7 @@ describe('0033 P14 custom-engine smoke E2E (isolated python -I -S + Git Bash)', 
             exitCode: 0,
             stdout:
               '[smoke] {"python": "3.12.10", "runId": "audit-zero-step", "cuda": false}\n' +
-              '__NOVA_TELEMETRY__ {"step": 0, "totalSteps": 1000}\n',
+              '__STELAXIS_TELEMETRY__ {"step": 0, "totalSteps": 1000}\n',
             stderr: '',
           }),
         },
@@ -1316,7 +1316,7 @@ describe('0033 P14 custom-engine smoke E2E (isolated python -I -S + Git Bash)', 
 
       const metrics = terminal.metrics as SmokeRunMetrics;
       expect(metrics.smokeSummary?.ok).toBe(false);
-      expect(world.compute.releaseCalls).toBe(1);
+      expect(world.compute.releaseCalls).toBe(0);
 
       const catalog = await world.invokeTrainer<{ smokeSeenProfileIds?: string[] }>('GET', '/catalog');
       expect(catalog.body.smokeSeenProfileIds ?? []).not.toContain(CUSTOM_PROFILE_ID);
@@ -1816,7 +1816,7 @@ describe('0033 P14 custom-engine smoke E2E (isolated python -I -S + Git Bash)', 
   });
 
   describe('4. Controlled 1-step template (supportsOneStepSmoke: true): isolated 1-step pass -> smokeSeen -> formal train with zero smoke pollution', () => {
-    it('executes controlled 1-step smoke in isolated dir, verifies __NOVA_SMOKE_RESULT__, marks smokeSeen, launches formal train with zero contamination', async () => {
+    it('executes controlled 1-step smoke in isolated dir, verifies __STELAXIS_SMOKE_RESULT__, marks smokeSeen, launches formal train with zero contamination', async () => {
       const world = await createCustomSmokeE2EWorld({
         computeBehavior: { pyMode: 'cuda_ok' },
         hfToken: TEST_HF_SECRET,
@@ -1894,14 +1894,14 @@ describe('0033 P14 custom-engine smoke E2E (isolated python -I -S + Git Bash)', 
       expect(smokeAudit.runId).toBe(terminal.id);
       expect(smokeAudit.smokeMode).toBe('1');
       expect(smokeAudit.smokeId).toMatch(/^smoke-/);
-      expect(smokeAudit.outputDir).toContain(`.nova_smoke_${smokeAudit.smokeId}`);
+      expect(smokeAudit.outputDir).toContain(`.stelaxis_smoke_${smokeAudit.smokeId}`);
       expect(smokeAudit.outputDir).not.toBe(`/content/runs/${terminal.id}/output`);
       expect(Number(smokeAudit.steps)).toBe(1);
       expect(Number(smokeAudit.saveEvery)).toBeGreaterThanOrEqual(999_999);
       expect(smokeAudit.disableSampling).toBe('1');
       expect(smokeAudit.gracefulStopFile).toBe('');
 
-      // Verify real __NOVA_SMOKE_RESULT__ record and metrics (peakVramGb != 24GB total_memory)
+      // Verify real __STELAXIS_SMOKE_RESULT__ record and metrics (peakVramGb != 24GB total_memory)
       const records = parseSmokeCompletionLines(world.compute.smokeExecCalls[0]!.stdout);
       expect(records.length).toBeGreaterThanOrEqual(1);
       const okRec = records[records.length - 1]!;
@@ -1930,7 +1930,7 @@ describe('0033 P14 custom-engine smoke E2E (isolated python -I -S + Git Bash)', 
       const catalog = await world.invokeTrainer<{ smokeSeenProfileIds?: string[] }>('GET', '/catalog');
       expect(catalog.body.smokeSeenProfileIds).toContain(CUSTOM_PROFILE_ID);
 
-      // Verify formal train saw clean runDir (no .nova_smoke_* leftovers) and preserved HF_TOKEN from main secrets.env
+      // Verify formal train saw clean runDir (no .stelaxis_smoke_* leftovers) and preserved HF_TOKEN from main secrets.env
       const formalAudit = JSON.parse(fs.readFileSync(formalAuditPath, 'utf8')) as {
         outputDir: string;
         smokeMode: string;
@@ -1945,7 +1945,7 @@ describe('0033 P14 custom-engine smoke E2E (isolated python -I -S + Git Bash)', 
       const localRemoteRunDir = world.compute.mapRemoteToLocal(`/content/runs/${terminal.id}`);
       const remainingSmokeDirs = fs
         .readdirSync(localRemoteRunDir)
-        .filter((name) => name.startsWith('.nova_smoke_'));
+        .filter((name) => name.startsWith('.stelaxis_smoke_'));
       expect(remainingSmokeDirs).toEqual([]);
 
       const remoteOutputFiles = listFilesRecursive(path.join(localRemoteRunDir, 'output'));
@@ -1978,7 +1978,7 @@ describe('0033 P14 custom-engine smoke E2E (isolated python -I -S + Git Bash)', 
       expect(JSON.stringify(terminal)).not.toContain(TEST_HF_SECRET);
     }, 30_000);
 
-    it('handles resume step (step_0200 -> NOVA_STEPS=201) without touching resume input and rejects leaked weights during smoke', async () => {
+    it('handles resume step (step_0200 -> STELAXIS_STEPS=201) without touching resume input and rejects leaked weights during smoke', async () => {
       const world = await createCustomSmokeE2EWorld({
         computeBehavior: { pyMode: 'cuda_ok' },
         hfToken: TEST_HF_SECRET,
@@ -2042,7 +2042,7 @@ describe('0033 P14 custom-engine smoke E2E (isolated python -I -S + Git Bash)', 
         [
           buildControlledOneStepSmokePython({ auditFilePath: path.join(world.rootDir, 'leak-audit.json'), mode: 'one_step_ok' }),
           `import pathlib as _pl, os as _os`,
-          `(_pl.Path(_os.environ["NOVA_OUTPUT_DIR"]) / "leaked_smoke.safetensors").write_bytes(bytes.fromhex(${JSON.stringify(leakHex)}))`,
+          `(_pl.Path(_os.environ["STELAXIS_OUTPUT_DIR"]) / "leaked_smoke.safetensors").write_bytes(bytes.fromhex(${JSON.stringify(leakHex)}))`,
           '',
         ].join('\n'),
         'utf8',
@@ -2072,7 +2072,8 @@ describe('0033 P14 custom-engine smoke E2E (isolated python -I -S + Git Bash)', 
       expect((leakRun.metrics as SmokeRunMetrics).smokeSummary?.ok).toBe(false);
       expect(world.compute.launchExecCalls.length).toBe(0);
       expect(fs.existsSync(leakFormalMarker)).toBe(false);
-      expect(world.compute.releaseCalls).toBe(1);
+      expect(world.compute.releaseCalls).toBe(0);
+      expect(leakRun.metrics.autoStopped).toBe(false);
     }, 45_000);
   });
 });

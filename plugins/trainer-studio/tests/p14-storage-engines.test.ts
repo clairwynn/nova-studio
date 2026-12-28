@@ -20,7 +20,7 @@ import {
   type ExecOptions,
   type ExecResult,
   type ModelProfile,
-  type NovaEvent,
+  type StelaxisEvent,
   type PluginContext,
   type PluginManifest,
   type PluginRouteDefinition,
@@ -35,15 +35,15 @@ import {
   type TrainingEngine,
   type TrainJobSpec,
   type WorkflowAutomationPort,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import trainerPlugin from '../src/server.js';
 import { formatDownloadSummaryText } from '../src/assetDownloadProgress.js';
 import { parseYamlOrJson } from '../src/yamlParser.js';
 
-const TMP_PREFIX = 'nova-p14-store-test-';
+const TMP_PREFIX = 'stelaxis-p14-store-test-';
 const TRAINER_PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WORKSPACE_PLUGINS_ROOT = path.resolve(TRAINER_PLUGIN_ROOT, '..');
-const DEFAULT_REMOTE_CACHE_DIR = '/content/drive/MyDrive/NovaModelsCache';
+const DEFAULT_REMOTE_CACHE_DIR = '/content/drive/MyDrive/StelaxisModelsCache';
 const BUILTIN_PROFILE_IDS = [
   'anima',
   'moss_image',
@@ -147,7 +147,7 @@ async function loadRealSiblingPlugin(dirName: string): Promise<{
 }> {
   const rootDir = path.join(WORKSPACE_PLUGINS_ROOT, dirName);
   const manifest = JSON.parse(
-    fs.readFileSync(path.join(rootDir, 'nova.plugin.json'), 'utf8'),
+    fs.readFileSync(path.join(rootDir, 'stelaxis.plugin.json'), 'utf8'),
   ) as PluginManifest;
   const entryPath = path.join(rootDir, 'src', 'server.ts');
   const loaded = (await import(pathToFileURL(entryPath).href)) as Record<string, unknown> & {
@@ -241,27 +241,27 @@ function parseEnvVarFromScript(script: string, name: string): string | undefined
 function isSmokeTestScript(script: string): boolean {
   if (script.includes('setsid') || script.includes('_run_train.sh')) return false;
   return (
-    script.includes('NOVA_SMOKE_ID') ||
-    script.includes('__NOVA_SMOKE_RESULT__') ||
-    script.includes('NOVA_SMOKE_TEST_OK')
+    script.includes('STELAXIS_SMOKE_ID') ||
+    script.includes('__STELAXIS_SMOKE_RESULT__') ||
+    script.includes('STELAXIS_SMOKE_TEST_OK')
   );
 }
 
-function buildMockSmokeOkStdout(script: string, defaultEngine = 'nova.engine-headless-lora'): string {
-  const runId = parseEnvVarFromScript(script, 'NOVA_RUN_ID') ?? 'mock-run';
-  const probeId = parseEnvVarFromScript(script, 'NOVA_SMOKE_ID') ?? 'smoke-mock';
-  const engine = parseEnvVarFromScript(script, 'NOVA_ENGINE_ID') ?? defaultEngine;
-  const smokeDir = parseEnvVarFromScript(script, 'SMOKE_DIR') ?? parseEnvVarFromScript(script, 'NOVA_SMOKE_DIR');
-  const rawSmokeOut = parseEnvVarFromScript(script, 'NOVA_SMOKE_OUTPUT_DIR') ?? parseEnvVarFromScript(script, 'NOVA_SMOKE_OUT');
+function buildMockSmokeOkStdout(script: string, defaultEngine = 'stelaxis.engine-headless-lora'): string {
+  const runId = parseEnvVarFromScript(script, 'STELAXIS_RUN_ID') ?? 'mock-run';
+  const probeId = parseEnvVarFromScript(script, 'STELAXIS_SMOKE_ID') ?? 'smoke-mock';
+  const engine = parseEnvVarFromScript(script, 'STELAXIS_ENGINE_ID') ?? defaultEngine;
+  const smokeDir = parseEnvVarFromScript(script, 'SMOKE_DIR') ?? parseEnvVarFromScript(script, 'STELAXIS_SMOKE_DIR');
+  const rawSmokeOut = parseEnvVarFromScript(script, 'STELAXIS_SMOKE_OUTPUT_DIR') ?? parseEnvVarFromScript(script, 'STELAXIS_SMOKE_OUT');
   const isolatedOutputDir =
     rawSmokeOut && !rawSmokeOut.includes('$')
       ? rawSmokeOut
       : smokeDir && !smokeDir.includes('$')
         ? `${smokeDir.replace(/\/+$/, '')}/output`
-        : `/content/runs/${runId}/.nova_smoke_${probeId}/output`;
-  const resumeStep = Number.parseInt(parseEnvVarFromScript(script, 'NOVA_SMOKE_RESUME_STEP') ?? '0', 10);
+        : `/content/runs/${runId}/.stelaxis_smoke_${probeId}/output`;
+  const resumeStep = Number.parseInt(parseEnvVarFromScript(script, 'STELAXIS_SMOKE_RESUME_STEP') ?? '0', 10);
   const startStep = Number.isInteger(resumeStep) && resumeStep >= 0 ? resumeStep : 0;
-  const isCustomEngine = engine === 'nova.engine-custom-script';
+  const isCustomEngine = engine === 'stelaxis.engine-custom-script';
   const record = {
     version: 1,
     kind: 'one_step_train',
@@ -288,7 +288,7 @@ function buildMockSmokeOkStdout(script: string, defaultEngine = 'nova.engine-hea
     isolatedOutputDir,
     savedCheckpoints: 0,
   };
-  return `__NOVA_SMOKE_RESULT__ ${JSON.stringify(record)}\n[+] NOVA_SMOKE_TEST_OK\n`;
+  return `__STELAXIS_SMOKE_RESULT__ ${JSON.stringify(record)}\n[+] STELAXIS_SMOKE_TEST_OK\n`;
 }
 
 interface MockComputeBehavior {
@@ -393,7 +393,7 @@ function createMockComputeProvider(initial: MockComputeBehavior = {}): MockCompu
       if (isSmokeTestScript(script)) {
         return { ok: true, exitCode: 0, stdout: buildMockSmokeOkStdout(script), stderr: '' };
       }
-      if (script.includes('NOVA_POLL:')) {
+      if (script.includes('STELAXIS_POLL:')) {
         const chunk = '100/100 [00:10<00:00, 0.10s/it, loss: 0.042]\n';
         const payload = {
           offset: Buffer.byteLength(chunk, 'utf8'),
@@ -403,7 +403,7 @@ function createMockComputeProvider(initial: MockComputeBehavior = {}): MockCompu
           chunk,
           partial: false,
         };
-        return { ok: true, exitCode: 0, stdout: `NOVA_POLL:${JSON.stringify(payload)}`, stderr: '' };
+        return { ok: true, exitCode: 0, stdout: `STELAXIS_POLL:${JSON.stringify(payload)}`, stderr: '' };
       }
       return { ok: true, exitCode: 0, stdout: '', stderr: '' };
     },
@@ -466,7 +466,7 @@ interface P14TestWorld {
   registry: CapabilityRegistry;
   runs: RunOrchestratorPort;
   events: ScopedEventBus;
-  emittedEvents: NovaEvent[];
+  emittedEvents: StelaxisEvent[];
   statusHistoryByRun: Map<string, RunStatus[]>;
   compute: MockComputeHarness;
   coreSettings: Record<string, unknown>;
@@ -535,8 +535,8 @@ async function createP14World(opts: P14TestWorldOptions = {}): Promise<P14TestWo
     listWorkflowPorts: () => Array.from(workflowPorts.values()),
   };
 
-  const listeners = new Map<NovaEvent['type'], Set<(ev: NovaEvent) => void>>();
-  const emittedEvents: NovaEvent[] = [];
+  const listeners = new Map<StelaxisEvent['type'], Set<(ev: StelaxisEvent) => void>>();
+  const emittedEvents: StelaxisEvent[] = [];
   const statusHistoryByRun = new Map<string, RunStatus[]>();
 
   const recordStatus = (runId: string, status: RunStatus) => {
@@ -552,10 +552,10 @@ async function createP14World(opts: P14TestWorldOptions = {}): Promise<P14TestWo
       for (const fn of listeners.get(ev.type) ?? []) fn(ev);
     },
     on(type, handler) {
-      const wrapped = (ev: NovaEvent) => {
-        if (ev.type === type) handler(ev as Extract<NovaEvent, { type: typeof type }>);
+      const wrapped = (ev: StelaxisEvent) => {
+        if (ev.type === type) handler(ev as Extract<StelaxisEvent, { type: typeof type }>);
       };
-      const set = listeners.get(type) ?? new Set<(ev: NovaEvent) => void>();
+      const set = listeners.get(type) ?? new Set<(ev: StelaxisEvent) => void>();
       set.add(wrapped);
       listeners.set(type, set);
       return { dispose: () => { set.delete(wrapped); } };
@@ -713,7 +713,7 @@ async function createP14World(opts: P14TestWorldOptions = {}): Promise<P14TestWo
   }
 
   const trainerManifest = JSON.parse(
-    fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'nova.plugin.json'), 'utf8'),
+    fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'stelaxis.plugin.json'), 'utf8'),
   ) as PluginManifest;
   await trainerPlugin.activate(makeCtx(trainerManifest, TRAINER_PLUGIN_ROOT, trainerRoutes));
 
@@ -785,7 +785,7 @@ async function createP14World(opts: P14TestWorldOptions = {}): Promise<P14TestWo
     getRunLogs: (runId: string) => runs.listLogs(runId),
     registerStorageMock(partial: Partial<StorageCloudProvider>): Disposable {
       const provider: StorageCloudProvider = {
-        id: 'nova.storage-cloud',
+        id: 'stelaxis.storage-cloud',
         displayName: 'Mock Storage Cloud',
         ensureAssetsOnSession: async () => ({
           ok: true,
@@ -811,7 +811,7 @@ function makeBaseSpec(overrides: Partial<TrainJobSpec> = {}): TrainJobSpec {
   return {
     runId: 'run-p14-test',
     jobName: 'p14_storage_job',
-    engineId: 'nova.engine-headless-lora',
+    engineId: 'stelaxis.engine-headless-lora',
     recipeId: 'anima',
     datasetId: 'ds_p14',
     datasetName: 'ds_p14',
@@ -927,7 +927,7 @@ describe('P14-18-1: Storage 缓存命中（零字节下载 + cacheHits > 0 + 底
     const startRes = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
       body: {
         jobName: 'cache_hit_run',
-        engineId: 'nova.engine-headless-lora',
+        engineId: 'stelaxis.engine-headless-lora',
         profileId: 'anima',
         datasetId: dsId,
         hardware: 'L4',
@@ -954,7 +954,7 @@ describe('P14-18-1: Storage 缓存命中（零字节下载 + cacheHits > 0 + 底
 
     // Progress SSE events confirm 0-byte download and cacheHit=true
     const dlEvents = world.emittedEvents.filter(
-      (ev): ev is Extract<NovaEvent, { type: 'storage.download.progress' }> =>
+      (ev): ev is Extract<StelaxisEvent, { type: 'storage.download.progress' }> =>
         ev.type === 'storage.download.progress' && ev.runId === terminal.id,
     );
     expect(dlEvents.length).toBeGreaterThan(0);
@@ -1059,15 +1059,15 @@ describe('P14-18-1: Storage 缓存命中（零字节下载 + cacheHits > 0 + 底
       },
       computeBehavior: {
         onExec: async (_session, script, execOpts) => {
-          const b64Match = /NOVA_DL_TASKS_B64='([^']+)'/.exec(script);
-          const pyMatch = /python3 - <<'__NOVA_PY_EOF__'\n([\s\S]*?)\n__NOVA_PY_EOF__/.exec(script);
+          const b64Match = /STELAXIS_DL_TASKS_B64='([^']+)'/.exec(script);
+          const pyMatch = /python3 - <<'__STELAXIS_PY_EOF__'\n([\s\S]*?)\n__STELAXIS_PY_EOF__/.exec(script);
           if (!b64Match || !pyMatch) return null;
 
           const decoded = Buffer.from(b64Match[1]!, 'base64')
             .toString('utf8')
             .replaceAll('/content/models', modelsDir.replaceAll('\\', '/'));
           const tasksB64 = Buffer.from(decoded, 'utf8').toString('base64');
-          const rawCacheDirEnv = parseEnvVarFromScript(script, 'NOVA_DL_CACHE_DIR') ?? '';
+          const rawCacheDirEnv = parseEnvVarFromScript(script, 'STELAXIS_DL_CACHE_DIR') ?? '';
           const mappedCacheDir = rawCacheDirEnv === DEFAULT_REMOTE_CACHE_DIR ? cacheVol : rawCacheDirEnv;
 
           const r = await spawnPythonAsync(pyBin, pySandboxDir, `${pyHeader}\n${pyMatch[1]!}`, {
@@ -1076,14 +1076,14 @@ describe('P14-18-1: Storage 缓存命中（零字节下载 + cacheHits > 0 + 底
             HOME: pySandboxDir,
             TEMP: pySandboxDir,
             TMP: pySandboxDir,
-            NOVA_DL_TASK_ID: parseEnvVarFromScript(script, 'NOVA_DL_TASK_ID') ?? 'p14_cache_task',
-            NOVA_DL_TASKS_B64: tasksB64,
-            NOVA_DL_CONCURRENCY: '1',
-            NOVA_DL_SECRET_FILE: path.join(pySandboxDir, 'missing-secrets.json'),
-            NOVA_DL_ARIA_CONF: path.join(pySandboxDir, 'aria.conf'),
-            NOVA_DL_CACHE_ENABLED: parseEnvVarFromScript(script, 'NOVA_DL_CACHE_ENABLED') ?? '0',
-            NOVA_DL_CACHE_DIR: mappedCacheDir,
-            NOVA_DL_CACHE_WRITEBACK: parseEnvVarFromScript(script, 'NOVA_DL_CACHE_WRITEBACK') ?? '0',
+            STELAXIS_DL_TASK_ID: parseEnvVarFromScript(script, 'STELAXIS_DL_TASK_ID') ?? 'p14_cache_task',
+            STELAXIS_DL_TASKS_B64: tasksB64,
+            STELAXIS_DL_CONCURRENCY: '1',
+            STELAXIS_DL_SECRET_FILE: path.join(pySandboxDir, 'missing-secrets.json'),
+            STELAXIS_DL_ARIA_CONF: path.join(pySandboxDir, 'aria.conf'),
+            STELAXIS_DL_CACHE_ENABLED: parseEnvVarFromScript(script, 'STELAXIS_DL_CACHE_ENABLED') ?? '0',
+            STELAXIS_DL_CACHE_DIR: mappedCacheDir,
+            STELAXIS_DL_CACHE_WRITEBACK: parseEnvVarFromScript(script, 'STELAXIS_DL_CACHE_WRITEBACK') ?? '0',
           });
           urlopenCount += (r.stdout.match(/^__URLOPEN_CALL__ /gm) ?? []).length;
           execOpts?.onOutput?.(r.stdout);
@@ -1092,7 +1092,7 @@ describe('P14-18-1: Storage 缓存命中（零字节下载 + cacheHits > 0 + 底
       },
     });
 
-    const engine = world.registry.getTrainingEngine('nova.engine-headless-lora')!;
+    const engine = world.registry.getTrainingEngine('stelaxis.engine-headless-lora')!;
     const baseProfile = (await engine.listModelProfiles!()).find((p) => p.id === 'anima')!;
     const cachedProfile: ModelProfile = ModelProfileSchema.parse({
       ...structuredClone(baseProfile),
@@ -1118,7 +1118,7 @@ describe('P14-18-1: Storage 缓存命中（零字节下载 + cacheHits > 0 + 底
     const startRes = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
       body: {
         jobName: 'real_cache_hit_job',
-        engineId: 'nova.engine-headless-lora',
+        engineId: 'stelaxis.engine-headless-lora',
         profileId: cachedProfile.id,
         datasetId: dsId,
         hardware: 'L4',
@@ -1136,7 +1136,7 @@ describe('P14-18-1: Storage 缓存命中（零字节下载 + cacheHits > 0 + 底
     ).toBe(cachedBytes);
 
     const dlEvents = world.emittedEvents.filter(
-      (ev): ev is Extract<NovaEvent, { type: 'storage.download.progress' }> =>
+      (ev): ev is Extract<StelaxisEvent, { type: 'storage.download.progress' }> =>
         ev.type === 'storage.download.progress' && ev.runId === terminal.id,
     );
     expect(dlEvents.some((ev) => ev.progress.cacheHit === true && ev.progress.downloadedBytes === 0)).toBe(true);
@@ -1152,7 +1152,7 @@ describe('P14-18-1: Storage 缓存命中（零字节下载 + cacheHits > 0 + 底
 
   it('混合场景（1 项缓存命中 + 1 项网络直下）准确上报非零下载量与「底模下载」速率文案，不伪造全量命中', async () => {
     const world = await createP14World();
-    const engine = world.registry.getTrainingEngine('nova.engine-headless-lora')!;
+    const engine = world.registry.getTrainingEngine('stelaxis.engine-headless-lora')!;
     const baseProfile = (await engine.listModelProfiles!()).find((p) => p.id === 'anima')!;
     const multiProfile = ModelProfileSchema.parse({
       ...structuredClone(baseProfile),
@@ -1231,7 +1231,7 @@ describe('P14-18-1: Storage 缓存命中（零字节下载 + cacheHits > 0 + 底
     const startRes = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
       body: {
         jobName: 'mixed_cache_download',
-        engineId: 'nova.engine-headless-lora',
+        engineId: 'stelaxis.engine-headless-lora',
         profileId: multiProfile.id,
         datasetId: dsId,
         hardware: 'L4',
@@ -1374,7 +1374,7 @@ describe('P14-18-2: 损坏缓存 / 缺失文件 / 非法越界路径（.. 等）
   ];
 
   for (const tc of maliciousStorageCases) {
-    it(`阻断非法/损坏返回：${tc.name} — 绝不继续上传配置或启动训练，且释放非保护卡`, async () => {
+    it(`阻断非法/损坏返回：${tc.name} — 绝不继续上传配置或启动训练，且保留会话`, async () => {
       const world = await createP14World({
         coreSettings: tc.secretToRedact ? { hfToken: tc.secretToRedact } : {},
       });
@@ -1387,7 +1387,7 @@ describe('P14-18-2: 损坏缓存 / 缺失文件 / 非法越界路径（.. 等）
       const startRes = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
         body: {
           jobName: 'bad_storage_guard',
-          engineId: 'nova.engine-headless-lora',
+          engineId: 'stelaxis.engine-headless-lora',
           profileId: 'anima',
           datasetId: dsId,
           hardware: 'L4',
@@ -1402,8 +1402,8 @@ describe('P14-18-2: 损坏缓存 / 缺失文件 / 非法越界路径（.. 等）
       expect(world.compute.launchExecCount()).toBe(0);
       expect(world.compute.uploadedFiles.has(`${terminal.remoteRunDir}/job_config.yaml`)).toBe(false);
       expect(world.compute.uploadedFiles.has(`${terminal.remoteRunDir}/_run_train.sh`)).toBe(false);
-      // Non-protected L4 session must be released when downloading/asset prep fails before launch
-      expect(world.compute.releaseCalls).toBe(1);
+      // Asset preparation failed before delivery. Keep the managed L4.
+      expect(world.compute.releaseCalls).toBe(0);
 
       const evidenceText = collectRunTextEvidence(world, terminal);
       expect(String(terminal.metrics.message ?? '').length).toBeGreaterThan(0);
@@ -1430,7 +1430,7 @@ describe('P14-18-2: 损坏缓存 / 缺失文件 / 非法越界路径（.. 等）
         ],
       },
     });
-    const engine = world.registry.getTrainingEngine('nova.engine-headless-lora')!;
+    const engine = world.registry.getTrainingEngine('stelaxis.engine-headless-lora')!;
     const baseProfile = (await engine.listModelProfiles!()).find((p) => p.id === 'anima')!;
     const twoAssetProfile = ModelProfileSchema.parse({
       ...structuredClone(baseProfile),
@@ -1473,7 +1473,7 @@ describe('P14-18-2: 损坏缓存 / 缺失文件 / 非法越界路径（.. 等）
     const startRes = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
       body: {
         jobName: 'missing_role_g4_guard',
-        engineId: 'nova.engine-headless-lora',
+        engineId: 'stelaxis.engine-headless-lora',
         profileId: twoAssetProfile.id,
         datasetId: dsId,
         hardware: 'G4',
@@ -1537,15 +1537,15 @@ describe('P14-18-2: 损坏缓存 / 缺失文件 / 非法越界路径（.. 等）
       },
       computeBehavior: {
         onExec: async (_session, script, execOpts) => {
-          const b64Match = /NOVA_DL_TASKS_B64='([^']+)'/.exec(script);
-          const pyMatch = /python3 - <<'__NOVA_PY_EOF__'\n([\s\S]*?)\n__NOVA_PY_EOF__/.exec(script);
+          const b64Match = /STELAXIS_DL_TASKS_B64='([^']+)'/.exec(script);
+          const pyMatch = /python3 - <<'__STELAXIS_PY_EOF__'\n([\s\S]*?)\n__STELAXIS_PY_EOF__/.exec(script);
           if (!b64Match || !pyMatch) return null;
 
           const decoded = Buffer.from(b64Match[1]!, 'base64')
             .toString('utf8')
             .replaceAll('/content/models', modelsDir.replaceAll('\\', '/'));
           const tasksB64 = Buffer.from(decoded, 'utf8').toString('base64');
-          const rawCacheDirEnv = parseEnvVarFromScript(script, 'NOVA_DL_CACHE_DIR') ?? '';
+          const rawCacheDirEnv = parseEnvVarFromScript(script, 'STELAXIS_DL_CACHE_DIR') ?? '';
           const mappedCacheDir = rawCacheDirEnv === DEFAULT_REMOTE_CACHE_DIR ? cacheVol : rawCacheDirEnv;
 
           const r = await spawnPythonAsync(pyBin, pySandboxDir, `${pyHeader}\n${pyMatch[1]!}`, {
@@ -1554,14 +1554,14 @@ describe('P14-18-2: 损坏缓存 / 缺失文件 / 非法越界路径（.. 等）
             HOME: pySandboxDir,
             TEMP: pySandboxDir,
             TMP: pySandboxDir,
-            NOVA_DL_TASK_ID: parseEnvVarFromScript(script, 'NOVA_DL_TASK_ID') ?? 'p14_corrupt_task',
-            NOVA_DL_TASKS_B64: tasksB64,
-            NOVA_DL_CONCURRENCY: '1',
-            NOVA_DL_SECRET_FILE: path.join(pySandboxDir, 'missing-secrets.json'),
-            NOVA_DL_ARIA_CONF: path.join(pySandboxDir, 'aria.conf'),
-            NOVA_DL_CACHE_ENABLED: parseEnvVarFromScript(script, 'NOVA_DL_CACHE_ENABLED') ?? '0',
-            NOVA_DL_CACHE_DIR: mappedCacheDir,
-            NOVA_DL_CACHE_WRITEBACK: '0',
+            STELAXIS_DL_TASK_ID: parseEnvVarFromScript(script, 'STELAXIS_DL_TASK_ID') ?? 'p14_corrupt_task',
+            STELAXIS_DL_TASKS_B64: tasksB64,
+            STELAXIS_DL_CONCURRENCY: '1',
+            STELAXIS_DL_SECRET_FILE: path.join(pySandboxDir, 'missing-secrets.json'),
+            STELAXIS_DL_ARIA_CONF: path.join(pySandboxDir, 'aria.conf'),
+            STELAXIS_DL_CACHE_ENABLED: parseEnvVarFromScript(script, 'STELAXIS_DL_CACHE_ENABLED') ?? '0',
+            STELAXIS_DL_CACHE_DIR: mappedCacheDir,
+            STELAXIS_DL_CACHE_WRITEBACK: '0',
           });
           execOpts?.onOutput?.(r.stdout);
           return { ok: r.status === 0, exitCode: r.status, stdout: r.stdout, stderr: r.stderr };
@@ -1569,7 +1569,7 @@ describe('P14-18-2: 损坏缓存 / 缺失文件 / 非法越界路径（.. 等）
       },
     });
 
-    const engine = world.registry.getTrainingEngine('nova.engine-headless-lora')!;
+    const engine = world.registry.getTrainingEngine('stelaxis.engine-headless-lora')!;
     const baseProfile = (await engine.listModelProfiles!()).find((p) => p.id === 'anima')!;
     const corruptProfile = ModelProfileSchema.parse({
       ...structuredClone(baseProfile),
@@ -1594,7 +1594,7 @@ describe('P14-18-2: 损坏缓存 / 缺失文件 / 非法越界路径（.. 等）
     const startRes = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
       body: {
         jobName: 'corrupt_cache_reject_job',
-        engineId: 'nova.engine-headless-lora',
+        engineId: 'stelaxis.engine-headless-lora',
         profileId: corruptProfile.id,
         datasetId: dsId,
         hardware: 'L4',
@@ -1614,7 +1614,7 @@ describe('P14-18-2: 损坏缓存 / 缺失文件 / 非法越界路径（.. 等）
     expect(hitEvents).toHaveLength(0);
     expect(fs.existsSync(path.join(modelsDir, 'p14-corrupt-cache-profile', 'corrupt-model.safetensors'))).toBe(false);
   }, 30_000);
-  it('Storage ensureAssetsOnSession 抛出含密钥异常时拦截中止、脱敏且释放非保护卡', async () => {
+  it('Storage ensureAssetsOnSession 抛出含密钥异常时拦截中止、脱敏且保留会话', async () => {
     const leakedHf = 'hf_secret_throw_111222';
     const leakedCiv = 'civitai_secret_throw_333444';
     const world = await createP14World({
@@ -1631,7 +1631,7 @@ describe('P14-18-2: 损坏缓存 / 缺失文件 / 非法越界路径（.. 等）
     const startRes = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
       body: {
         jobName: 'throw_storage_redact',
-        engineId: 'nova.engine-headless-lora',
+        engineId: 'stelaxis.engine-headless-lora',
         profileId: 'anima',
         datasetId: dsId,
         hardware: 'L4',
@@ -1644,7 +1644,7 @@ describe('P14-18-2: 损坏缓存 / 缺失文件 / 非法越界路径（.. 等）
     const terminal = await world.waitForRunTerminal(startRes.body.run.id);
     expect(terminal.status).toBe('failed');
     expect(world.compute.launchExecCount()).toBe(0);
-    expect(world.compute.releaseCalls).toBe(1);
+    expect(world.compute.releaseCalls).toBe(0);
 
     const evidenceText = collectRunTextEvidence(world, terminal);
     expect(evidenceText).not.toContain(leakedHf);
@@ -1689,15 +1689,15 @@ describe('P14-18-2: 损坏缓存 / 缺失文件 / 非法越界路径（.. 等）
       },
       computeBehavior: {
         onExec: async (_session, script, execOpts) => {
-          const b64Match = /NOVA_DL_TASKS_B64='([^']+)'/.exec(script);
-          const pyMatch = /python3 - <<'__NOVA_PY_EOF__'\n([\s\S]*?)\n__NOVA_PY_EOF__/.exec(script);
+          const b64Match = /STELAXIS_DL_TASKS_B64='([^']+)'/.exec(script);
+          const pyMatch = /python3 - <<'__STELAXIS_PY_EOF__'\n([\s\S]*?)\n__STELAXIS_PY_EOF__/.exec(script);
           if (!b64Match || !pyMatch) return null;
 
           const decoded = Buffer.from(b64Match[1]!, 'base64')
             .toString('utf8')
             .replaceAll('/content/models', modelsDir.replaceAll('\\', '/'));
           const tasksB64 = Buffer.from(decoded, 'utf8').toString('base64');
-          const rawCacheDirEnv = parseEnvVarFromScript(script, 'NOVA_DL_CACHE_DIR') ?? '';
+          const rawCacheDirEnv = parseEnvVarFromScript(script, 'STELAXIS_DL_CACHE_DIR') ?? '';
           const mappedCacheDir = rawCacheDirEnv === DEFAULT_REMOTE_CACHE_DIR ? cacheVol : rawCacheDirEnv;
 
           const r = await spawnPythonAsync(pyBin, pySandboxDir, `${pyHeader}\n${pyMatch[1]!}`, {
@@ -1706,14 +1706,14 @@ describe('P14-18-2: 损坏缓存 / 缺失文件 / 非法越界路径（.. 等）
             HOME: pySandboxDir,
             TEMP: pySandboxDir,
             TMP: pySandboxDir,
-            NOVA_DL_TASK_ID: parseEnvVarFromScript(script, 'NOVA_DL_TASK_ID') ?? 'p14_recover_task',
-            NOVA_DL_TASKS_B64: tasksB64,
-            NOVA_DL_CONCURRENCY: '1',
-            NOVA_DL_SECRET_FILE: path.join(pySandboxDir, 'missing-secrets.json'),
-            NOVA_DL_ARIA_CONF: path.join(pySandboxDir, 'aria.conf'),
-            NOVA_DL_CACHE_ENABLED: parseEnvVarFromScript(script, 'NOVA_DL_CACHE_ENABLED') ?? '0',
-            NOVA_DL_CACHE_DIR: mappedCacheDir,
-            NOVA_DL_CACHE_WRITEBACK: '0',
+            STELAXIS_DL_TASK_ID: parseEnvVarFromScript(script, 'STELAXIS_DL_TASK_ID') ?? 'p14_recover_task',
+            STELAXIS_DL_TASKS_B64: tasksB64,
+            STELAXIS_DL_CONCURRENCY: '1',
+            STELAXIS_DL_SECRET_FILE: path.join(pySandboxDir, 'missing-secrets.json'),
+            STELAXIS_DL_ARIA_CONF: path.join(pySandboxDir, 'aria.conf'),
+            STELAXIS_DL_CACHE_ENABLED: parseEnvVarFromScript(script, 'STELAXIS_DL_CACHE_ENABLED') ?? '0',
+            STELAXIS_DL_CACHE_DIR: mappedCacheDir,
+            STELAXIS_DL_CACHE_WRITEBACK: '0',
           });
           urlopenCount += (r.stdout.match(/^__URLOPEN_CALL__ /gm) ?? []).length;
           execOpts?.onOutput?.(r.stdout);
@@ -1722,7 +1722,7 @@ describe('P14-18-2: 损坏缓存 / 缺失文件 / 非法越界路径（.. 等）
       },
     });
 
-    const engine = world.registry.getTrainingEngine('nova.engine-headless-lora')!;
+    const engine = world.registry.getTrainingEngine('stelaxis.engine-headless-lora')!;
     const baseProfile = (await engine.listModelProfiles!()).find((p) => p.id === 'anima')!;
     const recoverProfile = ModelProfileSchema.parse({
       ...structuredClone(baseProfile),
@@ -1747,7 +1747,7 @@ describe('P14-18-2: 损坏缓存 / 缺失文件 / 非法越界路径（.. 等）
     const startRes = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
       body: {
         jobName: 'recover_corrupt_cache_job',
-        engineId: 'nova.engine-headless-lora',
+        engineId: 'stelaxis.engine-headless-lora',
         profileId: recoverProfile.id,
         datasetId: dsId,
         hardware: 'L4',
@@ -1779,7 +1779,7 @@ describe('P14-18-3: storage-cloud 停用 / 未注册时零报错平滑降级', (
     const startRes = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
       body: {
         jobName: 'no_storage_degrade',
-        engineId: 'nova.engine-headless-lora',
+        engineId: 'stelaxis.engine-headless-lora',
         profileId: 'anima',
         datasetId: dsId,
         hardware: 'L4',
@@ -1826,7 +1826,7 @@ describe('P14-18-3: storage-cloud 停用 / 未注册时零报错平滑降级', (
     const startRes = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
       body: {
         jobName: 'hot_disabled_storage',
-        engineId: 'nova.engine-headless-lora',
+        engineId: 'stelaxis.engine-headless-lora',
         profileId: 'sdxl_illustrious',
         datasetId: dsId,
         hardware: 'L4',
@@ -1850,7 +1850,7 @@ describe('P14-18-3: storage-cloud 停用 / 未注册时零报错平滑降级', (
     const startRes = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
       body: {
         jobName: 'custom_no_storage',
-        engineId: 'nova.engine-custom-script',
+        engineId: 'stelaxis.engine-custom-script',
         profileId: 'custom-script-default',
         datasetId: dsId,
         hardware: 'L4',
@@ -1866,7 +1866,7 @@ describe('P14-18-3: storage-cloud 停用 / 未注册时零报错平滑降级', (
 
     const launchScript = world.compute.uploadedFiles.get(`${terminal.remoteRunDir}/_run_train.sh`);
     expect(launchScript).toBeTruthy();
-    expect(launchScript!).toContain("export NOVA_MODELS_DIR=''");
+    expect(launchScript!).toContain("export STELAXIS_MODELS_DIR=''");
   });
 
   it('已启用真实 storage-cloud 但任务仅含 local_path 资产（如 custom-script-default）时零报错平滑跳过 downloading', async () => {
@@ -1877,7 +1877,7 @@ describe('P14-18-3: storage-cloud 停用 / 未注册时零报错平滑降级', (
     const startRes = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
       body: {
         jobName: 'custom_local_path_skip',
-        engineId: 'nova.engine-custom-script',
+        engineId: 'stelaxis.engine-custom-script',
         profileId: 'custom-script-default',
         datasetId: dsId,
         hardware: 'L4',
@@ -1898,7 +1898,7 @@ describe('P14-18-3: storage-cloud 停用 / 未注册时零报错平滑降级', (
 
     const publicRes = await world.invokeTrainer<{ ok: boolean; report: { ok: boolean } }>('POST', '/preflight', {
       body: {
-        engineId: 'nova.engine-headless-lora',
+        engineId: 'stelaxis.engine-headless-lora',
         profileId: 'anima',
         datasetId: dsId,
         hardware: 'L4',
@@ -1914,7 +1914,7 @@ describe('P14-18-3: storage-cloud 停用 / 未注册时零报错平滑降级', (
       report: { ok: boolean; checks: Array<{ id: string; severity: string; ok: boolean }> };
     }>('POST', '/preflight', {
       body: {
-        engineId: 'nova.engine-headless-lora',
+        engineId: 'stelaxis.engine-headless-lora',
         profileId: 'flux1_dev',
         datasetId: dsId,
         hardware: 'L4',
@@ -1932,7 +1932,7 @@ describe('P14-18-3: storage-cloud 停用 / 未注册时零报错平滑降级', (
 describe('P14-18-4: 双引擎真实消费 resolvedAssetPaths 与全链路注入防护', () => {
   it('engine-headless-lora 全部 5 套内置 Profile（anima/moss_image/flux1_dev/sdxl_illustrious/dit_generic）均将 resolvedAssetPaths 真实编译入 job_config.yaml', async () => {
     const world = await createP14World();
-    const engine = world.registry.getTrainingEngine('nova.engine-headless-lora')!;
+    const engine = world.registry.getTrainingEngine('stelaxis.engine-headless-lora')!;
     const profiles = await engine.listModelProfiles!();
     const profileMap = new Map(profiles.map((p) => [p.id, p]));
 
@@ -1972,7 +1972,7 @@ describe('P14-18-4: 双引擎真实消费 resolvedAssetPaths 与全链路注入�
 
   it('engine-headless-lora 支持 repo / lora_base 主角色并拦截含 .. / 相对路径 / 反斜杠 / 换行 / NUL / 原型污染的非法 resolvedAssetPaths', async () => {
     const world = await createP14World();
-    const engine = world.registry.getTrainingEngine('nova.engine-headless-lora')!;
+    const engine = world.registry.getTrainingEngine('stelaxis.engine-headless-lora')!;
     const baseProfile = (await engine.listModelProfiles!()).find((p) => p.id === 'dit_generic')!;
 
     for (const primaryRole of ['repo', 'lora_base'] as const) {
@@ -2050,9 +2050,9 @@ describe('P14-18-4: 双引擎真实消费 resolvedAssetPaths 与全链路注入�
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 
-  it('engine-custom-script 将 resolvedAssetPaths 真实导出为 NOVA_MODELS_DIR / NOVA_MODEL_PATH / NOVA_ASSET_*（含启动脚本、冒烟脚本与 /env-preview）', async () => {
+  it('engine-custom-script 将 resolvedAssetPaths 真实导出为 STELAXIS_MODELS_DIR / STELAXIS_MODEL_PATH / STELAXIS_ASSET_*（含启动脚本、冒烟脚本与 /env-preview）', async () => {
     const world = await createP14World();
-    const customEngine = world.registry.getTrainingEngine('nova.engine-custom-script')!;
+    const customEngine = world.registry.getTrainingEngine('stelaxis.engine-custom-script')!;
     const resolvedAssetPaths = {
       transformer: '/content/models/flux_custom/unet/flux1_dev.safetensors',
       vae: '/content/models/flux_custom/vae/ae.safetensors',
@@ -2061,29 +2061,29 @@ describe('P14-18-4: 双引擎真实消费 resolvedAssetPaths 与全链路注入�
       auxiliary: '/content/models/flux_custom/aux/control.safetensors',
     };
     const spec = makeBaseSpec({
-      engineId: 'nova.engine-custom-script',
+      engineId: 'stelaxis.engine-custom-script',
       recipeId: 'custom-script-default',
       extraConfig: {
         resolvedAssetPaths,
-        customLaunchTemplate: 'echo "$NOVA_MODELS_DIR|$NOVA_MODEL_PATH|$NOVA_ASSET_VAE"',
+        customLaunchTemplate: 'echo "$STELAXIS_MODELS_DIR|$STELAXIS_MODEL_PATH|$STELAXIS_ASSET_VAE"',
       },
     });
     const runCtx = makeBaseRunCtx('run-custom-assets');
 
     // 1) Launch script exports all derived vars and expands {{MODELS_DIR}}
     const launchScript = customEngine.buildLaunchScript(spec, runCtx);
-    expect(launchScript).toContain("export NOVA_MODELS_DIR='/content/models/flux_custom'");
-    expect(launchScript).toContain("export NOVA_MODEL_PATH='/content/models/flux_custom/unet/flux1_dev.safetensors'");
-    expect(launchScript).toContain("export NOVA_ASSET_TRANSFORMER='/content/models/flux_custom/unet/flux1_dev.safetensors'");
-    expect(launchScript).toContain("export NOVA_ASSET_VAE='/content/models/flux_custom/vae/ae.safetensors'");
-    expect(launchScript).toContain("export NOVA_ASSET_TEXT_ENCODER='/content/models/flux_custom/te/clip_l.safetensors'");
-    expect(launchScript).toContain("export NOVA_ASSET_TEXT_ENCODER_2='/content/models/flux_custom/te/t5xxl.safetensors'");
-    expect(launchScript).toContain("export NOVA_ASSET_AUXILIARY='/content/models/flux_custom/aux/control.safetensors'");
+    expect(launchScript).toContain("export STELAXIS_MODELS_DIR='/content/models/flux_custom'");
+    expect(launchScript).toContain("export STELAXIS_MODEL_PATH='/content/models/flux_custom/unet/flux1_dev.safetensors'");
+    expect(launchScript).toContain("export STELAXIS_ASSET_TRANSFORMER='/content/models/flux_custom/unet/flux1_dev.safetensors'");
+    expect(launchScript).toContain("export STELAXIS_ASSET_VAE='/content/models/flux_custom/vae/ae.safetensors'");
+    expect(launchScript).toContain("export STELAXIS_ASSET_TEXT_ENCODER='/content/models/flux_custom/te/clip_l.safetensors'");
+    expect(launchScript).toContain("export STELAXIS_ASSET_TEXT_ENCODER_2='/content/models/flux_custom/te/t5xxl.safetensors'");
+    expect(launchScript).toContain("export STELAXIS_ASSET_AUXILIARY='/content/models/flux_custom/aux/control.safetensors'");
 
     // Template {{MODELS_DIR}} also receives auto-derived common directory
     const tplScript = customEngine.buildLaunchScript(
       makeBaseSpec({
-        engineId: 'nova.engine-custom-script',
+        engineId: 'stelaxis.engine-custom-script',
         recipeId: 'custom-script-default',
         extraConfig: {
           resolvedAssetPaths,
@@ -2094,11 +2094,11 @@ describe('P14-18-4: 双引擎真实消费 resolvedAssetPaths 与全链路注入�
     );
     expect(tplScript).toContain("--models_dir '/content/models/flux_custom'");
 
-    // 2) Smoke script also exposes NOVA_MODELS_DIR / NOVA_MODEL_PATH / NOVA_ASSET_*
+    // 2) Smoke script also exposes STELAXIS_MODELS_DIR / STELAXIS_MODEL_PATH / STELAXIS_ASSET_*
     const smokeScript = customEngine.buildSmokeTestScript!(spec, runCtx);
-    expect(smokeScript).toContain("export NOVA_MODELS_DIR='/content/models/flux_custom'");
-    expect(smokeScript).toContain("export NOVA_MODEL_PATH='/content/models/flux_custom/unet/flux1_dev.safetensors'");
-    expect(smokeScript).toContain("export NOVA_ASSET_VAE='/content/models/flux_custom/vae/ae.safetensors'");
+    expect(smokeScript).toContain("export STELAXIS_MODELS_DIR='/content/models/flux_custom'");
+    expect(smokeScript).toContain("export STELAXIS_MODEL_PATH='/content/models/flux_custom/unet/flux1_dev.safetensors'");
+    expect(smokeScript).toContain("export STELAXIS_ASSET_VAE='/content/models/flux_custom/vae/ae.safetensors'");
 
     // 3) POST /env-preview reflects identical env vars
     const previewRes = await world.invokeCustomEngine<{
@@ -2110,18 +2110,18 @@ describe('P14-18-4: 双引擎真实消费 resolvedAssetPaths 与全链路注入�
     });
     expect(previewRes.status).toBe(200);
     expect(previewRes.body.ok).toBe(true);
-    expect(previewRes.body.env.NOVA_MODELS_DIR).toBe('/content/models/flux_custom');
-    expect(previewRes.body.env.NOVA_MODEL_PATH).toBe('/content/models/flux_custom/unet/flux1_dev.safetensors');
-    expect(previewRes.body.env.NOVA_ASSET_TRANSFORMER).toBe('/content/models/flux_custom/unet/flux1_dev.safetensors');
-    expect(previewRes.body.env.NOVA_ASSET_VAE).toBe('/content/models/flux_custom/vae/ae.safetensors');
-    expect(previewRes.body.env.NOVA_ASSET_TEXT_ENCODER).toBe('/content/models/flux_custom/te/clip_l.safetensors');
-    expect(previewRes.body.env.NOVA_ASSET_TEXT_ENCODER_2).toBe('/content/models/flux_custom/te/t5xxl.safetensors');
-    expect(previewRes.body.env.NOVA_ASSET_AUXILIARY).toBe('/content/models/flux_custom/aux/control.safetensors');
+    expect(previewRes.body.env.STELAXIS_MODELS_DIR).toBe('/content/models/flux_custom');
+    expect(previewRes.body.env.STELAXIS_MODEL_PATH).toBe('/content/models/flux_custom/unet/flux1_dev.safetensors');
+    expect(previewRes.body.env.STELAXIS_ASSET_TRANSFORMER).toBe('/content/models/flux_custom/unet/flux1_dev.safetensors');
+    expect(previewRes.body.env.STELAXIS_ASSET_VAE).toBe('/content/models/flux_custom/vae/ae.safetensors');
+    expect(previewRes.body.env.STELAXIS_ASSET_TEXT_ENCODER).toBe('/content/models/flux_custom/te/clip_l.safetensors');
+    expect(previewRes.body.env.STELAXIS_ASSET_TEXT_ENCODER_2).toBe('/content/models/flux_custom/te/t5xxl.safetensors');
+    expect(previewRes.body.env.STELAXIS_ASSET_AUXILIARY).toBe('/content/models/flux_custom/aux/control.safetensors');
 
-    // 4) Explicit extraConfig.modelsDir overrides auto-derived NOVA_MODELS_DIR
+    // 4) Explicit extraConfig.modelsDir overrides auto-derived STELAXIS_MODELS_DIR
     const explicitScript = customEngine.buildLaunchScript(
       makeBaseSpec({
-        engineId: 'nova.engine-custom-script',
+        engineId: 'stelaxis.engine-custom-script',
         recipeId: 'custom-script-default',
         extraConfig: {
           modelsDir: '/content/explicit_models',
@@ -2130,13 +2130,13 @@ describe('P14-18-4: 双引擎真实消费 resolvedAssetPaths 与全链路注入�
       }),
       runCtx,
     );
-    expect(explicitScript).toContain("export NOVA_MODELS_DIR='/content/explicit_models'");
-    expect(explicitScript).toContain("export NOVA_MODEL_PATH='/content/models/flux_custom/unet/flux1_dev.safetensors'");
+    expect(explicitScript).toContain("export STELAXIS_MODELS_DIR='/content/explicit_models'");
+    expect(explicitScript).toContain("export STELAXIS_MODEL_PATH='/content/models/flux_custom/unet/flux1_dev.safetensors'");
 
     // 5) Primary role precedence: unet > repo > lora_base when transformer absent, plus single-asset dir derivation
     const unetOnlyScript = customEngine.buildLaunchScript(
       makeBaseSpec({
-        engineId: 'nova.engine-custom-script',
+        engineId: 'stelaxis.engine-custom-script',
         recipeId: 'custom-script-default',
         extraConfig: {
           resolvedAssetPaths: {
@@ -2147,16 +2147,16 @@ describe('P14-18-4: 双引擎真实消费 resolvedAssetPaths 与全链路注入�
       }),
       runCtx,
     );
-    expect(unetOnlyScript).toContain("export NOVA_MODELS_DIR='/content/models/sdxl'");
-    expect(unetOnlyScript).toContain("export NOVA_MODEL_PATH='/content/models/sdxl/sdxl_unet.safetensors'");
-    expect(unetOnlyScript).toContain("export NOVA_ASSET_UNET='/content/models/sdxl/sdxl_unet.safetensors'");
-    expect(unetOnlyScript).toContain("export NOVA_ASSET_LORA_BASE='/content/models/sdxl/lora_base.safetensors'");
+    expect(unetOnlyScript).toContain("export STELAXIS_MODELS_DIR='/content/models/sdxl'");
+    expect(unetOnlyScript).toContain("export STELAXIS_MODEL_PATH='/content/models/sdxl/sdxl_unet.safetensors'");
+    expect(unetOnlyScript).toContain("export STELAXIS_ASSET_UNET='/content/models/sdxl/sdxl_unet.safetensors'");
+    expect(unetOnlyScript).toContain("export STELAXIS_ASSET_LORA_BASE='/content/models/sdxl/lora_base.safetensors'");
   });
 
   it('trainer-studio 端到端链路把 Storage 解析结果真实传递至 engine-custom-script 上传的 _run_train.sh', async () => {
     const world = await createP14World();
-    const realCustom = world.registry.getTrainingEngine('nova.engine-custom-script')!;
-    const wrappedEngineId = 'nova.engine-custom-script-e2e-profile';
+    const realCustom = world.registry.getTrainingEngine('stelaxis.engine-custom-script')!;
+    const wrappedEngineId = 'stelaxis.engine-custom-script-e2e-profile';
     const customProfile: ModelProfile = ModelProfileSchema.parse({
       schemaVersion: 2,
       id: 'custom-flux-profile',
@@ -2257,15 +2257,15 @@ describe('P14-18-4: 双引擎真实消费 resolvedAssetPaths 与全链路注入�
 
     const launchScript = world.compute.uploadedFiles.get(`${terminal.remoteRunDir}/_run_train.sh`);
     expect(launchScript).toBeTruthy();
-    expect(launchScript!).toContain("export NOVA_MODELS_DIR='/content/models/custom-flux-profile'");
-    expect(launchScript!).toContain("export NOVA_MODEL_PATH='/content/models/custom-flux-profile/flux.safetensors'");
-    expect(launchScript!).toContain("export NOVA_ASSET_TRANSFORMER='/content/models/custom-flux-profile/flux.safetensors'");
-    expect(launchScript!).toContain("export NOVA_ASSET_VAE='/content/models/custom-flux-profile/ae.safetensors'");
+    expect(launchScript!).toContain("export STELAXIS_MODELS_DIR='/content/models/custom-flux-profile'");
+    expect(launchScript!).toContain("export STELAXIS_MODEL_PATH='/content/models/custom-flux-profile/flux.safetensors'");
+    expect(launchScript!).toContain("export STELAXIS_ASSET_TRANSFORMER='/content/models/custom-flux-profile/flux.safetensors'");
+    expect(launchScript!).toContain("export STELAXIS_ASSET_VAE='/content/models/custom-flux-profile/ae.safetensors'");
   });
 
   it('engine-custom-script 对恶意路径与恶意角色名全面防注入（含真实 Git Bash 执行防命令注入验证）', async () => {
     const world = await createP14World();
-    const customEngine = world.registry.getTrainingEngine('nova.engine-custom-script')!;
+    const customEngine = world.registry.getTrainingEngine('stelaxis.engine-custom-script')!;
     const markerDir = makeTmpDir('bash-inject');
     const pwnMarker = path.join(markerDir, 'PWNED').replaceAll('\\', '/');
 
@@ -2287,7 +2287,7 @@ describe('P14-18-4: 双引擎真实消费 resolvedAssetPaths 与全链路注入�
     });
 
     const spec = makeBaseSpec({
-      engineId: 'nova.engine-custom-script',
+      engineId: 'stelaxis.engine-custom-script',
       recipeId: 'custom-script-default',
       extraConfig: { resolvedAssetPaths: maliciousAssets },
     });
@@ -2304,7 +2304,7 @@ describe('P14-18-4: 双引擎真实消费 resolvedAssetPaths 与全链路注入�
     expect(launchScript).not.toContain('$(touch');
     expect(launchScript).not.toContain('bad_key.safetensors');
     expect(launchScript).not.toContain('evil_key.safetensors');
-    // Must NEVER override PATH directly (if sanitized to NOVA_ASSET_PATH, PATH itself stays untouched)
+    // Must NEVER override PATH directly (if sanitized to STELAXIS_ASSET_PATH, PATH itself stays untouched)
     expect(launchScript).not.toMatch(/^export PATH=/m);
     expect(launchScript).not.toMatch(/^export BAD;KEY=/m);
 

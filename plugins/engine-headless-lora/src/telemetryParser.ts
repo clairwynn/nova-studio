@@ -1,4 +1,4 @@
-import { readNonFiniteTrainingLoss, type TrainProgressEvent, type TrainTelemetryEvent } from '@nova/plugin-sdk';
+import { readNonFiniteTrainingLoss, type TrainProgressEvent, type TrainTelemetryEvent } from '@stelaxis/plugin-sdk';
 
 export const MAX_TELEMETRY_LINE_LENGTH = 262_144;
 const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;

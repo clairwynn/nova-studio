@@ -151,7 +151,7 @@ function scanCss(contents, addAt) {
   const css = contents.replace(/\/\*[\s\S]*?\*\//g, (value) => value.replace(/[^\r\n]/g, ' '));
   for (const match of css.matchAll(/(?:^|[{;])\s*([-A-Za-z]+)\s*:\s*([^;{}\r\n]+)/gm)) {
     const [, property, value] = match;
-    if (!property.startsWith('--nova-') && HEX.test(value)) addAt('hardcoded-hex-color', match.index, property);
+    if (!property.startsWith('--stelaxis-') && HEX.test(value)) addAt('hardcoded-hex-color', match.index, property);
   }
 }
 

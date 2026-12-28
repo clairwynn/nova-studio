@@ -4,7 +4,7 @@ import {
   type ModelProfile,
   type PluginDiagnosticItem,
   type TrainingRecipe,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import animaRaw from './profiles/anima.json' with { type: 'json' };
 import mossImageRaw from './profiles/moss_image.json' with { type: 'json' };
 import flux1DevRaw from './profiles/flux1_dev.json' with { type: 'json' };
@@ -12,7 +12,7 @@ import sdxlIllustriousRaw from './profiles/sdxl_illustrious.json' with { type: '
 import ditGenericRaw from './profiles/dit_generic.json' with { type: 'json' };
 import { getDefaultProfileQuantize } from './quantizeConfig.js';
 
-export const DEFAULT_ENGINE_ID = 'nova.engine-headless-lora';
+export const DEFAULT_ENGINE_ID = 'stelaxis.engine-headless-lora';
 const SAFE_PROFILE_ID_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;
 
 export type ProfileDiagnosticCode =

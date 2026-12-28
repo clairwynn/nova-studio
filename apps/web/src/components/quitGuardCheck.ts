@@ -1,4 +1,4 @@
-import type { ComputeSession } from '@nova/plugin-sdk';
+import type { ComputeSession } from '@stelaxis/plugin-sdk';
 import { isRecord, isValidSessionsResponse, settleFetch, SESSIONS_PATH, type Settled } from './quitGuardSessions.js';
 
 export interface AggregatedSessionsResponse {

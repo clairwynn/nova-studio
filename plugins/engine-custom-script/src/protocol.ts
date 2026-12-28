@@ -1,5 +1,5 @@
 import { StringDecoder } from 'node:string_decoder';
-import { readNonFiniteTrainingLoss, type TrainTelemetryEvent } from '@nova/plugin-sdk';
+import { readNonFiniteTrainingLoss, type TrainTelemetryEvent } from '@stelaxis/plugin-sdk';
 import {
   compileSafeRegex,
   FORBIDDEN_OWN_KEYS,
@@ -27,7 +27,7 @@ export {
   sanitizeForRemoteSpec,
 };
 
-export const TELEMETRY_PREFIX = '__NOVA_TELEMETRY__';
+export const TELEMETRY_PREFIX = '__STELAXIS_TELEMETRY__';
 export const MAX_TELEMETRY_LINE_BYTES = 65_536;
 export const MAX_SPEED_TEXT_LENGTH = 128;
 

@@ -2,12 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import AdmZip from 'adm-zip';
-import type { StorageCloudProvider, WorkflowAutomationPort } from '@nova/plugin-sdk';
+import type { StorageCloudProvider, WorkflowAutomationPort } from '@stelaxis/plugin-sdk';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   CoreCapabilityRegistry,
   EventBus,
-  NovaDatabase,
+  StelaxisDatabase,
   PluginInUseError,
   PluginManager,
   RunOrchestrator,
@@ -16,7 +16,7 @@ import {
 const tmpDirs: string[] = [];
 
 function makeTmpDir(): string {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-core-test-'));
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-core-test-'));
   tmpDirs.push(d);
   return d;
 }
@@ -32,7 +32,7 @@ function createPluginFixture(parentDir: string, id: string, serverCode: string):
   const dir = path.join(parentDir, id);
   fs.mkdirSync(path.join(dir, 'dist'), { recursive: true });
   fs.writeFileSync(
-    path.join(dir, 'nova.plugin.json'),
+    path.join(dir, 'stelaxis.plugin.json'),
     JSON.stringify({
       id,
       name: `Test ${id}`,
@@ -70,7 +70,7 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
       };`,
     );
 
-    const db = new NovaDatabase(':memory:');
+    const db = new StelaxisDatabase(':memory:');
     const events = new EventBus();
     const registry = new CoreCapabilityRegistry();
     const runs = new RunOrchestrator(db, events);
@@ -121,7 +121,7 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
       `export default { activate(ctx) { ctx.registerRoute({ method: 'GET', path: '/ok', handler: () => ({ body: { ok: 1 } }) }); } };`,
     );
 
-    const db = new NovaDatabase(':memory:');
+    const db = new StelaxisDatabase(':memory:');
     const pm = new PluginManager(
       { builtinPluginsDir: builtinDir, userPluginsDir: path.join(root, 'user'), appDataRoot: root },
       db,
@@ -142,7 +142,7 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
 
   it('hot-installs external .zip plugin and rejects Zip-Slip traversal attacks', async () => {
     const root = makeTmpDir();
-    const db = new NovaDatabase(':memory:');
+    const db = new StelaxisDatabase(':memory:');
     const events = new EventBus();
     const pm = new PluginManager(
       { builtinPluginsDir: path.join(root, 'b'), userPluginsDir: path.join(root, 'u'), appDataRoot: root },
@@ -155,7 +155,7 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
     // 1. Valid zip plugin
     const zip = new AdmZip();
     zip.addFile(
-      'nova.plugin.json',
+      'stelaxis.plugin.json',
       Buffer.from(
         JSON.stringify({
           id: 'ext.hello',
@@ -210,14 +210,14 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
     // 3. Builtin plugin ID hijack via ZIP must be blocked
     const builtinDir = path.join(root, 'b');
     fs.mkdirSync(builtinDir, { recursive: true });
-    createPluginFixture(builtinDir, 'nova.builtin', 'export default { activate() {} };');
+    createPluginFixture(builtinDir, 'stelaxis.builtin', 'export default { activate() {} };');
     await pm.discoverAndLoadAll();
     const hijackZip = new AdmZip();
     hijackZip.addFile(
-      'nova.plugin.json',
+      'stelaxis.plugin.json',
       Buffer.from(
         JSON.stringify({
-          id: 'nova.builtin',
+          id: 'stelaxis.builtin',
           name: 'Hijack',
           version: '9.9.9',
           apiVersion: '1',
@@ -231,7 +231,7 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
 
     // 4. ZIP symlink entry must be blocked
     const symZip = new AdmZip();
-    symZip.addFile('nova.plugin.json', Buffer.from('{}'));
+    symZip.addFile('stelaxis.plugin.json', Buffer.from('{}'));
     symZip.addFile('link.txt', Buffer.from('/etc/passwd'));
     symZip.getEntries()[1]!.header.attr = (0o120777 << 16) >>> 0;
     await expect(pm.installFromZip(symZip.toBuffer())).rejects.toThrow(/符号链接/);
@@ -239,7 +239,7 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
     // 5. Manifest navItems outside /p/<id> or traversal entry.server must be rejected
     const badManifestZip = new AdmZip();
     badManifestZip.addFile(
-      'nova.plugin.json',
+      'stelaxis.plugin.json',
       Buffer.from(
         JSON.stringify({
           id: 'ext.badnav',
@@ -254,10 +254,10 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
     );
     await expect(pm.installFromZip(badManifestZip.toBuffer())).rejects.toThrow();
 
-    // 6. Reserved ID ("core"), external "nova.*" prefix, missing entry file, and nav without client must be rejected
+    // 6. Reserved ID ("core"), external "stelaxis.*" prefix, missing entry file, and nav without client must be rejected
     const coreIdZip = new AdmZip();
     coreIdZip.addFile(
-      'nova.plugin.json',
+      'stelaxis.plugin.json',
       Buffer.from(
         JSON.stringify({
           id: 'core',
@@ -272,12 +272,12 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
     coreIdZip.addFile('dist/server.mjs', Buffer.from('export default { activate() {} };'));
     await expect(pm.installFromZip(coreIdZip.toBuffer())).rejects.toThrow(/保留关键字/);
 
-    const novaPrefixZip = new AdmZip();
-    novaPrefixZip.addFile(
-      'nova.plugin.json',
+    const stelaxisPrefixZip = new AdmZip();
+    stelaxisPrefixZip.addFile(
+      'stelaxis.plugin.json',
       Buffer.from(
         JSON.stringify({
-          id: 'nova.fake-official',
+          id: 'stelaxis.fake-official',
           name: 'Fake Official',
           version: '1.0.0',
           apiVersion: '1',
@@ -286,12 +286,12 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
         }),
       ),
     );
-    novaPrefixZip.addFile('dist/server.mjs', Buffer.from('export default { activate() {} };'));
-    await expect(pm.installFromZip(novaPrefixZip.toBuffer())).rejects.toThrow(/保留前缀/);
+    stelaxisPrefixZip.addFile('dist/server.mjs', Buffer.from('export default { activate() {} };'));
+    await expect(pm.installFromZip(stelaxisPrefixZip.toBuffer())).rejects.toThrow(/保留前缀/);
 
     const missingEntryZip = new AdmZip();
     missingEntryZip.addFile(
-      'nova.plugin.json',
+      'stelaxis.plugin.json',
       Buffer.from(
         JSON.stringify({
           id: 'ext.missing-file',
@@ -307,7 +307,7 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
 
     const navWithoutClientZip = new AdmZip();
     navWithoutClientZip.addFile(
-      'nova.plugin.json',
+      'stelaxis.plugin.json',
       Buffer.from(
         JSON.stringify({
           id: 'ext.no-client',
@@ -361,7 +361,7 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
     fs.mkdirSync(builtinDir, { recursive: true });
     createPluginFixture(builtinDir, 'ext.worker', 'export default { activate() {} };');
 
-    const db = new NovaDatabase(':memory:');
+    const db = new StelaxisDatabase(':memory:');
     const events = new EventBus();
     const runs = new RunOrchestrator(db, events);
     const pm = new PluginManager(
@@ -409,15 +409,15 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
   });
 
   it('guards terminal run states against regression and supports tail log slicing', () => {
-    const db = new NovaDatabase(':memory:');
+    const db = new StelaxisDatabase(':memory:');
     const orch = new RunOrchestrator(db, new EventBus());
     orch.createRun({
       id: 'run-term-1',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'Terminal Guard Test',
       status: 'running',
-      providerId: 'nova.provider-colab',
+      providerId: 'stelaxis.provider-colab',
       session: null,
       config: {},
       metrics: {},
@@ -437,8 +437,8 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
 
   it('persists active runs in SQLite, enforces global grab lock, and reconciles on restart', async () => {
     const root = makeTmpDir();
-    const dbPath = path.join(root, 'nova.db');
-    const db1 = new NovaDatabase(dbPath);
+    const dbPath = path.join(root, 'stelaxis.db');
+    const db1 = new StelaxisDatabase(dbPath);
     const orch1 = new RunOrchestrator(db1, new EventBus());
 
     const lockA = orch1.acquireGlobalGrabLock('run-1');
@@ -449,16 +449,16 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
 
     orch1.createRun({
       id: 'run-train-1',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'Anima L4 Test',
       status: 'running',
-      providerId: 'nova.provider-colab',
-      engineId: 'nova.engine-headless-lora',
+      providerId: 'stelaxis.provider-colab',
+      engineId: 'stelaxis.engine-headless-lora',
       session: {
         id: 'sess-1',
-        name: 'nova-l4-abc',
-        providerId: 'nova.provider-colab',
+        name: 'stelaxis-l4-abc',
+        providerId: 'stelaxis.provider-colab',
         hardware: 'L4',
         status: 'running',
       },
@@ -471,10 +471,10 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
     db1.close();
 
     // Simulate process restart with new DB instance
-    const db2 = new NovaDatabase(dbPath);
+    const db2 = new StelaxisDatabase(dbPath);
     const orch2 = new RunOrchestrator(db2, new EventBus());
     const reattachedIds: string[] = [];
-    orch2.registerReattachHandler('nova.trainer-studio', async (run) => {
+    orch2.registerReattachHandler('stelaxis.trainer-studio', async (run) => {
       reattachedIds.push(run.id);
     });
 
@@ -519,7 +519,7 @@ function createManifestPluginFixture(
 ): string {
   const dir = path.join(parentDir, manifest.id);
   fs.mkdirSync(path.join(dir, 'dist'), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'nova.plugin.json'), JSON.stringify(manifest));
+  fs.writeFileSync(path.join(dir, 'stelaxis.plugin.json'), JSON.stringify(manifest));
   fs.writeFileSync(path.join(dir, 'dist', 'server.mjs'), serverCode);
   return dir;
 }
@@ -637,7 +637,7 @@ describe('Core P02 Hard Gates (Volume 2)', () => {
       };`,
     );
 
-    const db = new NovaDatabase(':memory:');
+    const db = new StelaxisDatabase(':memory:');
     const events = new EventBus();
     const registry = new CoreCapabilityRegistry();
     const pm = new PluginManager(
@@ -707,7 +707,7 @@ describe('Core P02 Hard Gates (Volume 2)', () => {
     const root = makeTmpDir();
     const builtinDir = path.join(root, 'plugins');
     const userDir = path.join(root, 'user-plugins');
-    const dbPath = path.join(root, 'nova.db');
+    const dbPath = path.join(root, 'stelaxis.db');
     const migrationLogPath = path.join(root, 'migrations.jsonl');
     fs.mkdirSync(builtinDir, { recursive: true });
 
@@ -765,7 +765,7 @@ describe('Core P02 Hard Gates (Volume 2)', () => {
         .map((line) => JSON.parse(line) as { fromVersion: number; toVersion: number; currentValues: Record<string, unknown> });
     };
 
-    const db1 = new NovaDatabase(dbPath);
+    const db1 = new StelaxisDatabase(dbPath);
     db1.setSetting(pluginId, 'oldEndpoint', 'https://legacy.example.com');
     db1.setSetting(pluginId, 'apiKey', 'secret-token', true);
 
@@ -829,8 +829,8 @@ describe('Core P02 Hard Gates (Volume 2)', () => {
     await pm1.shutdownAll();
     db1.close();
 
-    // Restart with fresh NovaDatabase & PluginManager against the same SQLite file
-    const db2 = new NovaDatabase(dbPath);
+    // Restart with fresh StelaxisDatabase & PluginManager against the same SQLite file
+    const db2 = new StelaxisDatabase(dbPath);
     const events2 = new EventBus();
     const pm2 = new PluginManager(
       { builtinPluginsDir: builtinDir, userPluginsDir: userDir, appDataRoot: root },
@@ -860,7 +860,7 @@ describe('Core P02 Hard Gates (Volume 2)', () => {
     fs.mkdirSync(builtinDir, { recursive: true });
     fs.mkdirSync(stagingDir, { recursive: true });
 
-    const db = new NovaDatabase(':memory:');
+    const db = new StelaxisDatabase(':memory:');
     const events = new EventBus();
     const runs = new RunOrchestrator(db, events);
     const pm = new PluginManager(

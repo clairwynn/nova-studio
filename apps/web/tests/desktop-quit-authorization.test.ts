@@ -10,7 +10,7 @@ const desktop = vi.hoisted(() => ({
 vi.mock('@tauri-apps/api/core', () => ({ invoke: desktop.invoke }));
 vi.mock('@tauri-apps/api/event', () => ({
   listen: async (event: string, listener: (message: { payload: unknown }) => void, options: unknown) => {
-    expect(event).toBe('nova://request-quit');
+    expect(event).toBe('stelaxis://request-quit');
     expect(options).toEqual({ target: { kind: 'WebviewWindow', label: 'main' } });
     desktop.listener = listener;
     return desktop.unlisten;

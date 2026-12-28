@@ -1,9 +1,9 @@
-import type { DatasetProvider, DatasetRecord } from '@nova/plugin-sdk';
+import type { DatasetProvider, DatasetRecord } from '@stelaxis/plugin-sdk';
 import { readDatasetHealth, type DatasetHealthSummary } from './datasetHealth.js';
 import type { PreflightActionHint, TrainerPreflightCheckItem } from './preflightTypes.js';
 
 export const MAX_CORRUPT_IMAGE_RATIO = 0.20;
-export const DEFAULT_DATASET_ROUTE = '/p/nova.dataset-studio';
+export const DEFAULT_DATASET_ROUTE = '/p/stelaxis.dataset-studio';
 
 const DATASET_CHECK_LABEL = '数据集健康';
 const DATASET_ACTION_LABEL = '前往检查数据集';

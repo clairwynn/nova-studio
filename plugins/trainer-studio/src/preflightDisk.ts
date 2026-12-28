@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ComputeProvider, ComputeSession, ModelAssetSource } from '@nova/plugin-sdk';
+import type { ComputeProvider, ComputeSession, ModelAssetSource } from '@stelaxis/plugin-sdk';
 import { shQuote } from './policy.js';
 import type { TrainerPreflightCheckItem } from './preflightTypes.js';
 

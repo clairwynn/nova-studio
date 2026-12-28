@@ -1,4 +1,4 @@
-import type { CloudDownloadProgress, CloudDownloadStage, GpuTier, LossHistoryPoint, ModelProfileDtype, RunRecord, RunStatus, SampleImageEvent, TrainingDiagnostic } from '@nova/plugin-sdk';
+import type { CloudDownloadProgress, CloudDownloadStage, GpuTier, LossHistoryPoint, ModelProfileDtype, RunRecord, RunStatus, SampleImageEvent, TrainingDiagnostic } from '@stelaxis/plugin-sdk';
 import type { AssetPrepSummary, DownloadBannerState, PreflightActionHint, SmokeTestResult, TrainerPreflightReport } from '../preflightTypes.js';
 import { createDefaultWizardState, DEFAULT_GPU_TIERS, MANAGED_ADVANCED_FIELD_KEYS, type WizardFormState } from './wizardTypes.js';
 

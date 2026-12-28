@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { Loader2, UploadCloud } from 'lucide-react';
-import { Badge, Button, InspectorDrawer, Modal } from '@nova/ui';
+import { Badge, Button, InspectorDrawer, Modal } from '@stelaxis/ui';
 
 export interface SyncLoraCandidate {
   relPath: string;
@@ -60,7 +60,7 @@ export const ComfySyncStopModals: React.FC<ComfySyncStopModalsProps> = ({
       onClose={onCloseSyncDrawer}
     >
       {candidates.length === 0 ? (
-        <div className="text-xs py-8 text-center" style={{ color: 'var(--nova-text-muted)' }}>
+        <div className="text-xs py-8 text-center" style={{ color: 'var(--stelaxis-text-muted)' }}>
           暂无可同步的本地或新炼成 LoRA
         </div>
       ) : (
@@ -69,8 +69,8 @@ export const ComfySyncStopModals: React.FC<ComfySyncStopModalsProps> = ({
             {candidates.map((item) => (
               <label
                 key={item.relPath}
-                style={{ borderColor: 'var(--nova-border)' }}
-                className="flex min-w-0 flex-wrap items-start justify-between gap-2 rounded-xl border px-3 py-2 text-xs cursor-pointer hover:bg-[var(--nova-surface-hover)]"
+                style={{ borderColor: 'var(--stelaxis-border)' }}
+                className="flex min-w-0 flex-wrap items-start justify-between gap-2 rounded-xl border px-3 py-2 text-xs cursor-pointer hover:bg-[var(--stelaxis-surface-hover)]"
               >
                 <span className="flex items-center gap-2 min-w-0">
                   <input
@@ -108,24 +108,24 @@ export const ComfySyncStopModals: React.FC<ComfySyncStopModalsProps> = ({
       <div className="space-y-4">
         <p className="text-sm">重启会中断当前绘图任务和连接。云卡会保留，可能继续计费。</p>
         <div className="flex justify-end gap-2">
-          <Button type="button" data-nova-cancel variant="secondary" disabled={controlLocked} onClick={() => { if (!pending.current) onCloseRestart?.(); }}>取消</Button>
-          <Button type="button" data-nova-confirm variant="danger" disabled={controlLocked || !onConfirmRestart} onClick={() => { if (onConfirmRestart) void confirm(onConfirmRestart); }}>{submitting ? '正在重启…' : '确认重启'}</Button>
+          <Button type="button" data-stelaxis-cancel variant="secondary" disabled={controlLocked} onClick={() => { if (!pending.current) onCloseRestart?.(); }}>取消</Button>
+          <Button type="button" data-stelaxis-confirm variant="danger" disabled={controlLocked || !onConfirmRestart} onClick={() => { if (onConfirmRestart) void confirm(onConfirmRestart); }}>{submitting ? '正在重启…' : '确认重启'}</Button>
         </div>
       </div>
     </Modal>
     <Modal dangerous open={stopModalOpen && !tunnelClosePending} title="停止 ComfyUI" closeDisabled={controlLocked} onClose={() => { if (!controlLocked && !pending.current) onCloseStopModal(); }}>
       <div className="space-y-4">
-        <p className="text-xs leading-relaxed" style={{ color: 'var(--nova-text-secondary)' }}>
+        <p className="text-xs leading-relaxed" style={{ color: 'var(--stelaxis-text-secondary)' }}>
           关闭本地连接后，云端实例仍会运行并可能继续计费。{stopReleaseProtected ? '这张 G4 云卡会保留。' : '也可同时停卡，未保存的云端文件会丢失。'}
         </p>
         <div className="flex flex-wrap justify-end gap-2">
-          <Button type="button" variant="secondary" data-nova-cancel disabled={controlLocked} onClick={() => { if (!pending.current) onCloseStopModal(); }}>
+          <Button type="button" variant="secondary" data-stelaxis-cancel disabled={controlLocked} onClick={() => { if (!pending.current) onCloseStopModal(); }}>
             取消
           </Button>
-          <Button type="button" variant="secondary" data-nova-confirm data-testid="comfy-confirm-stop-keep" disabled={controlLocked || tunnelClosePending} onClick={() => void confirm(() => onStopChoice(false))}>
+          <Button type="button" variant="secondary" data-stelaxis-confirm data-testid="comfy-confirm-stop-keep" disabled={controlLocked || tunnelClosePending} onClick={() => void confirm(() => onStopChoice(false))}>
             {submitting ? '正在停止…' : '仅关隧道保卡'}
           </Button>
-          <Button type="button" variant="danger" data-nova-confirm data-testid="comfy-confirm-stop-release" disabled={controlLocked || tunnelClosePending || stopReleaseProtected} title={stopReleaseProtected ? 'G4 云卡保持连接' : undefined} onClick={() => void confirm(() => onStopChoice(true))}>
+          <Button type="button" variant="danger" data-stelaxis-confirm data-testid="comfy-confirm-stop-release" disabled={controlLocked || tunnelClosePending || stopReleaseProtected} title={stopReleaseProtected ? 'G4 云卡保持连接' : undefined} onClick={() => void confirm(() => onStopChoice(true))}>
             {submitting ? '正在停止…' : '关闭并停卡'}
           </Button>
         </div>

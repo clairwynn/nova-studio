@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AutomationQueueItem } from '@nova/plugin-sdk';
+import type { AutomationQueueItem } from '@stelaxis/plugin-sdk';
 import { buildQueueItem, createInitialState, normalizeFailureReason, PersistedStateSchema } from './queueSchema.js';
 import {
   CONSECUTIVE_FAILURE_LIMIT, CONSECUTIVE_FAILURE_WINDOW_MS, toSdkQueueStatus,

@@ -1,12 +1,12 @@
-import type { Disposable, NovaEvent, ScopedEventBus } from '@nova/plugin-sdk';
+import type { Disposable, StelaxisEvent, ScopedEventBus } from '@stelaxis/plugin-sdk';
 
-type Listener = (event: NovaEvent) => void;
+type Listener = (event: StelaxisEvent) => void;
 
 export class EventBus {
   private readonly allListeners = new Set<Listener>();
-  private readonly typedListeners = new Map<NovaEvent['type'], Set<Listener>>();
+  private readonly typedListeners = new Map<StelaxisEvent['type'], Set<Listener>>();
 
-  emit(event: NovaEvent): void {
+  emit(event: StelaxisEvent): void {
     for (const fn of this.allListeners) {
       try {
         fn(event);
@@ -35,9 +35,9 @@ export class EventBus {
     };
   }
 
-  on<T extends NovaEvent['type']>(
+  on<T extends StelaxisEvent['type']>(
     type: T,
-    handler: (event: Extract<NovaEvent, { type: T }>) => void,
+    handler: (event: Extract<StelaxisEvent, { type: T }>) => void,
   ): Disposable {
     let bucket = this.typedListeners.get(type);
     if (!bucket) {

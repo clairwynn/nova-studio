@@ -23,8 +23,8 @@ export function useTheme(): ThemeCtxValue {
 export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { subscribe } = useEventStream();
   const [mode, setModeState] = useState<ThemeMode>(() => {
-    const saved = localStorage.getItem('nova.theme');
-    return saved === 'dark' || saved === 'system' || saved === 'light' ? saved : 'light';
+    const saved = localStorage.getItem('stelaxis.theme');
+    return saved === 'dark' || saved === 'system' || saved === 'light' ? saved : 'system';
   });
   const [systemDark, setSystemDark] = useState(() =>
     typeof window !== 'undefined' ? window.matchMedia('(prefers-color-scheme: dark)').matches : false,
@@ -38,7 +38,7 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const serverTheme = core?.values?.theme;
         if (serverTheme === 'light' || serverTheme === 'dark' || serverTheme === 'system') {
           setModeState(serverTheme);
-          localStorage.setItem('nova.theme', serverTheme);
+          localStorage.setItem('stelaxis.theme', serverTheme);
         }
       })
       .catch(() => {});
@@ -73,7 +73,7 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const setMode = useCallback((m: ThemeMode, persistToServer = true) => {
     setModeState(m);
-    localStorage.setItem('nova.theme', m);
+    localStorage.setItem('stelaxis.theme', m);
     if (persistToServer) {
       apiFetch('/api/core/settings/core', {
         method: 'PUT',

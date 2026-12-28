@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="sm-star" x1="0.1" y1="0.1" x2="0.9" y2="0.9">
+      <stop offset="0%" stop-color="#38D1F2"/>
+      <stop offset="50%" stop-color="#1A73E8"/>
+      <stop offset="100%" stop-color="#5B6EF5"/>
+    </linearGradient>
+  </defs>
+  <!-- Optical-size small icon: thicker ring, bolder star waist, crisp 16/24/32px silhouette -->
+  <g transform="rotate(-24 32 32)">
+    <path d="M 6 32 A 26 8 0 0 1 58 32" fill="none" stroke="#5EA4FA" stroke-width="4" stroke-linecap="round" opacity="0.65"/>
+  </g>
+  <path d="M 32 6 C 34 6 36 22 40 26 C 44 30 58 30 58 32 C 58 34 44 34 40 38 C 36 42 34 58 32 58 C 30 58 28 42 24 38 C 20 34 6 34 6 32 C 6 30 20 30 24 26 C 28 22 30 6 32 6 Z" fill="url(#sm-star)"/>
+  <g transform="rotate(-24 32 32)">
+    <path d="M 58 32 A 26 8 0 0 1 6 32" fill="none" stroke="#FFFFFF" stroke-width="4.2" stroke-linecap="round" opacity="0.94"/>
+    <path d="M 58 32 A 26 8 0 0 1 6 32" fill="none" stroke="#1A73E8" stroke-width="1.2" stroke-linecap="round" opacity="0.35"/>
+  </g>
+</svg>

@@ -7,3 +7,7 @@ export * from './plugin.js';
 export * from './modelProfile.js';
 export * from './storage.js';
 export * from './workflow.js';
+export * from './events.js';
+export * from './resources.js';
+export * from './trainingV3.js';
+export * from './trainProtocol.js';

@@ -51,7 +51,7 @@ if os.path.exists(log_p):
                     partial = True
             new_off = off + len(raw)
             chunk = raw.decode('utf-8', errors='replace')
-print("NOVA_POLL:" + json.dumps({"offset": new_off, "size": sz, "alive": alive, "rc": rc, "chunk": chunk, "partial": partial}))
+print("STELAXIS_POLL:" + json.dumps({"offset": new_off, "size": sz, "alive": alive, "rc": rc, "chunk": chunk, "partial": partial}))
 PY`;
 }
 

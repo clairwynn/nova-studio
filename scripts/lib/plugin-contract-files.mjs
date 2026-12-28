@@ -3,12 +3,12 @@ import path from 'node:path';
 import { isBuiltin } from 'node:module';
 import ts from 'typescript';
 
-const ALLOWED_RUNTIME = new Set(['react', 'react-dom', 'lucide-react', '@nova/ui', '@nova/plugin-sdk']);
+const ALLOWED_RUNTIME = new Set(['react', 'react-dom', 'lucide-react', '@stelaxis/ui', '@stelaxis/plugin-sdk']);
 const ALLOWED_DEV = new Set(['esbuild', 'vitest', 'typescript', 'tsx', '@types/node', '@types/react', '@types/react-dom']);
 const CODE_EXTENSION = /\.(?:c?m?js|jsx|[cm]?ts|tsx)$/i;
 const PRODUCT_EXTENSION = /\.m?js$/i;
 const IGNORED_DIRS = new Set(['node_modules', '.git', '.cache', '.pnpm-store', 'coverage']);
-const MANIFEST_FILE = 'nova.plugin.json';
+const MANIFEST_FILE = 'stelaxis.plugin.json';
 const MAX_TREE_DEPTH = 20;
 const MAX_FILE_BYTES = 100 * 1024 * 1024;
 const NON_RELEASE_DIR = /^(?:(?:node_modules|bower_components|vendors?|deps|dependencies)(?:[._-].*)?|dev|coverage|tests?|specs?|fixtures?|__tests__|debug.*|logs?|tmp|temp)$/i;
@@ -82,8 +82,8 @@ export function validateManifest(data, schema) {
   }
   rejectUnknownKeys(raw, result.data);
   const manifest = result.data;
-  if (!EXTERNAL_ID.test(manifest.id) || manifest.id.startsWith('nova.')) {
-    throw new Error('外部插件 ID 必须采用 vendor.name 且不能使用官方前缀 nova.');
+  if (!EXTERNAL_ID.test(manifest.id) || manifest.id.startsWith('stelaxis.')) {
+    throw new Error('外部插件 ID 必须采用 vendor.name 且不能使用官方前缀 stelaxis.');
   }
   if (!SEMVER.test(manifest.version)) throw new Error('插件版本必须是有效的 SemVer');
   if (!manifest.entry.server && !manifest.entry.client) throw new Error('插件缺少有效入口');

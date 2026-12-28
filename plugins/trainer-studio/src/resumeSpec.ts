@@ -2,7 +2,7 @@ import path from 'node:path';
 import {
   AutoRelayCheckpointSchema, isActiveRunStatus, type AutoRelayCheckpoint, type PluginContext,
   type RelayCheckpointValidation, type RunRecord, type TrainJobSpec, type WorkflowAutomationPort,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { classifyArtifactPath, INTERNAL_RESUME_FINGERPRINT_KEY } from './artifactPolicy.js';
 import { verifySyncedCheckpointFile, type SyncedCheckpointRecord } from './checkpointSync.js';
 import { redactSecretText } from './preflightAuth.js';
@@ -269,7 +269,7 @@ export async function triggerDisconnectRecovery(opts: DisconnectRecoveryOptions)
   const workflowPort = opts.workflowPort !== undefined ? opts.workflowPort : (opts.ctx.registry.getWorkflowPort?.() ?? null);
   if (!autoRelay || !workflowPort) {
     persistMetrics(opts.ctx, opts.run.id, { ...baseMetrics, relayEligible: false }, persist);
-    return { triggered: false, deduplicated: false, mode: 'manual_only', recoveryKey, resumeSpec, reason: !autoRelay ? '未开启掉卡自动接力，已保留已核验检查点供手动续训' : '未启用工作流自动化插件，已降级为手动续训' };
+    return { triggered: false, deduplicated: false, mode: 'manual_only', recoveryKey, resumeSpec, reason: !autoRelay ? '未开启掉卡自动接力，已保留已核验检查点供手动续训' : '未启用任务队列插件，已降级为手动续训' };
   }
 
   const nextRelay = relayCount + 1;

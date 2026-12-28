@@ -85,7 +85,7 @@ export async function cancelDesktopQuit(): Promise<void> {
 export async function onDesktopQuitRequested(handler: () => void): Promise<() => void> {
   if (!isTauriDesktop()) return () => {};
   const { listen } = await import('@tauri-apps/api/event');
-  const unlisten = await listen<string>('nova://request-quit', ({ payload }) => {
+  const unlisten = await listen<string>('stelaxis://request-quit', ({ payload }) => {
     if (typeof payload !== 'string' || !/^[0-9a-f]{32}$/.test(payload)) return;
     pendingQuitRequest = payload;
     handler();

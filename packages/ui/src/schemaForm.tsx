@@ -1,5 +1,5 @@
 import { useId, useRef, type ChangeEvent, type FC } from 'react';
-import type { SettingsField } from '@nova/plugin-sdk';
+import type { SettingsField } from '@stelaxis/plugin-sdk';
 import { Button, Input, PathPickerInput, Select, Switch, Textarea } from './components.js';
 import { InfoTooltip } from './InfoTooltip.js';
 
@@ -41,7 +41,7 @@ export const SchemaForm: FC<SchemaFormProps> = ({
         const strVal = raw == null ? '' : String(raw);
         const err = errors?.[k]?.trim(), inputId = `${formId}-${k}`, errorId = `${inputId}-error`;
         const a11y = err
-          ? { id: inputId, 'aria-invalid': true as const, 'aria-describedby': errorId, style: { borderColor: 'var(--nova-red)' } }
+          ? { id: inputId, 'aria-invalid': true as const, 'aria-describedby': errorId, style: { borderColor: 'var(--stelaxis-red)' } }
           : { id: inputId };
         let displayLabel = field.label;
         let unit = '';
@@ -78,7 +78,7 @@ export const SchemaForm: FC<SchemaFormProps> = ({
             )
           : unit && (
               <span
-                style={{ background: 'var(--nova-surface-hover)', borderColor: 'var(--nova-border)', color: 'var(--nova-text-secondary)' }}
+                style={{ background: 'var(--stelaxis-surface-hover)', borderColor: 'var(--stelaxis-border)', color: 'var(--stelaxis-text-secondary)' }}
                 className="flex items-center h-9 px-2.5 rounded-xl border text-xs font-medium shrink-0 select-none"
               >
                 {unit}
@@ -123,7 +123,7 @@ export const SchemaForm: FC<SchemaFormProps> = ({
             ) : (
               <div className="flex items-center gap-2 min-w-0">{inp}{tail || null}</div>
             )}
-            {err && <p id={errorId} role="alert" className="text-[11px]" style={{ color: 'var(--nova-red)' }}>{err}</p>}
+            {err && <p id={errorId} role="alert" className="text-[11px]" style={{ color: 'var(--stelaxis-red)' }}>{err}</p>}
           </div>
         );
       })}

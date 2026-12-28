@@ -1,4 +1,4 @@
-import type { ModelAssetSource, PluginContext, PluginHttpResponse } from '@nova/plugin-sdk';
+import type { ModelAssetSource, PluginContext, PluginHttpResponse } from '@stelaxis/plugin-sdk';
 import { archiveArtifacts } from './artifactArchiver.js';
 import { CacheKeySchema, evictCacheEntry } from './cacheIndex.js';
 import { ModelLibraryError, toModelAssetSource } from './modelLibrary.js';

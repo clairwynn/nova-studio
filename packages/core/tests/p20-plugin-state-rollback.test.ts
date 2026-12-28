@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { PluginManifestInput } from '@nova/plugin-sdk';
+import type { PluginManifestInput } from '@stelaxis/plugin-sdk';
 import { describe, expect, it } from 'vitest';
 import {
-  CoreCapabilityRegistry, EventBus, NovaDatabase, PluginManager, RunOrchestrator,
+  CoreCapabilityRegistry, EventBus, StelaxisDatabase, PluginManager, RunOrchestrator,
 } from '../src/index.js';
 
 const pluginId = 'test.state-rollback';
@@ -16,7 +16,7 @@ const originalVersion = '1.0.0';
 const candidateVersion = '1.1.0';
 
 function openRuntime(root: string) {
-  const db = new NovaDatabase(path.join(root, 'nova.db'));
+  const db = new StelaxisDatabase(path.join(root, 'stelaxis.db'));
   const events = new EventBus();
   const registry = new CoreCapabilityRegistry();
   const manager = new PluginManager({
@@ -50,7 +50,7 @@ const clientSource = (generation: string): string => 'export default ' + JSON.st
 
 function createFixture(sourceType: 'builtin' | 'user') {
   const parent = fs.realpathSync(os.tmpdir());
-  const root = fs.mkdtempSync(path.join(parent, 'nova-p20-state-'));
+  const root = fs.mkdtempSync(path.join(parent, 'stelaxis-p20-state-'));
   const pluginDir = path.join(root, sourceType, pluginId);
   const dist = path.join(pluginDir, 'dist');
   const clientPath = path.join(dist, 'client.mjs');
@@ -72,7 +72,7 @@ function createFixture(sourceType: 'builtin' | 'user') {
       category: 'training-engine',
       entry: { server: './dist/' + serverFile, ...(external && { client: './dist/client.mjs' }) },
     };
-    fs.writeFileSync(path.join(pluginDir, 'nova.plugin.json'), JSON.stringify(manifest), 'utf8');
+    fs.writeFileSync(path.join(pluginDir, 'stelaxis.plugin.json'), JSON.stringify(manifest), 'utf8');
 
     const externalRoute = '    ctx.registerRoute({ method: "GET", path: "/lazy", async handler() {\n' +
       '      const helper = await import("./helper.mjs");\n' +
@@ -130,7 +130,7 @@ function createFixture(sourceType: 'builtin' | 'user') {
         for (const runtime of opened.reverse()) await runtime.close();
       } finally {
         const resolved = fs.realpathSync(root);
-        if (path.dirname(resolved) === parent && path.basename(resolved).startsWith('nova-p20-state-')) {
+        if (path.dirname(resolved) === parent && path.basename(resolved).startsWith('stelaxis-p20-state-')) {
           fs.rmSync(resolved, { recursive: true, force: true });
         }
       }

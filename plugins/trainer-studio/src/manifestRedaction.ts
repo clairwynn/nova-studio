@@ -1,4 +1,4 @@
-import type { PluginContext } from '@nova/plugin-sdk';
+import type { PluginContext } from '@stelaxis/plugin-sdk';
 
 export function readTrainingSecrets(ctx: PluginContext): string[] {
   const values: string[] = [];
@@ -41,10 +41,10 @@ export interface BuildRunManifestInput {
 const MAX_DEPTH = 20;
 const AUDIT_ERR_PREFIX = 'run_manifest.json 脱敏审计失败';
 const STRIPPED_INTERNAL_KEYS: ReadonlySet<string> = new Set([
-  '__proto__', 'constructor', 'prototype', '__novaResumeInputFingerprint', 'resumeInputFingerprint',
-  '__novaSmokeProbeId', '_idempotencyKey', 'remoteSecretsPath', 'smokeSecretsPath',
+  '__proto__', 'constructor', 'prototype', '__stelaxisResumeInputFingerprint', 'resumeInputFingerprint',
+  '__stelaxisSmokeProbeId', '_idempotencyKey', 'remoteSecretsPath', 'smokeSecretsPath',
 ]);
-const INTERNAL_TEMP_KEY_RE = /^(?:__(?:nova|internal|tmp|temp)|_(?:tmp|temp|internal))/i;
+const INTERNAL_TEMP_KEY_RE = /^(?:__(?:stelaxis|internal|tmp|temp)|_(?:tmp|temp|internal))/i;
 const SAFE_ML_TOKEN_KEY_RE = /^(?:tokenizer(?:[_-].*|[A-Z].*)?|(?:max|min|keep|num|special)[_-]?tokens?(?:[_-].*|[A-Z].*)?|tokens?[_-]?(?:length|count|limit|warmup|dropout|sep).*|token(?:Length|Count|Limit|Warmup|Dropout|Sep).*)$/i;
 const SENSITIVE_KEY_SEG_RE = /(?:^|[_-])(?:tokens?\d*|secrets?\d*|passwords?\d*|passwds?\d*|pwd|passphrase|cookies?\d*|credentials?|creds|authorization|bearer|auth_header|basic_auth|proxy_auth|api_?keys?\d*|access_?keys?\d*|private_?keys?\d*|secret_?keys?\d*|signing_?keys?\d*|session_?keys?\d*|encryption_?keys?\d*|ssh_?keys?\d*|client_?secret|webhook_?secret)(?:$|[_-])/;
 const AUTH_EXACT_KEY_RE = /^(?:auth|x_auth)$/;
@@ -53,7 +53,7 @@ const URL_USERINFO_RE = /([a-zA-Z][a-zA-Z0-9+.-]{0,15}:\/\/)(?!\[REDACTED\]@)[^/
 const QUERY_KEYS = 'token|access_?token|refresh_?token|id_?token|auth_?token|api_?key|apikey|secret|client_?secret|webhook_?secret|auth|authorization|key|sig|sign|signature|policy|key-pair-id|password|passwd|pwd|credential|awsaccesskeyid|googleaccessid|x-(?:amz|goog)-(?:signature|credential|security-token|api-key)';
 const QUERY_SECRET_RE = new RegExp(`([?&]|%3f|%26)(${QUERY_KEYS})(=|%3d)(?:(?!%26|%23)[^&#\\s"'<>\\\\)\\]])*`, 'gi');
 const COOKIE_HEADER_RE = /\b((?:set-)?cookie)\s*([:=])\s*(['"]?)(?!\s*\[REDACTED\])[^\s\r\n"'`\\<>}\]][^\r\n"'`\\<>}\]]*\3/gi;
-const AUTH_HEADER_RE = /\b((?:proxy-)?authorization|x-(?:nova-)?(?:webhook-secret|api-key|auth-token))\s*([:=])\s*(?!\s*['"]?(?:(?:Bearer|Basic|Token|ApiKey)\s+)?\[REDACTED\])(?:(Bearer|Basic|Token|ApiKey)\s+)?(['"]?)[^\s\r\n,;'"`\\<>}\]][^\r\n,;'"`\\<>}\]]*\4/gi;
+const AUTH_HEADER_RE = /\b((?:proxy-)?authorization|x-(?:stelaxis-)?(?:webhook-secret|api-key|auth-token))\s*([:=])\s*(?!\s*['"]?(?:(?:Bearer|Basic|Token|ApiKey)\s+)?\[REDACTED\])(?:(Bearer|Basic|Token|ApiKey)\s+)?(['"]?)[^\s\r\n,;'"`\\<>}\]][^\r\n,;'"`\\<>}\]]*\4/gi;
 const AUTH_SCHEME_RE = /\b(Bearer|Basic)\s+(?!\s*\[REDACTED\])[^\s,;'"`\\<>}\])]+/gi;
 const CLI_SECRET_FLAG_RE = /(--(?:hf|civitai|modelscope|api|auth|access)?-?(?:token|api_?key|secret|password|cookie)\s+)(['"]?)(?!\s*\[REDACTED\])[^\s'"`\\<>}\])]+\2/gi;
 const INLINE_SECRET_KV_RE = /(?<![A-Za-z0-9_])((?:(?:hf|civitai|modelscope|ms|gh|github|webhook|client|api|access|refresh|auth|proxy|session)[_-]?)?(?:token|api_?key|secret|password|passwd|passphrase|cookie))\s*([:=])\s*(['"]?)(?!\s*\[REDACTED\])[^\s,;'"`\\&<>}\])]+\3/gi;
@@ -63,7 +63,7 @@ const AUDIT_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
   { label: 'url_userinfo', re: /[a-zA-Z][a-zA-Z0-9+.-]{0,15}:\/\/(?!\[REDACTED\]@)[^/\s?#"'<>\\]+@/ },
   { label: 'query_secret', re: new RegExp(`(?:[?&]|%3f|%26)(?:${QUERY_KEYS})(?:=|%3d)(?!\\[REDACTED\\])(?:(?!%26|%23)[^&#\\s"'<>\\\\)\\]])+`, 'i') },
   { label: 'cookie_header', re: /\b(?:set-)?cookie\s*:\s*(?!\s*['"]?\[REDACTED\])['"]?[^\s\r\n"'`\\<>}\]][^\r\n"'`\\<>}\]]*/i },
-  { label: 'auth_header', re: /\b(?:(?:proxy-)?authorization|x-(?:nova-)?(?:webhook-secret|api-key|auth-token))\s*:\s*(?!\s*['"]?(?:(?:Bearer|Basic|Token|ApiKey)\s+)?\[REDACTED\])['"]?[^\s\r\n,;'"`\\<>}\]]+/i },
+  { label: 'auth_header', re: /\b(?:(?:proxy-)?authorization|x-(?:stelaxis-)?(?:webhook-secret|api-key|auth-token))\s*:\s*(?!\s*['"]?(?:(?:Bearer|Basic|Token|ApiKey)\s+)?\[REDACTED\])['"]?[^\s\r\n,;'"`\\<>}\]]+/i },
   { label: 'bearer_or_basic', re: /\b(?:Bearer|Basic)\s+(?!\s*\[REDACTED\])[^\s,;'"`\\<>}\])]+/i },
   { label: 'inline_secret_kv', re: /(?<![A-Za-z0-9_])(?:(?:hf|civitai|modelscope|ms|gh|github|webhook|client|api|access|refresh|auth|proxy|session)[_-]?)?(?:token|api_?key|secret|password|passwd|passphrase|cookie)\s*=\s*(?!\s*['"]?\[REDACTED\])['"]?[^\s,;'"`\\&<>}\])]+/i },
 ];

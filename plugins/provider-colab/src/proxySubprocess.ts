@@ -35,7 +35,7 @@ export interface SpawnProxyChildOpts {
 export async function spawnProxyBridgeChild(opts: SpawnProxyChildOpts): Promise<ActiveProxyChild | null> {
   if (!opts.isEpochCurrent()) return null;
   const sig = `${opts.distro}|${opts.upstream.scheme}://${opts.upstream.host}:${opts.upstream.port}`;
-  const scriptWsl = winPathToWsl(path.join(opts.pluginRootDir, 'scripts', 'nova_wsl_proxy_bridge.py'));
+  const scriptWsl = winPathToWsl(path.join(opts.pluginRootDir, 'scripts', 'stelaxis_wsl_proxy_bridge.py'));
   const child = spawn('wsl.exe', ['-d', opts.distro, '--', '/usr/bin/env', 'python3', '-u', scriptWsl], {
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'ignore'],

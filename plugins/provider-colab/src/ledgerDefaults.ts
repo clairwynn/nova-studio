@@ -1,4 +1,4 @@
-import { VALID_GPU_TIERS, type GpuTier } from '@nova/plugin-sdk';
+import { VALID_GPU_TIERS, type GpuTier } from '@stelaxis/plugin-sdk';
 
 export interface ColabDefaults {
   maxRuntimeSec: number | null;

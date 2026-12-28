@@ -6,7 +6,7 @@ import type {
   PreflightCheckSeverity,
   PreflightReport,
   RunRecord,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 
 export type {
   CloudDownloadProgress,
@@ -17,8 +17,8 @@ export type {
   PreflightReport,
 };
 
-export const SMOKE_RESULT_PREFIX = '__NOVA_SMOKE_RESULT__';
-export const INTERNAL_SMOKE_PROBE_ID_KEY = '__novaSmokeProbeId';
+export const SMOKE_RESULT_PREFIX = '__STELAXIS_SMOKE_RESULT__';
+export const INTERNAL_SMOKE_PROBE_ID_KEY = '__stelaxisSmokeProbeId';
 
 export type PreflightActionKind =
   | 'open_settings_hf'

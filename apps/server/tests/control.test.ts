@@ -9,8 +9,8 @@ import type {
   StorageCloudProvider,
   TrainingEngine,
   WorkflowAutomationPort,
-} from '@nova/plugin-sdk';
-import { createNovaServer } from '../src/app.js';
+} from '@stelaxis/plugin-sdk';
+import { createStelaxisServer } from '../src/app.js';
 import { checkExternalControlPermission } from '../src/controlApi.js';
 
 const tmpDirs: string[] = [];
@@ -88,10 +88,10 @@ describe('External CLI / MCP two-stage permission gate', () => {
 
 describe('Server security, CORS, DNS rebinding, 503 propagation, token lifecycle, and MCP protocol', () => {
   it('enforces Host/Origin/CSRF gates, publishes token post-listen, propagates 503, and cleans up on close', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-srv-test-'));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-srv-test-'));
     tmpDirs.push(dir);
     const dataDir = path.join(dir, 'data');
-    const ctx = await createNovaServer({ rootDir: dir, dataDir });
+    const ctx = await createStelaxisServer({ rootDir: dir, dataDir });
     const tokenFile = path.join(dataDir, 'control-token.json');
     let closed = false;
     try {
@@ -357,14 +357,14 @@ describe('Server security, CORS, DNS rebinding, 503 propagation, token lifecycle
     }
   });
 
-  it('nova-mcp.mjs complies with JSON-RPC 2.0 (ping, notifications, id:0, -32601, isError)', async () => {
-    const emptyDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-mcp-test-'));
+  it('stelaxis-mcp.mjs complies with JSON-RPC 2.0 (ping, notifications, id:0, -32601, isError)', async () => {
+    const emptyDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-mcp-test-'));
     tmpDirs.push(emptyDataDir);
-    const mcpScript = path.resolve(process.cwd(), 'scripts', 'nova-mcp.mjs');
+    const mcpScript = path.resolve(process.cwd(), 'scripts', 'stelaxis-mcp.mjs');
 
     const responses = await new Promise<Record<string, unknown>[]>((resolve, reject) => {
       const child = spawn(process.execPath, [mcpScript], {
-        env: { ...process.env, NOVA_DATA_DIR: emptyDataDir },
+        env: { ...process.env, STELAXIS_DATA_DIR: emptyDataDir },
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       let out = '';
@@ -385,7 +385,7 @@ describe('Server security, CORS, DNS rebinding, 503 propagation, token lifecycle
         { jsonrpc: '2.0', id: 0, method: 'ping' },
         { jsonrpc: '2.0', method: 'notifications/initialized' },
         { jsonrpc: '2.0', id: 2, method: 'resources/list' },
-        { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'nova_status', arguments: {} } },
+        { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'stelaxis_status', arguments: {} } },
       ];
       for (const m of msgs) child.stdin.write(`${JSON.stringify(m)}\n`);
       child.stdin.end();
@@ -401,14 +401,15 @@ describe('Server security, CORS, DNS rebinding, 503 propagation, token lifecycle
 
 describe('P02 /api/core/capabilities discovery contract (0 plugins & multi-plugin)', () => {
   it('returns complete capability schema for 0 plugins, multi-provider setups, and post-dispose teardown', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-cap-gate-'));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-cap-gate-'));
     tmpDirs.push(dir);
-    const ctx = await createNovaServer({ rootDir: dir, dataDir: path.join(dir, 'data') });
+    const ctx = await createStelaxisServer({ rootDir: dir, dataDir: path.join(dir, 'data') });
     const headers = { host: '127.0.0.1:8675' };
     try {
       const zeroRes = await ctx.app.inject({ method: 'GET', url: '/api/core/capabilities', headers });
       expect(zeroRes.statusCode).toBe(200);
       expect(zeroRes.json()).toEqual({
+        datasetTaggers: [], datasetCollectors: [], comfyWorkloads: [],
         computeProviders: [],
         trainingEngines: [],
         datasetProviders: [],
@@ -508,6 +509,7 @@ describe('P02 /api/core/capabilities discovery contract (0 plugins & multi-plugi
       const multiRes = await ctx.app.inject({ method: 'GET', url: '/api/core/capabilities', headers });
       expect(multiRes.statusCode).toBe(200);
       expect(multiRes.json()).toEqual({
+        datasetTaggers: [], datasetCollectors: [], comfyWorkloads: [],
         computeProviders: [
           { id: 'ext.cp-full', displayName: 'Compute ext.cp-full', supportsStorageMount: true, supportsDirTransfer: true },
           { id: 'ext.cp-basic', displayName: 'Compute ext.cp-basic', supportsStorageMount: false, supportsDirTransfer: false },
@@ -519,6 +521,7 @@ describe('P02 /api/core/capabilities discovery contract (0 plugins & multi-plugi
             description: 'Desc ext.eng-v2',
             versionInfo: { pinnedRef: 'v1', mode: 'pinned' },
             supportsModelProfiles: true,
+            supportsModelPacks: false, supportsLiveControl: false,
           },
           {
             id: 'ext.eng-v1',
@@ -526,6 +529,7 @@ describe('P02 /api/core/capabilities discovery contract (0 plugins & multi-plugi
             description: 'Desc ext.eng-v1',
             versionInfo: { pinnedRef: 'v1', mode: 'pinned' },
             supportsModelProfiles: false,
+            supportsModelPacks: false, supportsLiveControl: false,
           },
         ],
         datasetProviders: [{ id: 'ext.ds-main' }],
@@ -544,6 +548,7 @@ describe('P02 /api/core/capabilities discovery contract (0 plugins & multi-plugi
       const afterRes = await ctx.app.inject({ method: 'GET', url: '/api/core/capabilities', headers });
       expect(afterRes.statusCode).toBe(200);
       expect(afterRes.json()).toEqual({
+        datasetTaggers: [], datasetCollectors: [], comfyWorkloads: [],
         computeProviders: [],
         trainingEngines: [],
         datasetProviders: [],

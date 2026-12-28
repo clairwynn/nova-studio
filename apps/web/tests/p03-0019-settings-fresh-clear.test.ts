@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { QueryClient } from '@tanstack/react-query';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
-import type { SettingsField } from '@nova/plugin-sdk';
+import type { SettingsField } from '@stelaxis/plugin-sdk';
 
 type Dict = Record<string, unknown>;
 type HookCleanup = (() => void) | undefined;
@@ -304,7 +304,7 @@ function createSettingsHarness(options: HarnessOptions) {
     return mod;
   };
 
-  const novaUi: Dict = {
+  const stelaxisUi: Dict = {
     ...loadUi('components.tsx'),
     ...loadUi('InfoTooltip.tsx'),
     ...loadUi('schemaForm.tsx'),
@@ -382,7 +382,7 @@ function createSettingsHarness(options: HarnessOptions) {
     if (id === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: react.Fragment };
     if (id === '@tanstack/react-query') return reactQuery;
     if (id === 'lucide-react') return iconStub;
-    if (id === '@nova/ui') return novaUi;
+    if (id === '@stelaxis/ui') return stelaxisUi;
     if (id === '../lib/api.js') return { apiFetch };
     if (id === '../lib/desktopBridge.js') return { pickDirectory: async () => null, pickFile: async () => null };
     if (id === '../lib/theme.js') return { useTheme: () => ({ setMode: () => {} }) };

@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { ComputeOverview, ComputeProvider, ComputeSession } from '@nova/plugin-sdk';
+import type { ComputeOverview, ComputeProvider, ComputeSession } from '@stelaxis/plugin-sdk';
 import { describe, expect, it, vi } from 'vitest';
-import { createNovaServer } from '../src/app.js';
+import { createStelaxisServer } from '../src/app.js';
 
 const id = 'offline.compute';
 const approved: ComputeSession = {
@@ -12,15 +12,15 @@ const approved: ComputeSession = {
 };
 
 async function withProvider(exercise: (fixture: {
-  ctx: Awaited<ReturnType<typeof createNovaServer>>;
+  ctx: Awaited<ReturnType<typeof createStelaxisServer>>;
   submitted: (session: unknown) => Promise<{ statusCode: number; json: () => unknown }>;
   overview: ComputeOverview;
   provider: ComputeProvider;
 }) => Promise<void>) {
   const parent = fs.realpathSync(os.tmpdir());
-  const prefix = 'nova-p20-release-test-';
+  const prefix = 'stelaxis-p20-release-test-';
   const rootDir = fs.mkdtempSync(path.join(parent, prefix));
-  const ctx = await createNovaServer({ rootDir, dataDir: path.join(rootDir, 'data') });
+  const ctx = await createStelaxisServer({ rootDir, dataDir: path.join(rootDir, 'data') });
   const overview: ComputeOverview = {
     providerId: id, connected: true, canMutate: true, sessionsFresh: true, activeAccountId: 'account-a',
     accounts: [], forwards: [], sessions: [{ ...approved }],

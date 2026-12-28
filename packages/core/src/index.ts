@@ -1,4 +1,8 @@
 export * from './db/database.js';
+export { LegacyRunHistory, type LegacyImportResult } from './db/legacyRunHistory.js';
+export type { LegacyRunRecord } from './db/legacyRows.js';
+export { LegacyDatabaseOverlapError } from './db/legacySnapshot.js';
+export { isLegacyRunId, LegacyRunReadOnlyError } from './runs/legacyIdentity.js';
 export * from './db/settingsStore.js';
 export * from './events/eventBus.js';
 export * from './registry/capabilityRegistry.js';

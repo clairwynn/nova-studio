@@ -57,7 +57,7 @@ export function removeConfirmedDataset(root: string, name: string, expectedTag?:
   const confirmed = inspect(root, name);
   if (!confirmed || (expectedTag !== undefined && confirmed.tag !== expectedTag)) throw new DatasetDeleteConflict();
 
-  const holding = fs.mkdtempSync(path.join(confirmed.scope.real, '.nova-remove-'));
+  const holding = fs.mkdtempSync(path.join(confirmed.scope.real, '.stelaxis-remove-'));
   const detached = path.join(holding, 'dataset');
   let preserve = false;
   try {

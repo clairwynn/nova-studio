@@ -99,7 +99,7 @@ export function commitStagingAtomically(stagingDir: string, localOutputDir: stri
   }
   fs.mkdirSync(parent, { recursive: true });
   const swapId = crypto.createHash('sha256').update(normCmp(path.basename(dst))).digest('hex').slice(0, 24);
-  const swap = path.join(parent, '.nova-delivery-swap-' + swapId);
+  const swap = path.join(parent, '.stelaxis-delivery-swap-' + swapId);
   const backup = path.join(swap, 'original');
   const restore = '确认没有交付在执行后，将备份 ' + backup + ' 原样移回 ' + dst + '，移除空交换目录 ' + swap + ' 后再重试';
   try { fs.mkdirSync(swap); }
@@ -198,7 +198,7 @@ export function verifyFrozenDelivery(localOutputDir: string, runId: string, mani
 export function createFrozenArchiveCopy(
   localOutputDir: string, runId: string, manifestSha256: string, files: readonly RunManifestArtifactEntry[],
 ): string {
-  const externalStage = fs.mkdtempSync(path.join(path.dirname(localOutputDir), '.nova-delivery-archive-'));
+  const externalStage = fs.mkdtempSync(path.join(path.dirname(localOutputDir), '.stelaxis-delivery-archive-'));
   try {
     for (const rel of ['run_manifest.json', ...files.map((file) => file.file)]) {
       if (sanitizeDeliveryRelPath(rel) !== rel) throw new Error('无法安全复制冻结产物：' + rel);

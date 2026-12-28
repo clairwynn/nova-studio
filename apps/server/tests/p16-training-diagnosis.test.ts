@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { ComputeProvider, ComputeSession, PluginContext, PluginHttpRequest, PluginRouteDefinition, RunRecord, TrainingEngine } from '@nova/plugin-sdk';
+import type { ComputeProvider, ComputeSession, PluginContext, PluginHttpRequest, PluginRouteDefinition, RunRecord, TrainingEngine } from '@stelaxis/plugin-sdk';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parseTelemetryLine as parseCustomTelemetry } from '../../../plugins/engine-custom-script/src/protocol.js';
 import { analyzeTrainingDiagnostic } from '../../../plugins/engine-headless-lora/src/diagnostics.js';
@@ -15,7 +15,7 @@ const tempDirs: string[] = [];
 const injectedSecret = 'test_only_credential_1401';
 const selectedProfile = BUILTIN_PROFILES.find((profile) => profile.id === 'anima')!;
 const engine: TrainingEngine = {
-  id: 'nova.engine-headless-lora', displayName: 'Test registered parser', description: '',
+  id: 'stelaxis.engine-headless-lora', displayName: 'Test registered parser', description: '',
   getVersionInfo: async () => ({ pinnedRef: 'test', mode: 'pinned' }),
   listRecipes: async () => [], importRecipe: async (recipe) => recipe,
   listModelProfiles: async () => [selectedProfile],
@@ -37,7 +37,7 @@ function createRig() {
   const logs: string[] = [];
   const routes = new Map<string, PluginRouteDefinition>();
   let run: RunRecord = {
-    id: 'diag-100', kind: 'train', pluginId: 'nova.trainer-studio', title: '诊断测试', engineId: engine.id, providerId: session.providerId,
+    id: 'diag-100', kind: 'train', pluginId: 'stelaxis.trainer-studio', title: '诊断测试', engineId: engine.id, providerId: session.providerId,
     status: 'running', session, remoteRunDir: '/run', logOffset: 0,
     config: {
       ...selectedProfile.defaults, profileId: selectedProfile.id, datasetId: 'same-dataset',
@@ -78,7 +78,7 @@ function createRig() {
       extend: async () => ({ ok: true }),
       release: async () => { releaseCount++; },
       exec: async (_session: ComputeSession, command: string) => {
-        if (!command.includes('NOVA_POLL:')) throw new Error('unexpected service operation');
+        if (!command.includes('STELAXIS_POLL:')) throw new Error('unexpected service operation');
         const chunk = parts[polls++];
         if (chunk === undefined) {
           control.pluginDisposing = true;
@@ -86,7 +86,7 @@ function createRig() {
         }
         offset += Buffer.byteLength(chunk);
         const terminal = finish && polls === parts.length;
-        return { ok: true, exitCode: 0, stdout: 'NOVA_POLL:' + JSON.stringify({
+        return { ok: true, exitCode: 0, stdout: 'STELAXIS_POLL:' + JSON.stringify({
           offset, size: offset, alive: !terminal, rc: terminal ? 1 : null, chunk,
         }), stderr: '' };
       },
@@ -105,8 +105,8 @@ function createRig() {
       extend: async () => ({ ok: true }),
       release: async () => { releaseCount++; },
       exec: async (_session: ComputeSession, command: string) => {
-        if (command.includes('NOVA_POLL:')) {
-          return { ok: true, exitCode: 0, stdout: 'NOVA_POLL:' + JSON.stringify({
+        if (command.includes('STELAXIS_POLL:')) {
+          return { ok: true, exitCode: 0, stdout: 'STELAXIS_POLL:' + JSON.stringify({
             offset: 0, size: 0, alive: false, rc: exitCode, chunk: '',
           }), stderr: '' };
         }
@@ -225,9 +225,9 @@ describe('P16 trainer runtime diagnosis from actual engine telemetry', () => {
   });
 
   it('accepts explicit non-finite values from JSON emitters and preserves unrelated telemetry', () => {
-    expect(parseCustomTelemetry('__NOVA_TELEMETRY__ {"step":9,"loss":Infinity,"total":200}'))
+    expect(parseCustomTelemetry('__STELAXIS_TELEMETRY__ {"step":9,"loss":Infinity,"total":200}'))
       .toEqual({ step: 9, lossIssue: 'inf', totalSteps: 200 });
-    expect(parseCustomTelemetry('__NOVA_TELEMETRY__ {"step":10,"lossIssue":"nan","speedText":"NaN monitor"}'))
+    expect(parseCustomTelemetry('__STELAXIS_TELEMETRY__ {"step":10,"lossIssue":"nan","speedText":"NaN monitor"}'))
       .toEqual({ step: 10, lossIssue: 'nan', speedText: 'NaN monitor' });
     expect(parseHeadlessTelemetryLine('step=11 validation loss: 0.75')).toEqual({ step: 11, validationLoss: 0.75 });
   });

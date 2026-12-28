@@ -17,7 +17,7 @@ import type {
   GpuTier,
   ModelAssetSource,
   ModelProfile,
-  NovaEvent,
+  StelaxisEvent,
   PluginContext,
   PluginManifest,
   PluginRouteDefinition,
@@ -28,7 +28,7 @@ import type {
   StorageCloudProvider,
   TrainingEngine,
   WorkflowAutomationPort,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import trainerPlugin from '../src/server.js';
 import type { TrainerPreflightReport } from '../src/preflightTypes.js';
 import {
@@ -47,13 +47,13 @@ import {
   computeRequiredRemoteDiskBytes,
 } from '../src/preflightDisk.js';
 
-const TMP_PREFIX = 'nova-p14-vram-disk-test-';
+const TMP_PREFIX = 'stelaxis-p14-vram-disk-test-';
 const TRAINER_PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
 
-const INSTALL_MARKER = 'NOVA_TEST17_INSTALL_MARKER';
-const LAUNCH_MARKER = 'NOVA_TEST17_LAUNCH_MARKER';
+const INSTALL_MARKER = 'STELAXIS_TEST17_INSTALL_MARKER';
+const LAUNCH_MARKER = 'STELAXIS_TEST17_LAUNCH_MARKER';
 
 const activeCleanups: Array<() => void> = [];
 let preExistingTmpDirs = new Set<string>();
@@ -374,25 +374,25 @@ function parseScriptEnvVar(script: string, name: string): string | undefined {
 function isSmokeTestScript(script: string): boolean {
   if (script.includes('setsid') || script.includes('_run_train.sh')) return false;
   return (
-    script.includes('NOVA_SMOKE_ID') ||
-    script.includes('__NOVA_SMOKE_RESULT__') ||
-    script.includes('NOVA_SMOKE_TEST_OK')
+    script.includes('STELAXIS_SMOKE_ID') ||
+    script.includes('__STELAXIS_SMOKE_RESULT__') ||
+    script.includes('STELAXIS_SMOKE_TEST_OK')
   );
 }
 
 function buildMockSmokeOkStdout(script: string, defaultEngine = 'mock.engine.t17'): string {
-  const runId = parseScriptEnvVar(script, 'NOVA_RUN_ID') ?? 'mock-run';
-  const probeId = parseScriptEnvVar(script, 'NOVA_SMOKE_ID') ?? 'smoke-mock';
-  const engine = parseScriptEnvVar(script, 'NOVA_ENGINE_ID') ?? defaultEngine;
-  const smokeDir = parseScriptEnvVar(script, 'SMOKE_DIR') ?? parseScriptEnvVar(script, 'NOVA_SMOKE_DIR');
-  const rawSmokeOut = parseScriptEnvVar(script, 'NOVA_SMOKE_OUTPUT_DIR') ?? parseScriptEnvVar(script, 'NOVA_SMOKE_OUT');
+  const runId = parseScriptEnvVar(script, 'STELAXIS_RUN_ID') ?? 'mock-run';
+  const probeId = parseScriptEnvVar(script, 'STELAXIS_SMOKE_ID') ?? 'smoke-mock';
+  const engine = parseScriptEnvVar(script, 'STELAXIS_ENGINE_ID') ?? defaultEngine;
+  const smokeDir = parseScriptEnvVar(script, 'SMOKE_DIR') ?? parseScriptEnvVar(script, 'STELAXIS_SMOKE_DIR');
+  const rawSmokeOut = parseScriptEnvVar(script, 'STELAXIS_SMOKE_OUTPUT_DIR') ?? parseScriptEnvVar(script, 'STELAXIS_SMOKE_OUT');
   const isolatedOutputDir =
     rawSmokeOut && !rawSmokeOut.includes('$')
       ? rawSmokeOut
       : smokeDir && !smokeDir.includes('$')
         ? `${smokeDir.replace(/\/+$/, '')}/output`
-        : `/content/runs/${runId}/.nova_smoke_${probeId}/output`;
-  const resumeStep = Number.parseInt(parseScriptEnvVar(script, 'NOVA_SMOKE_RESUME_STEP') ?? '0', 10);
+        : `/content/runs/${runId}/.stelaxis_smoke_${probeId}/output`;
+  const resumeStep = Number.parseInt(parseScriptEnvVar(script, 'STELAXIS_SMOKE_RESUME_STEP') ?? '0', 10);
   const startStep = Number.isInteger(resumeStep) && resumeStep >= 0 ? resumeStep : 0;
   const record = {
     version: 1,
@@ -416,7 +416,7 @@ function buildMockSmokeOkStdout(script: string, defaultEngine = 'mock.engine.t17
     isolatedOutputDir,
     savedCheckpoints: 0,
   };
-  return `__NOVA_SMOKE_RESULT__ ${JSON.stringify(record)}\n[+] NOVA_SMOKE_TEST_OK\n`;
+  return `__STELAXIS_SMOKE_RESULT__ ${JSON.stringify(record)}\n[+] STELAXIS_SMOKE_TEST_OK\n`;
 }
 
 function createMockComputeHarness(initial: MockComputeBehavior = {}): MockComputeHarness {
@@ -515,7 +515,7 @@ function createMockComputeHarness(initial: MockComputeBehavior = {}): MockComput
         };
       }
 
-      if (script.includes('NOVA_POLL:')) {
+      if (script.includes('STELAXIS_POLL:')) {
         const chunk = '100/100 [00:05<00:00, 0.05s/it, loss: 0.031]\n';
         const payload = {
           offset: Buffer.byteLength(chunk, 'utf8'),
@@ -525,7 +525,7 @@ function createMockComputeHarness(initial: MockComputeBehavior = {}): MockComput
           chunk,
           partial: false,
         };
-        return { ok: true, exitCode: 0, stdout: `NOVA_POLL:${JSON.stringify(payload)}`, stderr: '' };
+        return { ok: true, exitCode: 0, stdout: `STELAXIS_POLL:${JSON.stringify(payload)}`, stderr: '' };
       }
 
       return { ok: true, exitCode: 0, stdout: '', stderr: '' };
@@ -589,7 +589,7 @@ interface MockStorageHarness {
 function createMockStorageHarness(): MockStorageHarness {
   let ensureAssetsOnSessionCalls = 0;
   const provider: StorageCloudProvider = {
-    id: 'nova.storage-cloud',
+    id: 'stelaxis.storage-cloud',
     displayName: 'Mock Storage T17',
     ensureAssetsOnSession: async (req) => {
       ensureAssetsOnSessionCalls += 1;
@@ -678,7 +678,7 @@ async function createTest17World(
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
   const appDataRoot = path.join(rootDir, 'app-data');
   const outputRoot = path.join(appDataRoot, 'output');
-  const trainerDataDir = path.join(appDataRoot, 'plugins', 'nova.trainer-studio');
+  const trainerDataDir = path.join(appDataRoot, 'plugins', 'stelaxis.trainer-studio');
   const datasetDir = path.join(appDataRoot, 'datasets', 'healthy_ds');
   fs.mkdirSync(outputRoot, { recursive: true });
   fs.mkdirSync(trainerDataDir, { recursive: true });
@@ -725,16 +725,16 @@ async function createTest17World(
     listWorkflowPorts: () => Array.from(workflowPorts.values()),
   };
 
-  const listeners = new Map<NovaEvent['type'], Set<(ev: NovaEvent) => void>>();
+  const listeners = new Map<StelaxisEvent['type'], Set<(ev: StelaxisEvent) => void>>();
   const events: ScopedEventBus = {
     emit(ev) {
       for (const fn of listeners.get(ev.type) ?? []) fn(ev);
     },
     on(type, handler) {
-      const wrapped = (ev: NovaEvent) => {
-        if (ev.type === type) handler(ev as Extract<NovaEvent, { type: typeof type }>);
+      const wrapped = (ev: StelaxisEvent) => {
+        if (ev.type === type) handler(ev as Extract<StelaxisEvent, { type: typeof type }>);
       };
-      const set = listeners.get(type) ?? new Set<(ev: NovaEvent) => void>();
+      const set = listeners.get(type) ?? new Set<(ev: StelaxisEvent) => void>();
       set.add(wrapped);
       listeners.set(type, set);
       return { dispose: () => { set.delete(wrapped); } };
@@ -840,7 +840,7 @@ async function createTest17World(
       captionCoverage: number;
     } | null>;
   } = {
-    id: 'nova.dataset-studio',
+    id: 'stelaxis.dataset-studio',
     listDatasets: async () => [healthyDatasetRecord],
     getDataset: async (id) => (id === 'healthy_ds' ? healthyDatasetRecord : null),
     getDatasetHealth: async (id) =>
@@ -874,7 +874,7 @@ async function createTest17World(
   const coreSettings: Record<string, unknown> = { outputDir: outputRoot };
   const pluginSettings: Record<string, unknown> = {};
   const trainerManifest = JSON.parse(
-    fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'nova.plugin.json'), 'utf8'),
+    fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'stelaxis.plugin.json'), 'utf8'),
   ) as PluginManifest;
 
   const subscriptions: Disposable[] = [];
@@ -977,7 +977,7 @@ function buildStartBody(
     engineId: 'mock.engine.t17',
     profileId,
     datasetId: 'healthy_ds',
-    datasetProviderId: 'nova.dataset-studio',
+    datasetProviderId: 'stelaxis.dataset-studio',
     hardware,
     autoStopOnFinish: true,
     enableSmokeTest: false,
@@ -1257,7 +1257,7 @@ describe('P14 Task 17: Post-acquire nvidia-smi real GPU VRAM probe & blocking', 
     expect(worldL4.compute.acquireCalls).toBe(1);
     expect(worldL4.compute.nvidiaSmiCalls).toBeGreaterThanOrEqual(1);
     assertNoDownloadOrTrainingExecuted(worldL4);
-    expect(worldL4.compute.releaseCalls).toBe(1);
+    expect(worldL4.compute.releaseCalls).toBe(0);
     const l4Metrics = termL4.metrics as {
       preflightOk?: boolean;
       autoStopped?: boolean;
@@ -1265,7 +1265,7 @@ describe('P14 Task 17: Post-acquire nvidia-smi real GPU VRAM probe & blocking', 
       preflightAction?: { kind?: string; autoFixPatch?: Record<string, unknown> };
     };
     expect(l4Metrics.preflightOk).toBe(false);
-    expect(l4Metrics.autoStopped).toBe(true);
+    expect(l4Metrics.autoStopped).toBe(false);
     expect(l4Metrics.preflightReport?.ok).toBe(false);
     expect(l4Metrics.preflightReport?.blockingCheck?.id).toBe('vram');
     expect(l4Metrics.preflightReport?.availableVramGb).toBeCloseTo(15.0, 1);
@@ -1287,7 +1287,7 @@ describe('P14 Task 17: Post-acquire nvidia-smi real GPU VRAM probe & blocking', 
     const termFbVram = await worldFallbackVram.waitForRunTerminal(resFbVram.body.run.id);
     expect(termFbVram.status).toBe('failed');
     assertNoDownloadOrTrainingExecuted(worldFallbackVram);
-    expect(worldFallbackVram.compute.releaseCalls).toBe(1);
+    expect(worldFallbackVram.compute.releaseCalls).toBe(0);
 
     // 2. Protected G4: expected 96 GB (profile needs 50 GB), nvidia-smi reports 40960 MiB (40.0 GB) -> NEVER released
     const worldG4 = await createTest17World({
@@ -1538,7 +1538,7 @@ describe('P14 Task 17: Cloud /content disk exact boundaries (sum*1.4 + 6 GB vs -
     expect(worldWarn.compute.launchExecCalls).toBeGreaterThan(0);
 
     // 3. Short by 1 byte (free === required - 1 B) on non-protected L4:
-    //    MUST block download (ensureAssetsOnSessionCalls === 0), MUST NOT launch training, MUST release L4!
+    //    MUST block download (ensureAssetsOnSessionCalls === 0), MUST NOT launch training, MUST retain L4!
     const worldShortL4 = await createTest17World({
       nvidiaSmiStdout: '23040\n',
       remoteFreeBytes: required - 1,
@@ -1553,20 +1553,20 @@ describe('P14 Task 17: Cloud /content disk exact boundaries (sum*1.4 + 6 GB vs -
     expect(termShortL4.status).toBe('failed');
     expect(worldShortL4.compute.acquireCalls).toBe(1);
     assertNoDownloadOrTrainingExecuted(worldShortL4);
-    expect(worldShortL4.compute.releaseCalls).toBe(1);
+    expect(worldShortL4.compute.releaseCalls).toBe(0);
     const shortL4Metrics = termShortL4.metrics as {
       preflightOk?: boolean;
       autoStopped?: boolean;
       preflightReport?: TrainerPreflightReport;
     };
     expect(shortL4Metrics.preflightOk).toBe(false);
-    expect(shortL4Metrics.autoStopped).toBe(true);
+    expect(shortL4Metrics.autoStopped).toBe(false);
     expect(shortL4Metrics.preflightReport?.ok).toBe(false);
     expect(shortL4Metrics.preflightReport?.blockingCheck?.id).toBe('disk');
     expect(shortL4Metrics.preflightReport?.diskSummary?.remoteFreeBytes).toBe(required - 1);
     expect(shortL4Metrics.preflightReport?.diskSummary?.requiredRemoteBytes).toBe(required);
 
-    // 3b. Short by 1 byte even WITHOUT storage-cloud registered -> STILL blocks upload/install/train and releases L4!
+    // 3b. Short by 1 byte even WITHOUT storage-cloud registered -> STILL blocks upload/install/train and retains L4!
     const worldNoStorage = await createTest17World({
       enableStorageCloud: false,
       computeBehavior: { nvidiaSmiStdout: '23040\n', remoteFreeBytes: required - 1 },
@@ -1580,7 +1580,7 @@ describe('P14 Task 17: Cloud /content disk exact boundaries (sum*1.4 + 6 GB vs -
     const termNoStorage = await worldNoStorage.waitForRunTerminal(resNoStorage.body.run.id);
     expect(termNoStorage.status).toBe('failed');
     assertNoDownloadOrTrainingExecuted(worldNoStorage);
-    expect(worldNoStorage.compute.releaseCalls).toBe(1);
+    expect(worldNoStorage.compute.releaseCalls).toBe(0);
 
     // 4. Short by 1 byte on protected G4 -> MUST block download/train, MUST NOT release G4!
     const worldShortG4 = await createTest17World({

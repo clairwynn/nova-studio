@@ -1,4 +1,4 @@
-import type { ComputeSession, ModelAssetSource, PluginContext } from '@nova/plugin-sdk';
+import type { ComputeSession, ModelAssetSource, PluginContext } from '@stelaxis/plugin-sdk';
 import { inspectCacheVolume } from './cacheIndex.js';
 import { clampConcurrency } from './remoteDownloader.js';
 import { resolveHfEndpoint, sanitizeSecretText } from './sources.js';

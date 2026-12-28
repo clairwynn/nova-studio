@@ -9,21 +9,21 @@ import {
   type EnsureAssetsRequest,
   type EnsureAssetsResult,
   type ModelAssetSource,
-  type NovaEvent,
+  type StelaxisEvent,
   type ScopedLogger,
   type SourceAccessCheckOptions,
   type SourceAccessCheckResult,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 
-export const STORAGE_PLUGIN_ID = 'nova.storage-cloud';
-export const STORAGE_DISPLAY_NAME = '模型与云端存储';
+export const STORAGE_PLUGIN_ID = 'stelaxis.storage-cloud';
+export const STORAGE_DISPLAY_NAME = '模型与存储';
 export const DEFAULT_HF_ENDPOINT = 'https://huggingface.co';
 export const HF_MIRROR_ENDPOINT = 'https://hf-mirror.com';
-export const DEFAULT_REMOTE_CACHE_DIR = '/content/drive/MyDrive/NovaCache';
+export const DEFAULT_REMOTE_CACHE_DIR = '/content/drive/MyDrive/StelaxisCache';
 export const DEFAULT_DOWNLOAD_CONCURRENCY = 8;
 export const MIN_DOWNLOAD_CONCURRENCY = 1;
 export const MAX_DOWNLOAD_CONCURRENCY = 16;
-export const PROGRESS_MARKER = '__NOVA_DL__';
+export const PROGRESS_MARKER = '__STELAXIS_DL__';
 export const P12_ARCHIVE_UNAVAILABLE_ERROR = '产物多目标归档将在 Phase 12 启用';
 
 const emptyToUndefined = <T extends z.ZodTypeAny>(schema: T) =>
@@ -224,7 +224,7 @@ export interface RemoteDownloadOptions {
   remoteCacheDir?: string;
   remoteCacheWriteBack?: boolean;
   runId?: string;
-  onEmitEvent?: (event: Extract<NovaEvent, { type: 'storage.download.progress' }>) => void;
+  onEmitEvent?: (event: Extract<StelaxisEvent, { type: 'storage.download.progress' }>) => void;
   logger?: Pick<ScopedLogger, 'info' | 'warn' | 'error'>;
   taskId?: string;
 }

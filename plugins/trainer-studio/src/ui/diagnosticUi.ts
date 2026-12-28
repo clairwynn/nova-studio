@@ -1,4 +1,4 @@
-import type { RunRecord, TrainingDiagnostic } from '@nova/plugin-sdk';
+import type { RunRecord, TrainingDiagnostic } from '@stelaxis/plugin-sdk';
 import { getRunMetrics, sanitizeDownloadText } from './monitorTypes.js';
 
 const CODES = new Set<string>([

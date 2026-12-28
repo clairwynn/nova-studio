@@ -14,8 +14,8 @@ const PLUGINS = Object.freeze({
   'workload-comfyui': true,
 });
 const PYTHON = Object.freeze([
-  'nova_account_helper.py', 'nova_bound_alloc.py', 'nova_drive_mount.py',
-  'nova_proxy_guard.py', 'nova_watchdog.py', 'nova_wsl_proxy_bridge.py', 'patch_colab_cli.py',
+  'stelaxis_account_helper.py', 'stelaxis_bound_alloc.py', 'stelaxis_drive_mount.py',
+  'stelaxis_proxy_guard.py', 'stelaxis_watchdog.py', 'stelaxis_wsl_proxy_bridge.py', 'patch_colab_cli.py',
 ]);
 const PROFILES = Object.freeze([
   'anima.json', 'dit_generic.json', 'flux1_dev.json', 'moss_image.json', 'sdxl_illustrious.json',
@@ -90,7 +90,7 @@ function addAssets(projectRoot, assets, keys) {
 }
 
 function webAssets(projectRoot, assets) {
-  addAssets(projectRoot, assets, [WEB_ROOT + '/index.html']);
+  addAssets(projectRoot, assets, [WEB_ROOT + '/index.html', WEB_ROOT + '/first-paint.js', WEB_ROOT + '/stelaxis.svg']);
   const directory = requireAsset(projectRoot, WEB_ROOT + '/assets', 'directory');
   const names = new Set();
   for (const dirent of fs.readdirSync(directory, { withFileTypes: true })) {
@@ -122,7 +122,7 @@ function pluginAssets(projectRoot, assets, manifestSchema) {
   for (const item of fs.readdirSync(root, { withFileTypes: true })) {
     if (item.name.startsWith('.')) continue;
     const folder = path.join(root, item.name);
-    if (item.isSymbolicLink() || (item.isDirectory() && fs.existsSync(path.join(folder, 'nova.plugin.json'))
+    if (item.isSymbolicLink() || (item.isDirectory() && fs.existsSync(path.join(folder, 'stelaxis.plugin.json'))
       && !Object.hasOwn(PLUGINS, item.name))) {
       throw new Error('存在未登记的官方插件发布目录');
     }
@@ -130,12 +130,12 @@ function pluginAssets(projectRoot, assets, manifestSchema) {
   const entries = [];
   for (const [id, client] of Object.entries(PLUGINS)) {
     const root = 'plugins/' + id;
-    const key = root + '/nova.plugin.json';
+    const key = root + '/stelaxis.plugin.json';
     addAssets(projectRoot, assets, [key]);
     const parsed = manifestSchema.safeParse(readJsonFile(assets.get(key), key));
     if (!parsed.success) throw new Error('官方插件清单校验失败 ' + id);
     const { id: manifestId, version, entry } = parsed.data;
-    if (manifestId !== 'nova.' + id || !/^[0-9A-Za-z.+-]+$/.test(version)
+    if (parsed.data.apiVersion !== '3' || manifestId !== 'stelaxis.' + id || !/^[0-9A-Za-z.+-]+$/.test(version)
         || entry.server?.replace(/^\.\//, '') !== 'dist/server.mjs'
         || (client ? entry.client?.replace(/^\.\//, '') !== 'dist/client.mjs' : Boolean(entry.client))) {
       throw new Error('官方插件的身份、版本或入口与发布清单不符 ' + id);
@@ -196,14 +196,14 @@ export async function verifyDesktopPluginEntry(projectRoot, stage, planned, meta
   });
 
   const manifest = readJsonFile(requireAsset(stage, manifestFile), manifestFile);
-  if (manifest.id !== id || manifest.version !== version
+  if (manifest.apiVersion !== '3' || manifest.id !== id || manifest.version !== version
       || manifest.entry?.[role]?.replace(/^\.\//, '') !== 'dist/' + role + '.mjs') {
     throw new Error('官方插件入口与已暂存清单不符 ' + file);
   }
   const { product, usesSharedModule } = verified;
   const banner = fs.readFileSync(product, 'utf8').split(/\r?\n/, 1)[0];
   const label = role === 'server' ? 'Server' : 'Client';
-  if (banner !== '// Nova Studio Plugin ' + label + ' Bundle: ' + id + '@' + version) {
+  if (banner !== '// Stelaxis Plugin ' + label + ' Bundle: ' + id + '@' + version) {
     throw new Error('官方插件产物的 ID、入口角色或版本不符 ' + file);
   }
   return { id, version, role, source, file, sha256: await shaFile(product), ...(usesSharedModule && { sharedModules: [shared] }) };
@@ -220,7 +220,7 @@ function strictResourceSet(root, rel, names, extension, assets) {
 
 export function planDesktopAssets(projectRoot, sdk) {
   const assets = new Map();
-  addAssets(projectRoot, assets, ['LICENSE', 'scripts/nova-ctl.mjs', 'scripts/nova-mcp.mjs', 'scripts/lib/control-target.mjs']);
+  addAssets(projectRoot, assets, ['LICENSE', 'scripts/stelaxis-ctl.mjs', 'scripts/stelaxis-mcp.mjs', 'scripts/lib/control-target.mjs']);
   requireAsset(projectRoot, 'apps/server/dist/index.js');
   requireAsset(projectRoot, 'apps/server/src/index.ts');
   const pluginEntries = pluginAssets(projectRoot, assets, sdk.PluginManifestSchema);

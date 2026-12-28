@@ -1,4 +1,4 @@
-import type { ModelAssetRole } from '@nova/plugin-sdk';
+import type { ModelAssetRole } from '@stelaxis/plugin-sdk';
 import type { CloudSourceType, ModelSourceCategory } from './types.js';
 
 const SHELL_RE = /[;|&$`><\n\r'"\u0000-\u001f\u007f]/;

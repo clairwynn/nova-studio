@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { PluginContext, PluginHttpResponse, RunRecord } from '@nova/plugin-sdk';
+import type { PluginContext, PluginHttpResponse, RunRecord } from '@stelaxis/plugin-sdk';
 import { retryDeliveryArchive, type DeliveryArchiveTargetsConfig } from './delivery.js';
 import { isSafeRunId } from './monitorSamples.js';
 
@@ -40,7 +40,7 @@ function pathHasRunId(dirPath: string, runId: string): boolean {
 }
 
 function isOsOpenDisabledByEnv(): boolean {
-  const flag = (process.env.NOVA_DISABLE_OS_OPEN ?? '').trim().toLowerCase();
+  const flag = (process.env.STELAXIS_DISABLE_OS_OPEN ?? '').trim().toLowerCase();
   return flag === '1' || flag === 'true' || Boolean(process.env.VITEST) || process.env.NODE_ENV === 'test';
 }
 

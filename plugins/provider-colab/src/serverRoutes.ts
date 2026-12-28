@@ -1,6 +1,7 @@
-import type { PluginContext } from '@nova/plugin-sdk';
+import type { PluginContext } from '@stelaxis/plugin-sdk';
 import type { ColabDriver } from './driver.js';
 import { buildPoolSummary } from './driverPool.js';
+import { withLockOwners } from './sessionOwnership.js';
 import { parseAutoSelectPayload } from './routeValidators.js';
 import { isValidAccountId } from './validators.js';
 import type { CliInstallMethod } from './wslHost.js';
@@ -10,7 +11,7 @@ export function registerCoreAndAccountRoutes(ctx: PluginContext, driver: ColabDr
   ctx.registerRoute({
     method: 'GET',
     path: '/overview',
-    handler: async (req) => ({ body: await driver.getOverview(req.query.fresh === '1') }),
+    handler: async (req) => ({ body: withLockOwners(ctx, await driver.getOverview(req.query.fresh === '1')) }),
   });
   ctx.registerRoute({
     method: 'GET',
@@ -23,7 +24,7 @@ export function registerCoreAndAccountRoutes(ctx: PluginContext, driver: ColabDr
     handler: async (req) => {
       const fresh = req.query.fresh === '1';
       const environment = await driver.getEnvironment(fresh);
-      const overview = await driver.getOverview(fresh);
+      const overview = withLockOwners(ctx, await driver.getOverview(fresh));
       const slotStatus = environment.cliOk ? driver.getCachedSlotStatus() ?? (await driver.getSlotStatus(fresh)) : null;
       const poolSummary = buildPoolSummary({ env: environment, overview, slotStatus });
       return {

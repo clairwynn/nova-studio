@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
-import type { CloudDownloadProgress, EnsureAssetsRequest, EnsureAssetsResult } from '@nova/plugin-sdk';
+import type { CloudDownloadProgress, EnsureAssetsRequest, EnsureAssetsResult } from '@stelaxis/plugin-sdk';
 import {
   PROGRESS_MARKER,
   type ParsedDownloadProgressEvent,
@@ -211,7 +211,7 @@ export async function executeRemoteDownload(opts: ExecuteRemoteDownloadOptions):
 
   let uploadedSecrets = false;
   if (Object.keys(secretPayload).length > 0) {
-    const localSecret = path.join(os.tmpdir(), `nova-dl-secret-${built.taskId}.json`);
+    const localSecret = path.join(os.tmpdir(), `stelaxis-dl-secret-${built.taskId}.json`);
     try {
       fs.writeFileSync(localSecret, JSON.stringify(secretPayload), { encoding: 'utf8', mode: 0o600 });
       await computeProvider.uploadFile(request.session, localSecret, built.secretFilePath, { signal: request.signal });

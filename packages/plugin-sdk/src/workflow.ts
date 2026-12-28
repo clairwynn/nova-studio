@@ -1,7 +1,20 @@
 import { z } from 'zod';
 import type { RunRecord } from './plugin.js';
 
-export type AutomationJobKind = 'train_single' | 'train_resume' | 'train_grid_sweep';
+export type AutomationJobKind = 'train_single' | 'train_resume' | 'train_grid_sweep' | 'train_pipeline';
+
+export interface PipelineStage {
+  title: string;
+  config: Record<string, unknown>;
+  handoffMode: 'initWeightsPath' | 'resumeStatePath' | 'none';
+}
+
+export interface EnqueuePipelineRequest {
+  title: string;
+  stages: PipelineStage[];
+  notifyOnFinish?: boolean;
+  pushFinalToComfy?: boolean;
+}
 
 export const AutoRelayCheckpointSchema = z.object({
   runId: z.string().trim().min(1),
@@ -41,6 +54,7 @@ export interface AutomationQueueItem {
 
 export interface WorkflowAutomationPort {
   readonly id: string;
+  enqueuePipeline?(req: EnqueuePipelineRequest): Promise<{ pipelineId: string }>;
   enqueue(req: AutomationJobEnqueueRequest): Promise<AutomationJobEnqueueResult>;
   listQueue(): Promise<AutomationQueueItem[]>;
 }

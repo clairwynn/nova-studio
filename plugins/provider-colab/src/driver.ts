@@ -1,7 +1,7 @@
 import type {
   ComputeConfirmedRelease, ComputeOverview, ComputeSession, ExecOptions, ExecResult, GpuTier, InteractiveAuthHooks,
   MountStorageRequest, MountStorageResult, PortForwardInfo, ProvisionEvent, TransferOptions,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { AccountCooldownTracker, type AccountCooldownEntry, type AccountRoutingResult } from './accountRouter.js';
 import { AccountStore, type KeyringSlotStatus, type PendingOAuthState, type SavedAccountMeta } from './accountStore.js';
 import { ColabCostGuard } from './costGuard.js';
@@ -23,9 +23,8 @@ import { reconcilePendingFromLiveSessions } from './pendingReconcile.js';
 import { ColabProvisioner, type ColabAcquireRequest, type PendingReconcileReport } from './provisioner.js';
 import { ColabTunnelManager } from './tunnelManager.js';
 import { UsageTracker } from './usageTracker.js';
-import {
-  probeWslEnvironment, runPatchScript, WslHostKeepalive, type CliInstallMethod, type EnvironmentReport,
-} from './wslHost.js';
+import { WslHostKeepalive, type CliInstallMethod, type EnvironmentReport } from './wslHost.js';
+import { DriverEnvironment, canReuseOverview } from './driverEnvironment.js';
 import { WslProxyBridge } from './wslProxyBridge.js';
 
 export type { CliInstallState } from './driverCliInstall.js';
@@ -47,16 +46,16 @@ export class WslColabDriver implements ColabDriver {
   private readonly provisioner: ColabProvisioner;
   private readonly cliInstall: CliInstallController;
 
-  private envCache: { ts: number; sig: string; data: EnvironmentReport } | null = null;
-  private inflightEnv: Promise<EnvironmentReport> | null = null;
+  private readonly environment: DriverEnvironment;
   private overviewCache: { ts: number; data: ComputeOverview } | null = null;
   private inflightOverview: Promise<ComputeOverview> | null = null;
   private lastSlotStatus: { ts: number; data: KeyringSlotStatus } | null = null;
 
   constructor(private readonly opts: WslColabDriverOpts) {
     this.proxyBridge = new WslProxyBridge({
-      onStateChanged: () => { this.envCache = null; this.overviewCache = null; this.opts.onChanged(); },
+      onStateChanged: () => { this.environment.clear(); this.overviewCache = null; this.opts.onChanged(); },
     });
+    this.environment = new DriverEnvironment(opts, this.proxyBridge);
     const getEffectiveProxyUrl = (): string => this.proxyBridge.getCachedEffectiveProxyUrl(opts.getProxyUrl?.());
     const baseCfg = {
       pluginRootDir: opts.pluginRootDir, getDistro: opts.getDistro, getColabPath: opts.getColabPath,
@@ -74,6 +73,7 @@ export class WslColabDriver implements ColabDriver {
     });
     this.usage = new UsageTracker(this.accounts, this.ledger, opts.providerId, async () => {
       reconcilePendingFromLiveSessions(this.ledger, this.usage.buildAccountsAndSessions().sessions);
+      this.overviewCache = null;
       await this.costGuard.runGuardRound(); this.overviewCache = null; this.opts.onChanged();
     });
     this.costGuard = new ColabCostGuard({
@@ -84,7 +84,7 @@ export class WslColabDriver implements ColabDriver {
     });
     this.provisioner = new ColabProvisioner({
       ...baseCfg, providerId: opts.providerId, keepalive: this.keepalive, accounts: this.accounts,
-      ledger: this.ledger, execRunner: this.execRunner, onStopSession: (t) => this.costGuard.stopSession(t, 'user'),
+      ledger: this.ledger, execRunner: this.execRunner, onStopSession: (t, hardware) => this.costGuard.stopFreshAllocation(t, hardware),
       onChange: () => { this.overviewCache = null; this.opts.onChanged(); },
       getAccountUsage: (id) => this.usage.getAccountUsage(id),
       refreshUsage: async () => { await this.usage.refreshAll(); },
@@ -97,7 +97,7 @@ export class WslColabDriver implements ColabDriver {
       pluginRootDir: opts.pluginRootDir, getDistro: opts.getDistro, getProxyUrl: opts.getProxyUrl,
       proxyBridge: this.proxyBridge, onChanged: opts.onChanged,
       onFinished: async () => {
-        this.envCache = null; this.lastSlotStatus = null; this.accounts.stopHelper();
+        this.environment.clear(); this.lastSlotStatus = null; this.accounts.stopHelper();
         await this.getEnvironment(true).catch(() => {}); this.opts.onChanged();
       },
     });
@@ -123,27 +123,12 @@ export class WslColabDriver implements ColabDriver {
     this.accounts.dispose(); this.proxyBridge.stop(); this.keepalive.stop();
   }
   onSettingsChanged(): void {
-    this.envCache = null; this.overviewCache = null; this.lastSlotStatus = null;
+    this.environment.clear(); this.overviewCache = null; this.lastSlotStatus = null;
     this.proxyBridge.stop(); this.accounts.stopHelper(); this.opts.onChanged();
     void this.getEnvironment(true).then(() => this.usage.refreshAll()).catch(() => {}).finally(() => this.opts.onChanged());
   }
-  async getEnvironment(force = false): Promise<EnvironmentReport> {
-    const sig = `${this.opts.getDistro()}|${this.opts.getColabPath()}|${this.opts.getPythonPath()}|${this.opts.getProxyUrl?.() ?? ''}`;
-    if (!force && this.envCache && this.envCache.sig === sig && Date.now() - this.envCache.ts < 30_000) return this.envCache.data;
-    if (!force && this.inflightEnv) return this.inflightEnv;
-    const task = probeWslEnvironment({
-      distro: this.opts.getDistro(), pluginRootDir: this.opts.pluginRootDir, colabPath: this.opts.getColabPath(),
-      pythonPath: this.opts.getPythonPath(), configuredProxyUrl: this.opts.getProxyUrl?.(),
-      proxyBridge: this.proxyBridge, forceNetworkProbe: force,
-    }).then((data) => { this.envCache = { ts: Date.now(), sig, data }; return data; })
-      .finally(() => { if (this.inflightEnv === task) this.inflightEnv = null; });
-    this.inflightEnv = task;
-    return task;
-  }
-  async reapplyPatches() {
-    const res = await runPatchScript(this.opts.getDistro(), this.opts.pluginRootDir, this.opts.getColabPath(), this.opts.getPythonPath());
-    this.envCache = null; await this.getEnvironment(true).catch(() => {}); this.opts.onChanged(); return res;
-  }
+  getEnvironment(force = false): Promise<EnvironmentReport> { return this.environment.get(force); }
+  reapplyPatches() { return this.environment.reapplyPatches(); }
   getCliInstallState(): CliInstallState { return this.cliInstall.getState(); }
   startCliInstall(method: CliInstallMethod): Promise<CliInstallState> { return this.cliInstall.start(method); }
   cancelCliInstall(): void { this.cliInstall.cancel(); }
@@ -204,7 +189,7 @@ export class WslColabDriver implements ColabDriver {
   }
 
   async getOverview(bypassCache = false): Promise<ComputeOverview> {
-    if (!bypassCache && this.overviewCache && Date.now() - this.overviewCache.ts < 2_000) return this.overviewCache.data;
+    if (!bypassCache && this.overviewCache && canReuseOverview(this.overviewCache)) return this.overviewCache.data;
     if (!bypassCache && this.inflightOverview) return this.inflightOverview;
     const task = buildFreshComputeOverview({
       providerId: this.opts.providerId, forceRefresh: bypassCache,
@@ -254,7 +239,7 @@ export class WslColabDriver implements ColabDriver {
     this.opts.onChanged();
   }
 
-  async stopSession(target: Pick<ComputeSession, 'name' | 'endpoint' | 'accountId'>, reason: 'user' | 'cli' | 'cost_guard' = 'user'): Promise<void> {
+  async stopSession(target: Pick<ComputeSession, 'name' | 'endpoint' | 'accountId'>, reason: 'user' | 'cli' | 'cost_guard' | 'automatic' = 'user'): Promise<void> {
     await this.costGuard.stopSession(target, reason); this.overviewCache = null;
     await this.usage.refreshAll().catch(() => {}); this.opts.onChanged();
   }

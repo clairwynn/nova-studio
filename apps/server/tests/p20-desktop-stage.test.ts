@@ -35,7 +35,7 @@ function write(relative: string, contents: string) {
 
 function fixture() {
   for (const name of names) {
-    const rel = 'plugins/' + name + '/nova.plugin.json';
+    const rel = 'plugins/' + name + '/stelaxis.plugin.json';
     const json = fs.readFileSync(path.join(project, rel), 'utf8');
     write(rel, json);
     const manifest = JSON.parse(json);
@@ -55,11 +55,13 @@ function fixture() {
     }
   }
   write('LICENSE', 'test license\n');
-  write('scripts/nova-ctl.mjs', 'export {};\n');
-  write('scripts/nova-mcp.mjs', 'export {};\n');
+  write('scripts/stelaxis-ctl.mjs', 'export {};\n');
+  write('scripts/stelaxis-mcp.mjs', 'export {};\n');
   write('scripts/lib/control-target.mjs', 'export {};\n');
   write('apps/server/src/index.ts', 'export {};\n');
   write('apps/server/dist/index.js', 'export {};\n');
+  write('apps/web/dist/first-paint.js', 'document.documentElement.classList.remove("dark");');
+  write('apps/web/dist/stelaxis.svg', '<svg xmlns="http://www.w3.org/2000/svg"/>');
   write('apps/web/dist/index.html', '<script type="module" src="/assets/index-AbcDefG8.js"></script>');
   write('apps/web/dist/assets/index-AbcDefG8.js', 'import("./chunk-BcaGefD3.js");\n');
   write('apps/web/dist/assets/chunk-BcaGefD3.js', 'export const ok = true;\n');
@@ -75,7 +77,7 @@ describe('P20 desktop runtime staging boundary', () => {
     write('apps/web/dist/fixture.sqlite', 'unpublished test data');
     const { assets, pluginEntries } = planDesktopAssets(root, sdk);
     const files = [...assets.keys()];
-    expect(files.filter((name) => name.endsWith('/nova.plugin.json'))).toHaveLength(8);
+    expect(files.filter((name) => name.endsWith('/stelaxis.plugin.json'))).toHaveLength(8);
     expect(files.filter((name) => /\/dist\/(client|server)\.mjs$/.test(name))).toEqual([]);
     expect(pluginEntries.filter(({ role }) => role === 'server')).toHaveLength(8);
     expect(pluginEntries.filter(({ role }) => role === 'client')).toHaveLength(6);
@@ -93,12 +95,14 @@ describe('P20 desktop runtime staging boundary', () => {
   it('fails on missing current entry sources even when old bundles are present, and on missing required assets', () => {
     fixture();
     for (const rel of [
-      'plugins/engine-custom-script/nova.plugin.json',
+      'plugins/engine-custom-script/stelaxis.plugin.json',
       'plugins/dataset-studio/src/client.tsx',
       'plugins/engine-custom-script/src/server.ts',
-      'plugins/provider-colab/scripts/nova_bound_alloc.py',
+      'plugins/provider-colab/scripts/stelaxis_bound_alloc.py',
       'plugins/engine-headless-lora/src/profiles/dit_generic.json',
       'apps/web/dist/assets/chunk-BcaGefD3.js',
+      'apps/web/dist/first-paint.js',
+      'apps/web/dist/stelaxis.svg',
     ]) {
       const target = path.join(root, rel);
       const contents = fs.readFileSync(target);
@@ -109,9 +113,11 @@ describe('P20 desktop runtime staging boundary', () => {
 
   it('fails when a manifest silently drops an expected client or a published folder is a junction', () => {
     fixture();
-    const rel = 'plugins/provider-colab/nova.plugin.json';
+    const rel = 'plugins/provider-colab/stelaxis.plugin.json';
     const raw = fs.readFileSync(path.join(root, rel), 'utf8');
     const manifest = JSON.parse(raw);
+    write(rel, JSON.stringify({ ...manifest, apiVersion: '2' }));
+    expect(() => planDesktopAssets(root, sdk)).toThrow(/清单/);
     delete manifest.entry.client;
     write(rel, JSON.stringify(manifest));
     expect(() => planDesktopAssets(root, sdk)).toThrow(/清单/);
@@ -126,7 +132,7 @@ describe('P20 desktop runtime staging boundary', () => {
 
   it('uses a real current build and rejects a drifted input, manifest or output identity', async () => {
     fixture();
-    const manifestFile = 'plugins/dataset-studio/nova.plugin.json';
+    const manifestFile = 'plugins/dataset-studio/stelaxis.plugin.json';
     const manifest = JSON.parse(fs.readFileSync(path.join(root, manifestFile), 'utf8'));
     manifest.version = '2.1.7-beta.1';
     write(manifestFile, JSON.stringify(manifest));
@@ -145,7 +151,7 @@ describe('P20 desktop runtime staging boundary', () => {
     expect(fs.readFileSync(output, 'utf8')).not.toContain('staleEntry');
     expect(fs.existsSync(output + '.map')).toBe(false);
     await expect(verifyDesktopPluginEntry(root, stage, entry, metafile)).resolves.toEqual({
-      id: 'nova.dataset-studio',
+      id: 'stelaxis.dataset-studio',
       version: '2.1.7-beta.1',
       role: 'client',
       source: 'plugins/dataset-studio/src/client.tsx',
@@ -160,7 +166,7 @@ describe('P20 desktop runtime staging boundary', () => {
     write('candidate/' + entry.manifestFile, JSON.stringify(manifest));
 
     const original = fs.readFileSync(output, 'utf8');
-    for (const [from, to] of [['Client', 'Server'], ['nova.dataset-studio', 'nova.other'], ['2.1.7-beta.1', '2.1.7']]) {
+    for (const [from, to] of [['Client', 'Server'], ['stelaxis.dataset-studio', 'stelaxis.other'], ['2.1.7-beta.1', '2.1.7']]) {
       write('candidate/' + entry.file, original.replace(from, to));
       await expect(verifyDesktopPluginEntry(root, stage, entry, metafile)).rejects.toThrow(/ID、入口角色或版本/);
     }
@@ -216,7 +222,7 @@ describe('P20 desktop runtime staging boundary', () => {
     fs.mkdirSync(runtime);
     write('runtime/package.json', '{"name":"unrelated"}');
     expect(() => checkedOutput(runtime)).toThrow(/禁止覆盖/);
-    write('runtime/package.json', '{"name":"nova-studio-runtime"}');
+    write('runtime/package.json', '{"name":"stelaxis-runtime"}');
     write('runtime/old.bin', 'previous complete stage');
     const safe = checkedOutput(runtime);
     await expect(atomicRuntime(safe, (next: string) => {

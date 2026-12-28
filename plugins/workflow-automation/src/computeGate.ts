@@ -1,4 +1,4 @@
-import type { PluginContext, RunRecord, TrainingWorkloadPort } from '@nova/plugin-sdk';
+import type { PluginContext, RunRecord, TrainingWorkloadPort } from '@stelaxis/plugin-sdk';
 import { inspectProviderOverview, type ComputeGateResult } from './computeAccountGate.js';
 import { listAvailableDatasets, validateDatasetAvailability } from './queueSchema.js';
 import type { WorkflowQueueStore } from './queueStore.js';
@@ -112,7 +112,7 @@ export function readWorkflowCapabilities(
     computeNote: computeProviders.length > 0 ? null : '未启用算力池插件',
     trainingAvailable,
     trainingEngineIds: trainingEngines.map((e) => e.id),
-    trainingNote: trainingAvailable ? null : (!hasWorkload || workloadState === false ? '等待炼丹插件启用' : '未检测到可用训练引擎'),
+    trainingNote: trainingAvailable ? null : (!hasWorkload || workloadState === false ? '等待训练插件启用' : '未检测到可用训练引擎'),
   };
 }
 
@@ -140,9 +140,9 @@ export function createDefaultExecutor(
 
   return {
     checkTrainingReady: async (item) => {
-      if (isTrainingWorkloadActive() === false) return { available: false, reason: '等待炼丹插件启用' };
-      if (!resolveWorkload(item)) return { available: false, reason: '等待炼丹插件启用（未注册训练工作负载服务）' };
-      if (!resolveEngine(item)) return { available: false, reason: '等待炼丹插件启用（未检测到可用训练引擎）' };
+      if (isTrainingWorkloadActive() === false) return { available: false, reason: '等待训练插件启用' };
+      if (!resolveWorkload(item)) return { available: false, reason: '等待训练插件启用（未注册训练工作负载服务）' };
+      if (!resolveEngine(item)) return { available: false, reason: '等待训练插件启用（未检测到可用训练引擎）' };
       return validateDatasetAvailability(ctx, item.payload);
     },
     verifyRelayCheckpoint: (item, checkpoint) => resolveWorkload(item)?.verifyRelayCheckpoint?.(checkpoint),
@@ -150,9 +150,9 @@ export function createDefaultExecutor(
       const stopped = { accepted: false, runId: '', error: '工作流已停用，未提交本次训练' };
       if (signal?.aborted) return stopped;
       const workload = resolveWorkload(item);
-      if (!workload) return { accepted: false, runId: '', error: '等待炼丹插件启用（未注册训练工作负载服务）' };
+      if (!workload) return { accepted: false, runId: '', error: '等待训练插件启用（未注册训练工作负载服务）' };
       const engine = resolveEngine(item);
-      if (!engine) return { accepted: false, runId: '', error: '等待炼丹插件启用（未检测到可用训练引擎）' };
+      if (!engine) return { accepted: false, runId: '', error: '等待训练插件启用（未检测到可用训练引擎）' };
       const dsCheck = await validateDatasetAvailability(ctx, item.payload);
       if (signal?.aborted) return stopped;
       if (!dsCheck.available) return { accepted: false, runId: '', error: dsCheck.reason || '未选择有效数据集，请先选择可用数据集' };

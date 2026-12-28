@@ -10,7 +10,7 @@ import type {
   MountStorageRequest,
   MountStorageResult,
   TransferOptions,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import type { AccountStore } from './accountStore.js';
 import { mountDriveNative } from './driveMount.js';
 import type { ColabExecRunner } from './execRunner.js';
@@ -95,7 +95,7 @@ export async function runPackAndUploadDir(
   transfer?: TransferOptions,
 ): Promise<{ fileCount: number; archiveBytes: number }> {
   const id = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-  const tmpTar = path.join(os.tmpdir(), `nova-dir-${id}.tar`);
+  const tmpTar = path.join(os.tmpdir(), `stelaxis-dir-${id}.tar`);
   const remoteTar = `/content/_dir_${id}.tar`;
   let uploaded = false;
   try {
@@ -130,7 +130,7 @@ export async function runDownloadAndExtractDir(
 ): Promise<{ downloadedBytes: number; fileCount: number }> {
   const id = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
   const remoteTar = `/content/_out_${id}.tar`;
-  const tmpTar = path.join(os.tmpdir(), `nova-out-${id}.tar`);
+  const tmpTar = path.join(os.tmpdir(), `stelaxis-out-${id}.tar`);
   let createdRemote = false;
   try {
     const pack = await deps.execSession(

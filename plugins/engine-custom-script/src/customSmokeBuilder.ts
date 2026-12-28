@@ -1,14 +1,14 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
-import type { RemoteTrainContext, TrainJobSpec } from '@nova/plugin-sdk';
+import type { RemoteTrainContext, TrainJobSpec } from '@stelaxis/plugin-sdk';
 import { buildStandardEnvVars, renderCommandTemplate, renderEnvExports, shQuote } from './envBuilder.js';
 import { buildOptionalTemplateEnvVars } from './launchWrapper.js';
 import { PYTHON_RESOLVER_BASH } from './templateRunner.js';
 
-export const CUSTOM_SMOKE_RESULT_PREFIX = '__NOVA_SMOKE_RESULT__';
+export const CUSTOM_SMOKE_RESULT_PREFIX = '__STELAXIS_SMOKE_RESULT__';
 export const SMOKE_RESULT_PREFIX = CUSTOM_SMOKE_RESULT_PREFIX;
-export const INTERNAL_SMOKE_PROBE_ID_KEY = '__novaSmokeProbeId';
-export const CUSTOM_SMOKE_ENGINE_ID = 'nova.engine-custom-script';
+export const INTERNAL_SMOKE_PROBE_ID_KEY = '__stelaxisSmokeProbeId';
+export const CUSTOM_SMOKE_ENGINE_ID = 'stelaxis.engine-custom-script';
 export const CUSTOM_SMOKE_UNSUPPORTED_REASON =
   '当前自定义脚本未声明受控 1 步冒烟能力，不能将任意脚本直接作为 1 步训练执行；请关闭 1 步冒烟探测后直接启动原训练路径';
 
@@ -118,9 +118,9 @@ export function resolveCustomSmokeCapability(
 
 function buildSmokePaths(runCtx: RemoteTrainContext, probeId: string) {
   const runBase = runCtx.remoteRunDir.replace(/\/+$/, '') || '/content/runs';
-  const preferred = `${runBase}/.nova_smoke_${probeId}`;
+  const preferred = `${runBase}/.stelaxis_smoke_${probeId}`;
   const overlap = overlapsPosix(`${preferred}/output`, runCtx.remoteOutputDir) || overlapsPosix(`${preferred}/output`, runCtx.driveOutputDir);
-  const smokeDir = overlap ? `/tmp/.nova_smoke_${probeId}` : preferred;
+  const smokeDir = overlap ? `/tmp/.stelaxis_smoke_${probeId}` : preferred;
   const normSec = (runCtx.remoteSecretsPath || '').replace(/\/+$/, '');
   const mainSecrets = `${runBase}/secrets.env`;
   return {
@@ -141,17 +141,17 @@ export function buildCustomSmokeTestScript(
   const resumeStep = extractCustomResumeStepHint(spec);
   const targetSteps = resumeStep + 1;
   const saveEvery = targetSteps < 999_999 ? 999_999 : targetSteps + 999_999;
-  const { NOVA_GRACEFUL_STOP_FILE: _omitStop, ...baseEnv } = {
+  const { STELAXIS_GRACEFUL_STOP_FILE: _omitStop, ...baseEnv } = {
     ...buildStandardEnvVars(spec, runCtx, { hasStorageProvider: opts?.hasStorageProvider }),
     ...buildOptionalTemplateEnvVars(spec),
   };
   const smokeEnv: Record<string, string> = {
     ...baseEnv,
-    NOVA_OUTPUT_DIR: paths.smokeOut, NOVA_STEPS: String(targetSteps), NOVA_SAVE_EVERY: String(saveEvery),
-    NOVA_DISABLE_SAMPLING: '1', NOVA_SMOKE_MODE: '1', NOVA_SMOKE_ID: probeId,
-    NOVA_SMOKE_DIR: paths.smokeDir, NOVA_SMOKE_OUTPUT_DIR: paths.smokeOut,
-    NOVA_SMOKE_RESULT_FILE: paths.smokeResult, NOVA_SMOKE_RESUME_STEP: String(resumeStep),
-    NOVA_SMOKE_CAPABILITY: cap.smokeCapability,
+    STELAXIS_OUTPUT_DIR: paths.smokeOut, STELAXIS_STEPS: String(targetSteps), STELAXIS_SAVE_EVERY: String(saveEvery),
+    STELAXIS_DISABLE_SAMPLING: '1', STELAXIS_SMOKE_MODE: '1', STELAXIS_SMOKE_ID: probeId,
+    STELAXIS_SMOKE_DIR: paths.smokeDir, STELAXIS_SMOKE_OUTPUT_DIR: paths.smokeOut,
+    STELAXIS_SMOKE_RESULT_FILE: paths.smokeResult, STELAXIS_SMOKE_RESUME_STEP: String(resumeStep),
+    STELAXIS_SMOKE_CAPABILITY: cap.smokeCapability,
   };
   const envLines = renderEnvExports(smokeEnv).join('\n');
   const qSmokeDir = shQuote(paths.smokeDir);
@@ -167,19 +167,19 @@ export function buildCustomSmokeTestScript(
     return [
       '#!/usr/bin/env bash', 'set -euo pipefail',
       'cleanup() {', rmSec, '}', 'trap cleanup EXIT INT TERM',
-      envLines, 'unset NOVA_GRACEFUL_STOP_FILE', PYTHON_RESOLVER_BASH, '"$PYTHON_BIN" - <<\'PY\'', 'import json, os, sys',
-      `rec = {"version": 1, "kind": "unsupported", "status": "unsupported", "engine": ${eng}, "runId": os.environ.get("NOVA_RUN_ID") or ${pyStr(runId)}, "probeId": os.environ.get("NOVA_SMOKE_ID") or ${pyStr(probeId)}, "cuda": False, "executedSteps": 0, "reason": ${pyStr(cap.reason)}}`,
+      envLines, 'unset STELAXIS_GRACEFUL_STOP_FILE', PYTHON_RESOLVER_BASH, '"$PYTHON_BIN" - <<\'PY\'', 'import json, os, sys',
+      `rec = {"version": 1, "kind": "unsupported", "status": "unsupported", "engine": ${eng}, "runId": os.environ.get("STELAXIS_RUN_ID") or ${pyStr(runId)}, "probeId": os.environ.get("STELAXIS_SMOKE_ID") or ${pyStr(probeId)}, "cuda": False, "executedSteps": 0, "reason": ${pyStr(cap.reason)}}`,
       `print(${pfx} + " " + json.dumps(rec), flush=True); sys.exit(3)`, 'PY',
     ].join('\n');
   }
 
   const renderedCmd = renderCommandTemplate(cap.smokeCommand, {
     RUN_ID: runId, DATASET_DIR: runCtx.remoteDatasetDir, OUTPUT_DIR: paths.smokeOut,
-    MODELS_DIR: smokeEnv.NOVA_MODELS_DIR ?? '', RUN_DIR: runCtx.remoteRunDir,
+    MODELS_DIR: smokeEnv.STELAXIS_MODELS_DIR ?? '', RUN_DIR: runCtx.remoteRunDir,
     STEPS: targetSteps, LR: spec.learningRate, RANK: spec.loraRank, JOB_NAME: spec.jobName,
     TRIGGER: spec.triggerWord, TRIGGER_WORD: spec.triggerWord, BATCH_SIZE: spec.batchSize,
     GRAD_ACCUM: spec.gradAccum, SAVE_EVERY: saveEvery, RESOLUTION: spec.resolution,
-    RESUME_PATH: smokeEnv.NOVA_RESUME_PATH ?? '', GRACEFUL_STOP_FILE: '',
+    RESUME_PATH: smokeEnv.STELAXIS_RESUME_PATH ?? '', GRACEFUL_STOP_FILE: '',
     SMOKE_DIR: paths.smokeDir, SMOKE_OUT: paths.smokeOut, SMOKE_ID: probeId,
     SMOKE_RESULT_FILE: paths.smokeResult, RESUME_STEP: resumeStep,
   });
@@ -190,9 +190,9 @@ export function buildCustomSmokeTestScript(
     '  if [ -n "${cmd_pid:-}" ] && kill -0 "$cmd_pid" 2>/dev/null; then kill -TERM -- -"$cmd_pid" 2>/dev/null || true; pkill -TERM -P "$cmd_pid" 2>/dev/null || true; kill -TERM "$cmd_pid" 2>/dev/null || true; wait "$cmd_pid" 2>/dev/null || true; fi',
     `  rm -rf ${qSmokeDir} 2>/dev/null || true`, rmSec, '}', 'trap cleanup EXIT INT TERM',
     `if [ -f ${qSecrets} ]; then chmod 600 ${qSecrets}; set -a; source ${qSecrets}; set +a; ${paths.canRemoveSecrets ? `if [ ! ${qSecrets} -ef ${qMainSec} ]; then rm -f ${qSecrets}; fi` : ':'}; fi`,
-    envLines, 'unset NOVA_GRACEFUL_STOP_FILE', 'test -d "$NOVA_DATASET_DIR"', 'mkdir -p "$NOVA_SMOKE_DIR" "$NOVA_OUTPUT_DIR"', 'test -w "$NOVA_OUTPUT_DIR"',
+    envLines, 'unset STELAXIS_GRACEFUL_STOP_FILE', 'test -d "$STELAXIS_DATASET_DIR"', 'mkdir -p "$STELAXIS_SMOKE_DIR" "$STELAXIS_OUTPUT_DIR"', 'test -w "$STELAXIS_OUTPUT_DIR"',
     PYTHON_RESOLVER_BASH, 'export PYTHON_BIN', '"$PYTHON_BIN" - <<\'PY\'', 'import json, os, sys',
-    `rid, pid = os.environ.get("NOVA_RUN_ID") or ${pyStr(runId)}, os.environ.get("NOVA_SMOKE_ID") or ${pyStr(probeId)}`,
+    `rid, pid = os.environ.get("STELAXIS_RUN_ID") or ${pyStr(runId)}, os.environ.get("STELAXIS_SMOKE_ID") or ${pyStr(probeId)}`,
     'def fail_env(reason, mod=None):',
     `    r = {"version": 1, "kind": "env_check", "status": "error", "engine": ${eng}, "runId": rid, "probeId": pid, "cuda": False, "executedSteps": 0, "reason": reason}`,
     `    if mod: r["missingModule"] = mod\n    print(${pfx} + " " + json.dumps(r), flush=True)\n    print("[smoke] ERROR: " + json.dumps(reason), file=sys.stderr, flush=True); sys.exit(2)`,
@@ -201,15 +201,15 @@ export function buildCustomSmokeTestScript(
     'if not ok_cuda: fail_env("CUDA GPU 不可用（torch.cuda.is_available() 返回 False）")',
     'print(f"[smoke] env_check_ok run={rid} probe={pid} cuda=True", flush=True)', 'PY',
     'SMOKE_T0=$("$PYTHON_BIN" -c \'import time; print(f"{time.time():.6f}")\')',
-    'set +e', 'set -m 2>/dev/null || true', '(', '  set -euo pipefail', `  ${renderedCmd}`, ') >"$NOVA_SMOKE_DIR/cmd.out" 2>"$NOVA_SMOKE_DIR/cmd.err" &',
+    'set +e', 'set -m 2>/dev/null || true', '(', '  set -euo pipefail', `  ${renderedCmd}`, ') >"$STELAXIS_SMOKE_DIR/cmd.out" 2>"$STELAXIS_SMOKE_DIR/cmd.err" &',
     'cmd_pid=$!; set +m 2>/dev/null || true; wait "$cmd_pid"; cmd_rc=$?; cmd_pid=""; set -e',
-    'if [ "$cmd_rc" -ge 128 ] || [ ! -d "$NOVA_SMOKE_DIR" ]; then exit "${cmd_rc:-143}"; fi',
-    'NOVA_SMOKE_CMD_RC="$cmd_rc" NOVA_SMOKE_T0="$SMOKE_T0" "$PYTHON_BIN" - <<\'PY\'',
+    'if [ "$cmd_rc" -ge 128 ] || [ ! -d "$STELAXIS_SMOKE_DIR" ]; then exit "${cmd_rc:-143}"; fi',
+    'STELAXIS_SMOKE_CMD_RC="$cmd_rc" STELAXIS_SMOKE_T0="$SMOKE_T0" "$PYTHON_BIN" - <<\'PY\'',
     'import json, math, os, pathlib, posixpath, re, sys, time',
-    `rid, pid, logical_out = os.environ.get("NOVA_RUN_ID") or ${pyStr(runId)}, os.environ.get("NOVA_SMOKE_ID") or ${pyStr(probeId)}, ${pyStr(paths.smokeOut)}`,
-    `sdir, sout = pathlib.Path(os.environ.get("NOVA_SMOKE_DIR") or ${pyStr(paths.smokeDir)}), pathlib.Path(os.environ.get("NOVA_OUTPUT_DIR") or ${pyStr(paths.smokeOut)})`,
-    `rfile, rstep = pathlib.Path(os.environ.get("NOVA_SMOKE_RESULT_FILE") or str(sdir / "smoke_result.json")), int(os.environ.get("NOVA_SMOKE_RESUME_STEP") or ${resumeStep})`,
-    `cmd_rc, t0, forbidden = int(os.environ.get("NOVA_SMOKE_CMD_RC") or "0"), float(os.environ.get("NOVA_SMOKE_T0") or "0"), ${JSON.stringify(forbiddenDirs)}`,
+    `rid, pid, logical_out = os.environ.get("STELAXIS_RUN_ID") or ${pyStr(runId)}, os.environ.get("STELAXIS_SMOKE_ID") or ${pyStr(probeId)}, ${pyStr(paths.smokeOut)}`,
+    `sdir, sout = pathlib.Path(os.environ.get("STELAXIS_SMOKE_DIR") or ${pyStr(paths.smokeDir)}), pathlib.Path(os.environ.get("STELAXIS_OUTPUT_DIR") or ${pyStr(paths.smokeOut)})`,
+    `rfile, rstep = pathlib.Path(os.environ.get("STELAXIS_SMOKE_RESULT_FILE") or str(sdir / "smoke_result.json")), int(os.environ.get("STELAXIS_SMOKE_RESUME_STEP") or ${resumeStep})`,
+    `cmd_rc, t0, forbidden = int(os.environ.get("STELAXIS_SMOKE_CMD_RC") or "0"), float(os.environ.get("STELAXIS_SMOKE_T0") or "0"), ${JSON.stringify(forbiddenDirs)}`,
     `elapsed, PREFIX = (round(max(0.001, time.time() - t0), 4) if t0 > 0 else 0.001), ${pfx}`,
     'ALLOWED_SRC, CKPT_EXTS = {"cuda_max_memory", "nvidia_smi_compute", "measured_telemetry"}, {".safetensors", ".ckpt", ".pt", ".bin"}',
     'OOM_RE, IMP_RE, TB_RE = re.compile(r"out\\s+of\\s+memory|OutOfMemoryError|CUBLAS_STATUS_ALLOC_FAILED|CUDNN_STATUS_ALLOC_FAILED", re.I), re.compile(r"ModuleNotFoundError|ImportError|No module named", re.I), re.compile(r"traceback\\s*\\(most\\s+recent\\s+call\\s+last\\)", re.I)',
@@ -218,7 +218,7 @@ export function buildCustomSmokeTestScript(
     'def norm_p(v):\n    s = posixpath.normpath(v.strip().replace("\\\\", "/")).rstrip("/")\n    return s.lower() if len(s) >= 2 and s[1] == ":" else s\ndef overlaps(a, b):\n    na, nb = norm_p(a), norm_p(b)\n    return bool(na and nb) and (na == nb or na.startswith(nb + "/") or nb.startswith(na + "/"))\nfor fd in forbidden:\n    if overlaps(logical_out, fd): fail("冒烟输出目录与正式输出或云盘目录重叠")',
     'out_txt = (sdir / "cmd.out").read_text(encoding="utf-8", errors="replace") if (sdir / "cmd.out").is_file() else ""\nerr_txt = (sdir / "cmd.err").read_text(encoding="utf-8", errors="replace") if (sdir / "cmd.err").is_file() else ""\nif err_txt: sys.stderr.write(err_txt); sys.stderr.flush()',
     'cmd_recs, tele_recs, parse_err = [], [], ""\ndef safe_json(s):\n    try: return json.loads(s) if s else None\n    except Exception: return None',
-    'for ln in out_txt.splitlines():\n    st = ln.strip()\n    if st == PREFIX or st.startswith(PREFIX + " ") or st.startswith(PREFIX + "\\t"):\n        obj = safe_json(st[len(PREFIX):].strip())\n        if not isinstance(obj, dict): parse_err = "受控冒烟命令输出了截断或损坏的完成记录"\n        else: cmd_recs.append(obj)\n        continue\n    print(ln, flush=True)\n    if st.startswith("__NOVA_TELEMETRY__"):\n        obj = safe_json(st[len("__NOVA_TELEMETRY__"):].strip())\n        if isinstance(obj, dict): tele_recs.append(obj)',
+    'for ln in out_txt.splitlines():\n    st = ln.strip()\n    if st == PREFIX or st.startswith(PREFIX + " ") or st.startswith(PREFIX + "\\t"):\n        obj = safe_json(st[len(PREFIX):].strip())\n        if not isinstance(obj, dict): parse_err = "受控冒烟命令输出了截断或损坏的完成记录"\n        else: cmd_recs.append(obj)\n        continue\n    print(ln, flush=True)\n    if st.startswith("__STELAXIS_TELEMETRY__"):\n        obj = safe_json(st[len("__STELAXIS_TELEMETRY__"):].strip())\n        if isinstance(obj, dict): tele_recs.append(obj)',
     'if rfile.is_file() and rfile.read_text(encoding="utf-8", errors="replace").strip():\n    obj = safe_json(rfile.read_text(encoding="utf-8", errors="replace").strip())\n    if not isinstance(obj, dict): parse_err = "受控冒烟命令写入了损坏的 smoke_result.json"\n    elif obj not in cmd_recs: cmd_recs.append(obj)',
     'if cmd_rc != 0: fail(next((str(r.get("reason")) for r in cmd_recs if r.get("reason")), f"受控 1 步冒烟命令失败（退出码 {cmd_rc}）"), code=cmd_rc)\nif parse_err: fail(parse_err)',
     'if OOM_RE.search(out_txt) or OOM_RE.search(err_txt): fail("受控 1 步冒烟检测到显存不足（CUDA OOM）")\nif IMP_RE.search(out_txt) or IMP_RE.search(err_txt): fail("受控 1 步冒烟检测到 Python 依赖导入错误")\nif TB_RE.search(out_txt) or TB_RE.search(err_txt): fail("受控 1 步冒烟检测到未捕获 Python Traceback 异常")',
@@ -230,6 +230,6 @@ export function buildCustomSmokeTestScript(
     '    if exec_steps < 1:\n        m = re.search(r"\\bexecuted_steps\\s*[:=]\\s*(\\d+)\\b", out_txt)\n        if m and int(m.group(1)) >= 1: exec_steps, s_step, e_step = int(m.group(1)), rstep, rstep + int(m.group(1))\n    if peak_gb <= 0:\n        m = re.search(r"\\bpeak_vram_gb\\s*[:=]\\s*([0-9]+(?:\\.[0-9]+)?)\\b", out_txt)\n        if m and float(m.group(1)) > 0: peak_gb, peak_src = float(m.group(1)), "measured_telemetry"\n    if step_sec <= 0:\n        m = re.search(r"\\bstep_duration_sec\\s*[:=]\\s*([0-9]+(?:\\.[0-9]+)?)\\b", out_txt)\n        step_sec = float(m.group(1)) if (m and float(m.group(1)) > 0) else elapsed',
     'if saved > 0: fail(f"受控 1 步冒烟期间检测到 {saved} 个权重文件落盘")\nif exec_steps < 1: fail("受控冒烟命令未执行至少 1 步训练（executedSteps=0）")\nif not is_pos_num(peak_gb) or (peak_src and peak_src not in ALLOWED_SRC): fail("受控冒烟命令未上报有效实测峰值显存")\nif not is_pos_num(step_sec): fail("受控冒烟命令未产出有效步耗时")',
     `final_rec = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": ${eng}, "runId": rid, "probeId": pid, "cuda": True, "executedSteps": exec_steps, "startStep": s_step, "endStep": e_step, "peakVramGb": round(peak_gb, 3), "stepDurationSec": round(step_sec, 4), "isolatedOutputDir": logical_out, "savedCheckpoints": 0}\nif peak_src: final_rec["peakVramSource"] = peak_src`,
-    'rfile.write_text(json.dumps(final_rec) + "\\n", encoding="utf-8")\nprint(PREFIX + " " + json.dumps(final_rec), flush=True)\nprint("[+] NOVA_SMOKE_TEST_OK", flush=True)', 'PY',
+    'rfile.write_text(json.dumps(final_rec) + "\\n", encoding="utf-8")\nprint(PREFIX + " " + json.dumps(final_rec), flush=True)\nprint("[+] STELAXIS_SMOKE_TEST_OK", flush=True)', 'PY',
   ].join('\n');
 }

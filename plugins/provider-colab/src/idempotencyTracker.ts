@@ -1,4 +1,4 @@
-import type { ComputeSession } from '@nova/plugin-sdk';
+import type { ComputeSession } from '@stelaxis/plugin-sdk';
 import type { ColabLedgerStore, ManagedSessionRecord } from './ledger.js';
 import {
   findPendingAllocation,

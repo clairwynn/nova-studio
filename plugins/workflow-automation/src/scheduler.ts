@@ -1,4 +1,4 @@
-import type { PluginContext, RunRecord } from '@nova/plugin-sdk';
+import type { PluginContext, RunRecord } from '@stelaxis/plugin-sdk';
 import { evaluateComputeGate, findRunByDispatchKey, readWorkflowCapabilities } from './computeGate.js';
 import type { WorkflowQueueStore } from './queueStore.js';
 import {
@@ -64,7 +64,7 @@ export class WorkflowScheduler {
     const cur = this.opts.store.getItem(id);
     if (!cur || (cur.status !== 'queued' && cur.status !== 'relay_pending') || cur.blockedReason) return;
     const ready = await this.opts.executor.checkTrainingReady(cur);
-    if (!this.disposed && !ready.available) this.markBlocked(cur, ready.reason || '等待炼丹插件启用');
+    if (!this.disposed && !ready.available) this.markBlocked(cur, ready.reason || '等待训练插件启用');
   }
 
   private async notifyOnce(sig: string, title: string, body: string): Promise<void> {
@@ -268,7 +268,7 @@ export class WorkflowScheduler {
 
     const ready = await this.opts.executor.checkTrainingReady(next);
     if (this.disposed) return;
-    if (!ready.available) { this.markBlocked(next, ready.reason || '等待炼丹插件启用'); return; }
+    if (!ready.available) { this.markBlocked(next, ready.reason || '等待训练插件启用'); return; }
     const relay = checkQueuedRelay(this.opts.executor, next);
     if (relay.state === 'pending') { this.markBlocked(next, relay.reason); return; }
     if (relay.state === 'invalid') { await handleDispatchError(deps, next, new Error(relay.reason)); return; }

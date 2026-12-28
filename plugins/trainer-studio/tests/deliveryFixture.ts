@@ -2,9 +2,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { ComputeProvider, ExecResult } from '@nova/plugin-sdk';
+import type { ComputeProvider, ExecResult } from '@stelaxis/plugin-sdk';
 
-const inventoryPrefix = 'NOVA_DELIVERY_INVENTORY:';
+const inventoryPrefix = 'STELAXIS_DELIVERY_INVENTORY:';
 const digest = (bytes: Buffer): string => crypto.createHash('sha256').update(bytes).digest('hex');
 
 export function provideMockDeliveryInventory(provider: ComputeProvider, simulatedRunLog: string): void {
@@ -20,7 +20,7 @@ export function provideMockDeliveryInventory(provider: ComputeProvider, simulate
       if (!outputDir || !runDir || !provider.downloadAndExtractDir) {
         return { ok: false, exitCode: 1, stdout: '', stderr: 'Mock delivery inventory unavailable' };
       }
-      const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-delivery-fixture-'));
+      const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-delivery-fixture-'));
       try {
         await provider.downloadAndExtractDir(session, outputDir, temp, { signal: opts?.signal });
         const lines = [inventoryPrefix + 'BEGIN'];
@@ -51,14 +51,14 @@ export function provideMockDeliveryInventory(provider: ComputeProvider, simulate
       }
     }
     const result = await originalExec?.(session, script, opts) ?? { ok: true, exitCode: 0, stdout: '', stderr: '' };
-    if (!script.includes('NOVA_DRIVE_') || result.stdout.includes('NOVA_DRIVE_VERIFIED:')) return result;
-    const legacyWeights = result.stdout.match(/^NOVA_DRIVE_WEIGHTS:(.+)$/m)?.[1];
+    if (!script.includes('STELAXIS_DRIVE_') || result.stdout.includes('STELAXIS_DRIVE_VERIFIED:')) return result;
+    const legacyWeights = result.stdout.match(/^STELAXIS_DRIVE_WEIGHTS:(.+)$/m)?.[1];
     const files = remoteFiles.get(sessionKey(session));
     if (!files || !legacyWeights) return result;
     const receipts = legacyWeights.split(',').flatMap((file) => {
       const rel = file.trim();
       const bytes = [...files].find(([remotePath]) => remotePath.endsWith('/' + rel))?.[1];
-      return bytes ? ['NOVA_DRIVE_VERIFIED:' + digest(bytes) + ':' + bytes.length + ':' + rel] : [];
+      return bytes ? ['STELAXIS_DRIVE_VERIFIED:' + digest(bytes) + ':' + bytes.length + ':' + rel] : [];
     });
     return { ...result, stdout: result.stdout + '\n' + receipts.join('\n') };
   };

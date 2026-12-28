@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type { RunRecord } from '@nova/plugin-sdk';
+import type { RunRecord } from '@stelaxis/plugin-sdk';
 import {
   classifyArtifactPath, isResumeInputSameBaseName, isValidWeightFingerprint, normalizeArtifactRelPath, parseWeightStep,
   resolveResumeInputFingerprint, type WeightFingerprint,

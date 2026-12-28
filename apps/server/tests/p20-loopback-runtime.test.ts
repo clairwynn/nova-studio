@@ -1,21 +1,21 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { ComputeProvider } from '@nova/plugin-sdk';
+import type { ComputeProvider } from '@stelaxis/plugin-sdk';
 import { describe, expect, it, vi } from 'vitest';
-import { createNovaServer } from '../src/app.js';
+import { createStelaxisServer } from '../src/app.js';
 
 const host = '127.0.0.1:18765';
 const coreSettingsRoute = '/api/core/settings/core';
 
 async function withRuntime(exercise: (dataDir: string) => Promise<void>) {
   const parent = fs.realpathSync(os.tmpdir());
-  const temporary = fs.mkdtempSync(path.join(parent, 'nova-p20-loopback-test-'));
+  const temporary = fs.mkdtempSync(path.join(parent, 'stelaxis-p20-loopback-test-'));
   try {
     await exercise(temporary);
   } finally {
     const real = fs.realpathSync(temporary);
-    if (path.dirname(real) === parent && path.basename(real).startsWith('nova-p20-loopback-test-')) {
+    if (path.dirname(real) === parent && path.basename(real).startsWith('stelaxis-p20-loopback-test-')) {
       fs.rmSync(real, { recursive: true, force: true });
     }
   }
@@ -24,7 +24,7 @@ async function withRuntime(exercise: (dataDir: string) => Promise<void>) {
 describe('P20 local runtime ownership', () => {
   it('publishes its health identity only once ready and blocks all early writes', async () => {
     await withRuntime(async (rootDir) => {
-      const ctx = await createNovaServer({ rootDir, dataDir: path.join(rootDir, 'data'), deferReady: true });
+      const ctx = await createStelaxisServer({ rootDir, dataDir: path.join(rootDir, 'data'), deferReady: true });
       try {
         expect((await ctx.app.inject({ url: '/api/core/health', headers: { host } })).statusCode).toBe(503);
         const forbidden = await ctx.app.inject({
@@ -54,7 +54,7 @@ describe('P20 local runtime ownership', () => {
 
   it('scopes trusted origin and PNA responses and rejects unauthorized writes carrying a bearer header', async () => {
     await withRuntime(async (rootDir) => {
-      const ctx = await createNovaServer({ rootDir, dataDir: path.join(rootDir, 'data') });
+      const ctx = await createStelaxisServer({ rootDir, dataDir: path.join(rootDir, 'data') });
       try {
         const request = (origin: string) => ctx.app.inject({
           method: 'OPTIONS', url: coreSettingsRoute,
@@ -89,8 +89,8 @@ describe('P20 local runtime ownership', () => {
   it('does not clear a different control token even if its process ID matches', async () => {
     await withRuntime(async (rootDir) => {
       const dataDir = path.join(rootDir, 'data');
-      const original = await createNovaServer({ rootDir, dataDir });
-      const replacement = await createNovaServer({ rootDir, dataDir });
+      const original = await createStelaxisServer({ rootDir, dataDir });
+      const replacement = await createStelaxisServer({ rootDir, dataDir });
       try {
         original.publishControlToken(18765);
         expect(replacement.instance.launchId).not.toBe(original.instance.launchId);
@@ -107,7 +107,7 @@ describe('P20 local runtime ownership', () => {
   });
   it('returns known sessions with bounded, redacted failures from other providers', async () => {
     await withRuntime(async (rootDir) => {
-      const ctx = await createNovaServer({ rootDir, dataDir: path.join(rootDir, 'data') });
+      const ctx = await createStelaxisServer({ rootDir, dataDir: path.join(rootDir, 'data') });
       const stalled = vi.fn(() => new Promise<never>(() => {}));
       const errored = vi.fn(async () => { throw new Error('fake credential marker'); });
       const healthy = vi.fn(async () => ({

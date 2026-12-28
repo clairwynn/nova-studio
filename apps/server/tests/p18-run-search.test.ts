@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
-import { PluginManifestSchema, type RunRecord } from '@nova/plugin-sdk';
-import { createNovaServer } from '../src/app.js';
+import { PluginManifestSchema, type RunRecord } from '@stelaxis/plugin-sdk';
+import { createStelaxisServer } from '../src/app.js';
 
 const manifest = (id: string) => ({
   id,
@@ -17,7 +17,7 @@ const manifest = (id: string) => ({
 function putPlugin(root: string, id: string) {
   const dir = path.join(root, 'plugins', id);
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'nova.plugin.json'), JSON.stringify(manifest(id)), 'utf8');
+  fs.writeFileSync(path.join(dir, 'stelaxis.plugin.json'), JSON.stringify(manifest(id)), 'utf8');
   fs.writeFileSync(path.join(dir, 'server.mjs'), 'export default { activate() {} };\n', 'utf8');
   fs.writeFileSync(path.join(dir, 'client.mjs'), 'export default {};\n', 'utf8');
 }
@@ -40,7 +40,7 @@ it('P18 searches training older than the list limit by title and exact ID withou
   const other = 'test.history-b';
   putPlugin(root, main);
   putPlugin(root, other);
-  const ctx = await createNovaServer({ rootDir: root, dataDir: path.join(root, 'data') });
+  const ctx = await createStelaxisServer({ rootDir: root, dataDir: path.join(root, 'data') });
 
   function seed(id: string, pluginId: string, title: string, startedAt: number, kind: RunRecord['kind'] = 'train') {
     ctx.runs.createRun({ id, pluginId, title, kind, status: 'completed', providerId: 'offline', session: null, config: {}, metrics: {}, autoStop: false });

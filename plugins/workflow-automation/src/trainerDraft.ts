@@ -1,4 +1,4 @@
-import type { PluginClientHost } from '@nova/plugin-sdk';
+import type { PluginClientHost } from '@stelaxis/plugin-sdk';
 
 export interface DatasetOption { id: string; name: string; fileCount?: number; totalBytes?: number; providerId?: string }
 type TrainerConfig = Record<string, unknown> & {

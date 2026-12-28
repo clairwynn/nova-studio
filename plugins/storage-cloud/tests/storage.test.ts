@@ -14,14 +14,14 @@ import {
   type ExecOptions,
   type ExecResult,
   type ModelAssetSource,
-  type NovaEvent,
+  type StelaxisEvent,
   type PluginContext,
   type PluginDiagnosticItem,
   type PluginHttpRequest,
   type PluginManifest,
   type PluginRouteDefinition,
   type StorageCloudProvider,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import {
   ARCHIVE_MANIFEST_FILENAME,
   archiveArtifacts,
@@ -76,7 +76,7 @@ afterEach(() => {
   }
 });
 
-function makeTmp(prefix = 'nova-p11-'): string {
+function makeTmp(prefix = 'stelaxis-p11-'): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tmpDirs.push(dir);
   return dir;
@@ -164,11 +164,11 @@ function createHarness(opts: {
   computeProviders?: ComputeProvider[];
 }) {
   const manifest = PluginManifestSchema.parse(
-    JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'nova.plugin.json'), 'utf8')),
+    JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'stelaxis.plugin.json'), 'utf8')),
   ) as PluginManifest;
   const routes: PluginRouteDefinition[] = [];
   const diagnostics: (() => Promise<PluginDiagnosticItem[]> | PluginDiagnosticItem[])[] = [];
-  const emitted: NovaEvent[] = [];
+  const emitted: StelaxisEvent[] = [];
   const warnings: string[] = [];
   const storageProviders = new Map<string, StorageCloudProvider>();
   const computeMap = new Map<string, ComputeProvider>((opts.computeProviders ?? []).map((p) => [p.id, p]));
@@ -379,13 +379,13 @@ describe('P11 credential isolation, secret temp file trap, SHA-256 & abort clean
     expect(built.concurrency).toBe(16);
     expect(clampConcurrency(0)).toBe(1);
     expect(clampConcurrency(undefined)).toBe(8);
-    expect(built.secretFilePath).toBe('/tmp/.nova_dl_secrets_task_test_01');
+    expect(built.secretFilePath).toBe('/tmp/.stelaxis_dl_secrets_task_test_01');
     expect(built.script).toContain('chmod 0600 "$SECRET_FILE"');
     expect(built.script).toContain('umask 077');
-    expect(built.script).toMatch(/trap 'rm -f .*\/tmp\/\.nova_dl_secrets_task_test_01.*' EXIT INT TERM/);
+    expect(built.script).toMatch(/trap 'rm -f .*\/tmp\/\.stelaxis_dl_secrets_task_test_01.*' EXIT INT TERM/);
     assertNoSecrets(built.script);
 
-    const b64Match = /NOVA_DL_TASKS_B64='([^']+)'/.exec(built.script);
+    const b64Match = /STELAXIS_DL_TASKS_B64='([^']+)'/.exec(built.script);
     expect(b64Match).not.toBeNull();
     const decodedTasks = Buffer.from(b64Match![1]!, 'base64').toString('utf8');
     assertNoSecrets(decodedTasks);
@@ -412,8 +412,8 @@ describe('P11 credential isolation, secret temp file trap, SHA-256 & abort clean
     expect(built.script).toContain('written != expected_len');
     expect(built.script).toContain('emit(role, 0, 0, 0, "failed")');
     expect(built.script).toContain('HubApi().login(tok)');
-    expect(buildCleanupScript(['/tmp/.nova_dl_secrets_t1'])).not.toContain('|| true');
-    expect(buildCleanupScript(['/tmp/.nova_dl_secrets_t1'])).not.toContain('2>/dev/null');
+    expect(buildCleanupScript(['/tmp/.stelaxis_dl_secrets_t1'])).not.toContain('|| true');
+    expect(buildCleanupScript(['/tmp/.stelaxis_dl_secrets_t1'])).not.toContain('2>/dev/null');
     expect(buildCleanupScript(['/tmp/model@v1+fp16.part'])).toContain('/tmp/model@v1+fp16.part');
   });
 
@@ -440,7 +440,7 @@ describe('P11 credential isolation, secret temp file trap, SHA-256 & abort clean
     expect(res.resolvedPaths).toEqual({});
     expect(fake.uploaded).toHaveLength(1);
     expect(JSON.parse(fake.uploaded[0]!.content)).toEqual({ CIVITAI_TOKEN: FAKE_CIV });
-    expect(fs.existsSync(path.join(os.tmpdir(), 'nova-dl-secret-iso_civ_01.json'))).toBe(false);
+    expect(fs.existsSync(path.join(os.tmpdir(), 'stelaxis-dl-secret-iso_civ_01.json'))).toBe(false);
     assertNoSecrets(res.error ?? '');
     assertNoSecrets(fake.execCalls[0]!.script);
 
@@ -476,8 +476,8 @@ describe('P11 credential isolation, secret temp file trap, SHA-256 & abort clean
     });
     expect(upRes.ok).toBe(false);
     assertNoSecrets(upRes.error ?? '');
-    expect(fs.existsSync(path.join(os.tmpdir(), 'nova-dl-secret-up_fail_01.json'))).toBe(false);
-    expect(failUpload.execCalls.some((c) => c.opts?.ignoreCancel === true && c.script.includes('/tmp/.nova_dl_secrets_up_fail_01'))).toBe(true);
+    expect(fs.existsSync(path.join(os.tmpdir(), 'stelaxis-dl-secret-up_fail_01.json'))).toBe(false);
+    expect(failUpload.execCalls.some((c) => c.opts?.ignoreCancel === true && c.script.includes('/tmp/.stelaxis_dl_secrets_up_fail_01'))).toBe(true);
 
     // Token with CRLF control characters rejected before uploading secret file (blocks aria_conf header injection)
     const crlfFake = makeFakeCompute();
@@ -525,7 +525,7 @@ describe('P11 credential isolation, secret temp file trap, SHA-256 & abort clean
     expect(midFake.execCalls).toHaveLength(2);
     expect(midFake.execCalls[1]!.opts?.ignoreCancel).toBe(true);
     expect(midFake.execCalls[1]!.script).toContain('rm -rf');
-    expect(midFake.execCalls[1]!.script).toContain('/tmp/.nova_dl_secrets_abort_task_1');
+    expect(midFake.execCalls[1]!.script).toContain('/tmp/.stelaxis_dl_secrets_abort_task_1');
     expect(midFake.execCalls[1]!.script).toContain('.stage.abort_task_1.0');
     expect(buildCleanupScript(['/content/../bad', '/tmp/ok.part'])).not.toContain('../bad');
 
@@ -553,34 +553,34 @@ describe('P11 credential isolation, secret temp file trap, SHA-256 & abort clean
 });
 
 describe('P11 progress parsing, missing compute, and no fake P12 archive', () => {
-  it('parses chunk-split, multi-line, CR-prefixed, and noisy __NOVA_DL__ output and emits events', async () => {
+  it('parses chunk-split, multi-line, CR-prefixed, and noisy __STELAXIS_DL__ output and emits events', async () => {
     const parser = new DownloadProgressParser();
-    expect(parser.feed('noise line\n__NOVA_D')).toEqual([]);
+    expect(parser.feed('noise line\n__STELAXIS_D')).toEqual([]);
     expect(parser.feed('L__ {"role":"transformer","down')).toEqual([]);
     const p1 = parser.feed(
       'loaded":50,"total":100,"speed":25,"stage":"downloading"}\n' +
-      '__NOVA_DL__ {bad json\n' +
-      '__NOVA_DL__ {"role":"vae","downloaded":-1,"total":10,"stage":"downloading"}\n' +
-      '__NOVA_DL__ {"role":"vae","downloaded":10,"total":10,"stage":"bogus"}\n' +
-      'bar\r__NOVA_DL__ {"role":"vae","downloadedBytes":20,"totalBytes":40,"speedBytesPerSec":5,"stage":"verifying"}\r\n',
+      '__STELAXIS_DL__ {bad json\n' +
+      '__STELAXIS_DL__ {"role":"vae","downloaded":-1,"total":10,"stage":"downloading"}\n' +
+      '__STELAXIS_DL__ {"role":"vae","downloaded":10,"total":10,"stage":"bogus"}\n' +
+      'bar\r__STELAXIS_DL__ {"role":"vae","downloadedBytes":20,"totalBytes":40,"speedBytesPerSec":5,"stage":"verifying"}\r\n',
     );
     expect(p1).toEqual([
       { role: 'transformer', downloadedBytes: 50, totalBytes: 100, speedBytesPerSec: 25, stage: 'downloading', cacheHit: false },
       { role: 'vae', downloadedBytes: 20, totalBytes: 40, speedBytesPerSec: 5, stage: 'verifying', cacheHit: false },
     ]);
-    parser.feed('__NOVA_DL__ {"role":"transformer","downloaded":100,"total":100,"speed":0,"stage":"done"}');
+    parser.feed('__STELAXIS_DL__ {"role":"transformer","downloaded":100,"total":100,"speed":0,"stage":"done"}');
     expect(parser.flush()).toEqual([
       { role: 'transformer', downloadedBytes: 100, totalBytes: 100, speedBytesPerSec: 0, stage: 'done', cacheHit: false },
     ]);
-    expect(parseDownloadProgressLines(['__NOVA_DL__ {"role":"transformer","total":10,"stage":"done"}'])).toEqual([]);
+    expect(parseDownloadProgressLines(['__STELAXIS_DL__ {"role":"transformer","total":10,"stage":"done"}'])).toEqual([]);
 
-    const emitted: Extract<NovaEvent, { type: 'storage.download.progress' }>[] = [];
+    const emitted: Extract<StelaxisEvent, { type: 'storage.download.progress' }>[] = [];
     const seen: number[] = [];
     const fake = makeFakeCompute({
       execImpl: async (_s, eo) => {
-        eo?.onOutput?.('booting...\n__NOVA_DL__ {"role":"trans');
+        eo?.onOutput?.('booting...\n__STELAXIS_DL__ {"role":"trans');
         eo?.onOutput?.('former","downloaded":60,"total":100,"speed":20,"stage":"downloading"}\n');
-        eo?.onOutput?.('__NOVA_DL__ {"role":"transformer","downloaded":100,"total":100,"speed":0,"stage":"done"}');
+        eo?.onOutput?.('__STELAXIS_DL__ {"role":"transformer","downloaded":100,"total":100,"speed":0,"stage":"done"}');
         return { ok: true, exitCode: 0, stdout: '', stderr: '' };
       },
     });
@@ -618,7 +618,7 @@ describe('P11 progress parsing, missing compute, and no fake P12 archive', () =>
     expect(stopped.ok).toBe(false);
     expect(stopped.error).toMatch(/运行中/);
 
-    const dataDir = makeTmp('nova-p11-p12-');
+    const dataDir = makeTmp('stelaxis-p11-p12-');
     const emptyArt = path.join(dataDir, 'empty-art');
     const localArt = path.join(dataDir, 'art');
     const outDir = path.join(dataDir, 'out');
@@ -655,13 +655,13 @@ describe('P11 progress parsing, missing compute, and no fake P12 archive', () =>
     expect(arc.ok).toBe(true);
     expect(arc.destinations).toHaveLength(2);
     expect(fs.readFileSync(path.join(outDir, 'job1', 'model.safetensors'), 'utf8')).toBe('dummy');
-    expect(fs.readFileSync(path.join(comfyDir, 'nova', 'job1', 'model.safetensors'), 'utf8')).toBe('dummy');
+    expect(fs.readFileSync(path.join(comfyDir, 'stelaxis', 'job1', 'model.safetensors'), 'utf8')).toBe('dummy');
   });
 });
 
 describe('P11 modelLibrary, checkSourceAccess, plugin lifecycle & client invariants', () => {
   it('persists modelLibrary atomically, rejects duplicates/invalid entries, and recovers from corrupt JSON', () => {
-    const dataDir = makeTmp('nova-p11-lib-');
+    const dataDir = makeTmp('stelaxis-p11-lib-');
     const warns: string[] = [];
     const lib = createModelLibrary({ dataDir, logger: { info: () => {}, warn: (m) => warns.push(m), error: () => {} } });
     const a = lib.add({ name: 'Flux Dev', category: 'base_model', sourceType: 'huggingface', repoOrUrl: 'org/flux', tags: ['bf16'] });
@@ -731,7 +731,7 @@ describe('P11 modelLibrary, checkSourceAccess, plugin lifecycle & client invaria
   });
 
   it('registers manifest, provider, 8 routes, diagnostics, supports hot reload, and validates client constraints', async () => {
-    const dataDir = makeTmp('nova-p11-srv-');
+    const dataDir = makeTmp('stelaxis-p11-srv-');
     const fake = makeFakeCompute();
     const h = createHarness({
       dataDir,
@@ -740,7 +740,7 @@ describe('P11 modelLibrary, checkSourceAccess, plugin lifecycle & client invaria
       computeProviders: [fake.provider],
     });
     expect(h.manifest.id).toBe(STORAGE_PLUGIN_ID);
-    expect(h.manifest.apiVersion).toBe('2');
+    expect(h.manifest.apiVersion).toBe('3');
     expect(h.manifest.category).toBe('storage');
     expect(h.manifest.contributes.group).toBe('storage');
     expect(h.manifest.contributes.navItems[0]?.section).toBe('assets');
@@ -863,9 +863,9 @@ describe('P11 modelLibrary, checkSourceAccess, plugin lifecycle & client invaria
         expect(allowed.has(sym), `${fileLabel} -> ${pkg} missing export ${sym}`).toBe(true);
       }
     };
-    checkImports('@nova/ui', clientText, 'client.tsx');
+    checkImports('@stelaxis/ui', clientText, 'client.tsx');
     checkImports('lucide-react', clientText, 'client.tsx');
-    checkImports('@nova/ui', cacheTabText, 'CacheTab.tsx');
+    checkImports('@stelaxis/ui', cacheTabText, 'CacheTab.tsx');
     checkImports('lucide-react', cacheTabText, 'CacheTab.tsx');
   });
 });
@@ -894,7 +894,7 @@ function runPythonDownloadSandbox(opts: {
 }) {
   const pyBin = findPythonBin();
   if (!pyBin) return null;
-  const cwd = makeTmp('nova-p11-py-');
+  const cwd = makeTmp('stelaxis-p11-py-');
   const modelsDir = path.join(cwd, 'models');
   fs.mkdirSync(modelsDir, { recursive: true });
   const targetPath = path.join(modelsDir, opts.targetName);
@@ -913,10 +913,10 @@ function runPythonDownloadSandbox(opts: {
     plans: [plan],
     remoteTargetDir: '/content/models',
   });
-  const b64Match = /NOVA_DL_TASKS_B64='([^']+)'/.exec(built.script);
+  const b64Match = /STELAXIS_DL_TASKS_B64='([^']+)'/.exec(built.script);
   expect(b64Match).not.toBeNull();
   const tasksJson = Buffer.from(b64Match![1]!, 'base64').toString('utf8').replaceAll('/content/models', './models');
-  const pyMatch = /python3 - <<'__NOVA_PY_EOF__'\n([\s\S]*?)\n__NOVA_PY_EOF__/.exec(built.script);
+  const pyMatch = /python3 - <<'__STELAXIS_PY_EOF__'\n([\s\S]*?)\n__STELAXIS_PY_EOF__/.exec(built.script);
   expect(pyMatch).not.toBeNull();
   const pyCode = `${opts.pyHeader}\n${pyMatch![1]!}`;
 
@@ -931,11 +931,11 @@ function runPythonDownloadSandbox(opts: {
       HOME: cwd,
       TEMP: cwd,
       TMP: cwd,
-      NOVA_DL_TASK_ID: 'py_box_01',
-      NOVA_DL_TASKS_B64: Buffer.from(tasksJson, 'utf8').toString('base64'),
-      NOVA_DL_CONCURRENCY: '1',
-      NOVA_DL_SECRET_FILE: path.join(cwd, 'missing-secrets.json'),
-      NOVA_DL_ARIA_CONF: path.join(cwd, 'aria.conf'),
+      STELAXIS_DL_TASK_ID: 'py_box_01',
+      STELAXIS_DL_TASKS_B64: Buffer.from(tasksJson, 'utf8').toString('base64'),
+      STELAXIS_DL_CONCURRENCY: '1',
+      STELAXIS_DL_SECRET_FILE: path.join(cwd, 'missing-secrets.json'),
+      STELAXIS_DL_ARIA_CONF: path.join(cwd, 'aria.conf'),
     },
   });
   const actual = fs.existsSync(targetPath)
@@ -1129,7 +1129,7 @@ describe('P11 0021 targeted repair regressions', () => {
         const fake = makeFakeCompute({
           execImpl: async (script, execOpts) => {
             if (execOpts?.ignoreCancel) {
-              cleaned = script.includes('/tmp/.nova_dl_secrets_');
+              cleaned = script.includes('/tmp/.stelaxis_dl_secrets_');
               if (cleanupMode === 'throw') throw new Error(`cleanup crash ${FAKE_CIV}`);
               if (cleanupMode === 'fail') return { ok: false, exitCode: 1, stdout: '', stderr: `rm denied ${FAKE_CIV}` };
               return { ok: true, exitCode: 0, stdout: '', stderr: '' };
@@ -1168,7 +1168,7 @@ describe('P11 0021 targeted repair regressions', () => {
     const second = makeSession({ id: 'second', name: 'gpu' });
     const stopped = makeSession({ id: 'stopped-id', name: 'gpu', status: 'stopped' });
     const fake = makeFakeCompute({ sessions: [first, second, stopped] });
-    const h = createHarness({ dataDir: makeTmp('nova-p11-sess-'), computeProviders: [fake.provider] });
+    const h = createHarness({ dataDir: makeTmp('stelaxis-p11-sess-'), computeProviders: [fake.provider] });
 
     const exact = await resolveTargetSession(h.ctx, { sessionId: 'second', sessionName: 'gpu' });
     expect('session' in exact && exact.session.id).toBe('second');
@@ -1561,7 +1561,7 @@ async function runExecuteDownloadSandbox(opts: {
 }) {
   const pyBin = findPythonBin();
   if (!pyBin) return null;
-  const cwd = makeTmp('nova-p11-0023-');
+  const cwd = makeTmp('stelaxis-p11-0023-');
   const modelsDir = path.join(cwd, 'models');
   fs.mkdirSync(modelsDir, { recursive: true });
   for (const [rel, content] of Object.entries(opts.initialFiles ?? {})) {
@@ -1582,12 +1582,12 @@ async function runExecuteDownloadSandbox(opts: {
   let execCount = 0;
   let lastStdout = '';
   let lastStderr = '';
-  const events: Extract<NovaEvent, { type: 'storage.download.progress' }>[] = [];
+  const events: Extract<StelaxisEvent, { type: 'storage.download.progress' }>[] = [];
   const fake = makeFakeCompute({
     execImpl: async (script, execOpts) => {
       execCount += 1;
-      const b64Match = /NOVA_DL_TASKS_B64='([^']+)'/.exec(script);
-      const pyMatch = /python3 - <<'__NOVA_PY_EOF__'\n([\s\S]*?)\n__NOVA_PY_EOF__/.exec(script);
+      const b64Match = /STELAXIS_DL_TASKS_B64='([^']+)'/.exec(script);
+      const pyMatch = /python3 - <<'__STELAXIS_PY_EOF__'\n([\s\S]*?)\n__STELAXIS_PY_EOF__/.exec(script);
       expect(b64Match).not.toBeNull();
       expect(pyMatch).not.toBeNull();
       const decoded = Buffer.from(b64Match![1]!, 'base64').toString('utf8').replaceAll('/content/models', './models');
@@ -1600,11 +1600,11 @@ async function runExecuteDownloadSandbox(opts: {
         HOME: cwd,
         TEMP: cwd,
         TMP: cwd,
-        NOVA_DL_TASK_ID: opts.taskId ?? 'py_0023_01',
-        NOVA_DL_TASKS_B64: tasksB64,
-        NOVA_DL_CONCURRENCY: '1',
-        NOVA_DL_SECRET_FILE: path.join(cwd, 'missing-secrets.json'),
-        NOVA_DL_ARIA_CONF: path.join(cwd, 'aria.conf'),
+        STELAXIS_DL_TASK_ID: opts.taskId ?? 'py_0023_01',
+        STELAXIS_DL_TASKS_B64: tasksB64,
+        STELAXIS_DL_CONCURRENCY: '1',
+        STELAXIS_DL_SECRET_FILE: path.join(cwd, 'missing-secrets.json'),
+        STELAXIS_DL_ARIA_CONF: path.join(cwd, 'aria.conf'),
       });
       lastStdout = r.stdout;
       lastStderr = r.stderr;
@@ -1745,7 +1745,7 @@ describe('P11 0023 targeted repair regressions', () => {
     expect(dedup!.leftovers).toEqual([]);
 
     // REST route returns HTTP 400 pre-exec for conflicting batch
-    const h = createHarness({ dataDir: makeTmp('nova-p11-route-dup-'), computeProviders: [makeFakeCompute().provider] });
+    const h = createHarness({ dataDir: makeTmp('stelaxis-p11-route-dup-'), computeProviders: [makeFakeCompute().provider] });
     serverPlugin.activate(h.ctx);
     const routeRes = await h.findRoute('POST', '/download-to-session').handler(
       makeReq({ method: 'POST', body: { assets: [assetA, assetB] } }),
@@ -1753,7 +1753,7 @@ describe('P11 0023 targeted repair regressions', () => {
     expect(routeRes.status).toBe(400);
     expect((routeRes.body as { ok: boolean }).ok).toBe(false);
 
-    // Python-side duplicate normalized target double-guard (injected directly into NOVA_DL_TASKS_B64)
+    // Python-side duplicate normalized target double-guard (injected directly into STELAXIS_DL_TASKS_B64)
     const pyDupGuard = await runExecuteDownloadSandbox({
       assets: [assetA],
       initialFiles: { 'weights.bin': 'old' },
@@ -1964,13 +1964,13 @@ describe('P12 core entry gate regressions (cacheKey, .complete.json, archiveArti
     expect(k1).toBe(k2);
     expect(k3).not.toBe(k1);
 
-    const vol = makeTmp('nova-p12-gate-');
+    const vol = makeTmp('stelaxis-p12-gate-');
     const missDir = path.join(vol, CACHE_MODELS_DIRNAME, k1);
     fs.mkdirSync(missDir, { recursive: true });
     fs.writeFileSync(path.join(missDir, 'flux.safetensors'), 'UNFINISHED_WEIGHTS', 'utf8');
     expect(verifyCacheEntry(vol, k1).valid).toBe(false);
 
-    const seed = path.join(makeTmp('nova-p12-gate-seed-'), 'flux.safetensors');
+    const seed = path.join(makeTmp('stelaxis-p12-gate-seed-'), 'flux.safetensors');
     fs.writeFileSync(seed, 'VERIFIED_WEIGHTS', 'utf8');
     const written = writeCacheEntryAtomic({
       cacheRoot: vol,
@@ -1985,7 +1985,7 @@ describe('P12 core entry gate regressions (cacheKey, .complete.json, archiveArti
     expect(evictCacheEntry(vol, k1)).toBe(true);
     expect(verifyCacheEntry(vol, k1).valid).toBe(false);
 
-    const arcRoot = makeTmp('nova-p12-gate-arc-');
+    const arcRoot = makeTmp('stelaxis-p12-gate-arc-');
     const srcArt = path.join(arcRoot, 'src');
     const localOut = path.join(arcRoot, 'local');
     const comfyOut = path.join(arcRoot, 'comfy');
@@ -1999,7 +1999,7 @@ describe('P12 core entry gate regressions (cacheKey, .complete.json, archiveArti
     });
     expect(first.ok).toBe(true);
     expect(fs.existsSync(path.join(localOut, 'gate-job', ARCHIVE_MANIFEST_FILENAME))).toBe(true);
-    expect(fs.readFileSync(path.join(comfyOut, 'nova', 'gate-job', 'lora.safetensors'), 'utf8')).toBe('LORA_V1');
+    expect(fs.readFileSync(path.join(comfyOut, 'stelaxis', 'gate-job', 'lora.safetensors'), 'utf8')).toBe('LORA_V1');
 
     fs.writeFileSync(path.join(srcArt, 'lora.safetensors'), 'LORA_V2_DIFFERENT', 'utf8');
     const conflict = await archiveArtifacts({

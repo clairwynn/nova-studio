@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
-import type { SettingsField } from '@nova/plugin-sdk';
+import type { SettingsField } from '@stelaxis/plugin-sdk';
 
 const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src');
 const REDACTED = '__REDACTED__';

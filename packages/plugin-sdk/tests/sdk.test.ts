@@ -137,12 +137,13 @@ describe('VRAM estimation smoke checks', () => {
   });
 });
 
-describe('PluginManifestSchema v1/v2 compatibility & superRefine invariants', () => {
+describe('PluginManifestSchema v1/v2/v3 compatibility & superRefine invariants', () => {
   it('validates apiVersion, new categories, contributes.group, hiddenInSidebar, and settingsSchemaVersion', () => {
     expect(PluginManifestSchema.parse(manifestInput()).apiVersion).toBe('1');
     expect(PluginManifestSchema.parse(manifestInput({ apiVersion: '1' })).apiVersion).toBe('1');
     expect(PluginManifestSchema.parse(manifestInput({ apiVersion: '2' })).apiVersion).toBe('2');
-    for (const apiVersion of ['3', '0', 2]) expect(PluginManifestSchema.safeParse(manifestInput({ apiVersion })).success).toBe(false);
+    expect(PluginManifestSchema.parse(manifestInput({ apiVersion: '3' })).apiVersion).toBe('3');
+    for (const apiVersion of ['4', '0', 2, 3]) expect(PluginManifestSchema.safeParse(manifestInput({ apiVersion })).success).toBe(false);
 
     expect(PluginManifestSchema.parse(manifestInput({ category: 'storage' })).category).toBe('storage');
     expect(PluginManifestSchema.parse(manifestInput({ category: 'automation' })).category).toBe('automation');
@@ -181,19 +182,18 @@ describe('PluginManifestSchema v1/v2 compatibility & superRefine invariants', ()
     }
   });
 
-  it('parses all 8 official plugins/*/nova.plugin.json manifests with zero errors', () => {
+  it('parses all 8 official plugins/*/stelaxis.plugin.json manifests with zero errors', () => {
     const dirs = fs.readdirSync(PLUGINS_ROOT, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort();
     expect(dirs).toEqual(['dataset-studio', 'engine-custom-script', 'engine-headless-lora', 'provider-colab', 'storage-cloud', 'trainer-studio', 'workflow-automation', 'workload-comfyui']);
     for (const dir of dirs) {
-      const raw = JSON.parse(fs.readFileSync(path.join(PLUGINS_ROOT, dir, 'nova.plugin.json'), 'utf8')) as Record<string, unknown>;
+      const raw = JSON.parse(fs.readFileSync(path.join(PLUGINS_ROOT, dir, 'stelaxis.plugin.json'), 'utf8')) as Record<string, unknown>;
       const parsed = PluginManifestSchema.parse(raw);
-      expect(parsed.id).toBe(`nova.${dir}`);
+      expect(parsed.id).toBe(`stelaxis.${dir}`);
+      expect(parsed.apiVersion).toBe('3');
       if (dir === 'storage-cloud') {
-        expect(parsed).toMatchObject({ apiVersion: '2', category: 'storage', contributes: { group: 'storage' } });
+        expect(parsed).toMatchObject({ apiVersion: '3', category: 'storage', contributes: { group: 'storage' } });
       } else if (dir === 'workflow-automation') {
-        expect(parsed).toMatchObject({ apiVersion: '2', category: 'automation', contributes: { group: 'automation' } });
-      } else {
-        expect(parsed.apiVersion).toBe('1');
+        expect(parsed).toMatchObject({ apiVersion: '3', category: 'automation', contributes: { group: 'automation' } });
       }
       const { apiVersion: _omitted, ...withoutApiVersion } = raw;
       expect(PluginManifestSchema.parse(withoutApiVersion).apiVersion).toBe('1');
@@ -201,12 +201,12 @@ describe('PluginManifestSchema v1/v2 compatibility & superRefine invariants', ()
   });
 });
 
-describe('Public @nova/plugin-sdk exports & v2 provider/engine contracts', () => {
-  it('verifies @nova/plugin-sdk package entry and StorageCloudProvider / WorkflowAutomationPort / TrainingWorkloadPort consumption', async () => {
+describe('Public @stelaxis/plugin-sdk exports & v2 provider/engine contracts', () => {
+  it('verifies @stelaxis/plugin-sdk package entry and StorageCloudProvider / WorkflowAutomationPort / TrainingWorkloadPort consumption', async () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(SDK_ROOT, 'package.json'), 'utf8')) as {
       name: string; exports: Record<string, { import: string; types: string }>; scripts: Record<string, string>;
     };
-    expect(pkg.name).toBe('@nova/plugin-sdk');
+    expect(pkg.name).toBe('@stelaxis/plugin-sdk');
     expect(pkg.exports['.']).toEqual({ types: './dist/index.d.ts', import: './dist/index.js' });
     expect(pkg.scripts.build).toContain('src/index.ts');
     for (const key of [
@@ -216,9 +216,9 @@ describe('Public @nova/plugin-sdk exports & v2 provider/engine contracts', () =>
     ] as const) expect(sdk[key]).toBeDefined();
 
     const progress: CloudDownloadProgress[] = [];
-    const session: ComputeSession = { id: 's1', name: 'gpu-1', providerId: 'nova.provider-colab', hardware: 'L4', status: 'running' };
+    const session: ComputeSession = { id: 's1', name: 'gpu-1', providerId: 'stelaxis.provider-colab', hardware: 'L4', status: 'running' };
     const storage: StorageCloudProvider = {
-      id: 'nova.storage-cloud', displayName: 'Cloud Storage',
+      id: 'stelaxis.storage-cloud', displayName: 'Cloud Storage',
       async ensureAssetsOnSession(req: EnsureAssetsRequest): Promise<EnsureAssetsResult> {
         req.onProgress?.({ taskId: 't1', assetRole: req.assets[0]?.role ?? 'repo', sourceLabel: 'hf', downloadedBytes: 512, totalBytes: 1024, speedBytesPerSec: 512, cacheHit: false, stage: 'downloading' });
         return { ok: true, resolvedPaths: { transformer: `${req.remoteTargetDir}/model.safetensors` }, cacheHits: 0, downloadedBytes: 1024, elapsedMs: 50 };
@@ -240,7 +240,7 @@ describe('Public @nova/plugin-sdk exports & v2 provider/engine contracts', () =>
 
     const queue: AutomationQueueItem[] = [];
     const workflow: WorkflowAutomationPort = {
-      id: 'nova.workflow-automation',
+      id: 'stelaxis.workflow-automation',
       async enqueue(req: AutomationJobEnqueueRequest) {
         const id = `q-${queue.length + 1}`;
         queue.push({ id, title: req.title, status: 'queued', createdAt: 100 });
@@ -252,7 +252,7 @@ describe('Public @nova/plugin-sdk exports & v2 provider/engine contracts', () =>
     expect((await workflow.listQueue())[0]?.status).toBe('queued');
 
     const workload: TrainingWorkloadPort = {
-      id: 'nova.trainer-studio',
+      id: 'stelaxis.trainer-studio',
       displayName: 'Trainer Studio',
       async startTraining(payload: Record<string, unknown>, opts?: TrainingWorkloadStartOptions): Promise<TrainingWorkloadStartResult> {
         const key = opts?.idempotencyKey;
@@ -268,7 +268,7 @@ describe('Public @nova/plugin-sdk exports & v2 provider/engine contracts', () =>
     expect(workload.findRunByIdempotencyKey('idem-1')).toBeNull();
   });
 
-  it('supports both v1-only legacy TrainingEngine and full v2 TrainingEngine with all 8 optional methods', async () => {
+  it('supports both v1-only legacy TrainingEngine and full v2 TrainingEngine with all 9 optional methods', async () => {
     const recipe: TrainingRecipe = TrainingRecipeSchema.parse({ id: 'rec-1', engineId: 'ext.v1', name: 'R1', modelArch: 'dit', defaultConfig: {} });
     const profile: ModelProfile = ModelProfileSchema.parse({ ...minimalProfile(), vram: BASE_VRAM });
     const ctx: RemoteTrainContext = { runId: 'r1', remoteRunDir: '/run', remoteDatasetDir: '/data', remoteOutputDir: '/out', remoteSecretsPath: '/sec' };
@@ -286,7 +286,7 @@ describe('Public @nova/plugin-sdk exports & v2 provider/engine contracts', () =>
     };
     const v2Keys: readonly (keyof TrainingEngineV2Extensions)[] = [
       'listModelProfiles', 'importModelProfile', 'deleteModelProfile', 'estimateVramGb',
-      'buildSmokeTestScript', 'buildGracefulStopScript', 'buildOnDemandSampleScript', 'parseTelemetryLine',
+      'buildSmokeTestScript', 'buildGracefulStopScript', 'buildOnDemandSampleScript', 'parseTelemetryLine', 'analyzeTrainingDiagnostic',
     ];
     for (const key of v2Keys) expect(legacyV1[key]).toBeUndefined();
     expect(legacyV1.parseLogLine('step=10')?.loss).toBe(0.25);
@@ -302,6 +302,9 @@ describe('Public @nova/plugin-sdk exports & v2 provider/engine contracts', () =>
       buildGracefulStopScript: (c) => `touch ${c.remoteRunDir}/STOP_GRACEFUL`,
       buildOnDemandSampleScript: (c, prompt) => `python sample.py --dir ${c.remoteOutputDir} --prompt ${prompt}`,
       parseTelemetryLine: (line): TrainTelemetryEvent | null => (line.includes('OOM') ? { step: 50, vramUsedGb: 23.8, oomDetected: true } : null),
+      analyzeTrainingDiagnostic: (input) => input.oomDetected
+        ? { code: 'CUDA_OOM', title: '显存不足', suggestion: '检查显存占用' }
+        : null,
     };
     const preflightIds: readonly PreflightCheckId[] = ['vram', 'disk', 'token', 'dataset', 'smoke', 'assets'];
     const report: PreflightReport = {
@@ -317,6 +320,8 @@ describe('Public @nova/plugin-sdk exports & v2 provider/engine contracts', () =>
     expect(fullV2.buildGracefulStopScript(ctx)).toContain('STOP_GRACEFUL');
     expect(fullV2.buildOnDemandSampleScript(ctx, 'cat')).toContain('cat');
     expect(fullV2.parseTelemetryLine('CUDA OOM')?.oomDetected).toBe(true);
+    expect(fullV2.analyzeTrainingDiagnostic({ oomDetected: true })?.code).toBe('CUDA_OOM');
+    expect(fullV2.analyzeTrainingDiagnostic({})).toBeNull();
     expect(await fullV2.deleteModelProfile(profile.id)).toBe(true);
     expect(report.checks[0]?.id).toBe('vram');
     expect(report.checks.map((c) => c.id)).toEqual(['vram', 'disk', 'token', 'dataset', 'smoke', 'assets']);

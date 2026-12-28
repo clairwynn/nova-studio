@@ -4,9 +4,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { expect, it, vi } from 'vitest';
-import type { PluginManifestInput, TrainingWorkloadStartOptions } from '@nova/plugin-sdk';
+import type { PluginManifestInput, TrainingWorkloadStartOptions } from '@stelaxis/plugin-sdk';
 import {
-  CoreCapabilityRegistry, EventBus, NovaDatabase, PluginManager, RunOrchestrator,
+  CoreCapabilityRegistry, EventBus, StelaxisDatabase, PluginManager, RunOrchestrator,
 } from '../../../packages/core/src/index.js';
 import { WorkflowQueueStore } from '../src/queueStore.js';
 import { WORKFLOW_PLUGIN_ID } from '../src/types.js';
@@ -26,12 +26,12 @@ const workflowSource = fileURLToPath(new URL('../', import.meta.url));
 function fixtureDir(root: string, manifest: PluginManifestInput): string {
   const dir = path.join(root, 'builtin', manifest.id);
   fs.mkdirSync(path.join(dir, 'dist'), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'nova.plugin.json'), JSON.stringify(manifest), 'utf8');
+  fs.writeFileSync(path.join(dir, 'stelaxis.plugin.json'), JSON.stringify(manifest), 'utf8');
   return dir;
 }
 
 async function stageWorkflowServer(root: string): Promise<void> {
-  const manifest = JSON.parse(fs.readFileSync(path.join(workflowSource, 'nova.plugin.json'), 'utf8')) as PluginManifestInput;
+  const manifest = JSON.parse(fs.readFileSync(path.join(workflowSource, 'stelaxis.plugin.json'), 'utf8')) as PluginManifestInput;
   const dir = fixtureDir(root, manifest);
   fs.writeFileSync(path.join(dir, 'dist', 'client.mjs'), 'export default {};', 'utf8');
   await build({
@@ -50,7 +50,7 @@ function stageTrainingFixture(root: string): void {
   });
   const params = {
     workloadId, engineId, providerId, datasetProviderId, datasetId, accountId, runId, workflowId: WORKFLOW_PLUGIN_ID,
-    dbPath: path.join(root, 'nova.db'), launchJournal: path.join(root, 'fixture-launches.jsonl'),
+    dbPath: path.join(root, 'stelaxis.db'), launchJournal: path.join(root, 'fixture-launches.jsonl'),
     mutationJournal: path.join(root, 'fixture-compute-mutations.jsonl'),
   };
   const source = [
@@ -115,7 +115,7 @@ function stageTrainingFixture(root: string): void {
 }
 
 function openRuntime(root: string) {
-  const db = new NovaDatabase(path.join(root, 'nova.db'));
+  const db = new StelaxisDatabase(path.join(root, 'stelaxis.db'));
   const events = new EventBus();
   const registry = new CoreCapabilityRegistry();
   const runs = new RunOrchestrator(db, events);
@@ -152,7 +152,7 @@ async function drainScheduler(): Promise<void> {
 
 it('does not dispatch a persisted confirmed workflow until plugin enable commits, and dispatches only once after retry and restart', async () => {
   const tmp = fs.realpathSync(os.tmpdir());
-  const root = fs.mkdtempSync(path.join(tmp, 'nova-p20-workflow-'));
+  const root = fs.mkdtempSync(path.join(tmp, 'stelaxis-p20-workflow-'));
   const queueDir = path.join(root, 'plugin-data', WORKFLOW_PLUGIN_ID);
   const network = vi.fn(async () => { throw new Error('Offline workflow fixture forbids fetch'); });
   vi.stubGlobal('fetch', network);
@@ -261,7 +261,7 @@ it('does not dispatch a persisted confirmed workflow until plugin enable commits
     finally {
       vi.unstubAllGlobals();
       const resolved = fs.realpathSync(root);
-      if (path.dirname(resolved) === tmp && path.basename(resolved).startsWith('nova-p20-workflow-')) {
+      if (path.dirname(resolved) === tmp && path.basename(resolved).startsWith('stelaxis-p20-workflow-')) {
         fs.rmSync(resolved, { recursive: true, force: true });
       }
     }
@@ -272,7 +272,7 @@ it.each(['overview', 'profile'] as const)(
   'stops the old workflow before dispatch when it is disabled during the %s lookup',
   async (gate) => {
     const tmp = fs.realpathSync(os.tmpdir());
-    const root = fs.mkdtempSync(path.join(tmp, 'nova-p20-workflow-'));
+    const root = fs.mkdtempSync(path.join(tmp, 'stelaxis-p20-workflow-'));
     const queueDir = path.join(root, 'plugin-data', WORKFLOW_PLUGIN_ID);
     const network = vi.fn(async () => { throw new Error('Offline workflow fixture forbids fetch'); });
     vi.stubGlobal('fetch', network);
@@ -373,7 +373,7 @@ it.each(['overview', 'profile'] as const)(
       } finally {
         vi.unstubAllGlobals();
         const resolved = fs.realpathSync(root);
-        if (path.dirname(resolved) === tmp && path.basename(resolved).startsWith('nova-p20-workflow-')) {
+        if (path.dirname(resolved) === tmp && path.basename(resolved).startsWith('stelaxis-p20-workflow-')) {
           fs.rmSync(resolved, { recursive: true, force: true });
         }
       }

@@ -1,4 +1,4 @@
-import type { ComputeProvider, ComputeSession, ModelProfile, PluginContext, RunEventRecord, RunRecord, TrainingEngine } from '@nova/plugin-sdk';
+import type { ComputeProvider, ComputeSession, ModelProfile, PluginContext, RunEventRecord, RunRecord, TrainingEngine } from '@stelaxis/plugin-sdk';
 import type { WeightFingerprint } from './artifactPolicy.js';
 import { isSafeArtifactPathForRecord, readTrainingSecrets } from './manifestRedaction.js';
 import { createCheckpointSyncQueue } from './checkpointSync.js';
@@ -147,7 +147,7 @@ export async function monitorRemoteAndFinish(opts: MonitorOptions): Promise<void
       if (ctrl.cancelled) continue;
       if (ctrl.gracefulStopFailed) break;
 
-      const matched = pollRes.ok ? pollRes.stdout.match(/NOVA_POLL:(\{.*\})/) : null;
+      const matched = pollRes.ok ? pollRes.stdout.match(/STELAXIS_POLL:(\{.*\})/) : null;
       let parsed: PollPayload | null = null;
       if (matched?.[1]) { try { parsed = JSON.parse(matched[1]) as PollPayload; } catch { parsed = null; } }
       if (!pollRes.ok || !parsed) {

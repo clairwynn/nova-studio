@@ -1,4 +1,4 @@
-import { VALID_GPU_TIERS, type GpuTier } from '@nova/plugin-sdk';
+import { VALID_GPU_TIERS, type GpuTier } from '@stelaxis/plugin-sdk';
 
 export const ACCOUNT_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 export const SESSION_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;

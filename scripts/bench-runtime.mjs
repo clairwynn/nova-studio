@@ -12,7 +12,7 @@ import { collisionSample, restartSample } from './lib/runtime-bench-ownership.mj
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const usage = 'node scripts/bench-runtime.mjs [--runtime <staged runtime>] [--out <report.json>] [--node <node>] [--samples <at least 5>] [--probe]';
 const minimumSamples = 5;
-const tempPrefix = 'nova-p20-bench-';
+const tempPrefix = 'stelaxis-p20-bench-';
 
 function stagedFile(runtime, relative) {
   const file = fs.realpathSync(path.join(runtime, relative));
@@ -84,7 +84,7 @@ async function main() {
   const runtime = fs.realpathSync(args.runtime ?? path.join(project, 'apps/desktop/src-tauri/resources/runtime'));
   const packageBytes = fs.readFileSync(stagedFile(runtime, 'package.json'));
   const manifest = JSON.parse(packageBytes);
-  if (manifest.name !== 'nova-studio-runtime' || manifest.version !== '3.0.0') throw new Error('Expected the staged 3.0.0 runtime marker');
+  if (manifest.name !== 'stelaxis-runtime' || manifest.version !== '3.0.0') throw new Error('Expected the staged 3.0.0 runtime marker');
   const stagedNode = stagedFile(runtime, process.platform === 'win32' ? 'node.exe' : 'node');
   const node = args.node ? fs.realpathSync(args.node) : stagedNode;
   const entry = stagedFile(runtime, 'apps/server/dist/index.js');

@@ -1,23 +1,23 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { PluginHttpRequest, PluginManifestInput } from '@nova/plugin-sdk';
+import type { PluginHttpRequest, PluginManifestInput } from '@stelaxis/plugin-sdk';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  CoreCapabilityRegistry, EventBus, NovaDatabase,
+  CoreCapabilityRegistry, EventBus, StelaxisDatabase,
   PluginManager, RunOrchestrator, SETTINGS_SCHEMA_VERSION_KEY,
 } from '../src/index.js';
 
 interface RawSettingRow { key: string; value_json: string; is_secret: number }
 interface TraceEntry { kind: 'migrate' | 'activate'; pluginId: string; from?: number; to?: number; values?: Record<string, unknown>; ctxId?: string }
-interface Harness { root: string; builtinDir: string; dbPath: string; traceFile: string; db: NovaDatabase; events: EventBus; pm: PluginManager }
+interface Harness { root: string; builtinDir: string; dbPath: string; traceFile: string; db: StelaxisDatabase; events: EventBus; pm: PluginManager }
 
 const tmpDirs: string[] = [];
-const openDbs: NovaDatabase[] = [];
+const openDbs: StelaxisDatabase[] = [];
 const activeManagers: PluginManager[] = [];
 
 function makeTmpDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-p02-migrate-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-p02-migrate-'));
   tmpDirs.push(dir);
   return dir;
 }
@@ -33,10 +33,10 @@ afterEach(async () => {
   }
 });
 
-function openHarness(root: string, dbPath = path.join(root, 'nova.db')): Harness {
+function openHarness(root: string, dbPath = path.join(root, 'stelaxis.db')): Harness {
   const builtinDir = path.join(root, 'builtin');
   fs.mkdirSync(builtinDir, { recursive: true });
-  const db = new NovaDatabase(dbPath);
+  const db = new StelaxisDatabase(dbPath);
   const events = new EventBus();
   const pm = new PluginManager(
     { builtinPluginsDir: builtinDir, userPluginsDir: path.join(root, 'user'), appDataRoot: root },
@@ -57,7 +57,7 @@ function mkManifest(id: string, extra?: Partial<PluginManifestInput>): PluginMan
 function writePlugin(builtinDir: string, manifest: PluginManifestInput, serverCode: string): void {
   const dir = path.join(builtinDir, manifest.id);
   fs.mkdirSync(path.join(dir, 'dist'), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'nova.plugin.json'), JSON.stringify(manifest, null, 2), 'utf8');
+  fs.writeFileSync(path.join(dir, 'stelaxis.plugin.json'), JSON.stringify(manifest, null, 2), 'utf8');
   fs.writeFileSync(path.join(dir, 'dist', 'server.mjs'), serverCode, 'utf8');
 }
 
@@ -70,11 +70,11 @@ function readTrace(traceFile: string): TraceEntry[] {
   return fs.readFileSync(traceFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l) as TraceEntry);
 }
 
-function readRawRows(db: NovaDatabase, scope: string): RawSettingRow[] {
+function readRawRows(db: StelaxisDatabase, scope: string): RawSettingRow[] {
   return db.db.prepare('SELECT key, value_json, is_secret FROM settings WHERE scope = ? ORDER BY key').all(scope) as unknown as RawSettingRow[];
 }
 
-function readRawVersion(db: NovaDatabase, scope: string): number | null {
+function readRawVersion(db: StelaxisDatabase, scope: string): number | null {
   const row = db.db.prepare('SELECT value_json FROM settings WHERE scope = ? AND key = ?').get(scope, SETTINGS_SCHEMA_VERSION_KEY) as { value_json: string } | undefined;
   return row ? (JSON.parse(row.value_json) as number) : null;
 }
@@ -269,7 +269,7 @@ describe('P02 atomic settings migration & isolation', () => {
     expect(readRawRows(h.db, 'core')).toEqual(coreBefore);
   });
 
-  it('blocks tampering with _schemaVersion via ctx.settings and NovaDatabase APIs', async () => {
+  it('blocks tampering with _schemaVersion via ctx.settings and StelaxisDatabase APIs', async () => {
     const h = openHarness(makeTmpDir());
     writePlugin(
       h.builtinDir,

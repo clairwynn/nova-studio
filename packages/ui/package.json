@@ -1,6 +1,6 @@
 {
-  "name": "@nova/ui",
-  "version": "2.0.0",
+  "name": "@stelaxis/ui",
+  "version": "3.0.0",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -16,7 +16,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@nova/plugin-sdk": "workspace:*"
+    "@stelaxis/plugin-sdk": "workspace:*"
   },
   "peerDependencies": {
     "lucide-react": "^0.511.0",

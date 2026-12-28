@@ -90,52 +90,52 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       <div className="h-dvh min-w-0 flex flex-col">
         <div className="flex-1 min-h-0 min-w-0">{children}</div>
         {items.length > 0 && <div role="region" aria-label="通知" data-testid="toast-region"
-          className="nova-toast-rail shrink-0 grid gap-2 px-3 py-2 border-t border-[var(--nova-border)] bg-[var(--nova-surface)]">
+          className="stelaxis-toast-rail shrink-0 grid gap-2 px-3 py-2 border-t border-[var(--stelaxis-border)] bg-[var(--stelaxis-surface)]">
           {items.map((item) => {
-            const Icon =  
-              item.level === 'success'  
-                ? CheckCircle2  
-                : item.level === 'warning'  
-                  ? AlertTriangle  
-                  : item.level === 'error'  
-                    ? XCircle  
-                    : Info;  
-            const color =  
-              item.level === 'success'  
-                ? 'var(--nova-green)'  
-                : item.level === 'warning'  
-                  ? 'var(--nova-amber)'  
-                  : item.level === 'error'  
-                    ? 'var(--nova-red)'  
-                    : 'var(--nova-accent)';  
-            return (  
-              <div  
-                key={item.id}  
-                style={{  
-                  background: 'var(--nova-surface-elevated)',  
-                  border: '1px solid var(--nova-border)',  
-                  boxShadow: 'var(--nova-shadow-md)',  
-                }}  
-                className="min-w-0 rounded-xl px-3 py-2 flex items-start gap-2.5"  
-              >  
-                <Icon aria-hidden className="w-4 h-4 mt-0.5 flex-shrink-0" style={{ color }} />  
-                <div role={item.level === 'error' ? 'alert' : 'status'} className="min-w-0 flex-1 [overflow-wrap:anywhere]">  
-                  <div className="text-[13px] font-medium leading-snug">{item.title}</div>  
-                  {item.detail ? (  
-                    <div className="text-xs mt-0.5" style={{ color: 'var(--nova-text-secondary)' }}>  
-                      {item.detail}  
-                    </div>  
-                  ) : null}  
-                </div>  
-                <button  
-                  type="button"  
-                  aria-label="关闭通知"  
-                  onClick={() => dismiss(item.id)}  
-                  className="rounded-md p-1 shrink-0 text-[var(--nova-text-secondary)] hover:bg-[var(--nova-surface-hover)]"  
-                >  
-                  <X className="w-3.5 h-3.5" />  
-                </button>  
-              </div>  
+            const Icon =
+              item.level === 'success'
+                ? CheckCircle2
+                : item.level === 'warning'
+                  ? AlertTriangle
+                  : item.level === 'error'
+                    ? XCircle
+                    : Info;
+            const color =
+              item.level === 'success'
+                ? 'var(--stelaxis-green)'
+                : item.level === 'warning'
+                  ? 'var(--stelaxis-amber)'
+                  : item.level === 'error'
+                    ? 'var(--stelaxis-red)'
+                    : 'var(--stelaxis-accent)';
+            return (
+              <div
+                key={item.id}
+                style={{
+                  background: 'var(--stelaxis-surface-elevated)',
+                  border: '1px solid var(--stelaxis-border)',
+                  boxShadow: 'var(--stelaxis-shadow-md)',
+                }}
+                className="min-w-0 rounded-xl px-3 py-2 flex items-start gap-2.5"
+              >
+                <Icon aria-hidden className="w-4 h-4 mt-0.5 flex-shrink-0" style={{ color }} />
+                <div role={item.level === 'error' ? 'alert' : 'status'} className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                  <div className="text-[13px] font-medium leading-snug">{item.title}</div>
+                  {item.detail ? (
+                    <div className="text-xs mt-0.5" style={{ color: 'var(--stelaxis-text-secondary)' }}>
+                      {item.detail}
+                    </div>
+                  ) : null}
+                </div>
+                <button
+                  type="button"
+                  aria-label="关闭通知"
+                  onClick={() => dismiss(item.id)}
+                  className="rounded-md p-1 shrink-0 text-[var(--stelaxis-text-secondary)] hover:bg-[var(--stelaxis-surface-hover)]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
             );
           })}
         </div>}

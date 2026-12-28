@@ -8,7 +8,7 @@ import { archiveName, collectRuntime, MANIFEST_FILE, MAX_FILE_BYTES, readPluginD
 const require = createRequire(new URL('../../packages/core/package.json', import.meta.url));
 const AdmZip = require('adm-zip');
 const MAX_ENTRIES = 2000;
-const COLLECTION_INDEX = 'nova.collection.json';
+const COLLECTION_INDEX = 'stelaxis.collection.json';
 
 export function readDirectory(dir, maxExpandedBytes = MAX_FILE_BYTES) {
   return readPluginDirectory(dir, PluginManifestSchema, maxExpandedBytes);
@@ -80,7 +80,7 @@ function totalBytes(files) {
 }
 
 function checkZipPlugin(files, maxExpandedBytes = MAX_FILE_BYTES) {
-  const manifests = [...files.keys()].filter((key) => /^([^/]+\/)?nova\.plugin\.json$/.test(key));
+  const manifests = [...files.keys()].filter((key) => /^([^/]+\/)?stelaxis\.plugin\.json$/.test(key));
   if (manifests.length !== 1) throw new Error('ZIP 必须包含唯一根级插件清单或单层外包目录');
   const manifestKey = manifests[0];
   const prefix = manifestKey.slice(0, -MANIFEST_FILE.length);

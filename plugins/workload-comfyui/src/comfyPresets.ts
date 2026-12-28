@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { ModelAssetSourceSchema, VALID_GPU_TIERS, type GpuTier, type ModelAssetSource } from '@nova/plugin-sdk';
+import { ModelAssetSourceSchema, VALID_GPU_TIERS, type GpuTier, type ModelAssetSource } from '@stelaxis/plugin-sdk';
 import {
   buildRemoteLoraPath, readJsonStrictUtf8, validateGitRef, validateHttpsRepoUrl,
   validateIdempotencyKey, validateSafeNodeDirName, writeJsonAtomicUtf8,
@@ -37,7 +37,7 @@ export const BUILTIN_COMFY_PRESETS: readonly ComfyPreset[] = Object.freeze([
   },
   {
     id: 'flux-anima', name: 'FLUX & Anima 生态版', isBuiltin: true, recommendedHardware: 'L4',
-    description: '预装 FLUX / Anima / GGUF 常用节点，适配高质量出图与炼丹 LoRA 验图',
+    description: '预装 FLUX / Anima / GGUF 常用节点，适配高质量出图与训练 LoRA 验图',
     customNodes: [
       { name: 'ComfyUI-Manager', repoUrl: 'https://github.com/ltdrdata/ComfyUI-Manager.git', ref: 'main', installRequirements: true },
       { name: 'ComfyUI-GGUF', repoUrl: 'https://github.com/city96/ComfyUI-GGUF.git', ref: 'main', installRequirements: true },

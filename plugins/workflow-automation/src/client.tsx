@@ -2,8 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle, ArrowRight, CheckCircle2, Clock, Layers, LayoutGrid, Pause, Play, Plus, RefreshCw, Shield, Sliders, Square, XCircle, Zap,
 } from 'lucide-react';
-import type { PluginClientHost } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, ErrorState, Input, Modal, ProgressBar, Select, Skeleton, Tabs } from '@nova/ui';
+import type { PluginClientHost } from '@stelaxis/plugin-sdk';
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, ErrorState, Input, Modal, ProgressBar, Select, Skeleton, Tabs } from '@stelaxis/ui';
 import type { GridComparisonRow, QueueItemStatus, WorkflowQueueItem } from './types.js';
 
 import { datasetSelectionKey, makeTrainingPayload, readTrainerDraft, type DatasetOption, type TrainerDraft } from './trainerDraft.js';
@@ -90,7 +90,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           <option value="">{placeholder}</option>
           {datasets.map((d) => <option key={`${d.providerId ?? ''}:${d.id}`} value={datasetSelectionKey(d)}>{d.name}{typeof d.fileCount === 'number' ? ` (${d.fileCount} 文件)` : ''}</option>)}
         </Select>
-        {hint ? <div className="text-[11px] mt-1" style={{ color: datasetsError || !datasets.length ? 'var(--nova-red)' : 'var(--nova-amber)' }}>{hint}</div> : null}
+        {hint ? <div className="text-[11px] mt-1" style={{ color: datasetsError || !datasets.length ? 'var(--stelaxis-red)' : 'var(--stelaxis-amber)' }}>{hint}</div> : null}
       </div>
     );
   };
@@ -158,7 +158,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     <div className="max-w-6xl mx-auto px-7 py-7 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5">
-          <h1 className="text-[22px] font-semibold tracking-tight flex items-center gap-2"><Zap className="w-5 h-5" style={{ color: 'var(--nova-accent)' }} />自动化</h1>
+          <h1 className="text-[22px] font-semibold tracking-tight flex items-center gap-2"><Zap className="w-5 h-5" style={{ color: 'var(--stelaxis-accent)' }} />自动化</h1>
           <Badge tone={counts.running > 0 ? 'success' : 'neutral'} className="tabular-nums">运行中 {counts.running}</Badge>
           <Badge tone={counts.queued > 0 ? 'accent' : 'neutral'} className="tabular-nums">排队中 {counts.queued}</Badge>
           <Badge tone={counts.completed > 0 ? 'success' : 'neutral'} className="tabular-nums">已完成 {counts.completed}</Badge>
@@ -174,8 +174,8 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       </div>
 
       {state?.circuitBreaker.tripped ? (
-        <Card style={{ borderColor: 'var(--nova-red)' }}><CardContent className="py-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2 text-xs font-medium" style={{ color: 'var(--nova-red)' }}><AlertTriangle className="w-4 h-4 shrink-0" />熔断已触发：{state.circuitBreaker.reason || '连续快速失败'}</div>
+        <Card style={{ borderColor: 'var(--stelaxis-red)' }}><CardContent className="py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs font-medium" style={{ color: 'var(--stelaxis-red)' }}><AlertTriangle className="w-4 h-4 shrink-0" />熔断已触发：{state.circuitBreaker.reason || '连续快速失败'}</div>
           <Button size="sm" variant="danger" disabled={busy} onClick={() => void act('/resume', { resetCircuitBreaker: true }, '已解除熔断并恢复')}>解除熔断并恢复</Button>
         </CardContent></Card>
       ) : null}
@@ -183,14 +183,14 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       {state && (!state.capabilities.trainingAvailable || !state.capabilities.computeAvailable || state.paused) ? (
         <div className="flex flex-wrap items-center gap-2 text-xs">
           {state.paused && !state.circuitBreaker.tripped ? <Badge tone="warning"><Pause className="w-3 h-3" />{state.pauseReason || '队列暂停中'}</Badge> : null}
-          {!state.capabilities.trainingAvailable ? <Badge tone="warning"><AlertTriangle className="w-3 h-3" />{state.capabilities.trainingNote || '等待炼丹插件启用'}</Badge> : null}
+          {!state.capabilities.trainingAvailable ? <Badge tone="warning"><AlertTriangle className="w-3 h-3" />{state.capabilities.trainingNote || '等待训练插件启用'}</Badge> : null}
           {!state.capabilities.computeAvailable ? <Badge tone="neutral"><Clock className="w-3 h-3" />{state.capabilities.computeNote || '未启用算力池插件'}</Badge> : null}
         </div>
       ) : null}
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Tabs value={tab} onChange={(next) => { if (next !== 'grid') discardGridDraft(); setTab(next); }} options={[{ value: 'queue', label: '队列' }, { value: 'grid', label: '网格实验' }, { value: 'compare', label: '对比矩阵' }]} />
-        {state ? <div className="flex items-center gap-3 min-w-[220px] text-xs tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}><span>CU {state.totalSpentCu.toFixed(1)} / {state.maxTotalCuBudget}</span><ProgressBar value={budgetPct} className="w-28" /></div> : null}
+        {state ? <div className="flex items-center gap-3 min-w-[220px] text-xs tabular-nums" style={{ color: 'var(--stelaxis-text-secondary)' }}><span>CU {state.totalSpentCu.toFixed(1)} / {state.maxTotalCuBudget}</span><ProgressBar value={budgetPct} className="w-28" /></div> : null}
       </div>
 
       {stateError ? <ErrorState description="暂时无法读取任务队列。" onRetry={loadAll} /> : !state ? <Skeleton label="正在加载队列" /> : tab === 'queue' ? ((state?.items.length ?? 0) === 0 ? (
@@ -207,11 +207,11 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                     {item.batchId ? <Badge tone="neutral"><Layers className="w-3 h-3" />批次</Badge> : null}
                     {item.relayCount > 0 ? <Badge tone="warning" className="tabular-nums">接力 {item.relayCount}/{item.maxAutoRelays}</Badge> : null}
                   </div>
-                  <div className="text-[11px] tabular-nums flex flex-wrap gap-3" style={{ color: 'var(--nova-text-muted)' }}>
+                  <div className="text-[11px] tabular-nums flex flex-wrap gap-3" style={{ color: 'var(--stelaxis-text-muted)' }}>
                     <span>预计 {item.estimatedCu} CU · 已耗 {item.spentCu} CU</span>
                     {item.scheduleAt ? <span>定时 {new Date(item.scheduleAt).toLocaleString()}</span> : null}
-                    {item.blockedReason ? <span style={{ color: 'var(--nova-amber)' }}>{item.blockedReason}</span> : null}
-                    {item.lastError ? <span style={{ color: 'var(--nova-red)' }}>{item.lastError}</span> : null}
+                    {item.blockedReason ? <span style={{ color: 'var(--stelaxis-amber)' }}>{item.blockedReason}</span> : null}
+                    {item.lastError ? <span style={{ color: 'var(--stelaxis-red)' }}>{item.lastError}</span> : null}
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -241,10 +241,10 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           <Card elevated>
             <CardHeader><CardTitle className="flex items-center gap-2"><LayoutGrid className="w-4 h-4" />实时预览</CardTitle><Badge tone={gridEval.errors.length ? 'danger' : 'accent'} className="tabular-nums">{gridEval.total} / {MAX_GRID} 组</Badge></CardHeader>
             <CardContent className="space-y-2.5 text-xs">
-              {gridEval.errors.map((err) => <div key={err} className="flex items-center gap-1.5 font-medium" style={{ color: 'var(--nova-red)' }}><XCircle className="w-3.5 h-3.5 shrink-0" />{err}</div>)}
+              {gridEval.errors.map((err) => <div key={err} className="flex items-center gap-1.5 font-medium" style={{ color: 'var(--stelaxis-red)' }}><XCircle className="w-3.5 h-3.5 shrink-0" />{err}</div>)}
               {!gridEval.errors.length ? <>
                 <div className="tabular-nums">{gridTotalCu === null ? '等候重新估算 CU' : <>预计总消耗：{gridTotalCu} CU{state && gridTotalCu > state.maxTotalCuBudget ? '（超过当前预算上限）' : ''}</>}</div>
-                <div className="space-y-1 max-h-64 overflow-y-auto">{gridEval.titles.map((t) => <div key={t} className="px-2.5 py-1.5 rounded-lg font-mono text-[11px]" style={{ background: 'var(--nova-surface)' }}>{t}</div>)}</div>
+                <div className="space-y-1 max-h-64 overflow-y-auto">{gridEval.titles.map((t) => <div key={t} className="px-2.5 py-1.5 rounded-lg font-mono text-[11px]" style={{ background: 'var(--stelaxis-surface)' }}>{t}</div>)}</div>
               </> : null}
             </CardContent>
           </Card>
@@ -253,19 +253,19 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
         <Card elevated><EmptyState title="暂无对比结果" description="网格实验运行后将自动汇总 LR / Rank / 最终 Loss / 耗时 / 采样。" /></Card>
       ) : (
         <Card elevated><CardContent className="overflow-x-auto"><table className="w-full text-xs text-left">
-          <thead><tr style={{ color: 'var(--nova-text-muted)', borderBottom: '1px solid var(--nova-border)' }}>
+          <thead><tr style={{ color: 'var(--stelaxis-text-muted)', borderBottom: '1px solid var(--stelaxis-border)' }}>
             <th className="py-2 pr-3">任务</th><th className="py-2 px-2">LR</th><th className="py-2 px-2">Rank</th><th className="py-2 px-2">最终 Loss</th><th className="py-2 px-2">耗时</th><th className="py-2 px-2">状态</th><th className="py-2 pl-2">采样</th>
           </tr></thead>
           <tbody>{(state?.comparisons ?? []).map((row: GridComparisonRow) => {
             const isBest = bestLoss !== null && row.finalLoss === bestLoss && row.status === 'completed';
             return (
-              <tr key={row.queueId} style={{ borderBottom: '1px solid var(--nova-border)' }}>
+              <tr key={row.queueId} style={{ borderBottom: '1px solid var(--stelaxis-border)' }}>
                 <td className="py-2.5 pr-3 font-medium">{row.title}</td>
                 <td className="py-2.5 px-2 tabular-nums">{row.learningRate === null ? '—' : formatGridLr(row.learningRate)}</td>
                 <td className="py-2.5 px-2 tabular-nums">{row.loraRank ?? '—'}</td>
-                <td className="py-2.5 px-2 tabular-nums">{row.finalLoss != null ? row.finalLoss.toFixed(4) : '—'}{isBest ? <CheckCircle2 className="w-3.5 h-3.5 inline ml-1" style={{ color: 'var(--nova-green)' }} /> : null}</td>
+                <td className="py-2.5 px-2 tabular-nums">{row.finalLoss != null ? row.finalLoss.toFixed(4) : '—'}{isBest ? <CheckCircle2 className="w-3.5 h-3.5 inline ml-1" style={{ color: 'var(--stelaxis-green)' }} /> : null}</td>
                 <td className="py-2.5 px-2 tabular-nums">{fmtDuration(row.durationSec)}</td>
-                <td className="py-2.5 px-2"><Badge tone={STATUS_META[row.status].tone}>{STATUS_META[row.status].label}</Badge>{row.diagnosticCode ? <div className="mt-1 text-[11px]" style={{ color: 'var(--nova-text-muted)' }}>诊断 {row.diagnosticCode}</div> : null}</td>
+                <td className="py-2.5 px-2"><Badge tone={STATUS_META[row.status].tone}>{STATUS_META[row.status].label}</Badge>{row.diagnosticCode ? <div className="mt-1 text-[11px]" style={{ color: 'var(--stelaxis-text-muted)' }}>诊断 {row.diagnosticCode}</div> : null}</td>
                 <td className="py-2.5 pl-2">{isSafeImgUrl(row.samplePreviewUrl) ? <img src={row.samplePreviewUrl} alt={row.title} className="w-10 h-10 rounded-lg object-cover" /> : '—'}</td>
               </tr>
             );

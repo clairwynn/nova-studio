@@ -11,6 +11,7 @@ const require = createRequire(new URL('../../apps/web/package.json', import.meta
 const capabilityMethods = [
   'registerComputeProvider', 'registerTrainingEngine', 'registerDatasetProvider',
   'registerStorageProvider', 'registerWorkflowPort', 'registerTrainingWorkload', 'registerDiagnostic',
+  'registerResourceRefProvider', 'registerDatasetTaggerProvider', 'registerDatasetCollectorProvider', 'registerComfyWorkload',
 ];
 
 function blockNetwork() {
@@ -130,7 +131,7 @@ async function checkClient(manager, plugin) {
   const file = manager.getClientBundlePath(plugin.manifest.id);
   if (!file) throw new Error('活动插件的前端产物不可用');
   const React = require('react');
-  globalThis.__NOVA_HOST__ = {
+  globalThis.__STELAXIS_HOST__ = {
     React,
     ReactDOM: require('react-dom'),
     jsxRuntime: require('react/jsx-runtime'),
@@ -152,19 +153,19 @@ async function run() {
   const builtinPluginsDir = official === 'all' ? path.join(workspace, 'plugins') : path.join(sandbox, 'none');
   const requestedOfficialCount = official === 'all'
     ? fs.readdirSync(builtinPluginsDir, { withFileTypes: true }).filter((entry) => (
-        entry.isDirectory() && !entry.name.startsWith('.') && fs.existsSync(path.join(builtinPluginsDir, entry.name, 'nova.plugin.json'))
+        entry.isDirectory() && !entry.name.startsWith('.') && fs.existsSync(path.join(builtinPluginsDir, entry.name, 'stelaxis.plugin.json'))
       )).length
     : 0;
   if (official === 'all' && requestedOfficialCount === 0) throw new Error('官方插件目录为空');
   const triedNetwork = blockNetwork();
-  const db = new core.NovaDatabase(':memory:');
+  const db = new core.StelaxisDatabase(':memory:');
   const events = new core.EventBus();
   const registry = new core.CoreCapabilityRegistry();
   const runs = new core.RunOrchestrator(db, events);
   const liveRegistrations = new Set();
   installRegistrationProbe(events, ['on', 'subscribeAll'], liveRegistrations);
   installRegistrationProbe(registry, capabilityMethods, liveRegistrations);
-  installRegistrationProbe(runs, ['registerReattachHandler', 'acquireGlobalGrabLock'], liveRegistrations);
+  installRegistrationProbe(runs, ['registerReattachHandler', 'acquireGlobalGrabLock', 'acquireSessionLock'], liveRegistrations);
   const timers = trackTimers(id);
   const manager = new core.PluginManager({
     builtinPluginsDir,
@@ -173,7 +174,7 @@ async function run() {
   }, db, events, registry, runs);
   try {
     const builtins = await manager.discoverAndLoadAll();
-    if (builtins.length !== requestedOfficialCount || builtins.some((p) => p.status !== 'active')) {
+    if (builtins.length !== requestedOfficialCount || builtins.some((p) => p.status !== 'active' || p.manifest.apiVersion !== '3')) {
       throw new Error('官方插件实际活动数与模式不匹配，all 模式需先完整构建');
     }
     const baseline = new Set(liveRegistrations);
@@ -192,8 +193,9 @@ async function run() {
     const plugin = assertBackendActive(manager, id);
     const clientExecuted = await checkClient(manager, plugin);
     const firstRoutes = routeTests(manager, id);
-    const statusRoute = manager.matchRoute(id, 'GET', '/status');
-    if (statusRoute) {
+    const checkStatus = async () => {
+      const statusRoute = manager.matchRoute(id, 'GET', '/status');
+      if (!statusRoute) return;
       const response = await statusRoute.route.handler({
         method: 'GET', path: '/status', query: {}, params: statusRoute.params, body: null,
         headers: {}, signal: statusRoute.signal,
@@ -201,12 +203,14 @@ async function run() {
       if (!response || (response.status != null && (response.status < 200 || response.status >= 300))) {
         throw new Error('插件状态路由响应异常');
       }
-    }
+    };
+    await checkStatus();
     const firstRegistrations = externalRegistrations();
     const firstTimers = timers.snapshot();
     await manager.reloadPlugin(id);
     assertBackendActive(manager, id);
     const reloadedRoutes = routeTests(manager, id);
+    await checkStatus();
     unchangedRoutes(manager, id, firstRoutes, reloadedRoutes);
     if (firstRoutes.length !== reloadedRoutes.length
         || firstRegistrations.length !== externalRegistrations().length
@@ -225,6 +229,7 @@ async function run() {
     await manager.enablePlugin(id);
     assertBackendActive(manager, id);
     const lastRoutes = routeTests(manager, id);
+    await checkStatus();
     await manager.uninstallPlugin(id);
     unchangedRoutes(manager, id, lastRoutes);
     if (manager.getPlugin(id) || fs.existsSync(path.join(sandbox, 'plugins', id))) {
@@ -258,10 +263,10 @@ function redactMessage(value) {
 
 try {
   const result = await run();
-  process.stdout.write('NOVA_CONTRACT ' + JSON.stringify({ ok: true, result }) + '\n', () => process.exit(0));
+  process.stdout.write('STELAXIS_CONTRACT ' + JSON.stringify({ ok: true, result }) + '\n', () => process.exit(0));
 } catch (error) {
   const msg = error?.message?.startsWith('离线') || error?.message?.startsWith('插件')
     || error?.message?.includes('路由') || error?.message?.includes('热') || error?.message?.startsWith('官方')
     || error?.code === 'ERR_ACCESS_DENIED' ? redactMessage(error.message) : '外部插件产物运行异常';
-  process.stdout.write('NOVA_CONTRACT ' + JSON.stringify({ ok: false, error: msg }) + '\n', () => process.exit(1));
+  process.stdout.write('STELAXIS_CONTRACT ' + JSON.stringify({ ok: false, error: msg }) + '\n', () => process.exit(1));
 }

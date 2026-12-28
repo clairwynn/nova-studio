@@ -48,8 +48,8 @@ export async function openSse(baseUrl) {
         const frame = buffer.slice(0, frameEnd);
         buffer = buffer.slice(frameEnd + 2);
         if (frame.startsWith('event: connected\n')) connected.resolve();
-        if (!frame.startsWith('event: nova\ndata: ')) continue;
-        const ev = JSON.parse(frame.slice('event: nova\ndata: '.length));
+        if (!frame.startsWith('event: stelaxis\ndata: ')) continue;
+        const ev = JSON.parse(frame.slice('event: stelaxis\ndata: '.length));
         if (ev.type === 'run.log' && ev.runId === runId) {
           const entry = ev.entry;
           if (warmup < 100) {

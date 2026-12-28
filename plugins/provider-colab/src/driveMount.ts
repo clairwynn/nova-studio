@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
-import type { InteractiveAuthHooks, MountStorageResult } from '@nova/plugin-sdk';
+import type { InteractiveAuthHooks, MountStorageResult } from '@stelaxis/plugin-sdk';
 import type { SlotLock } from './accountStore.js';
 import type { ColabExecRunner } from './execRunner.js';
 import { buildAccountStatePathExpr, buildColabResolveSnippet, type WslHostKeepalive } from './wslHost.js';
@@ -25,19 +25,19 @@ export async function mountDriveNative(opts: {
     return { ok: false, cancelled: true, mountPath: '/content/drive', error: 'Drive 挂载已取消' };
   }
   await opts.keepalive.ensure(opts.distro);
-  const scriptWsl = winPathToWsl(path.join(opts.pluginRootDir, 'scripts', 'nova_drive_mount.py'));
+  const scriptWsl = winPathToWsl(path.join(opts.pluginRootDir, 'scripts', 'stelaxis_drive_mount.py'));
   const stateExpr = buildAccountStatePathExpr(opts.accountId);
   const cmd = `${buildColabResolveSnippet(opts.colabPath, opts.pythonPath, opts.proxyUrl)}
-if [ -z "$NOVA_PY" ]; then
-  echo "[nova-studio] colab python not found" >&2
+if [ -z "$STELAXIS_PY" ]; then
+  echo "[stelaxis] colab python not found" >&2
   exit 1
 fi
 export PYTHONSAFEPATH=1
 STATE=${stateExpr}
 if [ -f "$STATE" ]; then
-  exec "$NOVA_PY" -u ${shellQuote(scriptWsl)} --config "$STATE" drivemount -s ${shellQuote(opts.sessionName)}
+  exec "$STELAXIS_PY" -u ${shellQuote(scriptWsl)} --config "$STATE" drivemount -s ${shellQuote(opts.sessionName)}
 else
-  exec "$NOVA_PY" -u ${shellQuote(scriptWsl)} drivemount -s ${shellQuote(opts.sessionName)}
+  exec "$STELAXIS_PY" -u ${shellQuote(scriptWsl)} drivemount -s ${shellQuote(opts.sessionName)}
 fi`;
   const b64 = Buffer.from(cmd, 'utf8').toString('base64');
   const maxWaitMs = opts.timeoutMs ?? 600_000;
@@ -111,7 +111,7 @@ fi`;
         if (!clean) return;
         opts.hooks.onLog(clean);
         if (!authEmitted) {
-          const consentLine = clean.match(/\[nova-studio\] drive consent:\s*(https:\/\/\S+)/);
+          const consentLine = clean.match(/\[stelaxis\] drive consent:\s*(https:\/\/\S+)/);
           const fallbackUrl = clean.match(/https:\/\/accounts\.google\.com\/[^\s"'<>]+/);
           const url = consentLine?.[1] ?? fallbackUrl?.[0];
           if (url) {
@@ -156,7 +156,7 @@ fi`;
           return;
         }
         const cleanAll = stripAnsi(combined);
-        const failedMarker = /\[nova-studio\] drive consent (not handed over|failed)|\[nova-studio\] drive mount cancelled/i.test(cleanAll);
+        const failedMarker = /\[stelaxis\] drive consent (not handed over|failed)|\[stelaxis\] drive mount cancelled/i.test(cleanAll);
         if (code === 0 && !failedMarker) {
           finish({ ok: true, mountPath: '/content/drive' });
         } else {
@@ -185,10 +185,10 @@ with open("/proc/mounts") as f:
             ok = True
             break
 ok = ok and os.path.isdir("/content/drive/MyDrive")
-print("NOVA_DRIVE_OK" if ok else "NOVA_DRIVE_MISSING")`,
+print("STELAXIS_DRIVE_OK" if ok else "STELAXIS_DRIVE_MISSING")`,
     { timeoutSec: 30, signal: opts.hooks.signal },
   );
-  if (verify.ok && verify.stdout.includes('NOVA_DRIVE_OK')) {
+  if (verify.ok && verify.stdout.includes('STELAXIS_DRIVE_OK')) {
     return { ok: true, mountPath: '/content/drive' };
   }
   return { ok: false, mountPath: '/content/drive', error: 'Drive 挂载点核验失败（/content/drive/MyDrive 不可访问）' };

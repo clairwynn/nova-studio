@@ -1,4 +1,4 @@
-import { MAX_LOSS_HISTORY_POINTS, type LossHistoryPoint, type TrainingLossAnomaly, type TrainingLossState } from '@nova/plugin-sdk';
+import { MAX_LOSS_HISTORY_POINTS, type LossHistoryPoint, type TrainingLossAnomaly, type TrainingLossState } from '@stelaxis/plugin-sdk';
 
 export function isFiniteNum(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);

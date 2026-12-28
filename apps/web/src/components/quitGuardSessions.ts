@@ -1,4 +1,4 @@
-import type { ComputeSession } from '@nova/plugin-sdk';
+import type { ComputeSession } from '@stelaxis/plugin-sdk';
 import type { AggregatedSessionsResponse, QuitGuardDeps, QuitGuardState } from './quitGuardCheck.js';
 
 export type Settled<T> = { ok: true; value: T } | { ok: false; reason: unknown };

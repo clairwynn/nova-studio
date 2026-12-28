@@ -1,7 +1,7 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ComputeSession } from '@nova/plugin-sdk';
+import type { ComputeSession } from '@stelaxis/plugin-sdk';
 import { apiFetch } from '../src/lib/api.js';
 import { QuitGuardModal } from '../src/components/QuitGuardModal.js';
 import { createQuitGuardController, type QuitGuardState } from '../src/components/quitGuardCheck.js';
@@ -13,7 +13,7 @@ const nativeFetch = globalThis.fetch;
 const closers: (() => Promise<void>)[] = [];
 const EMPTY_SESSIONS = { providersCount: 1, complete: true, sessions: [], errors: [] };
 const SAMPLE_SESSION: ComputeSession = {
-  id: 'sess-colab-01', name: 'colab-l4-01', providerId: 'nova.provider-colab',
+  id: 'sess-colab-01', name: 'colab-l4-01', providerId: 'stelaxis.provider-colab',
   accountId: 'acct-demo', accountEmail: 'demo@example.test', hardware: 'L4',
   gpuName: 'NVIDIA L4', vramMib: 23034, status: 'running', endpoint: 'm-s-demo', watchdogArmed: true,
 };
@@ -193,14 +193,14 @@ describe('QuitGuardModal and createQuitGuardController over real apiFetch loopba
     const srv = await startLoopbackServer();
     const h = await mountController();
     srv.setSessions(() => ({
-      json: { providersCount: 1, complete: true, sessions: [], errors: [{ providerId: 'nova.provider-colab', error: 'wsl_unavailable' }] },
+      json: { providersCount: 1, complete: true, sessions: [], errors: [{ providerId: 'stelaxis.provider-colab', error: 'wsl_unavailable' }] },
     }));
     await h.triggerAndSettle();
     expect(h.confirmQuit).toHaveBeenCalledTimes(0);
     expect(srv.requests.map((r) => r.url)).toEqual(['/api/core/compute/sessions?fresh=1', '/api/core/health']);
     expect(h.onPrompt).toHaveBeenLastCalledWith({
       billingSessions: [],
-      providerErrors: [{ providerId: 'nova.provider-colab', error: 'wsl_unavailable' }],
+      providerErrors: [{ providerId: 'stelaxis.provider-colab', error: 'wsl_unavailable' }],
       activeRunsCount: 0,
       checkError: null,
     });

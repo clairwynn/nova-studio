@@ -6,7 +6,7 @@ import {
   type PluginDiagnosticItem,
   type PluginRouteDefinition,
   type PluginServerModule,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { createDefaultExecutor, listAvailableDatasets } from './computeGate.js';
 import { expandGridSweep } from './gridExpander.js';
 import { createWorkflowNotifier } from './notifier.js';
@@ -275,8 +275,8 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
           const result = await notifier.notify(
             {
               level: 'info',
-              title: parsed.data.title ?? 'Nova 自动化测试通知',
-              body: parsed.data.body ?? '这是一条来自工作流自动化插件的连通性测试消息。',
+              title: parsed.data.title ?? 'Stelaxis 自动化测试通知',
+              body: parsed.data.body ?? '这是一条来自任务队列插件的连通性测试消息。',
               eventType: 'test',
               timestamp: now(),
             },
@@ -298,7 +298,7 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
         const items: PluginDiagnosticItem[] = [
           {
             id: `${WORKFLOW_PLUGIN_ID}:queue`,
-            label: '工作流自动化调度队列',
+            label: '任务队列',
             ok: !startupFailed && !snap.circuitBreaker.tripped,
             severity: startupFailed ? 'error' : snap.circuitBreaker.tripped ? 'warning' : 'ok',
             detail: startupFailed ? startupError() : snap.circuitBreaker.tripped

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { CloudDownloadProgress, PluginClientHost, RunEventRecord, RunRecord, RunStatus } from '@nova/plugin-sdk';
+import type { CloudDownloadProgress, PluginClientHost, RunEventRecord, RunRecord, RunStatus } from '@stelaxis/plugin-sdk';
 import {
   appendSampleFromEvent, extractRunSamples, extractSampleFileName, getCheckpointLabel, getRunMetrics,
   isActiveTrainStatus, sanitizeDownloadProgress, type ApplyRunConfigOptions, type InterventionActionResponse,

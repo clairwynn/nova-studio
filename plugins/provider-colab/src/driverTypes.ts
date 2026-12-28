@@ -11,7 +11,7 @@ import type {
   PortForwardInfo,
   ProvisionEvent,
   TransferOptions,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import type { AccountCooldownEntry, AccountRoutingResult } from './accountRouter.js';
 import type { KeyringSlotStatus, PendingOAuthState, SavedAccountMeta } from './accountStore.js';
 import type { CliInstallState } from './driverCliInstall.js';
@@ -64,7 +64,7 @@ export interface ColabDriver {
   stopConfirmedSession?(request: ComputeConfirmedRelease): Promise<void>;
   stopSession(
     target: Pick<ComputeSession, 'name' | 'endpoint' | 'accountId'>,
-    reason?: 'user' | 'cli' | 'cost_guard',
+    reason?: 'user' | 'cli' | 'cost_guard' | 'automatic',
   ): Promise<void>;
   extendSession(
     nameOrEp: string,

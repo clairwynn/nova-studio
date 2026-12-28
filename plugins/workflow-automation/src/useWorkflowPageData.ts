@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from 'react';
-import type { PluginClientHost } from '@nova/plugin-sdk';
+import type { PluginClientHost } from '@stelaxis/plugin-sdk';
 import type { DatasetOption } from './trainerDraft.js';
 import type { WorkflowStateSnapshot } from './types.js';
 

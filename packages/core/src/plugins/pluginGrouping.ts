@@ -6,7 +6,7 @@ import type {
   PluginGroupSummary,
   PluginManifest,
   SidebarNavItem,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 
 export interface PluginGroupDefinition {
   readonly id: PluginGroup;
@@ -30,7 +30,7 @@ export const PLUGIN_GROUP_DEFINITIONS: readonly PluginGroupDefinition[] = Object
   }),
   Object.freeze({
     id: 'training' as const,
-    label: '炼丹主线',
+    label: '训练',
     order: 30,
     optionalDependencies: Object.freeze(['compute', 'storage', 'automation'] as const),
   }),

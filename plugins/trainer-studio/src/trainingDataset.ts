@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { DatasetProvider, PluginContext } from '@nova/plugin-sdk';
+import type { DatasetProvider, PluginContext } from '@stelaxis/plugin-sdk';
 import { readDatasetHealth, type DatasetHealthSummary } from './datasetHealth.js';
 import type { DatasetRecordWithMeta } from './preflightDataset.js';
 

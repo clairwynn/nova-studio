@@ -1,7 +1,7 @@
 import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { Activity, ArrowLeft, Clock, Cpu, Database, Key, Puzzle, RotateCcw, XCircle, Zap } from 'lucide-react';
-import type { PluginClientHost, RunRecord } from '@nova/plugin-sdk';
-import { Badge, Button, ErrorState, Modal, Skeleton, StepWizard, type StepWizardItem } from '@nova/ui';
+import type { PluginClientHost, RunRecord } from '@stelaxis/plugin-sdk';
+import { Badge, Button, ErrorState, Modal, Skeleton, StepWizard, type StepWizardItem } from '@stelaxis/ui';
 import { AdvancedParamsDrawer } from './ui/AdvancedParamsDrawer.js';
 import { FocusMonitor } from './ui/FocusMonitor.js';
 import type { ApplyRunConfigOptions } from './ui/monitorTypes.js';
@@ -95,7 +95,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string; subPath?: strin
     }
     if (action.kind === 'open_dataset') {
       if (w.form.localDatasetPath || !w.catalog.hasDatasetProvider) { setViewMode('wizard'); setActiveStep(0); }
-      else host.navigate(action.route || w.catalog.datasetManagePath || '/p/nova.dataset-studio');
+      else host.navigate(action.route || w.catalog.datasetManagePath || '/p/stelaxis.dataset-studio');
       return;
     }
     if (action.kind === 'open_plugins') {
@@ -140,7 +140,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string; subPath?: strin
   const hasWarnings = Boolean(w.estimate?.conflicts.some((c) => c.severity === 'warning'));
   const canProceedStep1 = Boolean((w.form.datasetId || w.form.localDatasetPath?.trim()) && w.form.engineId
     && (w.form.profileId || w.form.recipeId) && !w.favoriteBlocked);
-  const hasComfyUi = host.isPluginActive?.('nova.workload-comfyui') ?? Boolean((w.catalog as { hasComfyUi?: boolean }).hasComfyUi);
+  const hasComfyUi = host.isPluginActive?.('stelaxis.workload-comfyui') ?? Boolean((w.catalog as { hasComfyUi?: boolean }).hasComfyUi);
 
   const wizardSteps: StepWizardItem[] = useMemo(
     () => [
@@ -162,7 +162,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string; subPath?: strin
     <div className={`${isMonitorView ? 'max-w-6xl' : 'max-w-5xl'} mx-auto px-6 py-6 space-y-5 min-w-0`}>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
-          <h1 className="text-[22px] font-semibold tracking-tight">炼丹</h1>
+          <h1 className="text-[22px] font-semibold tracking-tight">训练</h1>
           {m.hasAnyActiveRun && <Badge tone="accent">运行中</Badge>}
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -191,7 +191,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string; subPath?: strin
 
       {historyLinkUnavailable && (
         <div role="alert" data-testid="trainer-history-unavailable" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-3 text-sm"
-          style={{ background: 'var(--nova-amber-soft)', color: 'var(--nova-amber)', borderColor: 'var(--nova-border)' }}>
+          style={{ background: 'var(--stelaxis-amber-soft)', color: 'var(--stelaxis-amber)', borderColor: 'var(--stelaxis-border)' }}>
           <div className="min-w-0 space-y-0.5">
             <p className="font-semibold">此训练记录已不可用</p>
             <p>当前是训练向导，可继续编辑已有配置。</p>
@@ -261,9 +261,9 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string; subPath?: strin
               onExecutePreflightAction={handlePreflightAction} onPrev={() => setActiveStep(1)}
               onStart={() => void handleStart()}
               onWorkflowAction={(mode) => {
-                if (!w.hasWorkflow || host.isPluginActive?.('nova.workflow-automation') === false || w.favoriteBlocked || !w.form.datasetId || w.form.localDatasetPath?.trim()) return;
+                if (!w.hasWorkflow || host.isPluginActive?.('stelaxis.workflow-automation') === false || w.favoriteBlocked || !w.form.datasetId || w.form.localDatasetPath?.trim()) return;
                 const draft = w.getStartRequest();
-                host.navigate('/p/nova.workflow-automation', { kind: 'trainer.workflow-draft', payload: {
+                host.navigate('/p/stelaxis.workflow-automation', { kind: 'trainer.workflow-draft', payload: {
                   mode: mode === 'queue' ? 'queue' : 'grid', draft, autoRelayOnDisconnect: Boolean(draft.autoRelayOnDisconnect), estimatedCu: w.estimatedCuForHandoff,
                   engineLabel: w.currentEngine?.displayName, profileLabel: w.currentProfile?.name || w.currentRecipe?.name,
                 } });
@@ -283,8 +283,8 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string; subPath?: strin
         {blockingSummary && (
           <div className="space-y-4 text-xs min-w-0" data-testid="preflight-error-modal">
             <div style={PREFLIGHT_ERR_BOX} className="rounded-xl border px-3.5 py-3 flex items-start gap-2.5 min-w-0">
-              <XCircle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--nova-red)' }} />
-              <div className="font-medium break-words min-w-0 flex-1" style={{ color: 'var(--nova-red)' }} data-testid="preflight-error-reason">
+              <XCircle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--stelaxis-red)' }} />
+              <div className="font-medium break-words min-w-0 flex-1" style={{ color: 'var(--stelaxis-red)' }} data-testid="preflight-error-reason">
                 {blockingSummary.reason}
               </div>
             </div>

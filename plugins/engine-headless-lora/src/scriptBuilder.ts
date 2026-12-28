@@ -1,4 +1,4 @@
-import type { RemoteTrainContext, TrainJobSpec } from '@nova/plugin-sdk';
+import type { RemoteTrainContext, TrainJobSpec } from '@stelaxis/plugin-sdk';
 import { parseOptionalSeed } from './configValidation.js';
 import { shQuote, validateGitRef, validateRepoUrl } from './security.js';
 import {
@@ -20,7 +20,7 @@ export {
   SMOKE_RESULT_PREFIX,
 };
 
-export const GRACEFUL_STOP_MARKER = '/content/.nova_graceful_stop';
+export const GRACEFUL_STOP_MARKER = '/content/.stelaxis_graceful_stop';
 export const GRACEFUL_STOP_WAIT_SEC = 90;
 
 export function buildInstallScriptText(
@@ -34,18 +34,18 @@ export function buildInstallScriptText(
   const fallbackGood = shQuote(validateGitRef(goodRef));
   return `set -euo pipefail
 export UV_HTTP_TIMEOUT=${uvTimeout}
-if [ ! -d /content/nova_trainer_kernel/.git ]; then
-  git clone --depth 1 ${repo} /content/nova_trainer_kernel
+if [ ! -d /content/stelaxis_trainer_kernel/.git ]; then
+  git clone --depth 1 ${repo} /content/stelaxis_trainer_kernel
 fi
-cd /content/nova_trainer_kernel
+cd /content/stelaxis_trainer_kernel
 git remote set-url origin ${repo}
 if ! (git fetch --depth 1 origin ${ref} && (git checkout ${ref} || git checkout FETCH_HEAD)); then
-  echo "[!] NOVA_INSTALL_REF_FAILED ref="${ref}" last_known_good="${fallbackGood} >&2
+  echo "[!] STELAXIS_INSTALL_REF_FAILED ref="${ref}" last_known_good="${fallbackGood} >&2
   exit 1
 fi
 python3 - <<'PY'
 import sys
-sys.path.insert(0, '/content/nova_trainer_kernel')
+sys.path.insert(0, '/content/stelaxis_trainer_kernel')
 from manager import detect, env, ffmpeg, spec as spec_mod, uvbin
 det = detect.detect()
 sp = spec_mod.build_spec(det)
@@ -82,7 +82,7 @@ if [ -f ${qSecrets} ]; then
   set +a
   rm -f ${qSecrets}
 fi
-cd /content/nova_trainer_kernel
+cd /content/stelaxis_trainer_kernel
 ${seedLine}set +e
 .venv/bin/python run.py ${qCfg}
 rc=$?
@@ -98,7 +98,7 @@ export function buildSmokeTestScriptText(spec: TrainJobSpec, runCtx: RemoteTrain
 export function buildGracefulStopScriptText(runCtx: RemoteTrainContext, graceSec = GRACEFUL_STOP_WAIT_SEC): string {
   const waitSec = Number.isFinite(graceSec) && graceSec > 0 ? Math.min(300, Math.round(graceSec)) : GRACEFUL_STOP_WAIT_SEC;
   const qGlobalFlag = shQuote(GRACEFUL_STOP_MARKER);
-  const qRunFlag = shQuote(`${runCtx.remoteRunDir}/.nova_graceful_stop`);
+  const qRunFlag = shQuote(`${runCtx.remoteRunDir}/.stelaxis_graceful_stop`);
   const qPid = shQuote(`${runCtx.remoteRunDir}/train.pid`);
   const qRunId = shQuote(runCtx.runId);
   return `#!/usr/bin/env bash
@@ -114,7 +114,7 @@ if [ -f ${qPid} ]; then
 fi
 if [ -z "$P" ] || [ "$P" -le 1 ] 2>/dev/null || ! kill -0 "$P" 2>/dev/null; then
   cleanup
-  echo "NOVA_GRACEFUL_STOP_STATUS=not_running"
+  echo "STELAXIS_GRACEFUL_STOP_STATUS=not_running"
   exit 2
 fi
 printf '%s\\n' ${qRunId} > ${qGlobalFlag} 2>/dev/null || true
@@ -133,7 +133,7 @@ if [ "$exited" -eq 0 ] && ! kill -0 "$P" 2>/dev/null; then
 fi
 if [ "$exited" -eq 1 ]; then
   cleanup
-  echo "NOVA_GRACEFUL_STOP_STATUS=exited_gracefully"
+  echo "STELAXIS_GRACEFUL_STOP_STATUS=exited_gracefully"
   exit 0
 fi
 kill -TERM -- -"$P" 2>/dev/null || kill -TERM "$P" 2>/dev/null || true
@@ -147,7 +147,7 @@ if kill -0 "$P" 2>/dev/null; then
   kill -KILL -- -"$P" 2>/dev/null || kill -KILL "$P" 2>/dev/null || true
 fi
 cleanup
-echo "NOVA_GRACEFUL_STOP_STATUS=forced_kill"
+echo "STELAXIS_GRACEFUL_STOP_STATUS=forced_kill"
 exit 124`;
 }
 
@@ -157,11 +157,11 @@ export function buildOnDemandSampleScriptText(runCtx: RemoteTrainContext, prompt
   const qPrompt = shQuote(prompt);
   return `#!/usr/bin/env bash
 set -euo pipefail
-NOVA_SAMPLE_REQ=${qReq} NOVA_SAMPLE_OUT=${qOut} NOVA_SAMPLE_PROMPT=${qPrompt} python3 - <<'PY'
+STELAXIS_SAMPLE_REQ=${qReq} STELAXIS_SAMPLE_OUT=${qOut} STELAXIS_SAMPLE_PROMPT=${qPrompt} python3 - <<'PY'
 import json, os, time
-payload = {"prompt": os.environ["NOVA_SAMPLE_PROMPT"], "outputDir": os.environ["NOVA_SAMPLE_OUT"], "ts": int(time.time())}
-with open(os.environ["NOVA_SAMPLE_REQ"], "w", encoding="utf-8") as f:
+payload = {"prompt": os.environ["STELAXIS_SAMPLE_PROMPT"], "outputDir": os.environ["STELAXIS_SAMPLE_OUT"], "ts": int(time.time())}
+with open(os.environ["STELAXIS_SAMPLE_REQ"], "w", encoding="utf-8") as f:
     json.dump(payload, f, ensure_ascii=False)
-print("[+] NOVA_SAMPLE_REQUESTED")
+print("[+] STELAXIS_SAMPLE_REQUESTED")
 PY`;
 }

@@ -10,7 +10,7 @@ import type {
   PluginContext,
   PluginHttpRequest,
   PluginRouteDefinition,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import {
   AccountCooldownTracker,
   DEFAULT_COOLDOWN_412_MS,
@@ -106,7 +106,7 @@ const ACCT_GAMMA: SavedAccountMeta = { id: 'acct-gamma', email: 'gamma@example.i
 function makeManaged(overrides: Partial<ManagedSessionRecord> = {}): ManagedSessionRecord {
   const t = overrides.startedAtMs ?? NOW_MS;
   return {
-    name: 'nova-l4-reuse',
+    name: 'stelaxis-l4-reuse',
     accountId: ACCT_ALPHA.id,
     endpoint: 'm-s-fake-alpha-01',
     hardware: 'L4',
@@ -191,12 +191,15 @@ function createFakeExec(overrides?: {
     async runDirectPython() {
       log.probeCalls += 1;
       if (overrides?.runDirectPython) return overrides.runDirectPython();
-      return { ok: true, exitCode: 0, stdout: 'NOVA_GPU:NVIDIA L4, 23034', stderr: '' };
+      return { ok: true, exitCode: 0, stdout: 'STELAXIS_GPU:NVIDIA L4, 23034', stderr: '' };
     },
     async deployWatchdog() {
       log.watchdogCalls += 1;
       if (overrides?.deployWatchdog) return overrides.deployWatchdog();
       return true;
+    },
+    async updateWatchdogConfig(_name: string, _owner: string, patch: { cancelled?: boolean }) {
+      return patch.cancelled === true;
     },
   };
   return { execRunner: fake as unknown as ColabExecRunner, log };
@@ -256,7 +259,7 @@ function createProvisionerHarness(opts: {
   };
 
   const provisioner = new ColabProvisioner({
-    providerId: 'nova.provider-colab',
+    providerId: 'stelaxis.provider-colab',
     pluginRootDir: 'C:\\fake-plugin',
     getDistro: () => 'Ubuntu-Test',
     getColabPath: () => '/usr/local/bin/colab',
@@ -336,24 +339,24 @@ function assertSwitchedEquation(res: AccountRoutingResult, input: AccountRouting
 }
 
 describe('provider-colab native standalone engine invariants', () => {
-  it('enforces CLI version >= 0.8.1 and uses independent nova-studio namespace', () => {
+  it('enforces CLI version >= 0.8.1 and uses independent stelaxis namespace', () => {
     expect(isCliVersionSupported('google-colab-cli 0.8.1')).toBe(true);
     expect(isCliVersionSupported('0.9.0')).toBe(true);
     expect(isCliVersionSupported('0.8.0')).toBe(false);
     expect(isCliVersionSupported(null)).toBe(false);
 
-    const snippet = buildColabCmdSnippet('nova-l4-1', 'a1234567890', '/usr/local/bin/colab', 'http://127.0.0.1:7890');
-    expect(snippet).toContain('nova-studio/accounts/a1234567890/sessions.json');
-    expect(snippet).toContain('HTTP_PROXY="$NOVA_PROXY"');
-    expect(snippet).toContain('all_proxy="$NOVA_PROXY"');
+    const snippet = buildColabCmdSnippet('stelaxis-l4-1', 'a1234567890', '/usr/local/bin/colab', 'http://127.0.0.1:7890');
+    expect(snippet).toContain('stelaxis/accounts/a1234567890/sessions.json');
+    expect(snippet).toContain('HTTP_PROXY="$STELAXIS_PROXY"');
+    expect(snippet).toContain('all_proxy="$STELAXIS_PROXY"');
     expect(snippet).not.toContain('colab-playground');
   });
 
   it('passes -s <sessionName> on colab upload & download commands', () => {
-    const up = buildColabUploadCommand('nova-l4-1', '/mnt/d/data.tar', '/content/data.tar');
-    const dl = buildColabDownloadCommand('nova-l4-1', '/content/out.tar', '/mnt/d/out.tar');
-    expect(up).toContain("upload -s 'nova-l4-1' '/mnt/d/data.tar' '/content/data.tar'");
-    expect(dl).toContain("download -s 'nova-l4-1' '/content/out.tar' '/mnt/d/out.tar'");
+    const up = buildColabUploadCommand('stelaxis-l4-1', '/mnt/d/data.tar', '/content/data.tar');
+    const dl = buildColabDownloadCommand('stelaxis-l4-1', '/content/out.tar', '/mnt/d/out.tar');
+    expect(up).toContain("upload -s 'stelaxis-l4-1' '/mnt/d/data.tar' '/content/data.tar'");
+    expect(dl).toContain("download -s 'stelaxis-l4-1' '/content/out.tar' '/mnt/d/out.tar'");
   });
 
   it('blocks shell injection / path traversal in accountId and SSRF in healthPath', () => {
@@ -365,7 +368,7 @@ describe('provider-colab native standalone engine invariants', () => {
     expect(() => buildAccountStatePathExpr('a1`id`')).toThrow();
     expect(() => buildColabCmdSnippet('s1', '../bad')).toThrow();
     expect(isValidSessionName('../bad')).toBe(false);
-    expect(isValidSessionName('nova-l4_01.dev')).toBe(true);
+    expect(isValidSessionName('stelaxis-l4_01.dev')).toBe(true);
 
     expect(assertOptionalHealthPath('/system_stats')).toBe('/system_stats');
     expect(assertOptionalHealthPath('')).toBeUndefined();
@@ -375,7 +378,7 @@ describe('provider-colab native standalone engine invariants', () => {
   });
 
   it('persists ledger, measured rates, and all 15 guard defaults atomically', () => {
-    const dir = makeTempDir('nova-ledger-');
+    const dir = makeTempDir('stelaxis-ledger-');
     const store = new ColabLedgerStore(dir);
     expect(store.getDefaults()).toEqual(DEFAULT_COLAB_SETTINGS);
     const updated = store.updateDefaults({ maxRuntimeSec: 3600, maxSpendCu: 12.5, accelerator: 'A100' });
@@ -449,7 +452,7 @@ describe('provider-colab native standalone engine invariants', () => {
   });
 
   it('validates provisioning args (uppercase TPU, G4, --high-mem), 503 vs 412 detection, and orphan diffs', () => {
-    expect(validateSessionName('nova-l4_01.dev')).toBe(true);
+    expect(validateSessionName('stelaxis-l4_01.dev')).toBe(true);
     expect(validateSessionName('../bad')).toBe(false);
     expect(buildColabNewArgs({ sessionName: 's1', hardware: 'L4', highMem: true })).toEqual(['new', '-s', 's1', '--gpu', 'L4']);
     expect(buildColabNewArgs({ sessionName: 's2', hardware: 'A100', highMem: true })).toEqual(['new', '-s', 's2', '--gpu', 'A100', '--high-mem']);
@@ -478,11 +481,11 @@ describe('provider-colab native standalone engine invariants', () => {
     expect(validateTunnelPorts(8188, 8080).ok).toBe(false);
     expect(validateTunnelPorts(8188, 8188).ok).toBe(true);
     const script = buildSshTunnelScript({
-      sessionName: 'nova-l4-1', accountId: 'a1', localPort: 8188, remotePort: 8188,
-      proxyGuardWslPath: '/mnt/d/云端/scripts/nova_proxy_guard.py', proxyUrl: 'http://127.0.0.1:7890', forceSshSlot: true,
+      sessionName: 'stelaxis-l4-1', accountId: 'a1', localPort: 8188, remotePort: 8188,
+      proxyGuardWslPath: '/mnt/d/云端/scripts/stelaxis_proxy_guard.py', proxyUrl: 'http://127.0.0.1:7890', forceSshSlot: true,
     });
     expect(script).toContain('-F /dev/null');
-    expect(script).toContain('nova_proxy_guard.py');
+    expect(script).toContain('stelaxis_proxy_guard.py');
     expect(script).toContain('exec 3<&0');
     expect(script).toContain('cat <&3');
     expect(script).toContain('</dev/null &');
@@ -493,7 +496,7 @@ describe('provider-colab native standalone engine invariants', () => {
     expect(script).not.toContain(' -P ');
     expect(script).toContain('%%');
     expect(script).toContain('--force');
-    expect(script).toContain('HTTP_PROXY="$NOVA_PROXY"');
+    expect(script).toContain('HTTP_PROXY="$STELAXIS_PROXY"');
     expect(script).not.toContain('colab-playground');
   });
 
@@ -541,7 +544,7 @@ describe('provider-colab native standalone engine invariants', () => {
   });
 
   it('keeps valid Python syntax in updateWatchdogConfig and avoids backup overwrite in patch_colab_cli.py', () => {
-    const execSrc = fs.readFileSync(path.resolve(__dirname, '../src/execRunner.ts'), 'utf8');
+    const execSrc = fs.readFileSync(path.resolve(__dirname, '../src/watchdogScripts.ts'), 'utf8');
     expect(execSrc).not.toMatch(/except Exception:\r?\n\s+try:\r?\n\s+with open/);
     const patchSrc = fs.readFileSync(path.resolve(__dirname, '../scripts/patch_colab_cli.py'), 'utf8');
     expect(patchSrc).toContain('on_disk_has_marker = MARKER in src');
@@ -859,9 +862,9 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
     // Balance null on reuse MUST NOT block reusing an already-running session
     h.usages[ACCT_ALPHA.id] = makeUsage(ACCT_ALPHA.id, null);
 
-    expect(await h.provisioner.validateStartPreconditions({ hardware: 'L4', reuseSession: 'nova-l4-reuse' })).toEqual({ ok: true });
+    expect(await h.provisioner.validateStartPreconditions({ hardware: 'L4', reuseSession: 'stelaxis-l4-reuse' })).toEqual({ ok: true });
     const events: string[] = [];
-    const sess = await h.provisioner.acquire({ hardware: 'L4', reuseSession: 'nova-l4-reuse', autoSwitchAccount: true }, (e) => events.push(e.stage));
+    const sess = await h.provisioner.acquire({ hardware: 'L4', reuseSession: 'stelaxis-l4-reuse', autoSwitchAccount: true }, (e) => events.push(e.stage));
     expect(sess).toMatchObject({ reused: true, accountId: ACCT_ALPHA.id, endpoint: 'm-s-fake-alpha-01', accountEmail: ACCT_ALPHA.email });
     expect(events).toEqual(['ready']);
     expect(h.wslLog).toHaveLength(0);
@@ -871,10 +874,10 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
 
     const cross = createProvisionerHarness({ prefix: 'p04-reuse-x-', saved: [ACCT_ALPHA, ACCT_BETA], activeAccountId: ACCT_BETA.id });
     cross.ledger.upsertManaged(makeManaged({ accountId: ACCT_ALPHA.id }));
-    const preCross = await cross.provisioner.validateStartPreconditions({ hardware: 'L4', reuseSession: 'nova-l4-reuse' });
+    const preCross = await cross.provisioner.validateStartPreconditions({ hardware: 'L4', reuseSession: 'stelaxis-l4-reuse' });
     expect(preCross.ok).toBe(false);
     if (!preCross.ok) expect(preCross.status).toBe(404);
-    await expect(cross.provisioner.acquire({ hardware: 'L4', reuseSession: 'nova-l4-reuse' }, () => {})).rejects.toThrow(/找不到可复用的会话/);
+    await expect(cross.provisioner.acquire({ hardware: 'L4', reuseSession: 'stelaxis-l4-reuse' }, () => {})).rejects.toThrow(/找不到可复用的会话/);
     expect(cross.wslLog).toHaveLength(0);
   });
 
@@ -938,12 +941,12 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
     expect(st.unadoptedEmail).toBe('unknown@example.invalid');
     realStore.dispose();
 
-    // Fresh UsageTracker account yields balanceCu === null, usageStale === false
+    // V3 §07: an account with no successful refresh is unknown until proved current.
     const trackerLedger = new ColabLedgerStore(makeTempDir('p04-usage-'));
-    const tracker = new UsageTracker(createFakeAccounts({}).store, trackerLedger, 'nova.provider-colab', () => {});
+    const tracker = new UsageTracker(createFakeAccounts({}).store, trackerLedger, 'stelaxis.provider-colab', () => {});
     const built = tracker.buildAccountsAndSessions();
     expect(built.accounts[0]?.balanceCu).toBeNull();
-    expect(built.accounts[0]?.usageStale).toBe(false);
+    expect(built.accounts[0]).toMatchObject({ usageStale: true, stale: true, usageUpdatedAt: null });
     tracker.dispose();
 
     // Pre-alloc balance guards reject null, stale, and <= minBalanceCu
@@ -989,8 +992,8 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
       extraDeps: {
         orphanReapGraceMs: 10_000,
         runWslScript: async (_d, script, opts) => {
-          if (script.includes('NOVA_STATE_EP:')) {
-            return { ok: true, exitCode: 0, stdout: 'NOVA_STATE_EP:m-s-orphan-01\n', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) {
+            return { ok: true, exitCode: 0, stdout: 'STELAXIS_STATE_EP:m-s-orphan-01\n', stderr: '' };
           }
           return new Promise((resolve) => {
             opts?.signal?.addEventListener('abort', () => resolve({ ok: false, exitCode: -1, stdout: '', stderr: '操作已取消' }), { once: true });
@@ -1013,13 +1016,13 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
       assignmentsByRound: (_id, round) =>
         round === 1 ? [] : [{ endpoint: 'm-s-new-01', accelerator: 'L4', variant: 'GPU', shape: 'STD', proxyHost: null }],
       execOverrides: {
-        runDirectPython: async () => { postCtrl.abort(); return { ok: true, exitCode: 0, stdout: 'NOVA_GPU:NVIDIA L4, 23034', stderr: '' }; },
+        runDirectPython: async () => { postCtrl.abort(); return { ok: true, exitCode: 0, stdout: 'STELAXIS_GPU:NVIDIA L4, 23034', stderr: '' }; },
       },
       extraDeps: {
         runWslScript: async (_d, script) => ({
           ok: true,
           exitCode: 0,
-          stdout: script.includes('NOVA_STATE_EP:') ? 'NOVA_STATE_EP:m-s-new-01\n' : 'created',
+          stdout: script.includes('STELAXIS_STATE_EP:') ? 'STELAXIS_STATE_EP:m-s-new-01\n' : 'created',
           stderr: '',
         }),
       },
@@ -1034,7 +1037,7 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
     const unconf = createProvisionerHarness({
       prefix: 'p04-unconf-',
       extraDeps: {
-        runWslScript: async (_d, script) => ({ ok: true, exitCode: 0, stdout: script.includes('NOVA_STATE_EP:') ? '' : 'ok', stderr: '' }),
+        runWslScript: async (_d, script) => ({ ok: true, exitCode: 0, stdout: script.includes('STELAXIS_STATE_EP:') ? '' : 'ok', stderr: '' }),
       },
     });
     await expect(unconf.provisioner.acquire({ hardware: 'L4', maxAttempts: 5 }, () => {})).rejects.toThrow(/已停止重试以防重复开卡/);
@@ -1058,8 +1061,8 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
       extraDeps: {
         cooldowns,
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) {
-            return { ok: true, exitCode: 0, stdout: mode === '503' ? 'NOVA_STATE_EP:m-s-503-ok\n' : '', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) {
+            return { ok: true, exitCode: 0, stdout: mode === '503' ? 'STELAXIS_STATE_EP:m-s-503-ok\n' : '', stderr: '' };
           }
           calls += 1;
           const m = script.match(/'new' '-s' '([^']+)'/);
@@ -1101,9 +1104,9 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
       prefix: 'p04-gate-',
       extraDeps: {
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) {
+          if (script.includes('STELAXIS_STATE_EP:')) {
             const ep = script.includes("'gate-2'") ? 'm-s-g2' : 'm-s-g1';
-            return { ok: true, exitCode: 0, stdout: `NOVA_STATE_EP:${ep}\n`, stderr: '' };
+            return { ok: true, exitCode: 0, stdout: `STELAXIS_STATE_EP:${ep}\n`, stderr: '' };
           }
           newCalls += 1;
           inFlight += 1;
@@ -1139,8 +1142,8 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
         round >= 2 ? [{ endpoint: 'm-s-idem-1', accelerator: 'L4', variant: 'GPU', shape: 'STD', proxyHost: null }] : [],
       extraDeps: {
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) {
-            return { ok: true, exitCode: 0, stdout: 'NOVA_STATE_EP:m-s-idem-1\n', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) {
+            return { ok: true, exitCode: 0, stdout: 'STELAXIS_STATE_EP:m-s-idem-1\n', stderr: '' };
           }
           idemCalls += 1;
           await flushMicrotasks();
@@ -1200,7 +1203,7 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
         runWslScript: async (_d, script) => ({
           ok: true,
           exitCode: 0,
-          stdout: script.includes('NOVA_STATE_EP:') ? 'NOVA_STATE_EP:m-s-beta-ok\n' : 'created',
+          stdout: script.includes('STELAXIS_STATE_EP:') ? 'STELAXIS_STATE_EP:m-s-beta-ok\n' : 'created',
           stderr: '',
         }),
       },
@@ -1234,8 +1237,8 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
           return ACCT_BETA;
         },
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) {
-            return { ok: true, exitCode: 0, stdout: attemptNum >= 2 ? 'NOVA_STATE_EP:m-s-412-beta\n' : '', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) {
+            return { ok: true, exitCode: 0, stdout: attemptNum >= 2 ? 'STELAXIS_STATE_EP:m-s-412-beta\n' : '', stderr: '' };
           }
           attemptNum += 1;
           if (attemptNum === 1) return { ok: false, exitCode: 1, stdout: '', stderr: 'TooManyAssignmentsError' };
@@ -1295,8 +1298,8 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
           return id === ACCT_BETA.id ? ACCT_BETA : ACCT_GAMMA;
         },
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) {
-            return { ok: true, exitCode: 0, stdout: call503 >= 2 ? 'NOVA_STATE_EP:m-s-503-beta\n' : '', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) {
+            return { ok: true, exitCode: 0, stdout: call503 >= 2 ? 'STELAXIS_STATE_EP:m-s-503-beta\n' : '', stderr: '' };
           }
           call503 += 1;
           if (call503 === 1) return { ok: false, exitCode: 1, stdout: '', stderr: 'HTTP 503 Service Unavailable' };
@@ -1325,14 +1328,14 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
 
   it('keeps Keyring namespace, Base64/stdin WSL transport, COLAB_CLI_ASSIGN_RETRIES=0, and dual-layer guards intact', () => {
     const stateExpr = buildAccountStatePathExpr('acct-alpha');
-    expect(stateExpr).toMatch(/nova-studio\/accounts\/acct-alpha\/sessions\.json/);
+    expect(stateExpr).toMatch(/stelaxis\/accounts\/acct-alpha\/sessions\.json/);
     expect(stateExpr).not.toContain('colab-playground');
 
     const scriptsDir = path.resolve(__dirname, '../scripts');
     const srcDir = path.resolve(__dirname, '../src');
-    expect(fs.readFileSync(path.join(scriptsDir, 'nova_account_helper.py'), 'utf8')).toContain('nova-studio');
-    expect(fs.readFileSync(path.join(scriptsDir, 'nova_proxy_guard.py'), 'utf8')).toContain('Client.assign');
-    const watchdogPy = fs.readFileSync(path.join(scriptsDir, 'nova_watchdog.py'), 'utf8');
+    expect(fs.readFileSync(path.join(scriptsDir, 'stelaxis_account_helper.py'), 'utf8')).toContain('stelaxis');
+    expect(fs.readFileSync(path.join(scriptsDir, 'stelaxis_proxy_guard.py'), 'utf8')).toContain('Client.assign');
+    const watchdogPy = fs.readFileSync(path.join(scriptsDir, 'stelaxis_watchdog.py'), 'utf8');
     expect(watchdogPy).toContain('ProxyHandler({})');
     expect(watchdogPy).toContain('/unassign');
     const wslTransportTs = fs.readFileSync(path.join(srcDir, 'wslTransport.ts'), 'utf8');
@@ -1358,7 +1361,7 @@ describe('P04 routes (/pool-summary, /accounts/auto-select, /sessions/start, /ap
       proxyMode: 'windows_bridge' as const, networkDetail: 'ok', uvAvailable: true, pipAvailable: true,
     };
     const baseOverview: ComputeOverview = {
-      providerId: 'nova.provider-colab',
+      providerId: 'stelaxis.provider-colab',
       connected: true, canMutate: true, activeAccountId: ACCT_ALPHA.id,
       activeAccountEmail: ACCT_ALPHA.email, totalBalanceCu: 130, totalBurnRateCuPerHour: 1.54,
       accounts: [{ id: ACCT_ALPHA.id, label: ACCT_ALPHA.email, email: ACCT_ALPHA.email, active: true, balanceCu: 50 }],
@@ -1403,12 +1406,12 @@ describe('P04 routes (/pool-summary, /accounts/auto-select, /sessions/start, /ap
       validateStartRequest: async (req: unknown) => { validatedReqs.push(req); return { ok: true as const }; },
       acquire: async (req: unknown) => {
         acquiredReqs.push(req);
-        return { id: 's1', name: 's1', providerId: 'nova.provider-colab', hardware: 'L4' as const, status: 'running' as const };
+        return { id: 's1', name: 's1', providerId: 'stelaxis.provider-colab', hardware: 'L4' as const, status: 'running' as const };
       },
     } as unknown as ColabDriver;
 
     const fakeCtx = {
-      pluginId: 'nova.provider-colab',
+      pluginId: 'stelaxis.provider-colab',
       registerRoute: (def: PluginRouteDefinition) => { routes.set(`${def.method} ${def.path}`, def); },
       events: { emit: (ev: unknown) => { events.push(ev); }, on: () => ({ dispose: () => {} }) },
     } as unknown as PluginContext;
@@ -1541,7 +1544,7 @@ describe('P04 0022 regressions: ownership, G4 probe safety, 503 autoRetry=false,
         assignmentsByRound: (_id, round) => (round === 1 ? [] : sc.after),
         extraDeps: {
           runWslScript: async (_d, script) => {
-            if (script.includes('NOVA_STATE_EP:')) {
+            if (script.includes('STELAXIS_STATE_EP:')) {
               return { ok: true, exitCode: 0, stdout: '', stderr: '' };
             }
             newCalls += 1;
@@ -1570,12 +1573,12 @@ describe('P04 0022 regressions: ownership, G4 probe safety, 503 autoRetry=false,
       assignmentsByRound: (_id, round) =>
         round === 1 ? [] : [{ endpoint: 'allocated-g4', accelerator: 'G4', variant: 'GPU', shape: 'STD', proxyHost: null }],
       execOverrides: {
-        runDirectPython: async () => ({ ok: true, exitCode: 0, stdout: 'NOVA_GPU_ERR: timeout', stderr: '' }),
+        runDirectPython: async () => ({ ok: true, exitCode: 0, stdout: 'STELAXIS_GPU_ERR: timeout', stderr: '' }),
       },
       extraDeps: {
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) {
-            return { ok: true, exitCode: 0, stdout: 'NOVA_STATE_EP:allocated-g4\n', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) {
+            return { ok: true, exitCode: 0, stdout: 'STELAXIS_STATE_EP:allocated-g4\n', stderr: '' };
           }
           timeoutCalls += 1;
           return { ok: true, exitCode: 0, stdout: '', stderr: '' };
@@ -1600,13 +1603,13 @@ describe('P04 0022 regressions: ownership, G4 probe safety, 503 autoRetry=false,
       execOverrides: {
         runDirectPython: async () => {
           abortCtrl.abort();
-          return { ok: true, exitCode: 0, stdout: 'NOVA_GPU_ERR: timeout', stderr: '' };
+          return { ok: true, exitCode: 0, stdout: 'STELAXIS_GPU_ERR: timeout', stderr: '' };
         },
       },
       extraDeps: {
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) {
-            return { ok: true, exitCode: 0, stdout: 'NOVA_STATE_EP:allocated-g4\n', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) {
+            return { ok: true, exitCode: 0, stdout: 'STELAXIS_STATE_EP:allocated-g4\n', stderr: '' };
           }
           abortCalls += 1;
           return { ok: true, exitCode: 0, stdout: '', stderr: '' };
@@ -1632,7 +1635,7 @@ describe('P04 0022 regressions: ownership, G4 probe safety, 503 autoRetry=false,
           round === 1 ? [] : [{ endpoint: 'allocated-g4', accelerator: 'G4', variant: 'GPU', shape: 'STD', proxyHost: null }],
         extraDeps: {
           runWslScript: async (_d, script) => {
-            if (script.includes('NOVA_STATE_EP:')) {
+            if (script.includes('STELAXIS_STATE_EP:')) {
               return { ok: true, exitCode: 0, stdout: '', stderr: '' };
             }
             newCalls += 1;
@@ -1689,8 +1692,8 @@ describe('P04 0022 regressions: ownership, G4 probe safety, 503 autoRetry=false,
           return id === ACCT_BETA.id ? ACCT_BETA : ACCT_ALPHA;
         },
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) {
-            return { ok: true, exitCode: 0, stdout: 'NOVA_STATE_EP:beta-cpu\n', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) {
+            return { ok: true, exitCode: 0, stdout: 'STELAXIS_STATE_EP:beta-cpu\n', stderr: '' };
           }
           newCalls += 1;
           return { ok: true, exitCode: 0, stdout: '', stderr: '' };
@@ -1746,8 +1749,8 @@ describe('P04 0022 regressions: ownership, G4 probe safety, 503 autoRetry=false,
           : [],
       extraDeps: {
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) {
-            return { ok: true, exitCode: 0, stdout: 'NOVA_STATE_EP:beta-cpu-direct\n', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) {
+            return { ok: true, exitCode: 0, stdout: 'STELAXIS_STATE_EP:beta-cpu-direct\n', stderr: '' };
           }
           directCalls += 1;
           return { ok: true, exitCode: 0, stdout: '', stderr: '' };
@@ -1782,8 +1785,8 @@ describe('P04 0022 regressions: ownership, G4 probe safety, 503 autoRetry=false,
             ],
       extraDeps: {
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) {
-            return { ok: true, exitCode: 0, stdout: 'NOVA_STATE_EP:my-g4\n', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) {
+            return { ok: true, exitCode: 0, stdout: 'STELAXIS_STATE_EP:my-g4\n', stderr: '' };
           }
           newCalls += 1;
           return { ok: true, exitCode: 0, stdout: '', stderr: '' };
@@ -1839,7 +1842,7 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
       }),
     };
     const deps: ProvisionerDeps = {
-      providerId: 'nova.provider-colab',
+      providerId: 'stelaxis.provider-colab',
       pluginRootDir: 'C:\\fake-plugin',
       keepalive: new WslHostKeepalive(),
       accounts: {
@@ -1867,8 +1870,8 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
       runPatchScript: async () => ({ ok: true, degraded: false, summary: 'patched' }),
       orphanReapGraceMs: 0,
       runWslScript: async (_d, script) => {
-        if (script.includes('NOVA_STATE_EP:')) {
-          return { ok: true, exitCode: 0, stdout: calls > 0 ? `NOVA_STATE_EP:g4-${calls}\n` : '', stderr: '' };
+        if (script.includes('STELAXIS_STATE_EP:')) {
+          return { ok: true, exitCode: 0, stdout: calls > 0 ? `STELAXIS_STATE_EP:g4-${calls}\n` : '', stderr: '' };
         }
         calls += 1;
         if (mode === '503') return { ok: false, exitCode: 1, stdout: '', stderr: 'HTTP 503' };
@@ -1881,7 +1884,7 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
         runDirectPython: async () => ({
           ok: true,
           exitCode: 0,
-          stdout: mode === 'probe' ? 'NOVA_GPU_ERR: timeout' : 'NOVA_GPU:RTX PRO, 96000',
+          stdout: mode === 'probe' ? 'STELAXIS_GPU_ERR: timeout' : 'STELAXIS_GPU:RTX PRO, 96000',
           stderr: '',
         }),
         deployWatchdog: async () => true,
@@ -1937,7 +1940,7 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
 
     const makeProvisioner = (ledger: ColabLedgerStore) =>
       new ColabProvisioner({
-        providerId: 'nova.provider-colab',
+        providerId: 'stelaxis.provider-colab',
         pluginRootDir: 'C:\\fake-plugin',
         getDistro: () => 'Ubuntu-Test',
         getColabPath: () => '/usr/local/bin/colab',
@@ -1976,7 +1979,7 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
         }).store,
         ledger,
         execRunner: createFakeExec({
-          runDirectPython: async () => ({ ok: true, exitCode: 0, stdout: 'NOVA_GPU:NVIDIA L4, 23034', stderr: '' }),
+          runDirectPython: async () => ({ ok: true, exitCode: 0, stdout: 'STELAXIS_GPU:NVIDIA L4, 23034', stderr: '' }),
         }).execRunner,
         getAccountUsage: () => makeUsage(ACCT_ALPHA.id, 100),
         getRemoteAssignments: () => [...live],
@@ -1985,8 +1988,8 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
         onChange: () => {},
         runPatchScript: async () => ({ ok: true, degraded: false, summary: 'patched' }),
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) {
-            if (script.includes("'other-l4'")) return { ok: true, exitCode: 0, stdout: 'NOVA_STATE_EP:l4-other\n', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) {
+            if (script.includes("'other-l4'")) return { ok: true, exitCode: 0, stdout: 'STELAXIS_STATE_EP:l4-other\n', stderr: '' };
             return { ok: true, exitCode: 0, stdout: '', stderr: '' };
           }
           calls += 1;
@@ -2071,7 +2074,7 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
 
     const makeProvisioner = (ledger: ColabLedgerStore) =>
       new ColabProvisioner({
-        providerId: 'nova.provider-colab',
+        providerId: 'stelaxis.provider-colab',
         pluginRootDir: 'C:\\fake-plugin',
         getDistro: () => 'Ubuntu-Test',
         getColabPath: () => '/usr/local/bin/colab',
@@ -2111,7 +2114,7 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
           runDirectPython: async () => ({
             ok: true,
             exitCode: 0,
-            stdout: live.some((a) => a.endpoint === 'l4-clean') ? 'NOVA_GPU:NVIDIA L4, 23034' : 'NOVA_GPU_ERR: timeout',
+            stdout: live.some((a) => a.endpoint === 'l4-clean') ? 'STELAXIS_GPU:NVIDIA L4, 23034' : 'STELAXIS_GPU_ERR: timeout',
             stderr: '',
           }),
         }).execRunner,
@@ -2122,9 +2125,9 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
         onChange: () => {},
         runPatchScript: async () => ({ ok: true, degraded: false, summary: 'patched' }),
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) {
-            if (script.includes("'other-l4'")) return { ok: true, exitCode: 0, stdout: 'NOVA_STATE_EP:l4-clean\n', stderr: '' };
-            return { ok: true, exitCode: 0, stdout: `NOVA_STATE_EP:g4-${calls}\n`, stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) {
+            if (script.includes("'other-l4'")) return { ok: true, exitCode: 0, stdout: 'STELAXIS_STATE_EP:l4-clean\n', stderr: '' };
+            return { ok: true, exitCode: 0, stdout: `STELAXIS_STATE_EP:g4-${calls}\n`, stderr: '' };
           }
           calls += 1;
           if (script.includes("'other-l4'")) {
@@ -2241,8 +2244,8 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
           return ACCT_BETA;
         },
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) {
-            return { ok: true, exitCode: 0, stdout: swCalls >= 2 ? 'NOVA_STATE_EP:beta-l4-412\n' : '', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) {
+            return { ok: true, exitCode: 0, stdout: swCalls >= 2 ? 'STELAXIS_STATE_EP:beta-l4-412\n' : '', stderr: '' };
           }
           swCalls += 1;
           if (swCalls === 1) return { ok: false, exitCode: 1, stdout: '', stderr: 'TooManyAssignmentsError' };
@@ -2283,7 +2286,7 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
         round >= 2 ? [{ endpoint: 'l4-after-cancel', accelerator: 'L4', variant: 'GPU', shape: 'STD', proxyHost: null }] : [],
       extraDeps: {
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) return { ok: true, exitCode: 0, stdout: 'NOVA_STATE_EP:l4-after-cancel\n', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) return { ok: true, exitCode: 0, stdout: 'STELAXIS_STATE_EP:l4-after-cancel\n', stderr: '' };
           cancelCalls += 1;
           return { ok: true, exitCode: 0, stdout: 'ok', stderr: '' };
         },
@@ -2303,7 +2306,7 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
         round === 1 ? [] : [{ endpoint: 'other-device-g4', accelerator: 'G4', variant: 'GPU', shape: 'STD', proxyHost: null }],
       extraDeps: {
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) return { ok: true, exitCode: 0, stdout: '', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) return { ok: true, exitCode: 0, stdout: '', stderr: '' };
           concCalls += 1;
           return { ok: false, exitCode: 1, stdout: '', stderr: 'timeout' };
         },
@@ -2357,7 +2360,7 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
     let registeredProvider: ComputeProvider | null = null;
 
     const fakeCtx = {
-      pluginId: 'nova.provider-colab',
+      pluginId: 'stelaxis.provider-colab',
       rootDir: 'C:\\fake-plugin',
       dataDir: dir,
       settings: { get: <T>(_key: string, fallback: T): T => fallback },
@@ -2381,7 +2384,7 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
       const g4Session: ComputeSession = {
         id: 'g4-train',
         name: 'g4-train',
-        providerId: 'nova.provider-colab',
+        providerId: 'stelaxis.provider-colab',
         accountId: ACCT_ALPHA.id,
         endpoint: 'ep-g4-train',
         hardware: 'G4',
@@ -2405,7 +2408,7 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
         {
           id: 'g4-train',
           name: 'g4-train',
-          providerId: 'nova.provider-colab',
+          providerId: 'stelaxis.provider-colab',
           accountId: ACCT_ALPHA.id,
           endpoint: 'ep-g4-train',
           hardware: 'GPU',
@@ -2415,7 +2418,7 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
         {
           id: 'unmanaged-rtx',
           name: 'unmanaged-rtx',
-          providerId: 'nova.provider-colab',
+          providerId: 'stelaxis.provider-colab',
           hardware: 'GPU',
           gpuName: 'NVIDIA RTX PRO 6000',
           status: 'running',
@@ -2423,7 +2426,7 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
         {
           id: 'g4-train',
           name: 'g4-train',
-          providerId: 'nova.provider-colab',
+          providerId: 'stelaxis.provider-colab',
           accountId: ACCT_ALPHA.id,
           endpoint: 'ep-stale-mismatch',
           hardware: 'GPU',
@@ -2432,7 +2435,7 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
         {
           id: 'pending-g4-mine',
           name: 'pending-g4-mine',
-          providerId: 'nova.provider-colab',
+          providerId: 'stelaxis.provider-colab',
           hardware: 'GPU',
           status: 'running',
         },
@@ -2446,7 +2449,7 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
       const l4Session: ComputeSession = {
         id: 'l4-train',
         name: 'l4-train',
-        providerId: 'nova.provider-colab',
+        providerId: 'stelaxis.provider-colab',
         accountId: ACCT_ALPHA.id,
         endpoint: 'ep-l4-train',
         hardware: 'L4',
@@ -2526,7 +2529,7 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
       }),
     };
     const deps: ProvisionerDeps = {
-      providerId: 'nova.provider-colab',
+      providerId: 'stelaxis.provider-colab',
       pluginRootDir: 'C:\\fake-plugin',
       keepalive: new WslHostKeepalive(),
       accounts: {
@@ -2556,7 +2559,7 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
       runPatchScript: async () => ({ ok: true, degraded: false, summary: 'patched' }),
       orphanReapGraceMs: 0,
       runWslScript: async (_d, script) => {
-        if (script.includes('NOVA_STATE_EP:')) {
+        if (script.includes('STELAXIS_STATE_EP:')) {
           return { ok: true, exitCode: 0, stdout: '', stderr: '' };
         }
         calls += 1;
@@ -2570,7 +2573,7 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
         return { ok: false, exitCode: 1, stdout: '', stderr: 'timeout' };
       },
       execRunner: {
-        runDirectPython: async () => ({ ok: true, exitCode: 0, stdout: 'NOVA_GPU:RTX PRO, 96000', stderr: '' }),
+        runDirectPython: async () => ({ ok: true, exitCode: 0, stdout: 'STELAXIS_GPU:RTX PRO, 96000', stderr: '' }),
         deployWatchdog: async () => true,
       } as unknown as ColabExecRunner,
       onStopSession: async (target) => {
@@ -2704,7 +2707,7 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
 
     const makeProvisioner = (ledger: ColabLedgerStore, accounts: AccountStore) =>
       new ColabProvisioner({
-        providerId: 'nova.provider-colab',
+        providerId: 'stelaxis.provider-colab',
         pluginRootDir: 'C:\\fake-plugin',
         getDistro: () => 'Ubuntu-Test',
         getColabPath: () => '/usr/local/bin/colab',
@@ -2713,7 +2716,7 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
         accounts,
         ledger,
         execRunner: createFakeExec({
-          runDirectPython: async () => ({ ok: true, exitCode: 0, stdout: 'NOVA_GPU:NVIDIA L4, 23034', stderr: '' }),
+          runDirectPython: async () => ({ ok: true, exitCode: 0, stdout: 'STELAXIS_GPU:NVIDIA L4, 23034', stderr: '' }),
         }).execRunner,
         getAccountUsage: () => makeUsage(ACCT_ALPHA.id, 100),
         getRemoteAssignments: () => [...live],
@@ -2722,8 +2725,8 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
         onChange: () => {},
         runPatchScript: async () => ({ ok: true, degraded: false, summary: 'patched' }),
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) {
-            if (script.includes("'other-l4'")) return { ok: true, exitCode: 0, stdout: 'NOVA_STATE_EP:l4-other\n', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) {
+            if (script.includes("'other-l4'")) return { ok: true, exitCode: 0, stdout: 'STELAXIS_STATE_EP:l4-other\n', stderr: '' };
             return { ok: true, exitCode: 0, stdout: '', stderr: '' };
           }
           calls += 1;
@@ -2783,7 +2786,7 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
     expect(stopped).toEqual([]);
 
     // Refresh via UsageTracker reveals delayed g4-1 without releasing or reopening
-    const tracker = new UsageTracker(accounts2, ledger2, 'nova.provider-colab', () => {});
+    const tracker = new UsageTracker(accounts2, ledger2, 'stelaxis.provider-colab', () => {});
     try {
       const refreshed = await tracker.refreshAll();
       expect(refreshed.sessions.some((s) => s.endpoint === 'g4-1' && s.accountId === ACCT_ALPHA.id)).toBe(true);
@@ -2829,8 +2832,8 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
         },
         extraDeps: {
           runWslScript: async (_d, script) => {
-            if (script.includes('NOVA_STATE_EP:')) {
-              return { ok: true, exitCode: 0, stdout: calls503Retry >= 2 ? 'NOVA_STATE_EP:l4-503-retry\n' : '', stderr: '' };
+            if (script.includes('STELAXIS_STATE_EP:')) {
+              return { ok: true, exitCode: 0, stdout: calls503Retry >= 2 ? 'STELAXIS_STATE_EP:l4-503-retry\n' : '', stderr: '' };
             }
             calls503Retry += 1;
             if (calls503Retry === 1) return { ok: false, exitCode: 1, stdout: '', stderr: 'HTTP 503 Service Unavailable' };
@@ -2865,8 +2868,8 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
       },
       extraDeps: {
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) {
-            return { ok: true, exitCode: 0, stdout: calls503Once >= 2 ? 'NOVA_STATE_EP:l4-503-after\n' : '', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) {
+            return { ok: true, exitCode: 0, stdout: calls503Once >= 2 ? 'STELAXIS_STATE_EP:l4-503-after\n' : '', stderr: '' };
           }
           calls503Once += 1;
           if (calls503Once === 1) return { ok: false, exitCode: 1, stdout: '', stderr: 'HTTP 503 Service Unavailable' };
@@ -2908,8 +2911,8 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
           return ACCT_BETA;
         },
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) {
-            return { ok: true, exitCode: 0, stdout: calls412 >= 2 ? 'NOVA_STATE_EP:beta-l4-412-ok\n' : '', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) {
+            return { ok: true, exitCode: 0, stdout: calls412 >= 2 ? 'STELAXIS_STATE_EP:beta-l4-412-ok\n' : '', stderr: '' };
           }
           calls412 += 1;
           if (calls412 === 1) return { ok: false, exitCode: 1, stdout: '', stderr: 'TooManyAssignmentsError: capacity limit' };
@@ -2936,7 +2939,7 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
         round >= 2 ? [{ endpoint: 'l4-cancel-ok', accelerator: 'L4', variant: 'GPU', shape: 'STD', proxyHost: null }] : [],
       extraDeps: {
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) return { ok: true, exitCode: 0, stdout: 'NOVA_STATE_EP:l4-cancel-ok\n', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) return { ok: true, exitCode: 0, stdout: 'STELAXIS_STATE_EP:l4-cancel-ok\n', stderr: '' };
           cancelCalls += 1;
           return { ok: true, exitCode: 0, stdout: 'created', stderr: '' };
         },
@@ -2985,7 +2988,7 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
     } as unknown as ColabDriver;
     const provider = createColabComputeProvider(
       {
-        pluginId: 'nova.provider-colab',
+        pluginId: 'stelaxis.provider-colab',
         dataDir: guardDir,
         events: { emit: (ev: unknown) => { emitted.push(ev); }, on: () => ({ dispose: () => {} }) },
       } as unknown as Pick<PluginContext, 'pluginId' | 'events'> & { dataDir?: string },
@@ -2996,7 +2999,7 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
       await provider.release({
         id: 'mine-delay-24',
         name: 'mine-delay-24',
-        providerId: 'nova.provider-colab',
+        providerId: 'stelaxis.provider-colab',
         hardware: 'GPU',
         status: 'running',
       });
@@ -3011,7 +3014,7 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
     await provider.release({
       id: 'l4-cost-24',
       name: 'l4-cost-24',
-      providerId: 'nova.provider-colab',
+      providerId: 'stelaxis.provider-colab',
       accountId: ACCT_ALPHA.id,
       endpoint: 'ep-l4-cost-24',
       hardware: 'L4',
@@ -3055,7 +3058,7 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
       },
       extraDeps: {
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) return { ok: true, exitCode: 0, stdout: '', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) return { ok: true, exitCode: 0, stdout: '', stderr: '' };
           calls503Tb += 1;
           live503Tb.push({ endpoint: `g4-tb503-${calls503Tb}`, accelerator: 'G4', variant: 'GPU', shape: 'STD', proxyHost: null });
           return {
@@ -3103,7 +3106,7 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
           return ACCT_BETA;
         },
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) return { ok: true, exitCode: 0, stdout: '', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) return { ok: true, exitCode: 0, stdout: '', stderr: '' };
           calls412Tb += 1;
           live412Tb.push({ endpoint: `g4-tb412-${calls412Tb}`, accelerator: 'G4', variant: 'GPU', shape: 'STD', proxyHost: null });
           return {
@@ -3139,7 +3142,7 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
       },
       extraDeps: {
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) return { ok: true, exitCode: 0, stdout: '', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) return { ok: true, exitCode: 0, stdout: '', stderr: '' };
           calls403Pid += 1;
           live403Pid.push({ endpoint: `g4-pid403-${calls403Pid}`, accelerator: 'G4', variant: 'GPU', shape: 'STD', proxyHost: null });
           return { ok: false, exitCode: 1, stdout: '', stderr: 'worker pid: 403 exited unexpectedly' };
@@ -3173,7 +3176,7 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
 
     const makeProvisioner = (ledger: ColabLedgerStore) =>
       new ColabProvisioner({
-        providerId: 'nova.provider-colab',
+        providerId: 'stelaxis.provider-colab',
         pluginRootDir: 'C:\\fake-plugin',
         getDistro: () => 'Ubuntu-Test',
         getColabPath: () => '/usr/local/bin/colab',
@@ -3219,9 +3222,9 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
         onChange: () => {},
         runPatchScript: async () => ({ ok: true, degraded: false, summary: 'patched' }),
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) {
+          if (script.includes('STELAXIS_STATE_EP:')) {
             stateLookups += 1;
-            return { ok: true, exitCode: 0, stdout: revealStateEndpoint ? 'NOVA_STATE_EP:g4-1\n' : '', stderr: '' };
+            return { ok: true, exitCode: 0, stdout: revealStateEndpoint ? 'STELAXIS_STATE_EP:g4-1\n' : '', stderr: '' };
           }
           calls += 1;
           live.push({ endpoint: `g4-${calls}`, accelerator: 'G4', variant: 'GPU', shape: 'STD', proxyHost: null });
@@ -3288,11 +3291,11 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
     expect(ledger2.listPendingAllocations()).toEqual([]);
     expect(new ColabLedgerStore(dir).listPendingAllocations()).toEqual([]);
 
-    // After clearing, unrelated generic GPU release on acct-alpha is no longer falsely blocked as unknown-endpoint pending G4
+    // Clearing a pending G4 does not prove ownership of another unknown GPU.
     const releaseStops: string[] = [];
     const provider = createColabComputeProvider(
       {
-        pluginId: 'nova.provider-colab',
+        pluginId: 'stelaxis.provider-colab',
         dataDir: dir,
         events: { emit: () => {}, on: () => ({ dispose: () => {} }) },
       } as unknown as Pick<PluginContext, 'pluginId' | 'events'> & { dataDir?: string },
@@ -3302,15 +3305,20 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
         },
       } as unknown as ColabDriver,
     );
-    await provider.release({
+    const other = {
       id: 'other-gpu',
       name: 'other-gpu',
       endpoint: 'other-gpu',
       accountId: ACCT_ALPHA.id,
-      providerId: 'nova.provider-colab',
+      providerId: 'stelaxis.provider-colab',
       hardware: 'GPU',
-      status: 'running',
-    });
+      status: 'running' as const,
+    };
+    await expect(provider.release(other)).rejects.toMatchObject({ code: 'compute_session_changed' });
+    expect(releaseStops).toEqual([]);
+    // The old pending record must not block a confirmed, unrelated managed L4.
+    ledger2.upsertManaged(makeManaged({ name: other.name, endpoint: other.endpoint, hardware: 'L4' }));
+    await provider.release({ ...other, hardware: 'L4' });
     expect(releaseStops).toEqual(['other-gpu']);
 
     // 2) Live-session refresh enrichment (reconcilePendingFromLiveSessions) also merges keyless pending in place
@@ -3334,7 +3342,7 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
       name: 'mine-live',
       endpoint: 'g4-live-1',
       accountId: ACCT_ALPHA.id,
-      providerId: 'nova.provider-colab',
+      providerId: 'stelaxis.provider-colab',
       hardware: 'G4',
       unmanaged: true,
       status: 'running',
@@ -3361,7 +3369,7 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
         name: 'mine-mock',
         endpoint: 'g4-1',
         accountId: ACCT_ALPHA.id,
-        providerId: 'nova.provider-colab',
+        providerId: 'stelaxis.provider-colab',
         hardware: 'G4',
         unmanaged: true,
         status: 'running',
@@ -3437,7 +3445,7 @@ describe('P04 0025 regressions: post-submit cancel persistence, pre-submit cance
         },
       });
       const provisioner = new ColabProvisioner({
-        providerId: 'nova.provider-colab',
+        providerId: 'stelaxis.provider-colab',
         pluginRootDir: 'C:\\fake-plugin',
         getDistro: () => 'Ubuntu-Test',
         getColabPath: () => '/usr/local/bin/colab',
@@ -3449,7 +3457,7 @@ describe('P04 0025 regressions: post-submit cancel persistence, pre-submit cance
           runDirectPython: async () => ({
             ok: true,
             exitCode: 0,
-            stdout: hardware === 'G4' ? 'NOVA_GPU:NVIDIA RTX PRO 6000 G4, 96000' : `NOVA_GPU:NVIDIA ${hardware}, 16384`,
+            stdout: hardware === 'G4' ? 'STELAXIS_GPU:NVIDIA RTX PRO 6000 G4, 96000' : `STELAXIS_GPU:NVIDIA ${hardware}, 16384`,
             stderr: '',
           }),
         }).execRunner,
@@ -3468,9 +3476,9 @@ describe('P04 0025 regressions: post-submit cancel persistence, pre-submit cance
         onChange: () => {},
         runPatchScript: opts.runPatchScriptImpl ?? (async () => ({ ok: true, degraded: false, summary: 'patched' })),
         runWslScript: async (_distro, script, runOpts) => {
-          if (script.includes('NOVA_STATE_EP:')) {
+          if (script.includes('STELAXIS_STATE_EP:')) {
             const ep = opts.stateEndpointRef?.value ?? '';
-            return { ok: true, exitCode: 0, stdout: ep ? `NOVA_STATE_EP:${ep}\n` : '', stderr: '' };
+            return { ok: true, exitCode: 0, stdout: ep ? `STELAXIS_STATE_EP:${ep}\n` : '', stderr: '' };
           }
           calls += 1;
           if (opts.runWslImpl) {
@@ -3589,7 +3597,7 @@ describe('P04 0025 regressions: post-submit cancel persistence, pre-submit cance
         const ep = `l4-pre-${calls}`;
         stateRef.value = ep;
         live.push({ endpoint: ep, accelerator: 'L4', variant: 'GPU', shape: 'STD', proxyHost: null });
-        return { ok: true, exitCode: 0, stdout: `NOVA_STATE_EP:${ep}\n`, stderr: '' };
+        return { ok: true, exitCode: 0, stdout: `STELAXIS_STATE_EP:${ep}\n`, stderr: '' };
       },
     });
     const instPre = hPre.createInstance();
@@ -3621,7 +3629,7 @@ describe('P04 0025 regressions: post-submit cancel persistence, pre-submit cance
         const ep = `l4-patch-${calls}`;
         patchStateRef.value = ep;
         live.push({ endpoint: ep, accelerator: 'L4', variant: 'GPU', shape: 'STD', proxyHost: null });
-        return { ok: true, exitCode: 0, stdout: `NOVA_STATE_EP:${ep}\n`, stderr: '' };
+        return { ok: true, exitCode: 0, stdout: `STELAXIS_STATE_EP:${ep}\n`, stderr: '' };
       },
     });
     const instPatch = hPatch.createInstance();
@@ -3648,7 +3656,7 @@ describe('P04 0025 regressions: post-submit cancel persistence, pre-submit cance
         const ep = `g4-before-${calls}`;
         beforeStateRef.value = ep;
         live.push({ endpoint: ep, accelerator: 'G4', variant: 'GPU', shape: 'STD', proxyHost: null });
-        return { ok: true, exitCode: 0, stdout: `NOVA_STATE_EP:${ep}\n`, stderr: '' };
+        return { ok: true, exitCode: 0, stdout: `STELAXIS_STATE_EP:${ep}\n`, stderr: '' };
       },
     });
     const instBefore = hBefore.createInstance();
@@ -3672,7 +3680,7 @@ describe('P04 0025 regressions: post-submit cancel persistence, pre-submit cance
         const ep = `g4-slot-${calls}`;
         slotStateRef.value = ep;
         live.push({ endpoint: ep, accelerator: 'G4', variant: 'GPU', shape: 'STD', proxyHost: null });
-        return { ok: true, exitCode: 0, stdout: `NOVA_STATE_EP:${ep}\n`, stderr: '' };
+        return { ok: true, exitCode: 0, stdout: `STELAXIS_STATE_EP:${ep}\n`, stderr: '' };
       },
     });
     const instSlot = hSlot.createInstance();
@@ -3712,7 +3720,7 @@ describe('P04 0025 regressions: post-submit cancel persistence, pre-submit cance
           await new Promise<void>((res) => { releaseFirst = res; });
         }
         live.push({ endpoint: ep, accelerator: 'L4', variant: 'GPU', shape: 'STD', proxyHost: null });
-        return { ok: true, exitCode: 0, stdout: `NOVA_STATE_EP:${ep}\n`, stderr: '' };
+        return { ok: true, exitCode: 0, stdout: `STELAXIS_STATE_EP:${ep}\n`, stderr: '' };
       },
     });
     const instGate = hGate.createInstance();
@@ -3758,7 +3766,7 @@ describe('P04 0025 regressions: post-submit cancel persistence, pre-submit cance
           const ep = `g4-ok-${calls}`;
           stateRef.value = ep;
           live.push({ endpoint: ep, accelerator: 'G4', variant: 'GPU', shape: 'STD', proxyHost: null });
-          return { ok: true, exitCode: 0, stdout: `NOVA_STATE_EP:${ep}\n`, stderr: '' };
+          return { ok: true, exitCode: 0, stdout: `STELAXIS_STATE_EP:${ep}\n`, stderr: '' };
         },
       });
       const req: ColabAcquireRequest = { hardware: 'G4', sessionName: 'mine-def', idempotencyKey: `key-${tc.label}`, autoRetry: false };
@@ -3905,7 +3913,7 @@ describe('P04 0025 regressions: post-submit cancel persistence, pre-submit cance
         name: 'mine-conc',
         endpoint: 'g4-conc-1',
         accountId: ACCT_ALPHA.id,
-        providerId: 'nova.provider-colab',
+        providerId: 'stelaxis.provider-colab',
         hardware: 'G4',
         unmanaged: true,
         status: 'running',
@@ -3970,13 +3978,13 @@ describe('P04 0025 regressions: post-submit cancel persistence, pre-submit cance
       execOverrides: {
         runDirectPython: async () => {
           ctrlPostT4.abort();
-          return { ok: true, exitCode: 0, stdout: 'NOVA_GPU:NVIDIA T4, 15360', stderr: '' };
+          return { ok: true, exitCode: 0, stdout: 'STELAXIS_GPU:NVIDIA T4, 15360', stderr: '' };
         },
       },
       extraDeps: {
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) return { ok: true, exitCode: 0, stdout: 'NOVA_STATE_EP:t4-post-1\n', stderr: '' };
-          return { ok: true, exitCode: 0, stdout: 'NOVA_STATE_EP:t4-post-1\n', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) return { ok: true, exitCode: 0, stdout: 'STELAXIS_STATE_EP:t4-post-1\n', stderr: '' };
+          return { ok: true, exitCode: 0, stdout: 'STELAXIS_STATE_EP:t4-post-1\n', stderr: '' };
         },
       },
     });
@@ -3994,13 +4002,13 @@ describe('P04 0025 regressions: post-submit cancel persistence, pre-submit cance
       execOverrides: {
         runDirectPython: async () => {
           ctrlPostG4.abort();
-          return { ok: true, exitCode: 0, stdout: 'NOVA_GPU:NVIDIA RTX PRO 6000 G4, 96000', stderr: '' };
+          return { ok: true, exitCode: 0, stdout: 'STELAXIS_GPU:NVIDIA RTX PRO 6000 G4, 96000', stderr: '' };
         },
       },
       extraDeps: {
         runWslScript: async (_d, script) => {
-          if (script.includes('NOVA_STATE_EP:')) return { ok: true, exitCode: 0, stdout: 'NOVA_STATE_EP:g4-post-1\n', stderr: '' };
-          return { ok: true, exitCode: 0, stdout: 'NOVA_STATE_EP:g4-post-1\n', stderr: '' };
+          if (script.includes('STELAXIS_STATE_EP:')) return { ok: true, exitCode: 0, stdout: 'STELAXIS_STATE_EP:g4-post-1\n', stderr: '' };
+          return { ok: true, exitCode: 0, stdout: 'STELAXIS_STATE_EP:g4-post-1\n', stderr: '' };
         },
       },
     });
@@ -4037,7 +4045,7 @@ describe('P04 0025 regressions: post-submit cancel persistence, pre-submit cance
     const releaseStops: string[] = [];
     const provider = createColabComputeProvider(
       {
-        pluginId: 'nova.provider-colab',
+        pluginId: 'stelaxis.provider-colab',
         dataDir: dirGuard,
         events: { emit: () => {}, on: () => ({ dispose: () => {} }) },
       } as unknown as Pick<PluginContext, 'pluginId' | 'events'> & { dataDir?: string },
@@ -4055,7 +4063,7 @@ describe('P04 0025 regressions: post-submit cancel persistence, pre-submit cance
         name: 'g4-delayed-ep',
         endpoint: 'g4-delayed-ep',
         accountId: ACCT_ALPHA.id,
-        providerId: 'nova.provider-colab',
+        providerId: 'stelaxis.provider-colab',
         hardware: 'GPU',
         status: 'running',
       }),
@@ -4068,7 +4076,7 @@ describe('P04 0025 regressions: post-submit cancel persistence, pre-submit cance
       name: 't4-managed',
       endpoint: 'ep-t4-managed',
       accountId: ACCT_ALPHA.id,
-      providerId: 'nova.provider-colab',
+      providerId: 'stelaxis.provider-colab',
       hardware: 'T4',
       gpuName: 'NVIDIA T4',
       status: 'running',
@@ -4100,7 +4108,7 @@ describe('P04 0025 regressions: post-submit cancel persistence, pre-submit cance
 describe('P16 verified account-bound Colab allocation', () => {
   const boundRequest: ColabAcquireRequest = { hardware: 'L4', expectedAccountId: ACCT_ALPHA.id };
   const accepted = { endpoint: 'm-s-bound-alpha', accelerator: 'L4', variant: 'GPU', shape: 'STD', proxyHost: null };
-  const acceptedResult = { ok: true, exitCode: 0, stdout: 'NOVA_STATE_EP:' + accepted.endpoint + '\n', stderr: '' };
+  const acceptedResult = { ok: true, exitCode: 0, stdout: 'STELAXIS_STATE_EP:' + accepted.endpoint + '\n', stderr: '' };
 
   it('rejects mismatched and invalid explicit accounts before assignment or patching', async () => {
     const h = createProvisionerHarness({ prefix: 'p16-bound-wrong-', saved: [ACCT_ALPHA, ACCT_BETA], activeAccountId: ACCT_BETA.id });
@@ -4125,7 +4133,7 @@ describe('P16 verified account-bound Colab allocation', () => {
     expect(session.accountId).toBe(ACCT_ALPHA.id);
     expect(commands).toHaveLength(1);
     expect(commands[0]).toContain('/acct-alpha/sessions.json');
-    expect(commands[0]).toMatch(/nova_bound_alloc\.py' 'acct-alpha' --config "\$STATE" 'new'/);
+    expect(commands[0]).toMatch(/stelaxis_bound_alloc\.py' 'acct-alpha' --config "\$STATE" 'new'/);
     expect(h.stopped).toEqual([]);
   });
 
@@ -4146,7 +4154,7 @@ describe('P16 verified account-bound Colab allocation', () => {
       extraDeps: {
         runWslScript: async () => {
           dispatches += 1;
-          return { ok: false, exitCode: 77, stdout: '', stderr: '[nova-studio] bound allocation refused\n' };
+          return { ok: false, exitCode: 77, stdout: '', stderr: '[stelaxis] bound allocation refused\n' };
         },
       },
     });
@@ -4234,7 +4242,7 @@ describe('P16 verified account-bound Colab allocation', () => {
     ['unrecognized-session', 77, 0], ['second-assignment', 78, 1],
   ] as const)('guarded WSL CLI fixture %s', (mode, exitCode, assignments) => {
     const fixture = path.resolve(__dirname, 'fixtures', 'bound_allocation_stub.py');
-    const guard = path.resolve(__dirname, '..', 'scripts', 'nova_bound_alloc.py');
+    const guard = path.resolve(__dirname, '..', 'scripts', 'stelaxis_bound_alloc.py');
     const python = process.platform === 'win32' ? 'python.exe' : 'python3';
     const result = spawnSync(python, ['-I', '-B', '-S', fixture, guard, mode], { encoding: 'utf8', timeout: 8_000 });
     expect(result.error).toBeUndefined();

@@ -1,6 +1,6 @@
 import React, { useEffect } from 'react';
 import { AlertTriangle, Check, ChevronLeft, ChevronRight, Image as ImageIcon } from 'lucide-react';
-import { Badge, Button, InspectorDrawer, isTopOverlay, Textarea } from '@nova/ui';
+import { Badge, Button, InspectorDrawer, isTopOverlay, Textarea } from '@stelaxis/ui';
 
 export type CaptionStatus = 'ok' | 'empty' | 'missing' | 'read_error';
 
@@ -141,7 +141,7 @@ export const CaptionInspectorDrawer: React.FC<CaptionInspectorDrawerProps> = ({
         <div ref={shortcutContent} className="space-y-4">
           <div className="rounded-xl bg-black/5 overflow-hidden flex items-center justify-center min-h-[140px]">
             {isImageCorrupted ? (
-              <div className="py-10 flex flex-col items-center gap-1.5 text-xs px-3 text-center" style={{ color: 'var(--nova-red)' }}>
+              <div className="py-10 flex flex-col items-center gap-1.5 text-xs px-3 text-center" style={{ color: 'var(--stelaxis-red)' }}>
                 <ImageIcon className="w-6 h-6 opacity-70" />
                 <span>{item.corruptedReason || '图片损坏或无法解析'}</span>
               </div>
@@ -154,7 +154,7 @@ export const CaptionInspectorDrawer: React.FC<CaptionInspectorDrawerProps> = ({
             <Button variant="secondary" size="sm" disabled={!canStep} onClick={() => onStep(-1)}>
               <ChevronLeft className="w-3.5 h-3.5" />上一张
             </Button>
-            <span className="text-[11px]" style={{ color: 'var(--nova-text-muted)' }}>方向键 ← / → 切图</span>
+            <span className="text-[11px]" style={{ color: 'var(--stelaxis-text-muted)' }}>方向键 ← / → 切图</span>
             <Button variant="secondary" size="sm" disabled={!canStep} onClick={() => onStep(1)}>
               下一张<ChevronRight className="w-3.5 h-3.5" />
             </Button>
@@ -167,7 +167,7 @@ export const CaptionInspectorDrawer: React.FC<CaptionInspectorDrawerProps> = ({
               style={{
                 background: 'rgba(255,59,48,0.10)',
                 borderColor: 'rgba(255,59,48,0.35)',
-                color: 'var(--nova-red)',
+                color: 'var(--stelaxis-red)',
               }}
               className="rounded-xl border p-3 text-xs space-y-1.5"
             >
@@ -176,7 +176,7 @@ export const CaptionInspectorDrawer: React.FC<CaptionInspectorDrawerProps> = ({
                 <span>标注文件非有效 UTF-8 / 读取失败，已锁定只读以保护原件</span>
               </div>
               <div className="leading-relaxed break-words">{formatCaptionErrorReason(item)}</div>
-              <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]" style={{ color: 'var(--nova-text-secondary)' }}>
+              <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]" style={{ color: 'var(--stelaxis-text-secondary)' }}>
                 <span>请先修复原文件编码或磁盘读取错误后再刷新编辑</span>
                 {item.captionErrorCode ? <Badge tone="danger" className="font-mono text-[10px]">{item.captionErrorCode}</Badge> : null}
               </div>
@@ -195,11 +195,11 @@ export const CaptionInspectorDrawer: React.FC<CaptionInspectorDrawerProps> = ({
               ) : null}
             </div>
             {status === 'missing' ? (
-              <p className="text-[11px]" style={{ color: 'var(--nova-text-muted)' }}>
+              <p className="text-[11px]" style={{ color: 'var(--stelaxis-text-muted)' }}>
                 未找到对应 .txt 文件，输入后点击保存将自动新建标注文件。
               </p>
             ) : status === 'empty' ? (
-              <p className="text-[11px]" style={{ color: 'var(--nova-text-muted)' }}>
+              <p className="text-[11px]" style={{ color: 'var(--stelaxis-text-muted)' }}>
                 当前为合法 0 字节或纯空白 UTF-8 文件，可直接编辑并保存。
               </p>
             ) : null}

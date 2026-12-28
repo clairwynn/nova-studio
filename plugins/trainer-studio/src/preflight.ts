@@ -6,7 +6,7 @@ import {
   type ComputeProvider, type ComputeSession, type DatasetProvider, type DatasetRecord,
   type GpuTier, type ModelProfile, type PluginContext, type RemoteTrainContext,
   type StorageCloudProvider, type TrainingEngine, type TrainJobSpec,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { readDatasetHealth, resolveEngineProfile, type DatasetHealthSummary } from './datasetHealth.js';
 import { CONTROL_CHAR_RE, validateStartExtraConfig, validateStartTopLevelFields } from './fieldGuards.js';
 import { checkTokenAccessPreflight, DEFAULT_SOURCE_CHECK_TIMEOUT_MS, redactSecretText } from './preflightAuth.js';
@@ -26,9 +26,9 @@ export const SMOKE_UNSUPPORTED_CODE = 'SMOKE_UNSUPPORTED';
 export const DISABLE_SMOKE_ACTION: Readonly<PreflightActionHint> = Object.freeze({ kind: 'disable_smoke', label: '关闭冒烟并重试' });
 const GPU_TIER_SET: ReadonlySet<string> = new Set(VALID_GPU_TIERS);
 const VRAM_CONFLICT_IDS: ReadonlySet<string> = new Set(['vram-hardware-insufficient', 'vram-budget-exceeded', 'vram-budget-warning']);
-const UNSUPPORTED_CAP_ENV_RE = /\bNOVA_SMOKE_CAPABILITY\s*=\s*['"]?unsupported['"]?/i;
+const UNSUPPORTED_CAP_ENV_RE = /\bSTELAXIS_SMOKE_CAPABILITY\s*=\s*['"]?unsupported['"]?/i;
 const UNSUPPORTED_JSON_REC_RE = /["']kind["']\s*:\s*["']unsupported["']|["']status["']\s*:\s*["']unsupported["']/i;
-const ONE_STEP_MARKER_RE = /["']kind["']\s*:\s*["']one_step_train["']|\bNOVA_SMOKE_CAPABILITY\s*=\s*['"]?one_step_train['"]?/i;
+const ONE_STEP_MARKER_RE = /["']kind["']\s*:\s*["']one_step_train["']|\bSTELAXIS_SMOKE_CAPABILITY\s*=\s*['"]?one_step_train['"]?/i;
 const SCRIPT_REASON_RE = /["']reason["']\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/;
 const TOP_CONFIG_KEYS: readonly string[] = [
   'steps', 'learningRate', 'loraRank', 'resolution', 'batchSize', 'gradAccum', 'saveEvery',

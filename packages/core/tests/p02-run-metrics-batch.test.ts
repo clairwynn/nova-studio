@@ -1,32 +1,32 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { MAX_LOSS_HISTORY_POINTS, type LossHistoryPoint, type RunRecord } from '@nova/plugin-sdk';
+import { MAX_LOSS_HISTORY_POINTS, type LossHistoryPoint, type RunRecord } from '@stelaxis/plugin-sdk';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   appendLossHistoryPoints,
   EventBus,
   mergeRunMetrics,
-  NovaDatabase,
+  StelaxisDatabase,
   RunOrchestrator,
 } from '../src/index.js';
 
 const tmpDirs: string[] = [];
-const openDbs: NovaDatabase[] = [];
+const openDbs: StelaxisDatabase[] = [];
 
 function makeDbPath(name: string): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-p02-metrics-batch-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-p02-metrics-batch-'));
   tmpDirs.push(dir);
   return path.join(dir, name);
 }
 
-function openDb(dbPath: string): NovaDatabase {
-  const db = new NovaDatabase(dbPath);
+function openDb(dbPath: string): StelaxisDatabase {
+  const db = new StelaxisDatabase(dbPath);
   openDbs.push(db);
   return db;
 }
 
-function closeDb(db: NovaDatabase): void {
+function closeDb(db: StelaxisDatabase): void {
   const idx = openDbs.indexOf(db);
   if (idx >= 0) openDbs.splice(idx, 1);
   db.close();

@@ -1,5 +1,5 @@
-import type { PluginManifest, PluginServerModule } from '@nova/plugin-sdk';
-import type { NovaDatabase } from '../db/database.js';
+import type { PluginManifest, PluginServerModule } from '@stelaxis/plugin-sdk';
+import type { StelaxisDatabase } from '../db/database.js';
 import {
   SETTINGS_SCHEMA_VERSION_KEY,
   type CommitMigratedSettingsParams,
@@ -40,7 +40,7 @@ export interface SettingsMigrationResult {
 export interface RunSettingsMigrationParams {
   manifest: PluginManifest;
   pluginMod: PluginServerModule | null;
-  storage: NovaDatabase;
+  storage: StelaxisDatabase;
   events: Pick<EventBus, 'emit'>;
   timeoutMs?: number;
 }
@@ -140,7 +140,7 @@ function countEffectiveSettingKeys(record: Record<string, unknown>): number {
 }
 
 function commitMigrationSafely(
-  storage: NovaDatabase,
+  storage: StelaxisDatabase,
   pluginId: string,
   params: CommitMigratedSettingsParams,
 ): CommitMigratedSettingsResult {

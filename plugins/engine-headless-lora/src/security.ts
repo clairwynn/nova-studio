@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { PluginContext } from '@nova/plugin-sdk';
+import type { PluginContext } from '@stelaxis/plugin-sdk';
 import { validateRepoUrl } from './repoUrlGuard.js';
 
 export { validateRepoUrl };

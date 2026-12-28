@@ -5,7 +5,7 @@ import type {
   ModelAssetSource,
   ModelProfile,
   PluginContext,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { createAssetDownloadTracker, sanitizeDownloadText } from './assetDownloadProgress.js';
 import type { AssetPrepSummary } from './preflightTypes.js';
 import { isTrainingModelSourceActive, UNAVAILABLE_TRAINING_FAVORITE, type TrainingModelSource } from './trainingModelSource.js';

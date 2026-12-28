@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { Button, Card, CardContent, CardHeader, CardTitle } from '@nova/ui';
-import type { PluginClientHost, PluginClientModule } from '@nova/plugin-sdk';
+import { Button, Card, CardContent, CardHeader, CardTitle } from '@stelaxis/ui';
+import type { PluginClientHost, PluginClientModule } from '@stelaxis/plugin-sdk';
 
 function Page({ host, pluginId }: { host: PluginClientHost; pluginId: string }) {
   const [status, setStatus] = useState('');

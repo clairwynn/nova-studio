@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { ChevronDown, Cloud, FolderOpen } from 'lucide-react';
-import { Badge, InfoTooltip, Input, Switch } from '@nova/ui';
+import { Badge, InfoTooltip, Input, Switch } from '@stelaxis/ui';
 import type { CloudModelOption, LocalLoraEntry, LocalWorkflowEntry } from './comfyTypes.js';
 
 export interface ComfyLocalAssetsDrawerProps {
@@ -47,8 +47,8 @@ export const ComfyLocalAssetsDrawer: React.FC<ComfyLocalAssetsDrawerProps> = ({
   return (
     <div className="space-y-4">
       {/* Collapsible Read-Only Local Assets Drawer */}
-      <div style={{ borderColor: 'var(--nova-border)' }} className="rounded-xl border overflow-hidden">
-        <div style={{ background: 'var(--nova-surface)' }} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+      <div style={{ borderColor: 'var(--stelaxis-border)' }} className="rounded-xl border overflow-hidden">
+        <div style={{ background: 'var(--stelaxis-surface)' }} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
           <div className="flex items-center gap-2">
             <button type="button" aria-expanded={assetsOpen} onClick={() => setAssetsOpen((v) => !v)}
               className="flex cursor-pointer items-center gap-2 rounded-md text-xs font-medium">
@@ -58,13 +58,13 @@ export const ComfyLocalAssetsDrawer: React.FC<ComfyLocalAssetsDrawerProps> = ({
             </button>
             <InfoTooltip content="读取本机工作流和 LoRA，可选择要同步到云端的文件。" />
           </div>
-          <span className="text-xs tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}>
+          <span className="text-xs tabular-nums" style={{ color: 'var(--stelaxis-text-secondary)' }}>
             {selectedWorkflows.length}/{workflows.length} 工作流 · {selectedLoras.length}/{loras.length} LoRA
           </span>
         </div>
 
         {assetsOpen ? (
-          <div style={{ borderColor: 'var(--nova-border)' }} className="p-3.5 border-t space-y-3">
+          <div style={{ borderColor: 'var(--stelaxis-border)' }} className="p-3.5 border-t space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1.5 min-w-0">
                 <div className="flex items-center justify-between gap-2 text-xs">
@@ -77,7 +77,7 @@ export const ComfyLocalAssetsDrawer: React.FC<ComfyLocalAssetsDrawerProps> = ({
                           selectedWorkflows.length === workflows.length ? [] : workflows.map((w) => w.relPath),
                         )
                       }
-                      style={{ color: 'var(--nova-accent)' }}
+                      style={{ color: 'var(--stelaxis-accent)' }}
                       className="text-[11px] cursor-pointer"
                     >
                       {selectedWorkflows.length === workflows.length ? '清空' : '全选'}
@@ -85,7 +85,7 @@ export const ComfyLocalAssetsDrawer: React.FC<ComfyLocalAssetsDrawerProps> = ({
                   ) : null}
                 </div>
                 {workflows.length === 0 ? (
-                  <div className="text-[11px] py-2" style={{ color: 'var(--nova-text-muted)' }}>
+                  <div className="text-[11px] py-2" style={{ color: 'var(--stelaxis-text-muted)' }}>
                     未发现本地 .json 工作流
                   </div>
                 ) : (
@@ -93,7 +93,7 @@ export const ComfyLocalAssetsDrawer: React.FC<ComfyLocalAssetsDrawerProps> = ({
                     {workflows.map((wf) => (
                       <label
                         key={wf.relPath}
-                        className="flex items-center gap-2 text-xs px-2 py-1 rounded-lg hover:bg-[var(--nova-surface-hover)] cursor-pointer min-w-0"
+                        className="flex items-center gap-2 text-xs px-2 py-1 rounded-lg hover:bg-[var(--stelaxis-surface-hover)] cursor-pointer min-w-0"
                       >
                         <input
                           type="checkbox"
@@ -118,7 +118,7 @@ export const ComfyLocalAssetsDrawer: React.FC<ComfyLocalAssetsDrawerProps> = ({
                           selectedLoras.length === loras.length ? [] : loras.map((l) => l.relPath),
                         )
                       }
-                      style={{ color: 'var(--nova-accent)' }}
+                      style={{ color: 'var(--stelaxis-accent)' }}
                       className="text-[11px] cursor-pointer"
                     >
                       {selectedLoras.length === loras.length ? '清空' : '全选'}
@@ -126,7 +126,7 @@ export const ComfyLocalAssetsDrawer: React.FC<ComfyLocalAssetsDrawerProps> = ({
                   ) : null}
                 </div>
                 {loras.length === 0 ? (
-                  <div className="text-[11px] py-2" style={{ color: 'var(--nova-text-muted)' }}>
+                  <div className="text-[11px] py-2" style={{ color: 'var(--stelaxis-text-muted)' }}>
                     暂无本地 LoRA 权重
                   </div>
                 ) : (
@@ -134,7 +134,7 @@ export const ComfyLocalAssetsDrawer: React.FC<ComfyLocalAssetsDrawerProps> = ({
                     {loras.map((lora) => (
                       <label
                         key={lora.relPath}
-                        className="flex items-center justify-between gap-2 text-xs px-2 py-1 rounded-lg hover:bg-[var(--nova-surface-hover)] cursor-pointer min-w-0"
+                        className="flex items-center justify-between gap-2 text-xs px-2 py-1 rounded-lg hover:bg-[var(--stelaxis-surface-hover)] cursor-pointer min-w-0"
                       >
                         <span className="flex items-center gap-2 min-w-0">
                           <input
@@ -144,7 +144,7 @@ export const ComfyLocalAssetsDrawer: React.FC<ComfyLocalAssetsDrawerProps> = ({
                           />
                           <span className="min-w-0 select-text whitespace-pre-wrap font-mono text-xs [overflow-wrap:anywhere]">{lora.relPath}</span>
                         </span>
-                        <span className="tabular-nums text-[11px] shrink-0" style={{ color: 'var(--nova-text-muted)' }}>
+                        <span className="tabular-nums text-[11px] shrink-0" style={{ color: 'var(--stelaxis-text-muted)' }}>
                           {lora.sizeMb} MB
                         </span>
                       </label>
@@ -155,7 +155,7 @@ export const ComfyLocalAssetsDrawer: React.FC<ComfyLocalAssetsDrawerProps> = ({
             </div>
 
             {supportsStorageMount ? (
-              <div style={{ borderColor: 'var(--nova-border)' }} className="pt-2.5 border-t flex flex-wrap items-center justify-between gap-3">
+              <div style={{ borderColor: 'var(--stelaxis-border)' }} className="pt-2.5 border-t flex flex-wrap items-center justify-between gap-3">
                 <Switch checked={useDrive} onChange={onChangeUseDrive} label="挂载云盘保存生图输出" />
                 {useDrive ? (
                   <Input
@@ -175,7 +175,7 @@ export const ComfyLocalAssetsDrawer: React.FC<ComfyLocalAssetsDrawerProps> = ({
       {hasStorageCloud ? (
         <div className="space-y-2">
           <div className="flex items-center gap-1.5">
-            <Cloud className="w-3.5 h-3.5" style={{ color: 'var(--nova-accent)' }} />
+            <Cloud className="w-3.5 h-3.5" style={{ color: 'var(--stelaxis-accent)' }} />
             <span className="text-xs font-semibold">云端直下底模</span>
             <InfoTooltip content="通过云端存储插件将选中底模直下至云端 ComfyUI/models" />
           </div>
@@ -186,8 +186,8 @@ export const ComfyLocalAssetsDrawer: React.FC<ComfyLocalAssetsDrawerProps> = ({
                 <label
                   key={opt.id}
                   style={{
-                    background: checked ? 'var(--nova-accent-soft)' : 'var(--nova-surface)',
-                    borderColor: checked ? 'var(--nova-accent)' : 'var(--nova-border)',
+                    background: checked ? 'var(--stelaxis-accent-soft)' : 'var(--stelaxis-surface)',
+                    borderColor: checked ? 'var(--stelaxis-accent)' : 'var(--stelaxis-border)',
                   }}
                   className="flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs cursor-pointer min-w-0"
                 >

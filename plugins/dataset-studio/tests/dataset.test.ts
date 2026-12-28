@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { NovaEvent, PluginContext, PluginRouteDefinition } from '@nova/plugin-sdk';
+import type { StelaxisEvent, PluginContext, PluginRouteDefinition } from '@stelaxis/plugin-sdk';
 import {
   classifyAspectBucket,
   getDatasetHealthCached,
@@ -36,7 +36,7 @@ const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const tmpDirs: string[] = [];
 
 function makeTmp(): string {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-ds-test-'));
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-ds-test-'));
   tmpDirs.push(d);
   return d;
 }
@@ -207,9 +207,9 @@ describe('dataset-studio safety & NTFS junction invariants', () => {
     }
     if (fileLinkCreated) {
       expect(() => writeCaptionAtomically(dsDir, capLink, 'hacked')).toThrow(UnsafeCaptionPathError);
-      const dry = runCaptionBatch(dsDir, { action: 'prepend_trigger', triggerWord: 'nova', dryRun: true });
+      const dry = runCaptionBatch(dsDir, { action: 'prepend_trigger', triggerWord: 'stelaxis', dryRun: true });
       expect(dry.skippedUnsafeFiles).toContain('ok.png');
-      expect(() => runCaptionBatch(dsDir, { action: 'prepend_trigger', triggerWord: 'nova', dryRun: false })).toThrow(UnsafeCaptionPathError);
+      expect(() => runCaptionBatch(dsDir, { action: 'prepend_trigger', triggerWord: 'stelaxis', dryRun: false })).toThrow(UnsafeCaptionPathError);
       expect(fs.readFileSync(secretTxt, 'utf8')).toBe('do-not-touch');
     }
   });
@@ -294,16 +294,16 @@ describe('captionBatch (validation, dedup, exact replace, dryRun, undo)', () => 
     expect(CaptionBatchPayloadSchema.safeParse({ action: 'replace', find: '' }).success).toBe(false);
     expect(CaptionBatchPayloadSchema.safeParse({ action: 'prepend_trigger', triggerWord: 'x', extra: 1 }).success).toBe(false);
 
-    expect(transformCaptionTokens('1girl, nova_style, studio, nova_style', { action: 'prepend_trigger', triggerWord: 'nova_style' }).text)
-      .toBe('nova_style, 1girl, studio');
-    expect(transformCaptionTokens('nova_style，blue sky, BLUE SKY, white dress', { action: 'prepend_trigger', triggerWord: 'nova_style' }).text)
-      .toBe('nova_style, blue sky, white dress');
+    expect(transformCaptionTokens('1girl, stelaxis_style, studio, stelaxis_style', { action: 'prepend_trigger', triggerWord: 'stelaxis_style' }).text)
+      .toBe('stelaxis_style, 1girl, studio');
+    expect(transformCaptionTokens('stelaxis_style，blue sky, BLUE SKY, white dress', { action: 'prepend_trigger', triggerWord: 'stelaxis_style' }).text)
+      .toBe('stelaxis_style, blue sky, white dress');
     expect(transformCaptionTokens('clean_tag, warm light', { action: 'append_trigger', triggerWord: 'end_tag' }).text)
       .toBe('clean_tag, warm light, end_tag');
     const subRes = transformCaptionTokens('old_style_prefix, portrait, old_tag_v2, outdoor', { action: 'replace', find: 'old_tag', replaceWith: 'new_tag' });
     expect(subRes.changed).toBe(false);
     expect(subRes.text).toBe('old_style_prefix, portrait, old_tag_v2, outdoor');
-    expect(transformCaptionTokens(null, { action: 'create_missing', triggerWord: 'nova_style' }).text).toBe('nova_style');
+    expect(transformCaptionTokens(null, { action: 'create_missing', triggerWord: 'stelaxis_style' }).text).toBe('stelaxis_style');
   });
 
   it('previews at most 5 diffs with zero disk writes on dryRun, applies idempotently, and restores via undo snapshot', () => {
@@ -313,19 +313,19 @@ describe('captionBatch (validation, dedup, exact replace, dryRun, undo)', () => 
       if (i <= 6) fs.writeFileSync(path.join(dir, `img_${i}.txt`), `tag_${i}`, 'utf8');
     }
     const undo = createCaptionUndoStore();
-    const dry = runCaptionBatch(dir, { action: 'prepend_trigger', triggerWord: 'nova_style', dryRun: true }, undo);
+    const dry = runCaptionBatch(dir, { action: 'prepend_trigger', triggerWord: 'stelaxis_style', dryRun: true }, undo);
     expect(dry.affectedCount).toBe(7);
     expect(dry.previews.length).toBe(5);
     expect(fs.readFileSync(path.join(dir, 'img_1.txt'), 'utf8')).toBe('tag_1');
     expect(fs.existsSync(path.join(dir, 'img_7.txt'))).toBe(false);
 
-    const applied = runCaptionBatch(dir, { action: 'prepend_trigger', triggerWord: 'nova_style', dryRun: false }, undo);
+    const applied = runCaptionBatch(dir, { action: 'prepend_trigger', triggerWord: 'stelaxis_style', dryRun: false }, undo);
     expect(applied.affectedCount).toBe(7);
     expect(applied.undoAvailable).toBe(true);
-    expect(fs.readFileSync(path.join(dir, 'img_1.txt'), 'utf8')).toBe('nova_style, tag_1');
-    expect(fs.readFileSync(path.join(dir, 'img_7.txt'), 'utf8')).toBe('nova_style');
+    expect(fs.readFileSync(path.join(dir, 'img_1.txt'), 'utf8')).toBe('stelaxis_style, tag_1');
+    expect(fs.readFileSync(path.join(dir, 'img_7.txt'), 'utf8')).toBe('stelaxis_style');
 
-    const second = runCaptionBatch(dir, { action: 'prepend_trigger', triggerWord: 'nova_style', dryRun: false }, undo);
+    const second = runCaptionBatch(dir, { action: 'prepend_trigger', triggerWord: 'stelaxis_style', dryRun: false }, undo);
     expect(second.affectedCount).toBe(0);
 
     const restored = undoLastCaptionBatch(dir, undo);
@@ -343,7 +343,7 @@ describe('dedupe (exact SHA-256 + near-duplicate grouping)', () => {
     const base = makePng(64, 64, { pixelFn: grad });
     fs.writeFileSync(path.join(dir, 'dup_exact_a.png'), base);
     fs.writeFileSync(path.join(dir, 'dup_exact_b.png'), base);
-    fs.writeFileSync(path.join(dir, 'near_meta_copy.png'), makePng(64, 64, { pixelFn: grad, extraText: { key: 'Software', value: 'NovaTest' } }));
+    fs.writeFileSync(path.join(dir, 'near_meta_copy.png'), makePng(64, 64, { pixelFn: grad, extraText: { key: 'Software', value: 'StelaxisTest' } }));
     fs.writeFileSync(path.join(dir, 'near_1px_tweaked.png'), makePng(64, 64, { pixelFn: (x, y) => (x === 10 && y === 10 ? [41, 40, 40] : grad(x, y)) }));
     fs.writeFileSync(path.join(dir, 'distinct_control.png'), makePng(64, 64, { pixelFn: (_x, y) => (y % 8 < 4 ? [250, 20, 20] : [10, 10, 250]) }));
 
@@ -368,16 +368,16 @@ describe('dataset-studio server routes & DatasetProvider.getDatasetHealth', () =
     fs.writeFileSync(path.join(dsDir, 'a.txt'), 'portrait', 'utf8');
 
     const routes = new Map<string, PluginRouteDefinition>();
-    const emitted: NovaEvent[] = [];
+    const emitted: StelaxisEvent[] = [];
     let getHealth: ((id: string) => Promise<DatasetHealthReport | null>) | null = null;
     const ctx = {
-      pluginId: 'nova.dataset-studio',
+      pluginId: 'stelaxis.dataset-studio',
       manifest: {} as PluginContext['manifest'],
       rootDir: appData,
       dataDir: path.join(appData, 'data'),
       appDataRoot: appData,
       logger: { info: () => {}, warn: () => {}, error: () => {} },
-      events: { emit: (ev: NovaEvent) => { emitted.push(ev); }, on: () => ({ dispose: () => {} }) },
+      events: { emit: (ev: StelaxisEvent) => { emitted.push(ev); }, on: () => ({ dispose: () => {} }) },
       settings: { getAll: () => ({}), get: <T,>(_k: string, fb?: T) => fb as T, set: () => {}, getCore: <T,>(_k: string, fb?: T) => fb as T },
       registry: {
         registerDatasetProvider: (p: { getDatasetHealth?: (id: string) => Promise<DatasetHealthReport | null> }) => {
@@ -400,25 +400,25 @@ describe('dataset-studio server routes & DatasetProvider.getDatasetHealth', () =
     });
     const h1 = await routes.get('GET /:name/health')!.handler(makeReq({ name: 'demo_ds' }));
     const h2 = await routes.get('GET /:name/health')!.handler(makeReq({ name: 'demo_ds' }));
-    expect(h1.headers?.['X-Nova-Cache']).toBe('MISS');
-    expect(h2.headers?.['X-Nova-Cache']).toBe('HIT');
+    expect(h1.headers?.['X-Stelaxis-Cache']).toBe('MISS');
+    expect(h2.headers?.['X-Stelaxis-Cache']).toBe('HIT');
 
     const healthFromProvider = await getHealth!('demo_ds');
     expect(healthFromProvider?.readyForTraining).toBe(true);
 
-    const dryRes = await routes.get('POST /:name/captions/batch')!.handler(makeReq({ name: 'demo_ds' }, { action: 'prepend_trigger', triggerWord: 'nova', dryRun: true }));
+    const dryRes = await routes.get('POST /:name/captions/batch')!.handler(makeReq({ name: 'demo_ds' }, { action: 'prepend_trigger', triggerWord: 'stelaxis', dryRun: true }));
     expect(dryRes.body).toMatchObject({ ok: true, dryRun: true, affectedCount: 1 });
-    const applyRes = await routes.get('POST /:name/captions/batch')!.handler(makeReq({ name: 'demo_ds' }, { action: 'prepend_trigger', triggerWord: 'nova', dryRun: false }));
+    const applyRes = await routes.get('POST /:name/captions/batch')!.handler(makeReq({ name: 'demo_ds' }, { action: 'prepend_trigger', triggerWord: 'stelaxis', dryRun: false }));
     expect(applyRes.body).toMatchObject({ ok: true, dryRun: false, affectedCount: 1, undoAvailable: true });
-    expect(fs.readFileSync(path.join(dsDir, 'a.txt'), 'utf8')).toBe('nova, portrait');
+    expect(fs.readFileSync(path.join(dsDir, 'a.txt'), 'utf8')).toBe('stelaxis, portrait');
     const undoRes = await routes.get('POST /:name/captions/undo')!.handler(makeReq({ name: 'demo_ds' }, {}));
     expect(undoRes.body).toMatchObject({ ok: true, restoredCount: 1, undoAvailable: false });
     expect(fs.readFileSync(path.join(dsDir, 'a.txt'), 'utf8')).toBe('portrait');
     const h3 = await routes.get('GET /:name/health')!.handler(makeReq({ name: 'demo_ds' }));
-    expect(h3.headers?.['X-Nova-Cache']).toBe('MISS');
+    expect(h3.headers?.['X-Stelaxis-Cache']).toBe('MISS');
 
     const readyRes = await routes.get('POST /:name/ready-for-train')!.handler(makeReq({ name: 'demo_ds' }));
-    expect(readyRes.body).toMatchObject({ ok: true, datasetId: 'demo_ds', targetPath: '/p/nova.trainer-studio?dataset=demo_ds' });
+    expect(readyRes.body).toMatchObject({ ok: true, datasetId: 'demo_ds', targetPath: '/p/stelaxis.trainer-studio?dataset=demo_ds' });
     expect(emitted).toContainEqual({ type: 'dataset.ready_for_train', datasetId: 'demo_ds', datasetName: 'demo_ds' });
 
     const dedupeRes = await routes.get('POST /:name/dedupe')!.handler(makeReq({ name: 'demo_ds' }, {}));
@@ -428,15 +428,15 @@ describe('dataset-studio server routes & DatasetProvider.getDatasetHealth', () =
 
 function createRouteTestCtx(appData: string, getDatasetRoot?: () => string) {
   const routes = new Map<string, PluginRouteDefinition>();
-  const emitted: NovaEvent[] = [];
+  const emitted: StelaxisEvent[] = [];
   const ctx = {
-    pluginId: 'nova.dataset-studio',
+    pluginId: 'stelaxis.dataset-studio',
     manifest: {} as PluginContext['manifest'],
     rootDir: appData,
     dataDir: path.join(appData, 'data'),
     appDataRoot: appData,
     logger: { info: () => {}, warn: () => {}, error: () => {} },
-    events: { emit: (ev: NovaEvent) => { emitted.push(ev); }, on: () => ({ dispose: () => {} }) },
+    events: { emit: (ev: StelaxisEvent) => { emitted.push(ev); }, on: () => ({ dispose: () => {} }) },
     settings: {
       getAll: () => ({}), get: <T,>(key: string, fb?: T) => (key === 'datasetsDir' ? getDatasetRoot?.() ?? fb : fb) as T,
       set: () => {}, getCore: <T,>(_k: string, fb?: T) => fb as T,
@@ -471,7 +471,7 @@ describe('P18 dataset deletion identity', () => {
     return record!.deleteTag;
   }
 
-  const browserHeaders = (tag?: string) => ({ 'x-nova-plugin-activation': '1', ...(tag && { 'if-match': `"${tag}"` }) });
+  const browserHeaders = (tag?: string) => ({ 'x-stelaxis-plugin-activation': '1', ...(tag && { 'if-match': `"${tag}"` }) });
 
   it('preserves a same-name real directory after the approved junction was replaced and unlinks a verified junction', async () => {
     const appData = makeTmp();
@@ -577,7 +577,7 @@ describe('captionBatch & undo integrity (0022 regressions)', () => {
 
       const undo = createCaptionUndoStore();
       const res = await withSimulatedReadError(aTxt, errCode, 1, () =>
-        runCaptionBatch(dir, { action: 'prepend_trigger', triggerWord: 'nova', dryRun: false }, undo),
+        runCaptionBatch(dir, { action: 'prepend_trigger', triggerWord: 'stelaxis', dryRun: false }, undo),
       );
       expect(res.hits, errCode).toBe(1);
       expect(res.error, errCode).toBeDefined();
@@ -589,11 +589,11 @@ describe('captionBatch & undo integrity (0022 regressions)', () => {
       expect(fs.readFileSync(aTxt, 'utf8'), errCode).toBe('valid_a');
 
       // Once read error clears, genuine ENOENT (c.txt) is still treated as missing and normal undo works
-      const applied = runCaptionBatch(dir, { action: 'prepend_trigger', triggerWord: 'nova', dryRun: false }, undo);
+      const applied = runCaptionBatch(dir, { action: 'prepend_trigger', triggerWord: 'stelaxis', dryRun: false }, undo);
       expect(applied.affectedCount, errCode).toBe(3);
-      expect(fs.readFileSync(aTxt, 'utf8'), errCode).toBe('nova, valid_a');
-      expect(fs.readFileSync(bTxt, 'utf8'), errCode).toBe('nova, valid_b');
-      expect(fs.readFileSync(cTxt, 'utf8'), errCode).toBe('nova');
+      expect(fs.readFileSync(aTxt, 'utf8'), errCode).toBe('stelaxis, valid_a');
+      expect(fs.readFileSync(bTxt, 'utf8'), errCode).toBe('stelaxis, valid_b');
+      expect(fs.readFileSync(cTxt, 'utf8'), errCode).toBe('stelaxis');
       const undone = undoLastCaptionBatch(dir, undo);
       expect(undone?.restoredCount, errCode).toBe(3);
       expect(fs.readFileSync(aTxt, 'utf8'), errCode).toBe('valid_a');
@@ -648,18 +648,18 @@ describe('captionBatch & undo integrity (0022 regressions)', () => {
         name: 'existing caption manually modified',
         mutate: (aTxt) => fs.writeFileSync(aTxt, 'human_edit_a', 'utf8'),
         expectA: 'human_edit_a',
-        expectB: 'nova',
+        expectB: 'stelaxis',
       },
       {
         name: 'batch-created caption manually modified',
         mutate: (_aTxt, bTxt) => fs.writeFileSync(bTxt, 'human_edit_b', 'utf8'),
-        expectA: 'nova, old_a',
+        expectA: 'stelaxis, old_a',
         expectB: 'human_edit_b',
       },
       {
         name: 'batch-created caption deleted after batch',
         mutate: (_aTxt, bTxt) => fs.unlinkSync(bTxt),
-        expectA: 'nova, old_a',
+        expectA: 'stelaxis, old_a',
         expectB: null,
       },
     ];
@@ -672,7 +672,7 @@ describe('captionBatch & undo integrity (0022 regressions)', () => {
       fs.writeFileSync(path.join(dir, 'b.png'), makePng(64, 64));
       fs.writeFileSync(aTxt, 'old_a', 'utf8');
       const undo = createCaptionUndoStore();
-      runCaptionBatch(dir, { action: 'prepend_trigger', triggerWord: 'nova', dryRun: false }, undo);
+      runCaptionBatch(dir, { action: 'prepend_trigger', triggerWord: 'stelaxis', dryRun: false }, undo);
       const beforeSnap = undo.peek(dir);
       sc.mutate(aTxt, bTxt);
 
@@ -692,13 +692,13 @@ describe('captionBatch & undo integrity (0022 regressions)', () => {
     fs.writeFileSync(aTxt, 'old_a', 'utf8');
     fs.writeFileSync(bTxt, 'old_b', 'utf8');
     const undo = createCaptionUndoStore();
-    runCaptionBatch(dir, { action: 'prepend_trigger', triggerWord: 'nova', dryRun: false }, undo);
+    runCaptionBatch(dir, { action: 'prepend_trigger', triggerWord: 'stelaxis', dryRun: false }, undo);
 
     const readErr = await withSimulatedReadError(aTxt, 'EACCES', 1, () => undoLastCaptionBatch(dir, undo));
     expect(readErr.hits).toBe(1);
     expect(readErr.error).toBeDefined();
-    expect(fs.readFileSync(aTxt, 'utf8')).toBe('nova, old_a');
-    expect(fs.readFileSync(bTxt, 'utf8')).toBe('nova, old_b');
+    expect(fs.readFileSync(aTxt, 'utf8')).toBe('stelaxis, old_a');
+    expect(fs.readFileSync(bTxt, 'utf8')).toBe('stelaxis, old_b');
     expect(undo.hasUndo(dir)).toBe(true);
 
     const retried = undoLastCaptionBatch(dir, undo);
@@ -718,7 +718,7 @@ describe('captionBatch & undo integrity (0022 regressions)', () => {
     fs.writeFileSync(aTxt, 'old_a', 'utf8');
     fs.writeFileSync(bTxt, 'old_b', 'utf8');
     const undo = createCaptionUndoStore();
-    runCaptionBatch(dir, { action: 'prepend_trigger', triggerWord: 'nova', dryRun: false }, undo);
+    runCaptionBatch(dir, { action: 'prepend_trigger', triggerWord: 'stelaxis', dryRun: false }, undo);
 
     const origRename = fs.renameSync;
     let renameHits = 0;
@@ -746,7 +746,7 @@ describe('captionBatch & undo integrity (0022 regressions)', () => {
     const cTxt = path.join(dir2, 'c.txt');
     fs.writeFileSync(path.join(dir2, 'c.png'), makePng(64, 64));
     const undo2 = createCaptionUndoStore();
-    runCaptionBatch(dir2, { action: 'prepend_trigger', triggerWord: 'nova', dryRun: false }, undo2);
+    runCaptionBatch(dir2, { action: 'prepend_trigger', triggerWord: 'stelaxis', dryRun: false }, undo2);
     expect(fs.existsSync(cTxt)).toBe(true);
 
     const origUnlink = fs.unlinkSync;
@@ -1227,7 +1227,7 @@ describe('single-caption protection & gallery tri-state (0024 regressions)', () 
 
     // 4. 0023 batch + BOM/CRLF/Emoji + manual BOM mutation 409 conflict + retry still pass
     expect((await call('POST /:name/captions/batch', { name: 'valid_ops' }, {
-      action: 'prepend_trigger', triggerWord: 'nova', dryRun: false,
+      action: 'prepend_trigger', triggerWord: 'stelaxis', dryRun: false,
     })).body).toMatchObject({ ok: true, undoAvailable: true });
     const modifiedBom = fs.readFileSync(bomTxt);
     fs.writeFileSync(bomTxt, Buffer.concat([Buffer.from('efbbbf', 'hex'), modifiedBom]));

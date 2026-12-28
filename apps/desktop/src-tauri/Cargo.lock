@@ -2041,7 +2041,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nova-studio"
+name = "stelaxis"
 version = "3.0.0"
 dependencies = [
  "getrandom 0.4.4",
@@ -2053,6 +2053,7 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-shell",
  "tauri-plugin-single-instance",
+ "winreg",
 ]
 
 [[package]]

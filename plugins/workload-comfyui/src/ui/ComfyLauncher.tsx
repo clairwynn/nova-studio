@@ -1,7 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Loader2, Play } from 'lucide-react';
-import type { GpuTier, ModelAssetSource, RunRecord } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, InfoTooltip, Input, Select } from '@nova/ui';
+import type { GpuTier, ModelAssetSource, RunRecord } from '@stelaxis/plugin-sdk';
+import { Badge, Button, Card, CardContent, InfoTooltip, Input, Select } from '@stelaxis/ui';
 import { ComfyCustomNodesEditor } from './ComfyCustomNodesEditor.js';
 import { ComfyPresetPicker } from './ComfyPresetPicker.js';
 import { ComfyLocalAssetsDrawer } from './ComfyLocalAssetsDrawer.js';
@@ -92,7 +92,7 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
   return (
     <div className="max-w-3xl mx-auto space-y-4">
       {p.meta && !hasCompute ? (
-        <div style={{ background: 'rgba(255,149,0,0.1)', border: '1px solid rgba(255,149,0,0.3)', color: 'var(--nova-amber)' }} className="rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div style={{ background: 'rgba(255,149,0,0.1)', border: '1px solid rgba(255,149,0,0.3)', color: 'var(--stelaxis-amber)' }} className="rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>未启用云端算力插件，暂无法启动云端实例。</span>
@@ -102,7 +102,7 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
       ) : null}
 
       {hasPendingNotice || p.dismissedFailedRun ? (
-        <div style={{ background: 'rgba(255,149,0,0.1)', border: '1px solid rgba(255,149,0,0.3)', color: 'var(--nova-amber)' }} className="rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div style={{ background: 'rgba(255,149,0,0.1)', border: '1px solid rgba(255,149,0,0.3)', color: 'var(--stelaxis-amber)' }} className="rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>
@@ -181,9 +181,9 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
             </div>
 
             {missingReuseSession ? (
-              <p className="text-xs" data-testid="comfy-missing-reuse-session" style={{ color: 'var(--nova-amber)' }}>已选会话「{p.reuseSession}」不可用，请重新选择云端会话。</p>
+              <p className="text-xs" data-testid="comfy-missing-reuse-session" style={{ color: 'var(--stelaxis-amber)' }}>已选会话「{p.reuseSession}」不可用，请重新选择云端会话。</p>
             ) : p.reuseSession ? (
-              <div className="flex items-center gap-1.5 text-xs" style={{ color: 'var(--nova-green)' }}>
+              <div className="flex items-center gap-1.5 text-xs" style={{ color: 'var(--stelaxis-green)' }}>
                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                 <span>已选复用实例「{p.reuseSession}」，直接复用不重开卡</span>
               </div>
@@ -194,7 +194,7 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
                 style={{
                   background: portInvalid ? 'rgba(255,59,48,0.1)' : 'rgba(255,149,0,0.1)',
                   border: `1px solid ${portInvalid ? 'rgba(255,59,48,0.3)' : 'rgba(255,149,0,0.3)'}`,
-                  color: portInvalid ? 'var(--nova-red)' : 'var(--nova-amber)',
+                  color: portInvalid ? 'var(--stelaxis-red)' : 'var(--stelaxis-amber)',
                 }}
                 className="rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
               >
@@ -209,7 +209,7 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
                 ) : null}
               </div>
             ) : p.portCheck?.available && !p.checkingPort ? (
-              <div className="text-[11px] tabular-nums" style={{ color: 'var(--nova-text-muted)' }}>
+              <div className="text-[11px] tabular-nums" style={{ color: 'var(--stelaxis-text-muted)' }}>
                 {p.portCheck.managedByComfy ? `端口 :${p.portCheck.port} 已由当前隧道托管` : `端口 :${p.portCheck.port} 可用`}
               </div>
             ) : null}
@@ -234,7 +234,7 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
           />
 
           {missingAssets ? (
-            <div className="space-y-1.5 text-xs" data-testid="comfy-missing-assets" style={{ color: 'var(--nova-amber)' }}>
+            <div className="space-y-1.5 text-xs" data-testid="comfy-missing-assets" style={{ color: 'var(--stelaxis-amber)' }}>
               <p>已选资产当前不可用，请恢复后刷新，或移除后重新选择。</p>
               {missingLoras.map((file) => (
                 <div key={file} className="flex flex-wrap items-center gap-2">
@@ -251,8 +251,8 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
             </div>
           ) : null}
 
-          <div style={{ borderColor: 'var(--nova-border)' }} className="pt-3 border-t flex flex-wrap items-center justify-between gap-3">
-            <span className="text-xs tabular-nums" style={{ color: disabledHint ? 'var(--nova-amber)' : 'var(--nova-text-muted)' }}>
+          <div style={{ borderColor: 'var(--stelaxis-border)' }} className="pt-3 border-t flex flex-wrap items-center justify-between gap-3">
+            <span className="text-xs tabular-nums" style={{ color: disabledHint ? 'var(--stelaxis-amber)' : 'var(--stelaxis-text-muted)' }}>
               {disabledHint ?? (p.reuseSession ? `复用 ${p.reuseSession} · :${p.localPort}` : `${p.hardware} · :${p.localPort}`)}
             </span>
             <Button type="button" variant="primary" size="lg" data-testid="btn-comfy-start" disabled={!canStart} onClick={handleLaunch}>

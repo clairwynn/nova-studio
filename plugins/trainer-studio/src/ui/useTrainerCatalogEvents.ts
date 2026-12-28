@@ -1,5 +1,5 @@
 import { useEffect, useRef, type MutableRefObject } from 'react';
-import type { PluginClientHost } from '@nova/plugin-sdk';
+import type { PluginClientHost } from '@stelaxis/plugin-sdk';
 import { getRunMetrics } from './monitorTypes.js';
 
 export function useTrainerCatalogEvents(

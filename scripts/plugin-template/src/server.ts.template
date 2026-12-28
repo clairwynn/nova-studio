@@ -1,4 +1,4 @@
-import type { PluginServerModule } from '@nova/plugin-sdk';
+import type { PluginServerModule } from '@stelaxis/plugin-sdk';
 
 export default {
   activate(ctx) {

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { PluginClientHost } from '@nova/plugin-sdk';
+import type { PluginClientHost } from '@stelaxis/plugin-sdk';
 import { datasetSelectionKey, type TrainerDraft } from './trainerDraft.js';
 
 export interface DraftCostInputs {
@@ -41,7 +41,7 @@ export function useTrainerDraftEstimate(host: PluginClientHost) {
   useEffect(() => () => pending.current?.abort(), []);
 
   async function reestimate(source: TrainerDraft, inputs: DraftCostInputs): Promise<void> {
-    if (pending.current || host.isPluginActive?.('nova.trainer-studio') === false) return;
+    if (pending.current || host.isPluginActive?.('stelaxis.trainer-studio') === false) return;
     const { draft } = source;
     const values = [...inputs.learningRates, ...inputs.loraRanks, ...inputs.stepsList];
     if (!inputs.datasetKey || !inputs.learningRates.length || !inputs.loraRanks.length || !inputs.stepsList.length
@@ -58,12 +58,12 @@ export function useTrainerDraftEstimate(host: PluginClientHost) {
     setBusy(true);
     try {
       const result = await host.fetchJson<{ estimatedCu: number; conflicts?: Array<{ severity?: string }> }>(
-        '/api/plugins/nova.trainer-studio/estimate',
+        '/api/plugins/stelaxis.trainer-studio/estimate',
         { method: 'POST', signal: controller.signal, body: JSON.stringify({
           engineId: draft.engineId, profileId: draft.profileId, recipeId: draft.recipeId, hardware: inputs.hardware ?? draft.hardware, highMem: inputs.highMem ?? draft.highMem, config,
         }) },
       );
-      if (controller.signal.aborted || host.isPluginActive?.('nova.trainer-studio') === false) return;
+      if (controller.signal.aborted || host.isPluginActive?.('stelaxis.trainer-studio') === false) return;
       if (!Number.isFinite(result.estimatedCu) || result.estimatedCu < 0 || result.conflicts?.some((item) => item.severity === 'error')) {
         host.toast('warning', '当前训练参数无法得出有效的 CU 估算');
         return;

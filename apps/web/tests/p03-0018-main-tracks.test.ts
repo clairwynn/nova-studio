@@ -13,7 +13,7 @@ import type {
   PluginGroup,
   PluginGroupSummary,
   SidebarNavItem,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import * as hostDiscovery from '../src/lib/hostDiscovery.js';
 import {
   resolveMainTracks,
@@ -255,7 +255,8 @@ function inspectDashboardCards(plugins: PluginDescriptor[], navigation?: Sidebar
       },
     },
     'lucide-react': proxy,
-    '@nova/ui': proxy,
+    '@stelaxis/ui': proxy,
+    '../components/LegacyHistory.js': { LegacyHistory: () => null },
     '../lib/api.js': { apiFetch: async () => ({}) },
     '../lib/hostDiscovery.js': hostDiscovery,
   };
@@ -274,7 +275,7 @@ function inspectDashboardCards(plugins: PluginDescriptor[], navigation?: Sidebar
     if (!isVNode(node)) return;
     if (node.type === 'Card') {
       const cardText = textOf(node.props?.children);
-      const trackId = cardText.includes('云端炼丹') ? 'training' : cardText.includes('云端 ComfyUI') ? 'comfyui' : null;
+      const trackId = cardText.includes('训练') ? 'training' : cardText.includes('ComfyUI') ? 'comfyui' : null;
       if (trackId) {
         let badge = '';
         let ctaLabel = '';
@@ -297,7 +298,7 @@ function inspectDashboardCards(plugins: PluginDescriptor[], navigation?: Sidebar
         };
         innerWalk(node.props?.children);
         cards[trackId] = {
-          title: trackId === 'training' ? '云端炼丹' : '云端 ComfyUI',
+          title: trackId === 'training' ? '训练' : 'ComfyUI',
           badge,
           ctaLabel,
           subtitle,
@@ -656,7 +657,7 @@ describe('Defect 6: DashboardPage badges and filter CTAs across all 6 main track
     expect(new Set(nonActiveBadges).size, `non-active badges must be distinct: ${JSON.stringify(nonActiveBadges)}`).toBe(5);
 
     expect(byStatus.active.badge).toContain('已就绪');
-    expect(byStatus.active.ctaLabel).toContain('进入炼丹');
+    expect(byStatus.active.ctaLabel).toContain('进入训练');
     expect(activeCards.comfyui.ctaLabel).toContain('进入 ComfyUI');
 
     expect(byStatus.hidden.badge).toMatch(/隐藏/);
@@ -664,14 +665,14 @@ describe('Defect 6: DashboardPage badges and filter CTAs across all 6 main track
     expect(byStatus.hidden.badge).not.toContain('已就绪');
     expect(byStatus.hidden.badge).not.toContain('激活异常');
     expect(byStatus.hidden.badge).not.toContain('未启用');
-    expect(byStatus.hidden.ctaLabel).not.toMatch(/前往安装|前往启用|前往排障|进入炼丹|进入 ComfyUI/);
+    expect(byStatus.hidden.ctaLabel).not.toMatch(/前往安装|前往启用|前往排障|进入训练|进入 ComfyUI/);
 
     expect(byStatus['no-nav'].badge).toMatch(/无入口|暂无入口|未提供入口|无.*入口/);
     expect(byStatus['no-nav'].badge).not.toContain('未安装');
     expect(byStatus['no-nav'].badge).not.toContain('已就绪');
     expect(byStatus['no-nav'].badge).not.toContain('激活异常');
     expect(byStatus['no-nav'].badge).not.toContain('未启用');
-    expect(byStatus['no-nav'].ctaLabel).not.toMatch(/前往安装|前往启用|前往排障|进入炼丹|进入 ComfyUI/);
+    expect(byStatus['no-nav'].ctaLabel).not.toMatch(/前往安装|前往启用|前往排障|进入训练|进入 ComfyUI/);
 
     expect(byStatus.disabled.badge).toContain('未启用');
     expect(byStatus.disabled.ctaLabel).toContain('前往启用');
@@ -683,8 +684,8 @@ describe('Defect 6: DashboardPage badges and filter CTAs across all 6 main track
     expect(byStatus.missing.ctaLabel).toContain('前往安装');
 
     const htmlHiddenNoNav = renderDashboardHtml(hiddenAndNoNavPlugins);
-    const hiddenHtml = extractCardHtml(htmlHiddenNoNav, '云端炼丹', '云端 ComfyUI');
-    const noNavHtml = extractCardHtml(htmlHiddenNoNav, '云端 ComfyUI');
+    const hiddenHtml = extractCardHtml(htmlHiddenNoNav, '训练', '数据集');
+    const noNavHtml = extractCardHtml(htmlHiddenNoNav, 'ComfyUI');
     expect(hiddenHtml).not.toContain('未安装');
     expect(hiddenHtml).not.toContain('前往安装');
     expect(hiddenHtml).toMatch(/隐藏/);
@@ -693,8 +694,8 @@ describe('Defect 6: DashboardPage badges and filter CTAs across all 6 main track
     expect(noNavHtml).toMatch(/无入口|暂无入口|未提供入口|无.*入口/);
 
     const htmlMissingNoise = renderDashboardHtml(missingWithNoisePlugins);
-    const tNoiseHtml = extractCardHtml(htmlMissingNoise, '云端炼丹', '云端 ComfyUI');
-    const cNoiseHtml = extractCardHtml(htmlMissingNoise, '云端 ComfyUI');
+    const tNoiseHtml = extractCardHtml(htmlMissingNoise, '训练', '数据集');
+    const cNoiseHtml = extractCardHtml(htmlMissingNoise, 'ComfyUI');
     expect(tNoiseHtml).toContain('未安装');
     expect(tNoiseHtml).not.toContain('已就绪');
     expect(cNoiseHtml).toContain('未安装');

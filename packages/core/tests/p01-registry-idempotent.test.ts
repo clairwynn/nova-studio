@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { StorageCloudProvider, WorkflowAutomationPort } from '@nova/plugin-sdk';
+import type { StorageCloudProvider, WorkflowAutomationPort } from '@stelaxis/plugin-sdk';
 import { CoreCapabilityRegistry } from '../src/index.js';
 
 function createStorageProvider(id: string, displayName: string): StorageCloudProvider {

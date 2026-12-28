@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { REDACTED_SECRET_PLACEHOLDER } from '@nova/core';
-import type { PluginManifest } from '@nova/plugin-sdk';
+import { REDACTED_SECRET_PLACEHOLDER } from '@stelaxis/core';
+import type { PluginManifest } from '@stelaxis/plugin-sdk';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createNovaServer, type NovaServerContext } from '../src/app.js';
+import { createStelaxisServer, type StelaxisServerContext } from '../src/app.js';
 
 interface RawRow { key: string; value_json: string; is_secret: number }
 interface Deferred { promise: Promise<void>; resolve: () => void }
@@ -13,7 +13,7 @@ interface ScopeEntry { scope: string; pluginStatus?: string; values: Record<stri
 
 const HOST = { host: '127.0.0.1:8675' };
 const tmpDirs: string[] = [];
-const servers: NovaServerContext[] = [];
+const servers: StelaxisServerContext[] = [];
 const globalKeys: symbol[] = [];
 const g = globalThis as Record<symbol, unknown>;
 
@@ -37,11 +37,11 @@ const mkManifest = (id: string, extra?: Partial<PluginManifest>): PluginManifest
 function writePlugin(parentDir: string, manifest: PluginManifest, serverCode: string): void {
   const dir = path.join(parentDir, manifest.id);
   fs.mkdirSync(path.join(dir, 'dist'), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'nova.plugin.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(path.join(dir, 'stelaxis.plugin.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
   fs.writeFileSync(path.join(dir, 'dist', 'server.mjs'), serverCode, 'utf8');
 }
 
-const rawRowMap = (ctx: NovaServerContext, scope: string): Record<string, RawRow> => {
+const rawRowMap = (ctx: StelaxisServerContext, scope: string): Record<string, RawRow> => {
   const rows = ctx.db.db.prepare('SELECT key, value_json, is_secret FROM settings WHERE scope = ? ORDER BY key').all(scope) as unknown as RawRow[];
   return Object.fromEntries(rows.map((r) => [r.key, r]));
 };
@@ -54,7 +54,7 @@ afterEach(async () => {
 
 describe('P02 HTTP settings dual-masking, redacted writeback guard & concurrency', () => {
   it('masks secrets in GET and PUT across core, disabled, old-version, error & no-hook scopes', async () => {
-    const rootDir = mkTmp('nova-p02-http-mask-');
+    const rootDir = mkTmp('stelaxis-p02-http-mask-');
     const dataDir = path.join(rootDir, 'data');
     const userDir = path.join(dataDir, 'user-plugins');
     const fields = [
@@ -73,7 +73,7 @@ describe('P02 HTTP settings dual-masking, redacted writeback guard & concurrency
     writePlugin(userDir, mkManifest('ext.error-old', { contributes: contrib }), 'export default { onMigrateSettings() { throw new Error("mig-failed"); }, activate() {} };\n');
     writePlugin(userDir, mkManifest('ext.nohook-up', { contributes: contrib }), 'export default { activate() {} };\n');
 
-    const ctx = await createNovaServer({ rootDir, dataDir, userPluginsDir: userDir });
+    const ctx = await createStelaxisServer({ rootDir, dataDir, userPluginsDir: userDir });
     servers.push(ctx);
     ctx.db.setSetting('core', 'hfToken', 'demo-core-hf-val', false);
     ctx.db.setSetting('core', 'theme', 'light', false);
@@ -125,7 +125,7 @@ describe('P02 HTTP settings dual-masking, redacted writeback guard & concurrency
   });
 
   it('prevents __REDACTED__ writeback on declared, legacy DB, upgraded & core secrets while ctx.settings reads real values', async () => {
-    const rootDir = mkTmp('nova-p02-http-redact-');
+    const rootDir = mkTmp('stelaxis-p02-http-redact-');
     const dataDir = path.join(rootDir, 'data');
     const userDir = path.join(dataDir, 'user-plugins');
     const scope = 'ext.redact-guard';
@@ -145,7 +145,7 @@ describe('P02 HTTP settings dual-masking, redacted writeback guard & concurrency
       `export default { activate(ctx) { ctx.registerRoute({ method: 'GET', path: '/raw', handler: () => ({ body: { all: ctx.settings.getAll(), s: ctx.settings.get('secretKey'), leg: ctx.settings.get('legacyDbSecret'), upg: ctx.settings.get('upgradedSecret') } }) }); } };\n`,
     );
 
-    const ctx = await createNovaServer({ rootDir, dataDir, userPluginsDir: userDir });
+    const ctx = await createStelaxisServer({ rootDir, dataDir, userPluginsDir: userDir });
     servers.push(ctx);
     ctx.db.setSetting('core', 'hfToken', 'demo-core-keep', false);
     ctx.db.setSetting(scope, 'secretKey', 'demo-sec-orig', true);
@@ -180,11 +180,11 @@ describe('P02 HTTP settings dual-masking, redacted writeback guard & concurrency
   });
 
   it('keeps concurrent HTTP PUT during slow migration and merges cleanly on retry', async () => {
-    const rootDir = mkTmp('nova-p02-http-race-');
+    const rootDir = mkTmp('stelaxis-p02-http-race-');
     const dataDir = path.join(rootDir, 'data');
     const userDir = path.join(dataDir, 'user-plugins');
     const scope = 'ext.race-http';
-    const key = Symbol.for(`nova.p02.http.race.${Date.now()}.${Math.random()}`);
+    const key = Symbol.for(`stelaxis.p02.http.race.${Date.now()}.${Math.random()}`);
     const state: RaceState = { entered: deferred(), release: deferred(), pauseOnce: true, activateCount: 0 };
     g[key] = state;
     globalKeys.push(key);
@@ -201,7 +201,7 @@ describe('P02 HTTP settings dual-masking, redacted writeback guard & concurrency
       `export default { async onMigrateSettings(_f, _t, cur) { const s = globalThis[${keyExpr}]; if (s.pauseOnce) { s.pauseOnce = false; s.entered.resolve(); await s.release.promise; } return { ...cur, migratedAt: 'v2' }; }, activate(ctx) { globalThis[${keyExpr}].activateCount += 1; ctx.registerRoute({ method: 'GET', path: '/s', handler: () => ({ body: ctx.settings.getAll() }) }); } };\n`,
     );
 
-    const ctx = await createNovaServer({ rootDir, dataDir, userPluginsDir: userDir });
+    const ctx = await createStelaxisServer({ rootDir, dataDir, userPluginsDir: userDir });
     servers.push(ctx);
     const changedScopes: string[] = [];
     ctx.events.on('settings.changed', (ev) => changedScopes.push(ev.scope));

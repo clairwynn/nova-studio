@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ComputeProvider, ComputeSession, ExecOptions, ExecResult } from '@nova/plugin-sdk';
+import type { ComputeProvider, ComputeSession, ExecOptions, ExecResult } from '@stelaxis/plugin-sdk';
 import { computeWeightFingerprint } from '../src/artifactPolicy.js';
 import {
   collectRemoteDeliveryInventory,
@@ -16,7 +16,7 @@ import {
 } from '../src/deliveryChunked.js';
 import { validateSafetensorsFile } from '../src/safetensorsCheck.js';
 
-const TMP_PREFIX = 'nova-p15-dl-chunk-';
+const TMP_PREFIX = 'stelaxis-p15-dl-chunk-';
 const cleanups: Array<() => void> = [];
 
 afterEach(() => {
@@ -141,23 +141,23 @@ function createVirtualInventoryProvider(opts: VirtualRemoteProviderOptions) {
     displayName: 'Virtual Inventory Mock',
     exec: async (_s: ComputeSession, script: string, execOpts?: ExecOptions): Promise<ExecResult> => {
       execCalls.push({ script, opts: execOpts });
-      if (script.includes('NOVA_DELIVERY_INVENTORY:BEGIN')) {
+      if (script.includes('STELAXIS_DELIVERY_INVENTORY:BEGIN')) {
         if (opts.rawInventoryStdout !== undefined) {
           return { ok: true, exitCode: 0, stdout: opts.rawInventoryStdout, stderr: '' };
         }
-        const lines: string[] = ['NOVA_DELIVERY_INVENTORY:BEGIN'];
+        const lines: string[] = ['STELAXIS_DELIVERY_INVENTORY:BEGIN'];
         for (const [rel, buf] of Object.entries(opts.files)) {
           const ext = path.posix.extname(rel).toLowerCase();
           const kind = ext === '.safetensors' || ext === '.pt' || ext === '.ckpt' ? 'weight' : rel.toLowerCase() === 'train.log' ? 'log' : 'sample';
-          if (kind === 'log') lines.push(`NOVA_DELIVERY_INVENTORY:LOG:${buf.length}:${sha256Buf(buf)}:${baseOut}/${rel}`);
-          else lines.push(`NOVA_DELIVERY_INVENTORY:FILE:${kind}:${buf.length}:${sha256Buf(buf)}:${rel}`);
+          if (kind === 'log') lines.push(`STELAXIS_DELIVERY_INVENTORY:LOG:${buf.length}:${sha256Buf(buf)}:${baseOut}/${rel}`);
+          else lines.push(`STELAXIS_DELIVERY_INVENTORY:FILE:${kind}:${buf.length}:${sha256Buf(buf)}:${rel}`);
         }
         for (const [rel, buf] of Object.entries(opts.runDirFiles ?? {})) {
           if (rel.toLowerCase() === 'train.log' && baseRun) {
-            lines.push(`NOVA_DELIVERY_INVENTORY:LOG:${buf.length}:${sha256Buf(buf)}:${baseRun}/${rel}`);
+            lines.push(`STELAXIS_DELIVERY_INVENTORY:LOG:${buf.length}:${sha256Buf(buf)}:${baseRun}/${rel}`);
           }
         }
-        lines.push('NOVA_DELIVERY_INVENTORY:END');
+        lines.push('STELAXIS_DELIVERY_INVENTORY:END');
         return { ok: true, exitCode: 0, stdout: lines.join('\n'), stderr: '' };
       }
       const splitMatch = /split -b (\d+) -d -a 4 '([^']+)' '([^']+)'/.exec(script);
@@ -171,7 +171,7 @@ function createVirtualInventoryProvider(opts: VirtualRemoteProviderOptions) {
           chunkStore.set(`${prefix}${String(count).padStart(4, '0')}`, Buffer.from(slice));
           count += 1;
         }
-        return { ok: true, exitCode: 0, stdout: `NOVA_SPLIT_PARTS:${count}\n`, stderr: '' };
+        return { ok: true, exitCode: 0, stdout: `STELAXIS_SPLIT_PARTS:${count}\n`, stderr: '' };
       }
       if (script.startsWith('rm -f ')) {
         const rmMatch = /rm -f '([^']+)'\*/.exec(script);
@@ -213,8 +213,8 @@ function createVirtualInventoryProvider(opts: VirtualRemoteProviderOptions) {
 describe('P15 deliveryChunked: 12 MiB chunked download, remote inventory & SHA-256 verification', () => {
   it('exports exact 12 MiB constant and accurately classifies smoke artifact paths', () => {
     expect(DELIVERY_CHUNK_BYTES).toBe(12 * 1024 * 1024);
-    expect(DELIVERY_STAGE_PREFIX.startsWith('.nova-archive-stage-')).toBe(false);
-    expect(isSmokeArtifactPath('.nova_smoke_abc/output/lora.safetensors')).toBe(true);
+    expect(DELIVERY_STAGE_PREFIX.startsWith('.stelaxis-archive-stage-')).toBe(false);
+    expect(isSmokeArtifactPath('.stelaxis_smoke_abc/output/lora.safetensors')).toBe(true);
     expect(isSmokeArtifactPath('smoke/model.safetensors')).toBe(true);
     expect(isSmokeArtifactPath('smoke_test/step_1.safetensors')).toBe(true);
     expect(isSmokeArtifactPath('lora_smoke_step1.safetensors')).toBe(true);
@@ -245,7 +245,7 @@ describe('P15 deliveryChunked: 12 MiB chunked download, remote inventory & SHA-2
     write(remoteOut, 'lora_final.safetensors', finalBuf);
     const resumeLocal = write(sandbox, 'local_resume.safetensors', resumeBuf);
     write(remoteOut, 'resume_copy.safetensors', resumeBuf); // unchanged resume input -> excluded
-    write(remoteOut, '.nova_smoke_p1/output/smoke_w.safetensors', makeExactSafetensors(192, 0x22));
+    write(remoteOut, '.stelaxis_smoke_p1/output/smoke_w.safetensors', makeExactSafetensors(192, 0x22));
     write(remoteOut, 'smoke_test/lora.safetensors', makeExactSafetensors(192, 0x23));
     write(remoteOut, 'lora_smoke_step1.safetensors', makeExactSafetensors(192, 0x24));
     write(remoteOut, 'optimizer.pt', Buffer.from('opt-data'));
@@ -325,7 +325,7 @@ describe('P15 deliveryChunked: 12 MiB chunked download, remote inventory & SHA-2
     expect(res.mode).toBe('inventory');
     expect(res.stagingDir).toBeTruthy();
     expect(path.basename(res.stagingDir!).startsWith(DELIVERY_STAGE_PREFIX)).toBe(true);
-    expect(path.basename(res.stagingDir!).startsWith('.nova-archive-stage-')).toBe(false);
+    expect(path.basename(res.stagingDir!).startsWith('.stelaxis-archive-stage-')).toBe(false);
     expect(path.resolve(res.stagingDir!).startsWith(path.resolve(localOutputDir) + path.sep)).toBe(false);
     expect(fs.existsSync(localOutputDir)).toBe(false); // Formal localOutputDir untouched!
     expect(fs.existsSync(path.join(res.stagingDir!, '.chunks'))).toBe(false);
@@ -653,8 +653,8 @@ describe('P15 deliveryChunked: 12 MiB chunked download, remote inventory & SHA-2
 
     // 4. Truncated inventory (missing END) or ERROR marker -> INVENTORY_FAILED, 0 staging written
     for (const [tag, raw] of [
-      ['r-trunc-inv', `NOVA_DELIVERY_INVENTORY:BEGIN\nNOVA_DELIVERY_INVENTORY:FILE:weight:${oldWeight.length}:${sha256Buf(oldWeight)}:a.safetensors\n`],
-      ['r-err-inv', 'NOVA_DELIVERY_INVENTORY:BEGIN\nNOVA_DELIVERY_INVENTORY:ERROR:disk read error\n'],
+      ['r-trunc-inv', `STELAXIS_DELIVERY_INVENTORY:BEGIN\nSTELAXIS_DELIVERY_INVENTORY:FILE:weight:${oldWeight.length}:${sha256Buf(oldWeight)}:a.safetensors\n`],
+      ['r-err-inv', 'STELAXIS_DELIVERY_INVENTORY:BEGIN\nSTELAXIS_DELIVERY_INVENTORY:ERROR:disk read error\n'],
     ] as const) {
       const hBad = createVirtualInventoryProvider({ remoteOutputDir: `/content/${tag}/output`, files: {}, rawInventoryStdout: raw });
       const rBad = await downloadAndVerifyDeliveryStaging({

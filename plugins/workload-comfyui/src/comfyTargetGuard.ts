@@ -1,4 +1,4 @@
-import type { PluginContext, RunRecord } from '@nova/plugin-sdk';
+import type { PluginContext, RunRecord } from '@stelaxis/plugin-sdk';
 import { DEFAULT_COMFY_PORT } from './portProbe.js';
 
 export const INVALID_RUN_ID_ERROR = '无效的任务编号 runId，未影响当前运行中的任务';

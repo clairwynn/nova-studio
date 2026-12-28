@@ -1,4 +1,4 @@
-import { isActiveRunStatus, isTrainingDiagnosticCode, type PluginContext, type RunRecord } from '@nova/plugin-sdk';
+import { isActiveRunStatus, isTrainingDiagnosticCode, type PluginContext, type RunRecord } from '@stelaxis/plugin-sdk';
 import {
   extractCheckpointFromRun, extractFinalLoss, extractSamplePreview,
   findBudgetExceededReason, findRunByDispatchKey, resolveRunSpentCu,

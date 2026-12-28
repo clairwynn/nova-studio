@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { EventBus, NovaDatabase, RunOrchestrator } from '@nova/core';
-import type { ComputeProvider, ComputeSession, ExecResult, LossHistoryPoint, PluginContext, TrainingEngine } from '@nova/plugin-sdk';
+import { EventBus, StelaxisDatabase, RunOrchestrator } from '@stelaxis/core';
+import type { ComputeProvider, ComputeSession, ExecResult, LossHistoryPoint, PluginContext, TrainingEngine } from '@stelaxis/plugin-sdk';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parseHeadlessProgressLine } from '../../../plugins/engine-headless-lora/src/server.js';
 import { monitorRemoteAndFinish, type ActiveRunControl } from '../../../plugins/trainer-studio/src/monitor.js';
@@ -14,7 +14,7 @@ const CHUNK_SIZE = 65536;
 const MOCK_ALIVE_PID = 99999;
 const POLL_WRAPPER_RE = /^python3 - <<'PY'\n([\s\S]*)\nPY$/;
 const trackedDirs: string[] = [];
-const trackedDbs: NovaDatabase[] = [];
+const trackedDbs: StelaxisDatabase[] = [];
 
 afterEach(() => {
   while (trackedDbs.length > 0) trackedDbs.pop()?.close();
@@ -33,8 +33,8 @@ const makeCtrl = (runId: string): ActiveRunControl => ({
   runId, abort: new AbortController(), cancelled: false, stopSessionRequested: false,
 });
 const makeTempDir = (prefix: string): string => { const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); trackedDirs.push(d); return d; };
-const openDb = (dbPath: string): NovaDatabase => { const db = new NovaDatabase(dbPath); trackedDbs.push(db); return db; };
-const closeDb = (db: NovaDatabase | null): void => { if (!db) return; const i = trackedDbs.indexOf(db); if (i >= 0) trackedDbs.splice(i, 1); db.close(); };
+const openDb = (dbPath: string): StelaxisDatabase => { const db = new StelaxisDatabase(dbPath); trackedDbs.push(db); return db; };
+const closeDb = (db: StelaxisDatabase | null): void => { if (!db) return; const i = trackedDbs.indexOf(db); if (i >= 0) trackedDbs.splice(i, 1); db.close(); };
 const cleanupTempDir = (d: string): void => { const i = trackedDirs.indexOf(d); if (i >= 0) trackedDirs.splice(i, 1); fs.rmSync(d, { recursive: true, force: true }); };
 
 function runEmbeddedPollScript(script: string, cwd: string, alivePid: number | null): string {
@@ -67,13 +67,13 @@ function makePythonProvider(
   return { provider, getPolls: () => polls };
 }
 
-function openHarness(db: NovaDatabase, id: string, create: boolean, onRunningUpdate?: () => void) {
+function openHarness(db: StelaxisDatabase, id: string, create: boolean, onRunningUpdate?: () => void) {
   const bus = new EventBus();
   const orch = new RunOrchestrator(db, bus);
   const run = create
     ? orch.createRun({
-      id, pluginId: 'nova.trainer-studio', kind: 'train', title: `Boundary ${id}`, status: 'running',
-      providerId: 'mock.compute', engineId: 'nova.engine-headless-lora', session: makeSession(),
+      id, pluginId: 'stelaxis.trainer-studio', kind: 'train', title: `Boundary ${id}`, status: 'running',
+      providerId: 'mock.compute', engineId: 'stelaxis.engine-headless-lora', session: makeSession(),
       remoteRunDir: '.', config: {}, metrics: {}, autoStop: false,
     })
     : orch.getRun(id)!;
@@ -89,7 +89,7 @@ function openHarness(db: NovaDatabase, id: string, create: boolean, onRunningUpd
 }
 
 async function runStaticExitCase(id: string, payload: string | Buffer, exitCode: 0 | 1) {
-  const dir = makeTempDir(`nova-p02-mon-${id}-`);
+  const dir = makeTempDir(`stelaxis-p02-mon-${id}-`);
   const db = openDb(path.join(dir, `${id}.sqlite`));
   try {
     const h = openHarness(db, id, true);
@@ -156,7 +156,7 @@ describe('P02 monitorRemoteAndFinish host integration (real Python chunking & SQ
 
   it('holds incomplete trailing line while alive without distorting metrics or busy-spinning', async () => {
     for (const mode of ['single', 'cross-chunk'] as const) {
-      const dir = makeTempDir(`nova-p02-alive-${mode}-`);
+      const dir = makeTempDir(`stelaxis-p02-alive-${mode}-`);
       const db = openDb(path.join(dir, 'alive.sqlite'));
       try {
         const id = `alive-${mode}`;
@@ -221,12 +221,12 @@ describe('P02 monitorRemoteAndFinish host integration (real Python chunking & SQ
   });
 
   it('persists 1..150 across SQLite reopen, drains 151..230 across 65536 boundary into 31..230 with 1 event/poll', async () => {
-    const dir = makeTempDir('nova-p02-reopen-');
+    const dir = makeTempDir('stelaxis-p02-reopen-');
     const dbPath = path.join(dir, 'reopen.sqlite');
     const logFile = path.join(dir, 'train.log');
     const phase1Text = `${span(1, 150).map(stepLine).join('\n')}\n`;
     const phase1Bytes = Buffer.byteLength(phase1Text, 'utf8');
-    let activeDb: NovaDatabase | null = null;
+    let activeDb: StelaxisDatabase | null = null;
     try {
       fs.writeFileSync(logFile, phase1Text, 'utf8');
       fs.writeFileSync(path.join(dir, 'train.pid'), String(MOCK_ALIVE_PID), 'utf8');

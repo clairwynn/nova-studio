@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ArchiveArtifactRequest, ArchiveArtifactResult, ComputeProvider, ComputeSession, NovaEvent, PluginContext, PluginHttpRequest, PluginHttpResponse, PluginRouteDefinition, RunRecord, StorageCloudProvider } from '@nova/plugin-sdk';
+import type { ArchiveArtifactRequest, ArchiveArtifactResult, ComputeProvider, ComputeSession, StelaxisEvent, PluginContext, PluginHttpRequest, PluginHttpResponse, PluginRouteDefinition, RunRecord, StorageCloudProvider } from '@stelaxis/plugin-sdk';
 import { executeDeliveryTransaction, retryDeliveryArchive, type RunDeliveryState } from '../src/delivery.js';
 import { registerDeliveryRoutes } from '../src/deliveryRoutes.js';
 import type { ActiveRunControl, TrainerRunMetrics } from '../src/monitor.js';
@@ -26,14 +26,14 @@ function makeMiniSafetensors(tag: string): Buffer {
 const sha256Buf = (buf: Buffer): string => crypto.createHash('sha256').update(buf).digest('hex');
 
 interface Harness {
-  ctx: PluginContext; runs: Map<string, RunRecord>; events: NovaEvent[]; routes: Map<string, PluginRouteDefinition>;
+  ctx: PluginContext; runs: Map<string, RunRecord>; events: StelaxisEvent[]; routes: Map<string, PluginRouteDefinition>;
   callRoute: (method: string, routePath: string, params: Record<string, string>, body?: unknown) => Promise<PluginHttpResponse>;
 }
 
 function createHarness(opts: { outputRoot: string; storageProvider?: StorageCloudProvider | null; computeProvider?: ComputeProvider | null; hfToken?: string }): Harness {
-  const runs = new Map<string, RunRecord>(), events: NovaEvent[] = [], routes = new Map<string, PluginRouteDefinition>();
+  const runs = new Map<string, RunRecord>(), events: StelaxisEvent[] = [], routes = new Map<string, PluginRouteDefinition>();
   const ctx = {
-    pluginId: 'nova.trainer-studio', dataDir: path.join(opts.outputRoot, '_data'), appDataRoot: opts.outputRoot,
+    pluginId: 'stelaxis.trainer-studio', dataDir: path.join(opts.outputRoot, '_data'), appDataRoot: opts.outputRoot,
     settings: {
       getAll: () => ({}), get: <T,>(_k: string, fb?: T) => fb as T, set: () => undefined,
       getCore: <T,>(k: string, fb?: T) => (k === 'outputDir' ? opts.outputRoot : k === 'hfToken' ? (opts.hfToken ?? '') : fb) as T,
@@ -51,7 +51,7 @@ function createHarness(opts: { outputRoot: string; storageProvider?: StorageClou
       },
       appendLog: () => ({ id: 1, runId: 'r', seq: 1, level: 'info' as const, message: '', createdAt: Date.now() }),
     },
-    events: { emit: (ev: NovaEvent) => { events.push(ev); }, on: () => ({ dispose: () => undefined }) },
+    events: { emit: (ev: StelaxisEvent) => { events.push(ev); }, on: () => ({ dispose: () => undefined }) },
     registerRoute: (r: PluginRouteDefinition) => { routes.set(`${r.method} ${r.path}`, r); return { dispose: () => undefined }; },
   } as unknown as PluginContext;
   const callRoute = async (method: string, routePath: string, params: Record<string, string>, body?: unknown): Promise<PluginHttpResponse> => {
@@ -66,29 +66,29 @@ function makeInventoryProvider(files: Record<string, Buffer>, extra?: {
   corruptHashFor?: string; driveStdout?: string; inventoryFailure?: 'missing-end' | 'malformed' | 'exec-failed';
 }): ComputeProvider {
   const remoteMap = new Map<string, Buffer>();
-  const lines = ['NOVA_DELIVERY_INVENTORY:BEGIN'];
+  const lines = ['STELAXIS_DELIVERY_INVENTORY:BEGIN'];
   for (const [rel, buf] of Object.entries(files)) {
     const remotePath = rel === 'train.log' ? '/remote/run/train.log' : `/remote/out/${rel}`;
     remoteMap.set(remotePath, buf);
     const kind = rel === 'train.log' ? 'log' : rel.endsWith('.png') ? 'sample' : 'weight';
     const reportedSha = extra?.corruptHashFor === rel ? '0'.repeat(64) : sha256Buf(buf);
-    if (kind === 'log') lines.push(`NOVA_DELIVERY_INVENTORY:LOG:${buf.length}:${reportedSha}:${remotePath}`);
-    else lines.push(`NOVA_DELIVERY_INVENTORY:FILE:${kind}:${buf.length}:${reportedSha}:${rel}`);
+    if (kind === 'log') lines.push(`STELAXIS_DELIVERY_INVENTORY:LOG:${buf.length}:${reportedSha}:${remotePath}`);
+    else lines.push(`STELAXIS_DELIVERY_INVENTORY:FILE:${kind}:${buf.length}:${reportedSha}:${rel}`);
   }
-  lines.push('NOVA_DELIVERY_INVENTORY:END');
+  lines.push('STELAXIS_DELIVERY_INVENTORY:END');
   return {
     id: 'mock.compute',
     displayName: 'Mock',
     release: async () => undefined,
     exec: async (_s: ComputeSession, script: string) => {
-      if (script.includes('NOVA_DELIVERY_INVENTORY:')) {
+      if (script.includes('STELAXIS_DELIVERY_INVENTORY:')) {
         if (extra?.inventoryFailure === 'exec-failed') return { ok: false, exitCode: 1, stdout: '', stderr: 'mock read failure' };
         const output = extra?.inventoryFailure === 'missing-end' ? lines.slice(0, -1)
-          : extra?.inventoryFailure === 'malformed' ? [...lines.slice(0, -1), 'NOVA_DELIVERY_INVENTORY:FILE:sample:broken', lines.at(-1)]
+          : extra?.inventoryFailure === 'malformed' ? [...lines.slice(0, -1), 'STELAXIS_DELIVERY_INVENTORY:FILE:sample:broken', lines.at(-1)]
           : lines;
         return { ok: true, exitCode: 0, stdout: output.join('\n'), stderr: '' };
       }
-      if (script.includes('NOVA_DRIVE_')) return { ok: true, exitCode: 0, stdout: extra?.driveStdout ?? 'NOVA_DRIVE_EMPTY', stderr: '' };
+      if (script.includes('STELAXIS_DRIVE_')) return { ok: true, exitCode: 0, stdout: extra?.driveStdout ?? 'STELAXIS_DRIVE_EMPTY', stderr: '' };
       return { ok: true, exitCode: 0, stdout: '', stderr: '' };
     },
     downloadFile: async (_s: ComputeSession, remotePath: string, localPath: string) => {
@@ -113,8 +113,8 @@ describe('P15 delivery transaction & routes (delivery.ts + deliveryRoutes.ts)', 
     const provider = makeInventoryProvider({ 'final.safetensors': finalBuf, 'train.log': Buffer.from('step 300/300 loss=0.12\n') });
     const h = createHarness({ outputRoot: root, computeProvider: provider, hfToken: 'hf_SecretRuntimeToken987654' });
     const run: RunRecord = {
-      id: 'run-ok1', pluginId: 'nova.trainer-studio', kind: 'train', title: 'hero_job', status: 'finishing',
-      providerId: 'mock.compute', engineId: 'nova.engine-headless-lora', session: null, remoteRunDir: '/remote/run', logOffset: 0,
+      id: 'run-ok1', pluginId: 'stelaxis.trainer-studio', kind: 'train', title: 'hero_job', status: 'finishing',
+      providerId: 'mock.compute', engineId: 'stelaxis.engine-headless-lora', session: null, remoteRunDir: '/remote/run', logOffset: 0,
       config: { jobName: 'hero_job', profileId: 'flux', datasetName: 'ds1', hfToken: 'hf_InlineConfigSecret112233', modelUrl: 'https://user:pass999@example.com/m?token=tok_abc123', authHeader: 'Bearer sk-live-secret-9988', seed: 0 },
       metrics: { step: 300, loss: 0.12 }, autoStop: true, startedAt: Date.now() - 1000, updatedAt: Date.now(), finishedAt: null,
     };
@@ -130,7 +130,7 @@ describe('P15 delivery transaction & routes (delivery.ts + deliveryRoutes.ts)', 
     expect(res.deliveryState.loraFiles).toEqual(['hero_job__run-ok1/final.safetensors']);
     expect(fs.readFileSync(path.join(localOut, 'checkpoints', 'step_100.safetensors')).equals(ckptBuf)).toBe(true);
     expect(fs.existsSync(path.join(localOut, '.ckpt-stage'))).toBe(false);
-    expect(fs.readdirSync(root).some((n) => n.startsWith('.nova-delivery-stage-') || n.startsWith('.nova-archive-stage-'))).toBe(false);
+    expect(fs.readdirSync(root).some((n) => n.startsWith('.stelaxis-delivery-stage-') || n.startsWith('.stelaxis-archive-stage-'))).toBe(false);
     const manifestRaw = fs.readFileSync(path.join(localOut, 'run_manifest.json'), 'utf8');
     expect(manifestRaw).not.toContain('hf_SecretRuntimeToken987654');
     expect(manifestRaw).not.toContain('hf_InlineConfigSecret112233');
@@ -158,7 +158,7 @@ describe('P15 delivery transaction & routes (delivery.ts + deliveryRoutes.ts)', 
     const download = vi.fn(originalDownload);
     provider.downloadFile = download;
     const run = {
-      id: 'deliver-sensitive', title: 'offline delivery', pluginId: 'nova.trainer-studio', status: 'finishing',
+      id: 'deliver-sensitive', title: 'offline delivery', pluginId: 'stelaxis.trainer-studio', status: 'finishing',
       kind: 'train', providerId: provider.id, engineId: null, session: null, remoteRunDir: '/remote/run',
       config: {}, metrics: { step: 1 }, startedAt: 1, updatedAt: 1, finishedAt: null, logOffset: 0, autoStop: false,
     } satisfies RunRecord;
@@ -206,14 +206,14 @@ describe('P15 delivery transaction & routes (delivery.ts + deliveryRoutes.ts)', 
     let failCloud = true;
     const targetCalls = { localOutputDir: 0, comfyLoraDir: 0, cloudDriveSubdir: 0 };
     const storageProvider: StorageCloudProvider = {
-      id: 'nova.storage-cloud', displayName: 'Mock Storage',
+      id: 'stelaxis.storage-cloud', displayName: 'Mock Storage',
       ensureAssetsOnSession: async () => ({ ok: true, resolvedPaths: {}, cacheHits: 0, downloadedBytes: 0, elapsedMs: 1 }),
       listCachedModels: async () => [], evictCacheEntry: async () => false, checkSourceAccess: async () => ({ ok: true, detail: 'ok' }),
       archiveArtifacts: async (req: ArchiveArtifactRequest): Promise<ArchiveArtifactResult> => {
         expect(req.targets.localOutputDir).toBeUndefined(); // overlapping localOutputDir MUST NEVER be passed!
         if (req.targets.comfyLoraDir) {
           targetCalls.comfyLoraDir += 1;
-          return { ok: true, destinations: [{ target: 'comfyLoraDir', path: path.join(req.targets.comfyLoraDir, 'nova', req.jobName) }] };
+          return { ok: true, destinations: [{ target: 'comfyLoraDir', path: path.join(req.targets.comfyLoraDir, 'stelaxis', req.jobName) }] };
         }
         if (req.targets.cloudDriveSubdir) {
           targetCalls.cloudDriveSubdir += 1;
@@ -226,8 +226,8 @@ describe('P15 delivery transaction & routes (delivery.ts + deliveryRoutes.ts)', 
     const h = createHarness({ outputRoot: root, storageProvider, computeProvider: provider });
     registerDeliveryRoutes(h.ctx, { getLocalOutputRoot: () => root });
     const run: RunRecord = {
-      id: 'run-r1', pluginId: 'nova.trainer-studio', kind: 'train', title: 'retry_job', status: 'finishing',
-      providerId: 'mock.compute', engineId: 'nova.engine-headless-lora', session: null, remoteRunDir: '/remote/run', logOffset: 0,
+      id: 'run-r1', pluginId: 'stelaxis.trainer-studio', kind: 'train', title: 'retry_job', status: 'finishing',
+      providerId: 'mock.compute', engineId: 'stelaxis.engine-headless-lora', session: null, remoteRunDir: '/remote/run', logOffset: 0,
       config: { jobName: 'retry_job', localOutputDir: localOut, archiveTargets: { localOutputDir: localOut, comfyLoraDir: comfyDir, cloudDriveSubdir: 'train/out' } },
       metrics: { step: 300 }, autoStop: true, startedAt: Date.now() - 1000, updatedAt: Date.now(), finishedAt: null,
     };
@@ -289,7 +289,7 @@ describe('P15 delivery transaction & routes (delivery.ts + deliveryRoutes.ts)', 
     const badProv = makeInventoryProvider({ 'final.safetensors': makeMiniSafetensors('bad-1'), 'train.log': Buffer.from('training log\n') }, { corruptHashFor: 'final.safetensors' });
     const h = createHarness({ outputRoot: root, storageProvider: null, computeProvider: badProv });
     const runBad: RunRecord = {
-      id: 'run-b1', pluginId: 'nova.trainer-studio', kind: 'train', title: 'bad', status: 'finishing',
+      id: 'run-b1', pluginId: 'stelaxis.trainer-studio', kind: 'train', title: 'bad', status: 'finishing',
       providerId: 'mock.compute', session: null, remoteRunDir: '/remote/run', logOffset: 0, config: { jobName: 'bad' }, metrics: {},
       autoStop: true, startedAt: Date.now(), updatedAt: Date.now(), finishedAt: null,
     };
@@ -306,7 +306,7 @@ describe('P15 delivery transaction & routes (delivery.ts + deliveryRoutes.ts)', 
 
     // Drive flush failure -> local verified, remote_drive failed -> NO delivered event, NO auto-stop
     const drvOut = path.join(root, 'drv__run-d1');
-    const drvProv = makeInventoryProvider({ 'final.safetensors': makeMiniSafetensors('drv-1'), 'train.log': Buffer.from('training log\n') }, { driveStdout: 'NOVA_DRIVE_FLUSH_FAILED:disk full\nNOVA_DRIVE_FLUSH_ABORTED' });
+    const drvProv = makeInventoryProvider({ 'final.safetensors': makeMiniSafetensors('drv-1'), 'train.log': Buffer.from('training log\n') }, { driveStdout: 'STELAXIS_DRIVE_FLUSH_FAILED:disk full\nSTELAXIS_DRIVE_FLUSH_ABORTED' });
     const runDrv: RunRecord = { ...runBad, id: 'run-d1', title: 'drv', config: { jobName: 'drv', comfyLoraDir: '/unused/when/no/storage', driveOutputDir: '/drive/out' } };
     h.runs.set(runDrv.id, runDrv);
     const drvRes = await executeDeliveryTransaction({
@@ -328,12 +328,12 @@ describe('P15 delivery transaction & routes (delivery.ts + deliveryRoutes.ts)', 
     const h = createHarness({ outputRoot: root });
     registerDeliveryRoutes(h.ctx, { getLocalOutputRoot: () => root, openFolder: () => { openedCalls += 1; } });
     h.runs.set('run-o1', {
-      id: 'run-o1', pluginId: 'nova.trainer-studio', kind: 'train', title: 'job', status: 'completed',
+      id: 'run-o1', pluginId: 'stelaxis.trainer-studio', kind: 'train', title: 'job', status: 'completed',
       providerId: 'mock.compute', session: null, logOffset: 0, config: { jobName: 'job' },
       metrics: { localOutputPath: localOut }, autoStop: false, startedAt: Date.now(), updatedAt: Date.now(), finishedAt: Date.now(),
     });
     h.runs.set('run-other', {
-      id: 'run-other', pluginId: 'nova.other-plugin', kind: 'train', title: 'other', status: 'completed',
+      id: 'run-other', pluginId: 'stelaxis.other-plugin', kind: 'train', title: 'other', status: 'completed',
       providerId: 'mock.compute', session: null, logOffset: 0, config: {}, metrics: { localOutputPath: localOut },
       autoStop: false, startedAt: Date.now(), updatedAt: Date.now(), finishedAt: Date.now(),
     });
@@ -364,7 +364,7 @@ describe('0036 production delivery and retry evidence', () => {
     expectedSample?: boolean; inventoryFailure?: 'missing-end' | 'malformed' | 'exec-failed';
     archiveArtifacts?: StorageCloudProvider['archiveArtifacts'];
   }) {
-    const root = mkTmp('nova-0036-delivery-');
+    const root = mkTmp('stelaxis-0036-delivery-');
     const localOut = path.join(root, 'test_job__0036');
     const session: ComputeSession = {
       id: 'test-session', name: 'mock-l4', providerId: 'mock.compute', hardware: 'L4', status: 'running', reused: false,
@@ -376,7 +376,7 @@ describe('0036 production delivery and retry evidence', () => {
         gracefulStopStep: 100, preGracefulCheckpoints: new Set(['previous-step-100.safetensors']) } : {}),
     };
     const providerOptions: NonNullable<Parameters<typeof makeInventoryProvider>[1]> = {
-      inventoryFailure: opts.inventoryFailure, driveStdout: 'NOVA_DRIVE_FLUSH_FAILED:mock failure\nNOVA_DRIVE_FLUSH_ABORTED',
+      inventoryFailure: opts.inventoryFailure, driveStdout: 'STELAXIS_DRIVE_FLUSH_FAILED:mock failure\nSTELAXIS_DRIVE_FLUSH_ABORTED',
     };
     let releaseCount = 0;
     let driveCalls = 0;
@@ -386,7 +386,7 @@ describe('0036 production delivery and retry evidence', () => {
     const provider = {
       ...currentProvider(),
       exec: async (...args: Parameters<ComputeProvider['exec']>) => {
-        if (args[1].includes('NOVA_DRIVE_')) {
+        if (args[1].includes('STELAXIS_DRIVE_')) {
           driveCalls += 1;
           futureEffects.beforeDriveReceipt?.();
         }
@@ -402,7 +402,7 @@ describe('0036 production delivery and retry evidence', () => {
       release: async () => { releaseCount += 1; },
     } satisfies ComputeProvider;
     const run: RunRecord = {
-      id: ctrl.runId, pluginId: 'nova.trainer-studio', kind: 'train', title: 'test_job', status: 'running',
+      id: ctrl.runId, pluginId: 'stelaxis.trainer-studio', kind: 'train', title: 'test_job', status: 'running',
       providerId: provider.id, session, remoteRunDir: '/remote/run', logOffset: 0, autoStop: true,
       config: { steps: 100, localOutputDir: localOut, driveOutputDir: '/remote/drive', seed: 17,
         ...(opts.archiveArtifacts ? { archiveTargets: { storageLocalDir: path.join(root, 'archive') } } : {}),
@@ -480,8 +480,8 @@ describe('0036 production delivery and retry evidence', () => {
         fs.writeFileSync(target, replacement);
       }
       t.providerOptions.driveStdout = [
-        'NOVA_DRIVE_VERIFIED:' + sha256Buf(currentWeight) + ':' + currentWeight.length + ':final.safetensors',
-        'NOVA_DRIVE_SYNCED',
+        'STELAXIS_DRIVE_VERIFIED:' + sha256Buf(currentWeight) + ':' + currentWeight.length + ':final.safetensors',
+        'STELAXIS_DRIVE_SYNCED',
       ].join('\n');
       expect((await t.retry()).status).toBe(409);
       expect((t.h.runs.get(t.run.id)?.metrics as TrainerRunMetrics | undefined)?.deliveryState).toMatchObject({ deliveryVerified: false, archivedAllRequiredTargets: false });
@@ -528,8 +528,8 @@ describe('0036 production delivery and retry evidence', () => {
         return { ok: true, destinations: [{ target: 'localOutputDir', path: 'mock://archive' }] };
       },
     });
-    t.providerOptions.driveStdout = 'NOVA_DRIVE_VERIFIED:' + sha256Buf(currentWeight)
-      + ':' + currentWeight.length + ':final.safetensors\nNOVA_DRIVE_SYNCED';
+    t.providerOptions.driveStdout = 'STELAXIS_DRIVE_VERIFIED:' + sha256Buf(currentWeight)
+      + ':' + currentWeight.length + ':final.safetensors\nSTELAXIS_DRIVE_SYNCED';
     t.futureEffects.beforeDriveReceipt = () => {
       const different = Buffer.from(currentWeight);
       different[different.length - 1] = (different[different.length - 1] ?? 0) ^ 255;
@@ -707,7 +707,7 @@ describe('0036 production delivery and retry evidence', () => {
           copy(from, to, mode);
         });
         const renameSpy = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
-          if (phase === 'exchange' && String(to) === t.localOut && path.basename(String(from)).startsWith('.nova-delivery-stage-')) {
+          if (phase === 'exchange' && String(to) === t.localOut && path.basename(String(from)).startsWith('.stelaxis-delivery-stage-')) {
             injected = true;
             throw error;
           }
@@ -738,11 +738,11 @@ describe('0036 production delivery and retry evidence', () => {
       const spy = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
         const source = String(from);
         if (String(to) === t.localOut) {
-          if (path.basename(source).startsWith('.nova-delivery-stage-')) {
+          if (path.basename(source).startsWith('.stelaxis-delivery-stage-')) {
             attemptedInstall = true;
             throw Object.assign(new Error('simulated install failure'), { code: 'EIO' });
           }
-          if (path.basename(source) === 'original' && path.basename(path.dirname(source)).startsWith('.nova-delivery-swap-')) {
+          if (path.basename(source) === 'original' && path.basename(path.dirname(source)).startsWith('.stelaxis-delivery-swap-')) {
             attemptedRollback = true;
             throw Object.assign(new Error('simulated rollback failure'), { code: 'EACCES' });
           }
@@ -756,7 +756,7 @@ describe('0036 production delivery and retry evidence', () => {
       expectBlocked(t);
       expect(fs.existsSync(prior.localPath)).toBe(false);
       const parent = path.dirname(t.localOut);
-      const swaps = fs.readdirSync(parent).filter((name) => name.startsWith('.nova-delivery-swap-'));
+      const swaps = fs.readdirSync(parent).filter((name) => name.startsWith('.stelaxis-delivery-swap-'));
       expect(swaps).toHaveLength(1);
       const swap = path.join(parent, swaps[0]!);
       const backup = path.join(swap, 'original');

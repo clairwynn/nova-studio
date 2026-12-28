@@ -6,7 +6,7 @@ import {
   type RunRecord,
   type TrainingEngine,
   type TrainTelemetryEvent,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import type { SyncedCheckpointRecord } from './checkpointSync.js';
 import type { RunDeliveryState } from './delivery.js';
 import type {

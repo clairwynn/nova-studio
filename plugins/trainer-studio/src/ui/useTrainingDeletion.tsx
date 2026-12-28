@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
-import type { ModelProfile } from '@nova/plugin-sdk';
-import { Button, Modal } from '@nova/ui';
+import type { ModelProfile } from '@stelaxis/plugin-sdk';
+import { Button, Modal } from '@stelaxis/ui';
 import type { UserTrainingPreset } from './wizardTypes.js';
 
 type Target = { kind: 'profile'; item: ModelProfile; engineId: string } | { kind: 'preset'; item: UserTrainingPreset };
@@ -31,8 +31,8 @@ export function useTrainingDeletion(
         <div className="space-y-4">
           <p className="break-words text-sm">将删除「{target?.item.name}」。历史任务与已有产物会保留。</p>
           <div className="flex flex-wrap justify-end gap-2">
-            <Button type="button" data-nova-cancel variant="secondary" disabled={busy} onClick={close}>取消</Button>
-            <Button type="button" data-nova-confirm data-testid="trainer-confirm-delete" variant="danger" disabled={busy} onClick={() => void confirm()}>
+            <Button type="button" data-stelaxis-cancel variant="secondary" disabled={busy} onClick={close}>取消</Button>
+            <Button type="button" data-stelaxis-confirm data-testid="trainer-confirm-delete" variant="danger" disabled={busy} onClick={() => void confirm()}>
               {busy ? '删除中…' : `删除${label}`}
             </Button>
           </div>

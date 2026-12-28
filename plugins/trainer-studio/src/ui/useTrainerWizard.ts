@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ModelProfile, PluginClientHost, RunRecord, TrainingRecipe } from '@nova/plugin-sdk';
+import type { ModelProfile, PluginClientHost, RunRecord, TrainingRecipe } from '@stelaxis/plugin-sdk';
 import { applyRunConfigToWizardState, type ApplyRunConfigOptions } from './monitorTypes.js';
 import {
   applyAutoFixPatch, applyPresetToState, applyProfileDefaultsRespectingDirty,
@@ -138,8 +138,8 @@ export function useTrainerWizard(host: PluginClientHost, pluginId: string, subPa
   const currentEngine = useMemo(() => catalog.engines.find((e) => e.id === form.engineId) ?? null, [catalog.engines, form.engineId]);
   const currentProfile = useMemo(() => currentEngine?.profiles.find((p) => p.id === form.profileId) ?? null, [currentEngine, form.profileId]);
   const currentRecipe = useMemo(() => currentEngine?.recipes.find((r) => r.id === form.recipeId) ?? null, [currentEngine, form.recipeId]);
-  const hasWorkflow = catalog.hasWorkflowAutomation && host.isPluginActive?.('nova.workflow-automation') !== false;
-  const hasStorage = catalog.hasStorageCloud && host.isPluginActive?.('nova.storage-cloud') !== false;
+  const hasWorkflow = catalog.hasWorkflowAutomation && host.isPluginActive?.('stelaxis.workflow-automation') !== false;
+  const hasStorage = catalog.hasStorageCloud && host.isPluginActive?.('stelaxis.storage-cloud') !== false;
   const favoriteSource = useFavoriteSource(host, pluginId, form.storageFavorite, form.storageFavoriteIdentity, form.engineId, form.profileId || form.recipeId, hasStorage);
   const resolvedFavoriteIdentity = favoriteSource && 'favorite' in favoriteSource ? favoriteSource.favorite.identity : undefined;
   useEffect(() => {

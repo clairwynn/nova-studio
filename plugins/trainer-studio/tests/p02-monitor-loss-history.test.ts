@@ -4,9 +4,9 @@ import path from 'node:path';
 import {
   isActiveRunStatus, isTerminalRunStatus, MAX_LOSS_HISTORY_POINTS,
   type ComputeProvider, type ComputeSession, type Disposable, type ExecOptions, type ExecResult,
-  type LossHistoryPoint, type NovaEvent, type PluginContext, type RunEventRecord,
+  type LossHistoryPoint, type StelaxisEvent, type PluginContext, type RunEventRecord,
   type RunOrchestratorPort, type RunRecord, type ScopedEventBus, type TrainingEngine, type TrainProgressEvent,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { afterEach, describe, expect, it } from 'vitest';
 import { monitorRemoteAndFinish, type ActiveRunControl } from '../src/monitor.js';
 
@@ -21,7 +21,7 @@ const span = (first: number, last: number): number[] => Array.from({ length: las
 const toPairs = (points: readonly LossHistoryPoint[] | undefined): [number, number][] => (points ?? []).map((p) => [p.step, p.loss]);
 const makeSession = (reused: boolean): ComputeSession => ({ id: 'sess-1', name: 'gpu-1', providerId: 'mock.compute', hardware: 'L4', status: 'running', reused });
 const makeCtrl = (runId: string, cancelled = false, stopSessionRequested = false): ActiveRunControl => ({ runId, abort: new AbortController(), cancelled, stopSessionRequested });
-const pollResult = (payload: { alive: boolean; rc: number | null; offset: number; size: number; chunk: string }): ExecResult => ({ ok: true, exitCode: 0, stderr: '', stdout: `NOVA_POLL:${JSON.stringify(payload)}` });
+const pollResult = (payload: { alive: boolean; rc: number | null; offset: number; size: number; chunk: string }): ExecResult => ({ ok: true, exitCode: 0, stderr: '', stdout: `STELAXIS_POLL:${JSON.stringify(payload)}` });
 const makeTempDir = (prefix: string): string => { const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); tmpDirs.push(dir); return dir; };
 const capLoss = (pts: LossHistoryPoint[]): LossHistoryPoint[] => (pts.length > MAX_LOSS_HISTORY_POINTS ? pts.slice(-MAX_LOSS_HISTORY_POINTS) : pts);
 
@@ -57,12 +57,12 @@ function mergeMetrics(base: RunRecord['metrics'], patch: RunRecord['metrics']): 
 }
 
 function createEventBusFixture(): ScopedEventBus {
-  const listeners = new Map<NovaEvent['type'], Set<(event: NovaEvent) => void>>();
+  const listeners = new Map<StelaxisEvent['type'], Set<(event: StelaxisEvent) => void>>();
   return {
     emit: (event) => { for (const fn of listeners.get(event.type) ?? []) fn(event); },
-    on<T extends NovaEvent['type']>(type: T, handler: (event: Extract<NovaEvent, { type: T }>) => void): Disposable {
-      const wrapped = (ev: NovaEvent) => { if (ev.type === type) handler(ev as Extract<NovaEvent, { type: T }>); };
-      const set = listeners.get(type) ?? new Set<(event: NovaEvent) => void>();
+    on<T extends StelaxisEvent['type']>(type: T, handler: (event: Extract<StelaxisEvent, { type: T }>) => void): Disposable {
+      const wrapped = (ev: StelaxisEvent) => { if (ev.type === type) handler(ev as Extract<StelaxisEvent, { type: T }>); };
+      const set = listeners.get(type) ?? new Set<(event: StelaxisEvent) => void>();
       set.add(wrapped); listeners.set(type, set);
       return { dispose: () => { set.delete(wrapped); } };
     },
@@ -165,11 +165,11 @@ function parseStubProgressLine(line: string): TrainProgressEvent | null {
 
 const stubEngine = { parseLogLine: parseStubProgressLine } as unknown as TrainingEngine;
 const makeProvider = (exec: ExecFn, overrides?: { release?: () => Promise<void>; downloadAndExtractDir?: DownloadFn }): ComputeProvider => ({ extend: async () => ({ ok: true }), release: overrides?.release ?? (async () => undefined), exec, downloadAndExtractDir: overrides?.downloadAndExtractDir } as unknown as ComputeProvider);
-const makeRun = (runs: RunOrchestratorPort, id: string, autoStop = false): RunRecord => runs.createRun({ id, pluginId: 'nova.trainer-studio', kind: 'train', title: `Monitor ${id}`, status: 'running', providerId: 'mock.compute', engineId: 'mock.engine', session: makeSession(false), remoteRunDir: `/mock/${id}`, config: {}, metrics: {}, autoStop });
+const makeRun = (runs: RunOrchestratorPort, id: string, autoStop = false): RunRecord => runs.createRun({ id, pluginId: 'stelaxis.trainer-studio', kind: 'train', title: `Monitor ${id}`, status: 'running', providerId: 'mock.compute', engineId: 'mock.engine', session: makeSession(false), remoteRunDir: `/mock/${id}`, config: {}, metrics: {}, autoStop });
 const invokeMonitor = (ctx: PluginContext, run: RunRecord, ctrl: ActiveRunControl, provider: ComputeProvider, dir: string, reused: boolean): Promise<void> => monitorRemoteAndFinish({ ctx, run, ctrl, provider, engine: stubEngine, session: makeSession(reused), remoteRunDir: `/mock/${run.id}`, remoteOutputDir: `/mock/${run.id}/out`, useDrive: false, localOutputDir: path.join(dir, `${run.id}-out`), pollIntervalMs: 1 });
 
 async function runPollCase(id: string, chunks: readonly string[]) {
-  const dir = makeTempDir('nova-p02-mon-');
+  const dir = makeTempDir('stelaxis-p02-mon-');
   const store = createPersistedRunFixture(path.join(dir, `${id}.json`));
   const run = makeRun(store.runs, id, false);
   const [startUpdates, startEvents] = [store.countUpdateCalls(id), store.countRunUpdatedEvents(id)];
@@ -228,7 +228,7 @@ describe('P02 monitorRemoteAndFinish paired lossHistory, reopen, and safety guar
   });
 
   it('persists 1..150 points across store reopen and resumes 151..230 into 31..230 window', async () => {
-    const dir = makeTempDir('nova-p02-reopen-');
+    const dir = makeTempDir('stelaxis-p02-reopen-');
     const storePath = path.join(dir, 'reopen.json');
     const chunk1 = `${span(1, 150).map((i) => `step ${i}/300 loss=0.101`).join('\n')}\n`;
     const chunk2 = `${span(151, 230).map((i) => `step ${i}/300 loss=0.101`).join('\n')}\n`;
@@ -257,7 +257,7 @@ describe('P02 monitorRemoteAndFinish paired lossHistory, reopen, and safety guar
   });
 
   it('keeps cancel ignoreCancel=true, auto-stop guard, and zero core/cross-plugin imports across src and tests', async () => {
-    const dir = makeTempDir('nova-p02-guards-');
+    const dir = makeTempDir('stelaxis-p02-guards-');
     const store = createPersistedRunFixture(path.join(dir, 'guards.json'));
     const execCalls: { script: string; opts?: ExecOptions }[] = [];
     let cancelReleases = 0;
@@ -288,11 +288,11 @@ describe('P02 monitorRemoteAndFinish paired lossHistory, reopen, and safety guar
       if (path.basename(filePath) === 'monitor.ts') monitorSpecCount = specs.length;
       for (const spec of specs) {
         const norm = spec.replace(/\\/g, '/');
-        expect(norm === '@nova/core' || norm.startsWith('@nova/core/'), `${filePath}: ${spec}`).toBe(false);
+        expect(norm === '@stelaxis/core' || norm.startsWith('@stelaxis/core/'), `${filePath}: ${spec}`).toBe(false);
         expect(norm.includes('packages/core') || norm.includes('plugins/'), `${filePath}: ${spec}`).toBe(false);
-        expect(norm.startsWith('@nova/plugin-') && norm !== '@nova/plugin-sdk' && !norm.startsWith('@nova/plugin-sdk/'), `${filePath}: ${spec}`).toBe(false);
+        expect(norm.startsWith('@stelaxis/plugin-') && norm !== '@stelaxis/plugin-sdk' && !norm.startsWith('@stelaxis/plugin-sdk/'), `${filePath}: ${spec}`).toBe(false);
         if (norm.startsWith('.')) expect(path.resolve(path.dirname(filePath), spec).startsWith(`${pluginRoot}${path.sep}`), `${filePath}: ${spec}`).toBe(true);
-        if (path.basename(filePath) === 'monitor.ts') expect(norm === '@nova/plugin-sdk' || norm.startsWith('node:') || /^\.\/[^/]+\.js$/.test(norm)).toBe(true);
+        if (path.basename(filePath) === 'monitor.ts') expect(norm === '@stelaxis/plugin-sdk' || norm.startsWith('node:') || /^\.\/[^/]+\.js$/.test(norm)).toBe(true);
       }
     }
     expect(monitorSpecCount).toBeGreaterThan(0);

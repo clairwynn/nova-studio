@@ -1,4 +1,4 @@
-import { StorageFavoriteIdSchema, StorageFavoriteIdentitySchema } from '@nova/plugin-sdk';
+import { StorageFavoriteIdSchema, StorageFavoriteIdentitySchema } from '@stelaxis/plugin-sdk';
 import type { ParseResult } from './requestSchemas.js';
 
 export interface TrainingFavoriteInput {

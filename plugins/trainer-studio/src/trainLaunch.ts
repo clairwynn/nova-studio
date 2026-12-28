@@ -2,7 +2,7 @@ import {
   VALID_GPU_TIERS, type AutoRelayCheckpoint, type ComputeProvider, type ComputeSession, type DatasetRecord, type Disposable,
   type GpuTier, type ModelProfile, type PluginContext, type RemoteFilePayload,
   type RemoteTrainContext, type RunRecord, type TrainingEngine, type TrainJobSpec,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { ensureTrainingAssets } from './assetPrep.js';
 import { monitorRemoteAndFinish, type ActiveRunControl } from './monitor.js';
 import { isProtectedGpu, shQuote } from './policy.js';
@@ -69,7 +69,7 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
         hardware: body.hardware, highMem: body.highMem, minVramMib: body.minVramMib ?? 0,
         ...(expectedAcc ? { expectedAccountId: expectedAcc } : {}),
         reuseSession: body.reuseSession, autoRetry: body.autoRetry !== false,
-        retryIntervalSec: body.retryIntervalSec ?? 15, maxAttempts: body.maxAttempts ?? 20, labelPrefix: 'nova-train',
+        retryIntervalSec: body.retryIntervalSec ?? 15, maxAttempts: body.maxAttempts ?? 20, labelPrefix: 'stelaxis-train',
       },
       (ev) => {
         const cleanMsg = redactSecretText(ev.message, secrets);
@@ -260,6 +260,9 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
       }
     } else if (session && releaseDecision.shouldRelease && isReusedFail) {
       ctx.runs.appendLog(runId, 'warn', `[!] 检测到复用会话（${session.name}），已拦截停卡释放并保留云卡`);
+    }
+    if (session && !releasedOk && !releaseDecision.blockedByG4Guard && !ctrl.cancelled) {
+      finalMsg += '（会话已保留，可能继续计费）';
     }
     const blk = err instanceof PipelineBlockError ? err.payload : null;
     const latest = ctx.runs.getRun(runId) ?? run;

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import type {
   Disposable,
-  NovaEvent,
+  StelaxisEvent,
   PluginContext,
   PluginManifest,
   PluginRouteDefinition,
@@ -16,7 +16,7 @@ import type {
   TrainingEngine,
   TrainJobSpec,
   TrainTelemetryEvent,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import {
   compileSafeRegex,
   createTelemetryLineBuffer,
@@ -82,7 +82,7 @@ const VALID_TELEMETRY_SAMPLES: readonly {
 }[] = [
   {
     id: 'full-metric-checkpoint-sample',
-    line: '__NOVA_TELEMETRY__ {"step":250,"totalSteps":2000,"loss":0.0384,"lr":0.0001,"vramUsedGb":18.4,"speedText":"1.42s/it","checkpointPath":"/content/out/step_250.safetensors","samplePath":"/content/out/sample_250.png"}',
+    line: '__STELAXIS_TELEMETRY__ {"step":250,"totalSteps":2000,"loss":0.0384,"lr":0.0001,"vramUsedGb":18.4,"speedText":"1.42s/it","checkpointPath":"/content/out/step_250.safetensors","samplePath":"/content/out/sample_250.png"}',
     expected: {
       step: 250,
       totalSteps: 2000,
@@ -96,7 +96,7 @@ const VALID_TELEMETRY_SAMPLES: readonly {
   },
   {
     id: 'total-alias-and-sample-alias',
-    line: '__NOVA_TELEMETRY__ {"step":100,"total":1000,"loss":0.042,"sample":"/content/out/s100.png"}',
+    line: '__STELAXIS_TELEMETRY__ {"step":100,"total":1000,"loss":0.042,"sample":"/content/out/s100.png"}',
     expected: {
       step: 100,
       totalSteps: 1000,
@@ -106,7 +106,7 @@ const VALID_TELEMETRY_SAMPLES: readonly {
   },
   {
     id: 'oom-detected-event',
-    line: '__NOVA_TELEMETRY__ {"step":120,"totalSteps":1000,"vramUsedGb":23.9,"oomDetected":true}',
+    line: '__STELAXIS_TELEMETRY__ {"step":120,"totalSteps":1000,"vramUsedGb":23.9,"oomDetected":true}',
     expected: {
       step: 120,
       totalSteps: 1000,
@@ -116,7 +116,7 @@ const VALID_TELEMETRY_SAMPLES: readonly {
   },
   {
     id: 'unicode-speed-text-sample',
-    line: '__NOVA_TELEMETRY__ {"step":500,"totalSteps":1000,"loss":0.0215,"speedText":"2.1秒/步"}',
+    line: '__STELAXIS_TELEMETRY__ {"step":500,"totalSteps":1000,"loss":0.0215,"speedText":"2.1秒/步"}',
     expected: {
       step: 500,
       totalSteps: 1000,
@@ -126,7 +126,7 @@ const VALID_TELEMETRY_SAMPLES: readonly {
   },
   {
     id: 'graceful-stop-final-checkpoint',
-    line: '__NOVA_TELEMETRY__ {"step":612,"totalSteps":1000,"loss":0.0198,"checkpointPath":"/content/out/graceful_step_612.safetensors"}',
+    line: '__STELAXIS_TELEMETRY__ {"step":612,"totalSteps":1000,"loss":0.0198,"checkpointPath":"/content/out/graceful_step_612.safetensors"}',
     expected: {
       step: 612,
       totalSteps: 1000,
@@ -137,22 +137,22 @@ const VALID_TELEMETRY_SAMPLES: readonly {
 ];
 
 const MALFORMED_TELEMETRY_SAMPLES = [
-  { id: 'truncated-json', line: '__NOVA_TELEMETRY__ {"step":100,"loss":0.0' },
-  { id: 'invalid-syntax', line: '__NOVA_TELEMETRY__ {step: 100}' },
-  { id: 'json-array', line: '__NOVA_TELEMETRY__ [1, 2, 3]' },
-  { id: 'json-primitive-number', line: '__NOVA_TELEMETRY__ 42' },
-  { id: 'json-primitive-string', line: '__NOVA_TELEMETRY__ "hello"' },
-  { id: 'json-null', line: '__NOVA_TELEMETRY__ null' },
-  { id: 'wrong-step-type', line: '__NOVA_TELEMETRY__ {"step":"abc","loss":0.05}' },
-  { id: 'negative-step', line: '__NOVA_TELEMETRY__ {"step":-5,"totalSteps":100}' },
-  { id: 'zero-total-steps', line: '__NOVA_TELEMETRY__ {"step":10,"totalSteps":0}' },
-  { id: 'string-loss', line: '__NOVA_TELEMETRY__ {"step":10,"loss":"0.05"}' },
-  { id: 'non-boolean-oom', line: '__NOVA_TELEMETRY__ {"step":10,"oomDetected":"yes"}' },
-  { id: 'empty-payload', line: '__NOVA_TELEMETRY__   ' },
+  { id: 'truncated-json', line: '__STELAXIS_TELEMETRY__ {"step":100,"loss":0.0' },
+  { id: 'invalid-syntax', line: '__STELAXIS_TELEMETRY__ {step: 100}' },
+  { id: 'json-array', line: '__STELAXIS_TELEMETRY__ [1, 2, 3]' },
+  { id: 'json-primitive-number', line: '__STELAXIS_TELEMETRY__ 42' },
+  { id: 'json-primitive-string', line: '__STELAXIS_TELEMETRY__ "hello"' },
+  { id: 'json-null', line: '__STELAXIS_TELEMETRY__ null' },
+  { id: 'wrong-step-type', line: '__STELAXIS_TELEMETRY__ {"step":"abc","loss":0.05}' },
+  { id: 'negative-step', line: '__STELAXIS_TELEMETRY__ {"step":-5,"totalSteps":100}' },
+  { id: 'zero-total-steps', line: '__STELAXIS_TELEMETRY__ {"step":10,"totalSteps":0}' },
+  { id: 'string-loss', line: '__STELAXIS_TELEMETRY__ {"step":10,"loss":"0.05"}' },
+  { id: 'non-boolean-oom', line: '__STELAXIS_TELEMETRY__ {"step":10,"oomDetected":"yes"}' },
+  { id: 'empty-payload', line: '__STELAXIS_TELEMETRY__   ' },
   { id: 'noise-no-prefix', line: 'epoch 1 downloading weights from mirror...' },
-  { id: 'proto-pollution', line: '__NOVA_TELEMETRY__ {"__proto__":{"polluted":true},"step":1,"loss":0.1}' },
-  { id: 'path-traversal-sample', line: '__NOVA_TELEMETRY__ {"step":50,"samplePath":"../../etc/passwd"}' },
-  { id: 'oversized-line', line: `__NOVA_TELEMETRY__ {"step":1,"speedText":"${'x'.repeat(70_000)}"}` },
+  { id: 'proto-pollution', line: '__STELAXIS_TELEMETRY__ {"__proto__":{"polluted":true},"step":1,"loss":0.1}' },
+  { id: 'path-traversal-sample', line: '__STELAXIS_TELEMETRY__ {"step":50,"samplePath":"../../etc/passwd"}' },
+  { id: 'oversized-line', line: `__STELAXIS_TELEMETRY__ {"step":1,"speedText":"${'x'.repeat(70_000)}"}` },
 ] as const;
 
 const SECRET_REDACTION_SAMPLES = [
@@ -166,11 +166,11 @@ const SECRET_REDACTION_SAMPLES = [
 const CHUNKED_STREAM_FIXTURE = {
   fullText: [
     'loading model...',
-    '__NOVA_TELEMETRY__ {"step":10,"totalSteps":100,"loss":0.125,"speedText":"1.5秒/步"}',
+    '__STELAXIS_TELEMETRY__ {"step":10,"totalSteps":100,"loss":0.125,"speedText":"1.5秒/步"}',
     'noise mid line\r',
-    '__NOVA_TELEMETRY__ {"step":20,"totalSteps":100,"loss":0.091,"samplePath":"/content/out/s20.png"}\r',
-    '__NOVA_TELEMETRY__ {bad_json',
-    '__NOVA_TELEMETRY__ {"step":30,"totalSteps":100,"loss":0.072}',
+    '__STELAXIS_TELEMETRY__ {"step":20,"totalSteps":100,"loss":0.091,"samplePath":"/content/out/s20.png"}\r',
+    '__STELAXIS_TELEMETRY__ {bad_json',
+    '__STELAXIS_TELEMETRY__ {"step":30,"totalSteps":100,"loss":0.072}',
   ].join('\n'),
   splitSizesBytes: [7, 13, 19, 31] as const,
 };
@@ -183,7 +183,7 @@ afterEach(() => {
 });
 
 function createTempDir(label: string): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `nova-p07-test-${label}-`));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `stelaxis-p07-test-${label}-`));
   TEMP_DIRS.push(dir);
   return dir;
 }
@@ -192,7 +192,7 @@ function makeSpec(overrides: Partial<TrainJobSpec> = {}): TrainJobSpec {
   return {
     runId: 'run-p07-demo-01',
     jobName: 'demo-lora-p07',
-    engineId: 'nova.engine-custom-script',
+    engineId: 'stelaxis.engine-custom-script',
     recipeId: 'custom-script-default',
     datasetId: 'ds-fake-01',
     datasetName: 'fake-dataset',
@@ -227,7 +227,7 @@ function makeRunCtx(overrides: Partial<RemoteTrainContext> = {}): RemoteTrainCon
 
 function makeFakeStorageProvider(): StorageCloudProvider {
   return {
-    id: 'nova.storage-cloud',
+    id: 'stelaxis.storage-cloud',
     displayName: 'Mock Storage',
     ensureAssetsOnSession: async () => ({
       ok: true,
@@ -250,14 +250,14 @@ function createHarness(
 ) {
   const settings = new Map<string, unknown>(Object.entries(initialSettings));
   const core = new Map<string, unknown>(Object.entries(coreSettings));
-  const listeners = new Map<string, Set<(ev: NovaEvent) => void>>();
+  const listeners = new Map<string, Set<(ev: StelaxisEvent) => void>>();
   const routes: PluginRouteDefinition[] = [];
   const subscriptions: Disposable[] = [];
   let storageProviders: StorageCloudProvider[] = [];
   let registeredEngine: TrainingEngine | null = null;
 
   const manifest: PluginManifest = {
-    id: 'nova.engine-custom-script',
+    id: 'stelaxis.engine-custom-script',
     name: '万能自定义脚本引擎',
     version: '2.0.0',
     apiVersion: '1',
@@ -281,7 +281,7 @@ function createHarness(
         for (const handler of listeners.get(ev.type) ?? []) handler(ev);
       },
       on: (type, handler) => {
-        const castHandler = handler as unknown as (ev: NovaEvent) => void;
+        const castHandler = handler as unknown as (ev: StelaxisEvent) => void;
         let bucket = listeners.get(type);
         if (!bucket) {
           bucket = new Set();
@@ -427,7 +427,7 @@ describe('engine-custom-script invariants (legacy regression)', () => {
 
     h.setSetting('stepRegex', '[broken');
     h.setSetting('lossRegex', 'l:([0-9.]+)');
-    h.ctx.events.emit({ type: 'settings.changed', scope: 'nova.engine-custom-script' });
+    h.ctx.events.emit({ type: 'settings.changed', scope: 'stelaxis.engine-custom-script' });
     expect(engine.parseLogLine('12/100 l:0.25')).toEqual({ step: undefined, totalSteps: undefined, loss: 0.25 });
     h.dispose();
   });
@@ -472,7 +472,7 @@ describe('engine-custom-script invariants (legacy regression)', () => {
       advancedFields: [],
       warnings: [],
     });
-    expect(saved.engineId).toBe('nova.engine-custom-script');
+    expect(saved.engineId).toBe('stelaxis.engine-custom-script');
     expect(saved.isBuiltin).toBe(false);
     expect(await engine.listRecipes()).toHaveLength(2);
     expect(await engine.deleteRecipe?.('my-kohya-tpl')).toBe(true);
@@ -481,13 +481,13 @@ describe('engine-custom-script invariants (legacy regression)', () => {
   });
 });
 
-describe('P07 __NOVA_TELEMETRY__ JSONL protocol, chunk buffering & malformed tolerance', () => {
+describe('P07 __STELAXIS_TELEMETRY__ JSONL protocol, chunk buffering & malformed tolerance', () => {
   it('parses all 5 valid JSONL samples including total/sample aliases and unicode speedText', () => {
     for (const sample of VALID_TELEMETRY_SAMPLES) {
       expect(sample.line.startsWith(TELEMETRY_PREFIX)).toBe(true);
       expect(parseTelemetryLine(sample.line)).toEqual(sample.expected);
     }
-    expect(parseTelemetryLine('__NOVA_TELEMETRY__ {"step":5,"checkpoint":"/content/out/c5.safetensors"}')).toEqual({
+    expect(parseTelemetryLine('__STELAXIS_TELEMETRY__ {"step":5,"checkpoint":"/content/out/c5.safetensors"}')).toEqual({
       step: 5,
       checkpointPath: '/content/out/c5.safetensors',
     });
@@ -502,10 +502,10 @@ describe('P07 __NOVA_TELEMETRY__ JSONL protocol, chunk buffering & malformed tol
       expect(parseTelemetryLine(sample.line), sample.id).toBeNull();
     }
     expect((Object.prototype as Record<string, unknown>).polluted).toBeUndefined();
-    expect(parseTelemetryLine('__NOVA_TELEMETRY__ {"constructor":{"x":1},"step":1}')).toBeNull();
-    expect(parseTelemetryLine('__NOVA_TELEMETRY__ {"prototype":{"x":1},"step":1}')).toBeNull();
-    expect(parseTelemetryLine('__NOVA_TELEMETRY__ {"step":1,"checkpointPath":"/content/../secret"}')).toBeNull();
-    expect(parseTelemetryLine('__NOVA_TELEMETRY__ {"step":1,"samplePath":"relative/sample.png"}')).toBeNull();
+    expect(parseTelemetryLine('__STELAXIS_TELEMETRY__ {"constructor":{"x":1},"step":1}')).toBeNull();
+    expect(parseTelemetryLine('__STELAXIS_TELEMETRY__ {"prototype":{"x":1},"step":1}')).toBeNull();
+    expect(parseTelemetryLine('__STELAXIS_TELEMETRY__ {"step":1,"checkpointPath":"/content/../secret"}')).toBeNull();
+    expect(parseTelemetryLine('__STELAXIS_TELEMETRY__ {"step":1,"samplePath":"relative/sample.png"}')).toBeNull();
   });
 
   it('reassembles UTF-8 chunks across multi-byte Chinese, CRLF, half-lines, bad JSON & oversized drops', () => {
@@ -525,8 +525,8 @@ describe('P07 __NOVA_TELEMETRY__ JSONL protocol, chunk buffering & malformed tol
     }
 
     const buf = createTelemetryLineBuffer();
-    const oversized = `__NOVA_TELEMETRY__ {"step":1,"speedText":"${'z'.repeat(MAX_TELEMETRY_LINE_BYTES + 200)}"}\n`;
-    const valid = '__NOVA_TELEMETRY__ {"step":99,"loss":0.01}';
+    const oversized = `__STELAXIS_TELEMETRY__ {"step":1,"speedText":"${'z'.repeat(MAX_TELEMETRY_LINE_BYTES + 200)}"}\n`;
+    const valid = '__STELAXIS_TELEMETRY__ {"step":99,"loss":0.01}';
     const combined = Buffer.from(oversized + valid, 'utf8');
     const out: TrainTelemetryEvent[] = [];
     for (let i = 0; i < combined.length; i += 4096) {
@@ -535,7 +535,7 @@ describe('P07 __NOVA_TELEMETRY__ JSONL protocol, chunk buffering & malformed tol
     out.push(...buf.flush());
     expect(out).toEqual([{ step: 99, loss: 0.01 }]);
 
-    buf.push('__NOVA_TELEMETRY__ {"step":1');
+    buf.push('__STELAXIS_TELEMETRY__ {"step":1');
     buf.reset();
     expect(buf.flush()).toEqual([]);
   });
@@ -546,9 +546,9 @@ describe('P07 __NOVA_TELEMETRY__ JSONL protocol, chunk buffering & malformed tol
       lossRegex: 'loss=([0-9.]+)',
     });
     const engine = h.getEngine();
-    expect(engine.parseTelemetryLine?.('__NOVA_TELEMETRY__ {bad 10/100 loss=0.5}')).toBeNull();
-    expect(engine.parseLogLine('__NOVA_TELEMETRY__ {bad 10/100 loss=0.5}')).toBeNull();
-    expect(engine.parseTelemetryLine?.('__NOVA_TELEMETRY__ {"step":10,"total":100,"loss":0.5,"sample":"/content/out/s.png"}')).toEqual({
+    expect(engine.parseTelemetryLine?.('__STELAXIS_TELEMETRY__ {bad 10/100 loss=0.5}')).toBeNull();
+    expect(engine.parseLogLine('__STELAXIS_TELEMETRY__ {bad 10/100 loss=0.5}')).toBeNull();
+    expect(engine.parseTelemetryLine?.('__STELAXIS_TELEMETRY__ {"step":10,"total":100,"loss":0.5,"sample":"/content/out/s.png"}')).toEqual({
       step: 10,
       totalSteps: 100,
       loss: 0.5,
@@ -560,7 +560,7 @@ describe('P07 __NOVA_TELEMETRY__ JSONL protocol, chunk buffering & malformed tol
       loss: 0.25,
       oomDetected: true,
     });
-    expect(engine.parseLogLine('__NOVA_TELEMETRY__ {"step":42,"totalSteps":100,"loss":0.12,"speedText":"1.1s/it"}')).toEqual({
+    expect(engine.parseLogLine('__STELAXIS_TELEMETRY__ {"step":42,"totalSteps":100,"loss":0.12,"speedText":"1.1s/it"}')).toEqual({
       step: 42,
       totalSteps: 100,
       loss: 0.12,
@@ -571,7 +571,7 @@ describe('P07 __NOVA_TELEMETRY__ JSONL protocol, chunk buffering & malformed tol
 });
 
 describe('P07 builtin templates, CRUD routes & builtin ID protection', () => {
-  it('ships 3 builtin templates with __NOVA_TELEMETRY__, $NOVA_GRACEFUL_STOP_FILE & $NOVA_MODELS_DIR fallback', () => {
+  it('ships 3 builtin templates with __STELAXIS_TELEMETRY__, $STELAXIS_GRACEFUL_STOP_FILE & $STELAXIS_MODELS_DIR fallback', () => {
     expect(BUILTIN_SCRIPT_TEMPLATES).toHaveLength(3);
     expect(Array.from(BUILTIN_TEMPLATE_IDS).sort()).toEqual([
       'diffusers-lora-standard',
@@ -581,9 +581,9 @@ describe('P07 builtin templates, CRUD routes & builtin ID protection', () => {
     for (const tpl of BUILTIN_SCRIPT_TEMPLATES) {
       expect(tpl.isBuiltin).toBe(true);
       expect(tpl.installScript.trim().length).toBeGreaterThan(0);
-      expect(tpl.launchCommand).toContain('__NOVA_TELEMETRY__');
-      expect(tpl.launchCommand).toContain('NOVA_GRACEFUL_STOP_FILE');
-      expect(tpl.launchCommand).toContain('NOVA_MODELS_DIR');
+      expect(tpl.launchCommand).toContain('__STELAXIS_TELEMETRY__');
+      expect(tpl.launchCommand).toContain('STELAXIS_GRACEFUL_STOP_FILE');
+      expect(tpl.launchCommand).toContain('STELAXIS_MODELS_DIR');
       expect(validateCustomTemplate({ ...tpl, isBuiltin: false }).ok).toBe(true);
     }
   });
@@ -713,10 +713,10 @@ describe('P07 12 standard env vars, shQuote injection safety & v2 lifecycle scri
       });
       const runCtx = makeRunCtx({ remoteSecretsPath: "/content/runs/r1/.sec'ret.env" });
       const vars = buildStandardEnvVars(spec, runCtx, { hasStorageProvider: false });
-      expect(vars.NOVA_MODELS_DIR).toBe('');
-      expect(vars.NOVA_TRIGGER_WORD).toBe(payload);
-      expect(vars.NOVA_TRIGGER).toBe(payload);
-      expect(vars.NOVA_GRACEFUL_STOP_FILE).toBe(resolveGracefulStopFile(runCtx));
+      expect(vars.STELAXIS_MODELS_DIR).toBe('');
+      expect(vars.STELAXIS_TRIGGER_WORD).toBe(payload);
+      expect(vars.STELAXIS_TRIGGER).toBe(payload);
+      expect(vars.STELAXIS_GRACEFUL_STOP_FILE).toBe(resolveGracefulStopFile(runCtx));
 
       const script = engine.buildLaunchScript(spec, runCtx);
       expect(script.startsWith('#!/usr/bin/env bash\nset -euo pipefail')).toBe(true);
@@ -728,7 +728,7 @@ describe('P07 12 standard env vars, shQuote injection safety & v2 lifecycle scri
         const expectedVal = vars[name] ?? '';
         expect(script).toContain(`export ${name}=${shQuote(expectedVal)}`);
       }
-      expect(script).toContain(`export NOVA_TRIGGER=${quoted}`);
+      expect(script).toContain(`export STELAXIS_TRIGGER=${quoted}`);
       expect(script).toContain(`--trigger ${quoted}`);
     }
 
@@ -737,7 +737,7 @@ describe('P07 12 standard env vars, shQuote injection safety & v2 lifecycle scri
     expect(resolveModelsDir(makeSpec({ extraConfig: { modelsDir: '/content/models/custom' } }), false)).toBe('/content/models/custom');
     expect(resolveModelsDir(makeSpec({ extraConfig: { modelsDir: '../../etc' } }), false)).toBe('');
     const withStorageScript = engine.buildLaunchScript(makeSpec(), makeRunCtx());
-    expect(withStorageScript).toContain(`export NOVA_MODELS_DIR=${shQuote('/content/models')}`);
+    expect(withStorageScript).toContain(`export STELAXIS_MODELS_DIR=${shQuote('/content/models')}`);
     h.dispose();
   });
 
@@ -751,8 +751,8 @@ describe('P07 12 standard env vars, shQuote injection safety & v2 lifecycle scri
     const smoke = engine.buildSmokeTestScript?.(spec, runCtx) ?? '';
     expect(smoke).toBe(buildCustomSmokeTestScript(spec, runCtx, { hasStorageProvider: false }));
     expect(smoke).toContain('set -euo pipefail');
-    expect(smoke).toContain(`export NOVA_JOB_NAME=${shQuote(spec.jobName)}`);
-    expect(smoke).toContain(`export NOVA_RUN_DIR=${shQuote(runCtx.remoteRunDir)}`);
+    expect(smoke).toContain(`export STELAXIS_JOB_NAME=${shQuote(spec.jobName)}`);
+    expect(smoke).toContain(`export STELAXIS_RUN_DIR=${shQuote(runCtx.remoteRunDir)}`);
     expect(smoke).toContain(CUSTOM_SMOKE_RESULT_PREFIX);
     expect(smoke).toContain('"kind": "unsupported"');
     expect(smoke).toContain('sys.exit(3)');
@@ -779,14 +779,14 @@ describe('P07 12 standard env vars, shQuote injection safety & v2 lifecycle scri
     const controlledSmoke = engine.buildSmokeTestScript?.(controlledSpec, runCtx) ?? '';
     expect(controlledSmoke).toContain('set -euo pipefail');
     expect(controlledSmoke).toContain('trap cleanup EXIT INT TERM');
-    expect(controlledSmoke).toContain(`export NOVA_JOB_NAME=${shQuote(spec.jobName)}`);
-    expect(controlledSmoke).toContain(`export NOVA_RUN_DIR=${shQuote(runCtx.remoteRunDir)}`);
-    expect(controlledSmoke).toContain(`export NOVA_SMOKE_MODE='1'`);
-    expect(controlledSmoke).toContain(`export NOVA_DISABLE_SAMPLING='1'`);
-    expect(controlledSmoke).toContain(`export NOVA_SAVE_EVERY='999999'`);
-    expect(controlledSmoke).toContain('.nova_smoke_smoke-quote-01');
-    expect(controlledSmoke).not.toContain('export NOVA_GRACEFUL_STOP_FILE=');
-    expect(controlledSmoke).toContain('unset NOVA_GRACEFUL_STOP_FILE');
+    expect(controlledSmoke).toContain(`export STELAXIS_JOB_NAME=${shQuote(spec.jobName)}`);
+    expect(controlledSmoke).toContain(`export STELAXIS_RUN_DIR=${shQuote(runCtx.remoteRunDir)}`);
+    expect(controlledSmoke).toContain(`export STELAXIS_SMOKE_MODE='1'`);
+    expect(controlledSmoke).toContain(`export STELAXIS_DISABLE_SAMPLING='1'`);
+    expect(controlledSmoke).toContain(`export STELAXIS_SAVE_EVERY='999999'`);
+    expect(controlledSmoke).toContain('.stelaxis_smoke_smoke-quote-01');
+    expect(controlledSmoke).not.toContain('export STELAXIS_GRACEFUL_STOP_FILE=');
+    expect(controlledSmoke).toContain('unset STELAXIS_GRACEFUL_STOP_FILE');
     expect(controlledSmoke).toContain('torch.cuda.is_available()');
     expect(controlledSmoke).toContain(CUSTOM_SMOKE_RESULT_PREFIX);
     expect(controlledSmoke).toContain(`--job ${shQuote(spec.jobName)}`);
@@ -795,7 +795,7 @@ describe('P07 12 standard env vars, shQuote injection safety & v2 lifecycle scri
     const stop = engine.buildGracefulStopScript?.(runCtx) ?? '';
     expect(stop).toBe(buildCustomGracefulStopScript(runCtx));
     const expectedStopFile = resolveGracefulStopFile(runCtx);
-    expect(stop).toContain(`export NOVA_GRACEFUL_STOP_FILE=${shQuote(expectedStopFile)}`);
+    expect(stop).toContain(`export STELAXIS_GRACEFUL_STOP_FILE=${shQuote(expectedStopFile)}`);
     expect(stop).toContain(`printf 'stop\\n' > ${shQuote(expectedStopFile)}`);
     expect(stop).toContain('kill -TERM');
     expect(stop).toContain('kill -KILL');
@@ -1028,7 +1028,7 @@ function createOfflineRuntime(label: string) {
       ...process.env,
       PATH: mergedPath,
       PYTHONPATH: toSlashPath(pyPathDir),
-      NOVA_PYTHON_BIN: toSlashPath(REAL_PYTHON),
+      STELAXIS_PYTHON_BIN: toSlashPath(REAL_PYTHON),
     };
   };
   const writeFakeDiffusers = (mode: 'ok' | 'missing') => {
@@ -1078,7 +1078,7 @@ function createOfflineRuntime(label: string) {
         'payload = {',
         '    "argv": sys.argv[1:],',
         '    "mode": mode,',
-        '    "env": {k: v for k, v in os.environ.items() if k.startswith("NOVA_")},',
+        '    "env": {k: v for k, v in os.environ.items() if k.startswith("STELAXIS_")},',
         '}',
         'if record_path:',
         '    pathlib.Path(record_path).write_text(json.dumps(payload, indent=2), encoding="utf-8")',
@@ -1087,7 +1087,7 @@ function createOfflineRuntime(label: string) {
         '    if marker:',
         '        pathlib.Path(marker).write_text(json.dumps({"signal": signum}), encoding="utf-8")',
         '    if os.environ.get("STUB_WRITE_ON_STOP") == "1":',
-        '        out = pathlib.Path(os.environ["NOVA_OUTPUT_DIR"]) / f"{os.environ[\'NOVA_JOB_NAME\']}_stopped.safetensors"',
+        '        out = pathlib.Path(os.environ["STELAXIS_OUTPUT_DIR"]) / f"{os.environ[\'STELAXIS_JOB_NAME\']}_stopped.safetensors"',
         '        out.write_bytes(b"REAL_STOP_CKPT_BYTES")',
         '    sys.exit(0)',
         'signal.signal(signal.SIGTERM, handle_sig)',
@@ -1098,7 +1098,7 @@ function createOfflineRuntime(label: string) {
         '    ready = os.environ.get("STUB_READY_PATH", "")',
         '    if ready:',
         '        pathlib.Path(ready).write_text("ready", encoding="utf-8")',
-        '    stop_file = os.environ.get("NOVA_GRACEFUL_STOP_FILE", "")',
+        '    stop_file = os.environ.get("STELAXIS_GRACEFUL_STOP_FILE", "")',
         '    heartbeat = os.environ.get("STUB_HEARTBEAT_PATH", "")',
         '    tick = 0',
         '    for _ in range(200):',
@@ -1109,18 +1109,18 @@ function createOfflineRuntime(label: string) {
         '            marker = os.environ.get("STUB_SIGNAL_PATH", "")',
         '            if marker:',
         '                pathlib.Path(marker).write_text(json.dumps({"stopFile": True}), encoding="utf-8")',
-        '            out = pathlib.Path(os.environ["NOVA_OUTPUT_DIR"]) / f"{os.environ[\'NOVA_JOB_NAME\']}_graceful.safetensors"',
+        '            out = pathlib.Path(os.environ["STELAXIS_OUTPUT_DIR"]) / f"{os.environ[\'STELAXIS_JOB_NAME\']}_graceful.safetensors"',
         '            out.write_bytes(b"REAL_GRACEFUL_CKPT_BYTES")',
         '            sys.exit(0)',
         '        time.sleep(0.05)',
         '    sys.exit(124)',
         'if mode == "write_zero":',
-        '    out = pathlib.Path(os.environ["NOVA_OUTPUT_DIR"]) / f"{os.environ[\'NOVA_JOB_NAME\']}.safetensors"',
+        '    out = pathlib.Path(os.environ["STELAXIS_OUTPUT_DIR"]) / f"{os.environ[\'STELAXIS_JOB_NAME\']}.safetensors"',
         '    out.write_bytes(b"")',
         '    sys.exit(0)',
         'if mode == "no_artifact":',
         '    sys.exit(0)',
-        'out = pathlib.Path(os.environ["NOVA_OUTPUT_DIR"]) / f"{os.environ[\'NOVA_JOB_NAME\']}.safetensors"',
+        'out = pathlib.Path(os.environ["STELAXIS_OUTPUT_DIR"]) / f"{os.environ[\'STELAXIS_JOB_NAME\']}.safetensors"',
         'out.write_bytes(b"REAL_OFFLINE_STUB_WEIGHTS_2026")',
         'sys.exit(0)',
         '',
@@ -1182,8 +1182,8 @@ describe('P07 0022 regression: real entrypoint templates, offline stubs & simula
     for (const tpl of [diffusers!, kohya!]) {
       expect(tpl.launchCommand, tpl.id).not.toContain('0.042');
       expect(tpl.launchCommand, tpl.id).not.toContain('write_bytes');
-      expect(tpl.launchCommand, tpl.id).not.toContain('NOVA_DIFFUSERS_CKPT');
-      expect(tpl.launchCommand, tpl.id).not.toContain('NOVA_KOHYA_CKPT');
+      expect(tpl.launchCommand, tpl.id).not.toContain('STELAXIS_DIFFUSERS_CKPT');
+      expect(tpl.launchCommand, tpl.id).not.toContain('STELAXIS_KOHYA_CKPT');
       expect(tpl.launchCommand, tpl.id).not.toContain('join(cmd)');
       expect(tpl.launchCommand, tpl.id).not.toMatch(/loss\s*=\s*max\(/);
       expect(tpl.launchCommand, tpl.id).toMatch(/subprocess\.(?:Popen|run)/);
@@ -1192,7 +1192,7 @@ describe('P07 0022 regression: real entrypoint templates, offline stubs & simula
 
     expect((debugTpl as { isSimulation?: boolean }).isSimulation).toBe(true);
     expect(debugTpl!.launchCommand).not.toContain('write_bytes');
-    expect(debugTpl!.launchCommand).not.toContain('NOVA_DEBUG_CKPT');
+    expect(debugTpl!.launchCommand).not.toContain('STELAXIS_DEBUG_CKPT');
     expect(debugTpl!.launchCommand).not.toContain('PNG_PLACEHOLDER');
     expect(debugTpl!.launchCommand).not.toContain('.safetensors');
     expect(`${debugTpl!.name} ${debugTpl!.description} ${debugTpl!.launchCommand}`).toMatch(/模拟|simulation/i);
@@ -1450,7 +1450,7 @@ describe('P07 0022 regression: real entrypoint templates, offline stubs & simula
     h.dispose();
   }, 25_000);
 
-  it('isolates python-debug-benchmark simulation output away from formal NOVA_OUTPUT_DIR', () => {
+  it('isolates python-debug-benchmark simulation output away from formal STELAXIS_OUTPUT_DIR', () => {
     const rt = createOfflineRuntime('debug-sim');
     const h = createHarness(rt.root);
     const engine = h.getEngine();
@@ -1469,7 +1469,7 @@ describe('P07 0022 regression: real entrypoint templates, offline stubs & simula
       expect(ev.checkpointPath).toBeUndefined();
       expect(ev.samplePath).toBeUndefined();
     }
-    const simDir = path.join(rt.runDir, '.nova-debug-sim');
+    const simDir = path.join(rt.runDir, '.stelaxis-debug-sim');
     expect(fs.existsSync(path.join(simDir, 'simulation_telemetry.jsonl'))).toBe(true);
 
     const badDebugScript = engine.buildLaunchScript(
@@ -1499,7 +1499,7 @@ describe('P07 0023 regression: template-aware weight detection & trainer state e
       stubPath,
       [
         'import os, pathlib, sys, time',
-        'out = pathlib.Path(os.environ["NOVA_OUTPUT_DIR"])',
+        'out = pathlib.Path(os.environ["STELAXIS_OUTPUT_DIR"])',
         'out.mkdir(parents=True, exist_ok=True)',
         'kind = os.environ.get("STUB_KIND", "")',
         'ran_marker = os.environ.get("STUB_RAN_MARKER", "")',
@@ -1520,7 +1520,7 @@ describe('P07 0023 regression: template-aware weight detection & trainer state e
         'if kind == "prestop":',
         '    sys.exit(97)',
         'if kind == "stop":',
-        '    pathlib.Path(os.environ["NOVA_GRACEFUL_STOP_FILE"]).touch()',
+        '    pathlib.Path(os.environ["STELAXIS_GRACEFUL_STOP_FILE"]).touch()',
         '    time.sleep(0.2)',
         '    touch_file("saved_on_stop.safetensors", b"STOP_REAL_WEIGHTS")',
         '    sys.exit(0)',
@@ -1733,7 +1733,7 @@ describe('P07 0023 regression: template-aware weight detection & trainer state e
       expect(fs.readFileSync(path.join(stop.subOutDir, 'saved_on_stop.safetensors'), 'utf8')).toBe('STOP_REAL_WEIGHTS');
     }
 
-    // Debug simulation template stays isolated from NOVA_OUTPUT_DIR even with pre-existing files
+    // Debug simulation template stays isolated from STELAXIS_OUTPUT_DIR even with pre-existing files
     const simRunDir = path.join(rt.root, 'sim-check-run');
     const simOutDir = path.join(rt.root, 'sim-check-out');
     fs.mkdirSync(simRunDir, { recursive: true });
@@ -1752,7 +1752,7 @@ describe('P07 0023 regression: template-aware weight detection & trainer state e
     expect(simRes.status, simRes.stderr).toBe(0);
     expect(fs.readdirSync(simOutDir)).toEqual(['existing_model.safetensors']);
     expect(rt.parseTelemetryEvents(simRes.stdout).some((ev) => ev.checkpointPath)).toBe(false);
-    expect(fs.existsSync(path.join(simRunDir, '.nova-debug-sim', 'simulation_telemetry.jsonl'))).toBe(true);
+    expect(fs.existsSync(path.join(simRunDir, '.stelaxis-debug-sim', 'simulation_telemetry.jsonl'))).toBe(true);
     h.dispose();
   }, 40_000);
 });
@@ -1761,17 +1761,17 @@ describe('0029 P09 regression: graceful stop script status markers and exit code
   it('emits explicit status markers and exit codes (0/124/2) while keeping stop file cleanup and kill fallbacks', () => {
     const runCtx = makeRunCtx({ remoteRunDir: "/content/runs/r '0029" });
     const script = buildCustomGracefulStopScript(runCtx, 12);
-    expect(script).toContain('NOVA_GRACEFUL_STOP_STATUS=not_running');
+    expect(script).toContain('STELAXIS_GRACEFUL_STOP_STATUS=not_running');
     expect(script).toContain('exit 2');
-    expect(script).toContain('NOVA_GRACEFUL_STOP_STATUS=exited_gracefully');
+    expect(script).toContain('STELAXIS_GRACEFUL_STOP_STATUS=exited_gracefully');
     expect(script).toContain('exit 0');
-    expect(script).toContain('NOVA_GRACEFUL_STOP_STATUS=forced_kill');
+    expect(script).toContain('STELAXIS_GRACEFUL_STOP_STATUS=forced_kill');
     expect(script).toContain('exit 124');
     expect(script).toContain('trap cleanup EXIT');
     expect(script).toContain('-lt 12');
     expect(script).toContain('kill -TERM');
     expect(script).toContain('kill -KILL');
-    expect(script.indexOf('NOVA_GRACEFUL_STOP_STATUS=forced_kill')).toBeLessThan(script.lastIndexOf('exit 124'));
+    expect(script.indexOf('STELAXIS_GRACEFUL_STOP_STATUS=forced_kill')).toBeLessThan(script.lastIndexOf('exit 124'));
     expect(buildCustomGracefulStopScript(runCtx, 999)).toContain('-lt 300');
   });
 
@@ -1805,18 +1805,18 @@ describe('0029 P09 regression: graceful stop script status markers and exit code
       fs.writeFileSync(stopScript, buildCustomGracefulStopScript(ctx, 1), 'utf8');
       const res = spawnSync(BASH_EXE, [toSlashPath(stopScript)], { encoding: 'utf8', timeout: 10_000 });
       expect(res.status, label).toBe(2);
-      expect(res.stdout, label).toContain('NOVA_GRACEFUL_STOP_STATUS=not_running');
-      expect(fs.existsSync(path.join(dir, '.nova_graceful_stop')), label).toBe(false);
+      expect(res.stdout, label).toContain('STELAXIS_GRACEFUL_STOP_STATUS=not_running');
+      expect(fs.existsSync(path.join(dir, '.stelaxis_graceful_stop')), label).toBe(false);
     }
 
-    // 2. exited_gracefully: process observes .nova_graceful_stop and exits cleanly -> exit 0 + exited_gracefully
+    // 2. exited_gracefully: process observes .stelaxis_graceful_stop and exits cleanly -> exit 0 + exited_gracefully
     {
       const { dir, ctx } = makeCase('graceful-ok');
       const stopScript = path.join(dir, 'stop.sh');
       fs.writeFileSync(stopScript, buildCustomGracefulStopScript(ctx, 5), 'utf8');
       const dirPosix = toSlashPath(dir);
       const driver = [
-        `bash -c 'echo $$ > "${dirPosix}/train.pid"; for _ in $(seq 1 100); do [ -f "${dirPosix}/.nova_graceful_stop" ] && exit 0; sleep 0.05; done' >/dev/null 2>&1 &`,
+        `bash -c 'echo $$ > "${dirPosix}/train.pid"; for _ in $(seq 1 100); do [ -f "${dirPosix}/.stelaxis_graceful_stop" ] && exit 0; sleep 0.05; done' >/dev/null 2>&1 &`,
         'DPID=$!',
         `for _ in $(seq 1 60); do [ -s "${dirPosix}/train.pid" ] && break; sleep 0.05; done`,
         `bash "${toSlashPath(stopScript)}"`,
@@ -1826,8 +1826,8 @@ describe('0029 P09 regression: graceful stop script status markers and exit code
       ].join('\n');
       const res = spawnSync(BASH_EXE, ['-c', driver], { encoding: 'utf8', timeout: 15_000 });
       expect(res.status, res.stderr).toBe(0);
-      expect(res.stdout).toContain('NOVA_GRACEFUL_STOP_STATUS=exited_gracefully');
-      expect(fs.existsSync(path.join(dir, '.nova_graceful_stop'))).toBe(false);
+      expect(res.stdout).toContain('STELAXIS_GRACEFUL_STOP_STATUS=exited_gracefully');
+      expect(fs.existsSync(path.join(dir, '.stelaxis_graceful_stop'))).toBe(false);
     }
 
     // 3. forced_kill: process ignores stop file past graceSec=1 -> forced kill, exit 124 + forced_kill
@@ -1848,14 +1848,14 @@ describe('0029 P09 regression: graceful stop script status markers and exit code
       ].join('\n');
       const res = spawnSync(BASH_EXE, ['-c', driver], { encoding: 'utf8', timeout: 15_000 });
       expect(res.status, res.stderr).toBe(124);
-      expect(res.stdout).toContain('NOVA_GRACEFUL_STOP_STATUS=forced_kill');
-      expect(fs.existsSync(path.join(dir, '.nova_graceful_stop'))).toBe(false);
+      expect(res.stdout).toContain('STELAXIS_GRACEFUL_STOP_STATUS=forced_kill');
+      expect(fs.existsSync(path.join(dir, '.stelaxis_graceful_stop'))).toBe(false);
     }
   }, 30_000);
 });
 
 describe('0030 P09 regression: custom-script resume input isolation outside remoteOutputDir', () => {
-  it('isolates resume checkpoint uploads and NOVA_RESUME_PATH to remoteRunDir/resume away from remoteOutputDir', async () => {
+  it('isolates resume checkpoint uploads and STELAXIS_RESUME_PATH to remoteRunDir/resume away from remoteOutputDir', async () => {
     const { resolveRemoteResumePath, resolveResumeInputRemoteDir } = await import('../src/envBuilder.js');
     const h = createHarness(createTempDir('0030-resume-iso'), {
       launchTemplate: 'python3 train.py --out {{OUTPUT_DIR}} --resume {{RESUME_PATH}}',
@@ -1871,11 +1871,11 @@ describe('0030 P09 regression: custom-script resume input isolation outside remo
       const winLocalSpec = makeSpec({ resumeCheckpointPath: 'C:\\local\\weights\\case_100.pt' });
       expect(resolveRemoteResumePath(winLocalSpec, runCtx)).toBe('/content/runs/run-p07-demo-01/resume/case_100.pt');
       const vars = buildStandardEnvVars(winLocalSpec, runCtx, { hasStorageProvider: false });
-      expect(vars.NOVA_RESUME_PATH).toBe('/content/runs/run-p07-demo-01/resume/case_100.pt');
-      expect(vars.NOVA_RESUME_PATH?.startsWith(runCtx.remoteOutputDir)).toBe(false);
+      expect(vars.STELAXIS_RESUME_PATH).toBe('/content/runs/run-p07-demo-01/resume/case_100.pt');
+      expect(vars.STELAXIS_RESUME_PATH?.startsWith(runCtx.remoteOutputDir)).toBe(false);
 
       const script = engine.buildLaunchScript(winLocalSpec, runCtx);
-      expect(script).toContain(`export NOVA_RESUME_PATH=${shQuote('/content/runs/run-p07-demo-01/resume/case_100.pt')}`);
+      expect(script).toContain(`export STELAXIS_RESUME_PATH=${shQuote('/content/runs/run-p07-demo-01/resume/case_100.pt')}`);
       expect(script).toContain(`--resume ${shQuote('/content/runs/run-p07-demo-01/resume/case_100.pt')}`);
 
       // Explicit safe remote POSIX absolute path preserved; unsafe traversal or newline rejected
@@ -2057,7 +2057,7 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
       const env: NodeJS.ProcessEnv = {
         ...process.env,
         PATH: `${target.binDir}${path.delimiter}${process.env.PATH ?? ''}`,
-        NOVA_PYTHON_BIN: toSlashPath(target.shimPath),
+        STELAXIS_PYTHON_BIN: toSlashPath(target.shimPath),
         PYTHONNOUSERSITE: '1',
         PYTHONUTF8: '1',
         ...extraEnv,
@@ -2119,7 +2119,7 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
       );
       const leftoverSmokeDirs = fs
         .readdirSync(runDir)
-        .filter((name) => name.startsWith('.nova_smoke_'));
+        .filter((name) => name.startsWith('.stelaxis_smoke_'));
       expect(leftoverSmokeDirs, `${tag}: smoke temp dir cleaned up`).toEqual([]);
     };
 
@@ -2364,8 +2364,8 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
             SystemRoot: process.env.SystemRoot ?? '',
             PATH: process.env.PATH ?? '',
             PYTHONUTF8: '1',
-            NOVA_RUN_ID: c.spec.runId,
-            NOVA_SMOKE_ID: expectedProbeId,
+            STELAXIS_RUN_ID: c.spec.runId,
+            STELAXIS_SMOKE_ID: expectedProbeId,
           },
           timeout: 10_000,
         });
@@ -2388,8 +2388,8 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
         // 2. Full real Git Bash execution with isolated python -I -S shim
         const bashRes = await rt.runSmokeBash(script, 'no-torch');
         expect(bashRes.status, `${c.label}: bash exit non-zero (3), stderr=${bashRes.stderr}`).toBe(3);
-        expect(bashRes.stdout, `${c.label}: must not print NOVA_SMOKE_TEST_OK`).not.toContain('NOVA_SMOKE_TEST_OK');
-        expect(bashRes.stdout, `${c.label}: must not emit fake step 0 telemetry`).not.toContain('__NOVA_TELEMETRY__');
+        expect(bashRes.stdout, `${c.label}: must not print STELAXIS_SMOKE_TEST_OK`).not.toContain('STELAXIS_SMOKE_TEST_OK');
+        expect(bashRes.stdout, `${c.label}: must not emit fake step 0 telemetry`).not.toContain('__STELAXIS_TELEMETRY__');
         expect(bashRes.records, `${c.label}: bash emits 1 record`).toHaveLength(1);
         expect(bashRes.records[0]).toMatchObject({
           version: 1,
@@ -2450,8 +2450,8 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
           SystemRoot: process.env.SystemRoot ?? '',
           PATH: process.env.PATH ?? '',
           PYTHONUTF8: '1',
-          NOVA_RUN_ID: spec.runId,
-          NOVA_SMOKE_ID: 'smoke-env-fail-01',
+          STELAXIS_RUN_ID: spec.runId,
+          STELAXIS_SMOKE_ID: 'smoke-env-fail-01',
         },
         timeout: 10_000,
       });
@@ -2477,7 +2477,7 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
       const noTorchRes = await rt.runSmokeBash(script, 'no-torch');
       expect(noTorchRes.status).toBe(2);
       expect(noTorchRes.stderr).toContain("ModuleNotFoundError: No module named 'torch'");
-      expect(noTorchRes.stdout).not.toContain('NOVA_SMOKE_TEST_OK');
+      expect(noTorchRes.stdout).not.toContain('STELAXIS_SMOKE_TEST_OK');
       expect(noTorchRes.records).toHaveLength(1);
       expect(noTorchRes.records[0]).toMatchObject({
         version: 1,
@@ -2493,7 +2493,7 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
       // 3. Full Git Bash with isolated stub torch where cuda.is_available() === False: non-zero exit 2, smokeCommand never runs
       const cudaFalseRes = await rt.runSmokeBash(script, 'cuda-false');
       expect(cudaFalseRes.status).toBe(2);
-      expect(cudaFalseRes.stdout).not.toContain('NOVA_SMOKE_TEST_OK');
+      expect(cudaFalseRes.stdout).not.toContain('STELAXIS_SMOKE_TEST_OK');
       expect(cudaFalseRes.records).toHaveLength(1);
       expect(cudaFalseRes.records[0]).toMatchObject({
         version: 1,
@@ -2523,45 +2523,45 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
         [
           'import json, os, pathlib, sys',
           'mode = os.environ["NEG_MODE"]',
-          'rid = os.environ["NOVA_RUN_ID"]',
-          'pid = os.environ["NOVA_SMOKE_ID"]',
-          'out_dir = pathlib.Path(os.environ["NOVA_OUTPUT_DIR"])',
+          'rid = os.environ["STELAXIS_RUN_ID"]',
+          'pid = os.environ["STELAXIS_SMOKE_ID"]',
+          'out_dir = pathlib.Path(os.environ["STELAXIS_OUTPUT_DIR"])',
           'if mode == "zero-step-silent":',
-          '    print("__NOVA_TELEMETRY__ " + json.dumps({"step": 0, "totalSteps": 1}), flush=True)',
+          '    print("__STELAXIS_TELEMETRY__ " + json.dumps({"step": 0, "totalSteps": 1}), flush=True)',
           '    sys.exit(0)',
           'if mode == "zero-step-record":',
-          '    rec = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "nova.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 0, "peakVramGb": 6.5, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0.4, "savedCheckpoints": 0}',
-          '    print("__NOVA_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
+          '    rec = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "stelaxis.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 0, "peakVramGb": 6.5, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0.4, "savedCheckpoints": 0}',
+          '    print("__STELAXIS_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
           '    sys.exit(0)',
           'if mode == "total-memory-spoof":',
-          '    rec = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "nova.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 1, "peakVramGb": 24.0, "peakVramSource": "total_memory", "stepDurationSec": 0.4, "savedCheckpoints": 0}',
-          '    print("__NOVA_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
+          '    rec = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "stelaxis.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 1, "peakVramGb": 24.0, "peakVramSource": "total_memory", "stepDurationSec": 0.4, "savedCheckpoints": 0}',
+          '    print("__STELAXIS_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
           '    sys.exit(0)',
           'if mode == "ckpt-leaked":',
           '    (out_dir / "leaked_smoke.safetensors").write_bytes(b"LEAKED_SMOKE_WEIGHTS")',
-          '    rec = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "nova.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 1, "peakVramGb": 6.5, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0.4, "savedCheckpoints": 0}',
-          '    print("__NOVA_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
+          '    rec = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "stelaxis.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 1, "peakVramGb": 6.5, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0.4, "savedCheckpoints": 0}',
+          '    print("__STELAXIS_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
           '    sys.exit(0)',
           'if mode == "cmd-oom":',
           '    sys.stderr.write("RuntimeError: CUDA out of memory. Tried to allocate 2.00 GiB\\n")',
           '    sys.exit(17)',
           'if mode == "isolated-dir-overlap":',
-          '    rec = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "nova.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 1, "peakVramGb": 6.5, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0.4, "isolatedOutputDir": os.environ["FORMAL_OUT_DIR"], "savedCheckpoints": 0}',
-          '    print("__NOVA_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
+          '    rec = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "stelaxis.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 1, "peakVramGb": 6.5, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0.4, "isolatedOutputDir": os.environ["FORMAL_OUT_DIR"], "savedCheckpoints": 0}',
+          '    print("__STELAXIS_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
           '    sys.exit(0)',
           'if mode == "zero-step-duration":',
-          '    rec = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "nova.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 1, "peakVramGb": 6.5, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0, "savedCheckpoints": 0}',
-          '    print("__NOVA_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
+          '    rec = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "stelaxis.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 1, "peakVramGb": 6.5, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0, "savedCheckpoints": 0}',
+          '    print("__STELAXIS_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
           '    sys.exit(0)',
           'if mode == "contradictory-records":',
-          '    r1 = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "nova.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 1, "peakVramGb": 4.0, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0.3, "savedCheckpoints": 0}',
-          '    r2 = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "nova.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 5, "peakVramGb": 22.0, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0.3, "savedCheckpoints": 0}',
-          '    print("__NOVA_SMOKE_RESULT__ " + json.dumps(r1), flush=True)',
-          '    print("__NOVA_SMOKE_RESULT__ " + json.dumps(r2), flush=True)',
+          '    r1 = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "stelaxis.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 1, "peakVramGb": 4.0, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0.3, "savedCheckpoints": 0}',
+          '    r2 = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "stelaxis.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 5, "peakVramGb": 22.0, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0.3, "savedCheckpoints": 0}',
+          '    print("__STELAXIS_SMOKE_RESULT__ " + json.dumps(r1), flush=True)',
+          '    print("__STELAXIS_SMOKE_RESULT__ " + json.dumps(r2), flush=True)',
           '    sys.exit(0)',
           'if mode == "bad-saved-ckpts":',
-          '    rec = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "nova.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 1, "peakVramGb": 6.5, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0.4, "savedCheckpoints": "1"}',
-          '    print("__NOVA_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
+          '    rec = {"version": 1, "kind": "one_step_train", "status": "ok", "engine": "stelaxis.engine-custom-script", "runId": rid, "probeId": pid, "cuda": True, "executedSteps": 1, "peakVramGb": 6.5, "peakVramSource": "cuda_max_memory", "stepDurationSec": 0.4, "savedCheckpoints": "1"}',
+          '    print("__STELAXIS_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
           '    sys.exit(0)',
           'sys.exit(99)',
           '',
@@ -2606,7 +2606,7 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
         });
         expect(res.status, `${mode}: must exit non-zero`).not.toBe(0);
         if (mode === 'cmd-oom') expect(res.status).toBe(17);
-        expect(res.stdout, `${mode}: must not print NOVA_SMOKE_TEST_OK`).not.toContain('NOVA_SMOKE_TEST_OK');
+        expect(res.stdout, `${mode}: must not print STELAXIS_SMOKE_TEST_OK`).not.toContain('STELAXIS_SMOKE_TEST_OK');
         expect(res.records, `${mode}: emits structured error record`).toHaveLength(1);
         expect(res.records[0]?.status, `${mode}: status must not be ok`).toBe('error');
         expect(res.records[0]?.executedSteps, `${mode}: executedSteps must be 0`).toBe(0);
@@ -2620,7 +2620,7 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
     }
   }, 120_000);
 
-  it('executes controlled 1-step smoke template in isolated temp dir, emits valid __NOVA_SMOKE_RESULT__, handles resume steps & preserves formal artifacts', async () => {
+  it('executes controlled 1-step smoke template in isolated temp dir, emits valid __STELAXIS_SMOKE_RESULT__, handles resume steps & preserves formal artifacts', async () => {
     const rt = createIsolatedSmokeRuntime('positive');
     const h = createHarness(rt.root);
     try {
@@ -2635,8 +2635,8 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
           'torch.cuda.reset_peak_memory_stats(0)',
           't0 = time.monotonic()',
           'time.sleep(0.02)',
-          'rstep = int(os.environ.get("NOVA_SMOKE_RESUME_STEP", "0"))',
-          'target_steps = int(os.environ.get("NOVA_STEPS", "1"))',
+          'rstep = int(os.environ.get("STELAXIS_SMOKE_RESUME_STEP", "0"))',
+          'target_steps = int(os.environ.get("STELAXIS_STEPS", "1"))',
           'assert target_steps == rstep + 1, f"expected steps={rstep + 1}, got {target_steps}"',
           'peak_bytes = max(torch.cuda.max_memory_allocated(0), torch.cuda.max_memory_reserved(0))',
           'peak_gb = round(peak_bytes / (1024 ** 3), 3)',
@@ -2645,16 +2645,16 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
           'if capture_path:',
           '    pathlib.Path(capture_path).write_text(json.dumps({',
           '        "argv": sys.argv[1:],',
-          '        "env": {k: v for k, v in os.environ.items() if k.startswith("NOVA_")},',
-          '        "outDirExists": pathlib.Path(os.environ["NOVA_OUTPUT_DIR"]).is_dir(),',
+          '        "env": {k: v for k, v in os.environ.items() if k.startswith("STELAXIS_")},',
+          '        "outDirExists": pathlib.Path(os.environ["STELAXIS_OUTPUT_DIR"]).is_dir(),',
           '    }, indent=2), encoding="utf-8")',
           'rec = {',
           '    "version": 1,',
           '    "kind": "one_step_train",',
           '    "status": "ok",',
-          '    "engine": "nova.engine-custom-script",',
-          '    "runId": os.environ["NOVA_RUN_ID"],',
-          '    "probeId": os.environ["NOVA_SMOKE_ID"],',
+          '    "engine": "stelaxis.engine-custom-script",',
+          '    "runId": os.environ["STELAXIS_RUN_ID"],',
+          '    "probeId": os.environ["STELAXIS_SMOKE_ID"],',
           '    "cuda": True,',
           '    "executedSteps": 1,',
           '    "startStep": rstep,',
@@ -2664,7 +2664,7 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
           '    "stepDurationSec": elapsed,',
           '    "savedCheckpoints": 0,',
           '}',
-          'print("__NOVA_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
+          'print("__STELAXIS_SMOKE_RESULT__ " + json.dumps(rec), flush=True)',
           '',
         ].join('\n'),
         'utf8',
@@ -2699,10 +2699,10 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
       const freshScript = engine.buildSmokeTestScript?.(freshSpec, freshCtx) ?? '';
       const freshRes = await rt.runSmokeBash(freshScript, 'cuda-ok', {
         SMOKE_CAPTURE_JSON: toSlashPath(freshCapture),
-        NOVA_GRACEFUL_STOP_FILE: '/inherited/parent/stop_file',
+        STELAXIS_GRACEFUL_STOP_FILE: '/inherited/parent/stop_file',
       });
       expect(freshRes.status, freshRes.stderr).toBe(0);
-      expect(freshRes.stdout).toContain('[+] NOVA_SMOKE_TEST_OK');
+      expect(freshRes.stdout).toContain('[+] STELAXIS_SMOKE_TEST_OK');
       expect(freshRes.records).toHaveLength(1);
       const freshRec = freshRes.records[0]!;
       expect(freshRec).toMatchObject({
@@ -2721,7 +2721,7 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
         savedCheckpoints: 0,
       });
       expect(Number(freshRec.stepDurationSec)).toBeGreaterThan(0);
-      expect(String(freshRec.isolatedOutputDir)).toContain('.nova_smoke_smoke-pos-fresh-01/output');
+      expect(String(freshRec.isolatedOutputDir)).toContain('.stelaxis_smoke_smoke-pos-fresh-01/output');
       expect(String(freshRec.isolatedOutputDir)).not.toBe(freshCtx.remoteOutputDir);
       expect(String(freshRec.isolatedOutputDir).startsWith(`${freshCtx.remoteOutputDir}/`)).toBe(false);
 
@@ -2730,13 +2730,13 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
         outDirExists: boolean;
       };
       expect(capturedFresh.outDirExists).toBe(true);
-      expect(capturedFresh.env.NOVA_SMOKE_MODE).toBe('1');
-      expect(capturedFresh.env.NOVA_SMOKE_ID).toBe('smoke-pos-fresh-01');
-      expect(capturedFresh.env.NOVA_STEPS).toBe('1');
-      expect(capturedFresh.env.NOVA_SAVE_EVERY).toBe('999999');
-      expect(capturedFresh.env.NOVA_DISABLE_SAMPLING).toBe('1');
-      expect(capturedFresh.env.NOVA_OUTPUT_DIR).toContain('.nova_smoke_smoke-pos-fresh-01/output');
-      expect(capturedFresh.env.NOVA_GRACEFUL_STOP_FILE).toBeUndefined();
+      expect(capturedFresh.env.STELAXIS_SMOKE_MODE).toBe('1');
+      expect(capturedFresh.env.STELAXIS_SMOKE_ID).toBe('smoke-pos-fresh-01');
+      expect(capturedFresh.env.STELAXIS_STEPS).toBe('1');
+      expect(capturedFresh.env.STELAXIS_SAVE_EVERY).toBe('999999');
+      expect(capturedFresh.env.STELAXIS_DISABLE_SAMPLING).toBe('1');
+      expect(capturedFresh.env.STELAXIS_OUTPUT_DIR).toContain('.stelaxis_smoke_smoke-pos-fresh-01/output');
+      expect(capturedFresh.env.STELAXIS_GRACEFUL_STOP_FILE).toBeUndefined();
       rt.assertFormalPreserved('positive-fresh');
 
       // Case 2: Resume run (step_0300 -> target steps=301) with separate smoke_secrets.env cleaned up while primary secrets.env preserved
@@ -2756,7 +2756,7 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
         SMOKE_CAPTURE_JSON: toSlashPath(resumeCapture),
       });
       expect(resumeRes.status, resumeRes.stderr).toBe(0);
-      expect(resumeRes.stdout).toContain('[+] NOVA_SMOKE_TEST_OK');
+      expect(resumeRes.stdout).toContain('[+] STELAXIS_SMOKE_TEST_OK');
       expect(resumeRes.records).toHaveLength(1);
       expect(resumeRes.records[0]).toMatchObject({
         version: 1,
@@ -2775,8 +2775,8 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
       const capturedResume = JSON.parse(fs.readFileSync(resumeCapture, 'utf8')) as {
         env: Record<string, string>;
       };
-      expect(capturedResume.env.NOVA_STEPS).toBe('301');
-      expect(capturedResume.env.NOVA_SMOKE_RESUME_STEP).toBe('300');
+      expect(capturedResume.env.STELAXIS_STEPS).toBe('301');
+      expect(capturedResume.env.STELAXIS_SMOKE_RESUME_STEP).toBe('300');
       expect(fs.existsSync(rt.smokeSecrets), 'separate smoke_secrets.env cleaned up').toBe(false);
       rt.assertFormalPreserved('positive-resume');
     } finally {
@@ -2796,17 +2796,17 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
         trainStub,
         [
           'import json, os, pathlib, sys',
-          'out = pathlib.Path(os.environ["NOVA_OUTPUT_DIR"])',
+          'out = pathlib.Path(os.environ["STELAXIS_OUTPUT_DIR"])',
           'out.mkdir(parents=True, exist_ok=True)',
-          'ckpt = out / f"{os.environ[\'NOVA_JOB_NAME\']}_final.safetensors"',
+          'ckpt = out / f"{os.environ[\'STELAXIS_JOB_NAME\']}_final.safetensors"',
           'ckpt.write_bytes(b"FORMAL_LAUNCH_WEIGHTS_0033")',
           'capture = os.environ.get("LAUNCH_CAPTURE_JSON", "")',
           'if capture:',
           '    pathlib.Path(capture).write_text(json.dumps({',
           '        "argv": sys.argv[1:],',
-          '        "env": {k: v for k, v in os.environ.items() if k.startswith("NOVA_")},',
+          '        "env": {k: v for k, v in os.environ.items() if k.startswith("STELAXIS_")},',
           '    }, indent=2), encoding="utf-8")',
-          'print("__NOVA_TELEMETRY__ " + json.dumps({"step": int(os.environ["NOVA_STEPS"]), "totalSteps": int(os.environ["NOVA_STEPS"]), "loss": 0.05, "checkpointPath": str(ckpt).replace("\\\\", "/")}), flush=True)',
+          'print("__STELAXIS_TELEMETRY__ " + json.dumps({"step": int(os.environ["STELAXIS_STEPS"]), "totalSteps": int(os.environ["STELAXIS_STEPS"]), "loss": 0.05, "checkpointPath": str(ckpt).replace("\\\\", "/")}), flush=True)',
           '',
         ].join('\n'),
         'utf8',
@@ -2823,8 +2823,8 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
         },
       });
       const arbLaunch = engine.buildLaunchScript(arbSpec, rt.runCtx);
-      expect(arbLaunch).not.toContain('NOVA_SMOKE_MODE');
-      expect(arbLaunch).not.toContain('.nova_smoke_');
+      expect(arbLaunch).not.toContain('STELAXIS_SMOKE_MODE');
+      expect(arbLaunch).not.toContain('.stelaxis_smoke_');
       const arbRes = rt.runLaunchScript(arbLaunch, { LAUNCH_CAPTURE_JSON: toSlashPath(launchCapture) });
       expect(arbRes.status, arbRes.stderr).toBe(0);
       expect(arbRes.exitFile).toBe('0');
@@ -2832,11 +2832,11 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
         env: Record<string, string>;
         argv: string[];
       };
-      expect(arbCaptured.env.NOVA_OUTPUT_DIR).toBe(rt.runCtx.remoteOutputDir);
-      expect(arbCaptured.env.NOVA_STEPS).toBe('500');
-      expect(arbCaptured.env.NOVA_SAVE_EVERY).toBe('125');
-      expect(arbCaptured.env.NOVA_SMOKE_MODE).toBeUndefined();
-      expect(arbCaptured.env.NOVA_GRACEFUL_STOP_FILE).toBe(resolveGracefulStopFile(rt.runCtx));
+      expect(arbCaptured.env.STELAXIS_OUTPUT_DIR).toBe(rt.runCtx.remoteOutputDir);
+      expect(arbCaptured.env.STELAXIS_STEPS).toBe('500');
+      expect(arbCaptured.env.STELAXIS_SAVE_EVERY).toBe('125');
+      expect(arbCaptured.env.STELAXIS_SMOKE_MODE).toBeUndefined();
+      expect(arbCaptured.env.STELAXIS_GRACEFUL_STOP_FILE).toBe(resolveGracefulStopFile(rt.runCtx));
       expect(fs.readFileSync(path.join(rt.outputDir, 'arbitrary-launch-job_final.safetensors'), 'utf8')).toBe(
         'FORMAL_LAUNCH_WEIGHTS_0033',
       );
@@ -2874,9 +2874,9 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
         argv: string[];
       };
       expect(ctrlCaptured.argv).toEqual(['--mode', 'full', '--steps', '800']);
-      expect(ctrlCaptured.env.NOVA_OUTPUT_DIR).toBe(rt.runCtx.remoteOutputDir);
-      expect(ctrlCaptured.env.NOVA_STEPS).toBe('800');
-      expect(ctrlCaptured.env.NOVA_SMOKE_MODE).toBeUndefined();
+      expect(ctrlCaptured.env.STELAXIS_OUTPUT_DIR).toBe(rt.runCtx.remoteOutputDir);
+      expect(ctrlCaptured.env.STELAXIS_STEPS).toBe('800');
+      expect(ctrlCaptured.env.STELAXIS_SMOKE_MODE).toBeUndefined();
       expect(fs.readFileSync(path.join(rt.outputDir, 'ctrl-full-job_final.safetensors'), 'utf8')).toBe(
         'FORMAL_LAUNCH_WEIGHTS_0033',
       );

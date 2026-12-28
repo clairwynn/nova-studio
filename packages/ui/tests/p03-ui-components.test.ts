@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import type { SettingsField } from '@nova/plugin-sdk';
+import type { SettingsField } from '@stelaxis/plugin-sdk';
 import * as ui from '../src/index.js';
 import {
   Button, EmptyState, InfoTooltip, MetricSparkline, Modal, SchemaForm, StepWizard, VramBudgetBar,
@@ -28,7 +28,7 @@ function parseSvgRects(html: string): { x: number; width: number; fill: string }
 
 const extractButtons = (html: string): string[] => [...html.matchAll(/<button\b[^>]*>[\s\S]*?<\/button>/g)].map((m) => m[0]);
 
-describe('@nova/ui P03 public exports & lightweight zero-chart-lib boundary', () => {
+describe('@stelaxis/ui P03 public exports & lightweight zero-chart-lib boundary', () => {
   it('exports all 4 new components alongside existing components from index.ts', () => {
     const required = [
       'MetricSparkline', 'VramBudgetBar', 'StepWizard', 'InfoTooltip',
@@ -94,11 +94,11 @@ describe('MetricSparkline pure SVG rendering & edge-case guards', () => {
         { x: 30, y: 0.25 }, { x: Number.NaN, y: 99 }, { x: 10, y: 1.5 },
         { x: 20, y: Number.NEGATIVE_INFINITY }, { x: 20, y: 0.8 },
       ],
-      accentColor: 'var(--nova-green)',
+      accentColor: 'var(--stelaxis-green)',
       valueFormatter: (y) => `${y.toFixed(2)} loss`,
       height: 80,
     }));
-    for (const tok of ['role="img"', 'tabindex="0"', '共 3 点', '0.25 loss', 'stroke="var(--nova-green)"', 'var(--nova-surface)', 'var(--nova-border)', 'tabular-nums']) {
+    for (const tok of ['role="img"', 'tabindex="0"', '共 3 点', '0.25 loss', 'stroke="var(--stelaxis-green)"', 'var(--stelaxis-surface)', 'var(--stelaxis-border)', 'tabular-nums']) {
       expect(html).toContain(tok);
     }
     expect(html).toMatch(/<path\b[^>]*d="M\s+[\d.]+\s+[\d.]+/);
@@ -118,7 +118,7 @@ describe('VramBudgetBar thresholds, clamping, extreme inputs & ARIA meter', () =
     for (const tok of [
       'role="meter"', 'aria-valuemin="0"', 'aria-valuemax="24"', 'aria-valuenow="16"',
       '16.0 / 24.0 GB', '正常', 'tabular-nums', '底模', '批次开销', '采样缓冲',
-      'var(--nova-accent)', 'var(--nova-border-strong)', 'var(--nova-amber)',
+      'var(--stelaxis-accent)', 'var(--stelaxis-border-strong)', 'var(--stelaxis-amber)',
     ]) expect(html).toContain(tok);
 
     const exact85 = renderHtml(React.createElement(VramBudgetBar, { estimatedGb: 20.4, capacityGb: 24 }));
@@ -128,21 +128,21 @@ describe('VramBudgetBar thresholds, clamping, extreme inputs & ARIA meter', () =
   it('switches to amber warning state for 86%-100% usage', () => {
     for (const est of [21, 24]) {
       const html = renderHtml(React.createElement(VramBudgetBar, { estimatedGb: est, capacityGb: 24, segments }));
-      expect([html.includes('接近上限'), html.includes('var(--nova-amber)')]).toEqual([true, true]);
+      expect([html.includes('接近上限'), html.includes('var(--stelaxis-amber)')]).toEqual([true, true]);
       const bars = parseSvgRects(html).slice(1);
       expect(bars.length).toBeGreaterThan(0);
-      expect(bars.every((r) => r.fill === 'var(--nova-amber)')).toBe(true);
+      expect(bars.every((r) => r.fill === 'var(--stelaxis-amber)')).toBe(true);
     }
   });
 
   it('switches to red over-limit state >100%, shows overflow text, and clamps SVG bar width <=100%', () => {
     const overSegments: VramBudgetSegment[] = [{ label: '底模', gb: 20, tone: 'accent' }, { label: '批次', gb: 16, tone: 'warning' }];
     const html = renderHtml(React.createElement(VramBudgetBar, { estimatedGb: 28, capacityGb: 24, segments: overSegments }));
-    for (const tok of ['超出 4.0 GB', 'var(--nova-red)', 'aria-valuenow="24"', 'aria-valuemax="24"']) expect(html).toContain(tok);
+    for (const tok of ['超出 4.0 GB', 'var(--stelaxis-red)', 'aria-valuenow="24"', 'aria-valuemax="24"']) expect(html).toContain(tok);
     const rects = parseSvgRects(html);
     expect(rects).toHaveLength(3);
     for (const r of rects.slice(1)) {
-      expect(r.fill).toBe('var(--nova-red)');
+      expect(r.fill).toBe('var(--stelaxis-red)');
       expect(Number.isFinite(r.x) && r.x >= 0 && Number.isFinite(r.width) && r.width >= 0).toBe(true);
       expect(r.x + r.width).toBeLessThanOrEqual(100.001);
     }
@@ -197,7 +197,7 @@ describe('StepWizard rendering, clamping, badges & navigation availability', () 
     for (const tok of ['<nav aria-label="步骤向导"', '<ol', 'tabular-nums']) expect(html).toContain(tok);
     const buttons = extractButtons(html);
     expect(buttons).toHaveLength(3);
-    expect([buttons[0]?.includes('disabled=""'), buttons[0]?.includes('<svg'), buttons[0]?.includes('var(--nova-green)')]).toEqual([false, true, true]);
+    expect([buttons[0]?.includes('disabled=""'), buttons[0]?.includes('<svg'), buttons[0]?.includes('var(--stelaxis-green)')]).toEqual([false, true, true]);
     expect([buttons[1]?.includes('aria-current="step"'), buttons[1]?.includes('disabled=""'), buttons[1]?.includes('24 GB')]).toEqual([true, true, true]);
     expect([buttons[2]?.includes('disabled=""'), buttons[2]?.includes('aria-current="step"')]).toEqual([true, false]);
   });
@@ -213,7 +213,7 @@ describe('StepWizard rendering, clamping, badges & navigation availability', () 
       { id: 's3', label: '步骤三', status: 'error', badge: '缺密钥' },
     ];
     const html = renderHtml(React.createElement(StepWizard, { steps: statusSteps, activeStep: 1, onStepChange: () => {} }));
-    for (const tok of ['var(--nova-green)', 'var(--nova-amber)', 'var(--nova-red)', '通过', '显存紧', '缺密钥']) expect(html).toContain(tok);
+    for (const tok of ['var(--stelaxis-green)', 'var(--stelaxis-amber)', 'var(--stelaxis-red)', '通过', '显存紧', '缺密钥']) expect(html).toContain(tok);
   });
 });
 
@@ -223,7 +223,7 @@ describe('InfoTooltip, EmptyState, Modal, Button & SchemaForm P03 rendering cont
       expect(renderHtml(React.createElement(InfoTooltip, { content }))).toBe('');
     }
     const html = renderHtml(React.createElement(InfoTooltip, { content: '详细参数说明', label: '超时说明', side: 'bottom' }));
-    for (const tok of ['type="button"', 'aria-label="超时说明"', 'aria-expanded="false"', '<svg', 'var(--nova-text-muted)']) expect(html).toContain(tok);
+    for (const tok of ['type="button"', 'aria-label="超时说明"', 'aria-expanded="false"', '<svg', 'var(--stelaxis-text-muted)']) expect(html).toContain(tok);
     expect(html).not.toContain('role="tooltip"');
   });
 
@@ -258,7 +258,7 @@ describe('InfoTooltip, EmptyState, Modal, Button & SchemaForm P03 rendering cont
     for (const tok of [
       'aria-label="自动停卡（分钟，空=不限）说明"', 'aria-label="访问密钥说明"',
       '>自动停卡</label>', '>分钟</span>', 'tabular-nums', 'placeholder="已安全保存（留空保持不变）"',
-      '>清除</button>', 'role="alert"', '须为正整数', '目录不能为空', 'aria-invalid="true"', 'var(--nova-red)',
+      '>清除</button>', 'role="alert"', '须为正整数', '目录不能为空', 'aria-invalid="true"', 'var(--stelaxis-red)',
     ]) expect(html).toContain(tok);
     expect(html).not.toContain('value="__REDACTED__"');
   });

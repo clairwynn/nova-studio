@@ -1,5 +1,5 @@
 {
-  "name": "@nova/plugin-engine-custom-script",
+  "name": "@stelaxis/plugin-engine-custom-script",
   "version": "2.0.0",
   "private": true,
   "type": "module",
@@ -7,6 +7,6 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@nova/plugin-sdk": "workspace:*"
+    "@stelaxis/plugin-sdk": "workspace:*"
   }
 }

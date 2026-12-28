@@ -4,7 +4,7 @@ import type {
   GpuTier,
   ModelProfile,
   TrainingEngine,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import type { PreflightActionHint, TrainerPreflightCheckItem } from './preflightTypes.js';
 import {
   evaluateTrainingEstimate,

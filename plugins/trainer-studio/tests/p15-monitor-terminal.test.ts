@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ComputeProvider, ComputeSession, ExecResult, NovaEvent, PluginContext, RunRecord, TrainingEngine } from '@nova/plugin-sdk';
+import type { ComputeProvider, ComputeSession, ExecResult, StelaxisEvent, PluginContext, RunRecord, TrainingEngine } from '@stelaxis/plugin-sdk';
 import { REMOTE_CKPT_META_PREFIX } from '../src/checkpointSync.js';
 import { retryDeliveryArchive } from '../src/delivery.js';
 import { monitorRemoteAndFinish, type ActiveRunControl, type TrainerRunMetrics } from '../src/monitor.js';
@@ -12,7 +12,7 @@ const remoteRunDir = '/content/runs/p36-monitor';
 const remoteOutputDir = remoteRunDir + '/output';
 const checkpointPath = remoteOutputDir + '/step-100.safetensors';
 const makeResult = (stdout: string): ExecResult => ({ ok: true, exitCode: 0, stdout, stderr: '' });
-const pollResult = (rc: number | null, chunk = '') => makeResult('NOVA_POLL:' + JSON.stringify({
+const pollResult = (rc: number | null, chunk = '') => makeResult('STELAXIS_POLL:' + JSON.stringify({
   offset: chunk.length, size: chunk.length, alive: false, rc, chunk,
 }));
 const tensorHeader = Buffer.from(JSON.stringify({ tensor: { dtype: 'F32', shape: [1], data_offsets: [0, 4] } }));
@@ -35,11 +35,11 @@ function createHarness(poll: ExecResult) {
     id: 'offline-session', name: 'offline-session', providerId: 'mock.compute', hardware: 'L4', status: 'running', reused: false,
   };
   const run: RunRecord = {
-    id: 'p36-monitor', pluginId: 'nova.trainer-studio', providerId: 'mock.compute', title: 'p36 offline', kind: 'train',
+    id: 'p36-monitor', pluginId: 'stelaxis.trainer-studio', providerId: 'mock.compute', title: 'p36 offline', kind: 'train',
     status: 'running', session, autoStop: true, logOffset: 0, startedAt: 0, updatedAt: 0, finishedAt: null,
     config: { supportsResume: true, autoRelayOnDisconnect: true }, metrics: {},
   };
-  const events: NovaEvent[] = [];
+  const events: StelaxisEvent[] = [];
   const restExec = vi.fn();
   const release = vi.fn(async () => {});
   const enqueue = vi.fn(async () => ({ queueId: 'p36-unexpected' }));
@@ -50,7 +50,7 @@ function createHarness(poll: ExecResult) {
   const downloadGate = new Promise<void>((resolve) => { continueDownload = resolve; });
   const provider = {
     exec: vi.fn(async (_session: ComputeSession, script: string) => {
-      if (script.includes('NOVA_POLL:')) return poll;
+      if (script.includes('STELAXIS_POLL:')) return poll;
       if (script.includes(REMOTE_CKPT_META_PREFIX)) {
         return makeResult(REMOTE_CKPT_META_PREFIX + JSON.stringify({ exists: true, size: weightBytes.length, sha256: weightHash }));
       }
@@ -69,7 +69,7 @@ function createHarness(poll: ExecResult) {
   } as unknown as ComputeProvider;
   const ctrl: ActiveRunControl = { runId: run.id, cancelled: false, stopSessionRequested: false, abort: new AbortController() };
   const ctx = {
-    pluginId: 'nova.trainer-studio', dataDir: root,
+    pluginId: 'stelaxis.trainer-studio', dataDir: root,
     runs: {
       getRun: () => run,
       updateRun: (_id: string, patch: Partial<RunRecord>) => {
@@ -79,7 +79,7 @@ function createHarness(poll: ExecResult) {
       },
       appendLog: () => {},
     },
-    events: { emit: (event: NovaEvent) => events.push(event) },
+    events: { emit: (event: StelaxisEvent) => events.push(event) },
     registry: { getWorkflowPort: () => ({ enqueue }), listStorageProviders: () => [] },
   } as unknown as PluginContext;
   const engine = {
@@ -93,10 +93,10 @@ function createHarness(poll: ExecResult) {
     const trainLog = Buffer.from('training finished at step 100\n');
     const logHash = crypto.createHash('sha256').update(trainLog).digest('hex');
     const inventory = [
-      'NOVA_DELIVERY_INVENTORY:BEGIN',
-      'NOVA_DELIVERY_INVENTORY:FILE:weight:' + weightBytes.length + ':' + weightHash + ':step-100.safetensors',
-      'NOVA_DELIVERY_INVENTORY:LOG:' + trainLog.length + ':' + logHash + ':' + remoteRunDir + '/train.log',
-      'NOVA_DELIVERY_INVENTORY:END',
+      'STELAXIS_DELIVERY_INVENTORY:BEGIN',
+      'STELAXIS_DELIVERY_INVENTORY:FILE:weight:' + weightBytes.length + ':' + weightHash + ':step-100.safetensors',
+      'STELAXIS_DELIVERY_INVENTORY:LOG:' + trainLog.length + ':' + logHash + ':' + remoteRunDir + '/train.log',
+      'STELAXIS_DELIVERY_INVENTORY:END',
     ].join('\n');
     const retryProvider: ComputeProvider = {
       ...provider,

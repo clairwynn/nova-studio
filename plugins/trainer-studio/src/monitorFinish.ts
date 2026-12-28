@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ComputeProvider, ComputeSession, PluginContext, RunRecord, TrainingEngine } from '@nova/plugin-sdk';
+import type { ComputeProvider, ComputeSession, PluginContext, RunRecord, TrainingEngine } from '@stelaxis/plugin-sdk';
 import {
   classifyArtifactPath, DELIVERABLE_WEIGHT_EXTS, resolveResumeInputFingerprint,
 } from './artifactPolicy.js';
@@ -8,7 +8,7 @@ import { executeDeliveryTransaction, recordBlockedDelivery, type ExecuteDelivery
 import { buildGracefulWeightPolicy } from './deliveryRequirements.js';
 import { readTrainingSecrets, redactManifestText } from './manifestRedaction.js';
 import type { ActiveRunControl, GracefulStopOutcome, TrainerRunMetrics } from './monitor.js';
-import { isProtectedGpu, shouldAutoStopAfterFinish } from './policy.js';
+import { isProtectedGpu, shouldAutoStopAfterFinish, shouldReleaseOnExplicitStop } from './policy.js';
 import { deliveryFailureDiagnostic } from './trainingDiagnosis.js';
 
 export { parseWeightStep } from './artifactPolicy.js';
@@ -96,12 +96,12 @@ export async function finishCancelledRun(opts: FinishMonitorOptions, duringRecov
   const { ctx, run, ctrl, provider, session } = opts;
   const secrets = readTrainingSecrets(ctx);
   const protectedSession = isProtectedGpu(session.hardware, session.gpuName) || Boolean(session.reused);
-  const rawStopCard = shouldAutoStopAfterFinish({
-    autoStop: run.autoStop, reused: Boolean(session.reused), downloadedLocal: false, syncedDrive: false,
+  const rawStopCard = shouldReleaseOnExplicitStop({
+    reused: Boolean(session.reused),
     cancelledByUser: true, stopSessionOnCancel: ctrl.stopSessionRequested, hardware: session.hardware, gpuName: session.gpuName,
   });
-  const stopCard = rawStopCard && !protectedSession;
-  if (rawStopCard && protectedSession) {
+  const stopCard = rawStopCard && !protectedSession && !session.unmanaged;
+  if (ctrl.stopSessionRequested && protectedSession) {
     ctx.runs.appendLog(run.id, 'warn', `[!] 检测到受保护显卡或复用会话（${session.name}），已拦截停卡释放并保留云卡`);
   }
   let releasedOk = false;
@@ -197,7 +197,7 @@ export async function finishCompletedOrGracefulRun(opts: FinishMonitorOptions): 
   const postFail = getGracefulFailureReason(ctrl);
   if (postFail) { failGraceful(postFail); return; }
 
-  const canAutoStop = !ctrl.abort.signal.aborted && !ctrl.gracefulStopInFlight && !getGracefulFailureReason(ctrl) && shouldAutoStopAfterFinish({
+  const canAutoStop = !session.unmanaged && !ctrl.abort.signal.aborted && !ctrl.gracefulStopInFlight && !getGracefulFailureReason(ctrl) && shouldAutoStopAfterFinish({
     autoStop: run.autoStop, reused: Boolean(session.reused),
     downloadedLocal: tx.downloadedLocal, syncedDrive: tx.syncedDrive,
     deliveryVerified: tx.deliveryState.deliveryVerified,

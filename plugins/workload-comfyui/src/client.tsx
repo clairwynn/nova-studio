@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { Monitor, RefreshCw } from 'lucide-react';
-import type { PluginClientHost } from '@nova/plugin-sdk';
-import { Button, ErrorState, Skeleton } from '@nova/ui';
+import type { PluginClientHost } from '@stelaxis/plugin-sdk';
+import { Button, ErrorState, Skeleton } from '@stelaxis/ui';
 import { ComfyLauncher } from './ui/ComfyLauncher.js';
 import { ComfyRunningPanel } from './ui/ComfyRunningPanel.js';
 import { ComfyLinkedSelectionNotice } from './ui/ComfyLinkedSelectionNotice.js';
@@ -112,7 +112,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           onChangeUseDrive={s.setUseDrive}
           driveSubdir={s.driveSubdir}
           onChangeDriveSubdir={s.setDriveSubdir}
-          storageAvailable={isComfyPluginAvailable(host, 'nova.storage-cloud')}
+          storageAvailable={isComfyPluginAvailable(host, 'stelaxis.storage-cloud')}
           selectedCloudAssetIds={s.selectedCloudAssetIds}
           onChangeSelectedCloudAssetIds={s.setSelectedCloudAssetIds}
           starting={s.busy}

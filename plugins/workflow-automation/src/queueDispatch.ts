@@ -1,4 +1,4 @@
-import type { RelayCheckpointValidation } from '@nova/plugin-sdk';
+import type { RelayCheckpointValidation } from '@stelaxis/plugin-sdk';
 import type { WorkflowQueueStore } from './queueStore.js';
 import type { WorkflowJobExecutor, WorkflowQueueItem } from './types.js';
 

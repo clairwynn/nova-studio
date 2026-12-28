@@ -38,7 +38,7 @@ export function fail(error, json) {
 function sandboxEnv(sandbox) {
   const env = {
     HOME: sandbox, USERPROFILE: sandbox, APPDATA: sandbox, LOCALAPPDATA: sandbox,
-    TEMP: sandbox, TMP: sandbox, TMPDIR: sandbox, NOVA_DISABLE_OS_OPEN: '1',
+    TEMP: sandbox, TMP: sandbox, TMPDIR: sandbox, STELAXIS_DISABLE_OS_OPEN: '1',
     CI: 'true', NO_COLOR: '1',
   };
   for (const key of ['SystemRoot', 'windir', 'ComSpec']) {
@@ -51,7 +51,7 @@ const worker = fileURLToPath(new URL('./plugin-contract-worker.mjs', import.meta
 
 export function verifyLifecycle(pack, official) {
   const tempRoot = fs.realpathSync(os.tmpdir());
-  const scratch = fs.mkdtempSync(path.join(tempRoot, 'nova-p19-verify-'));
+  const scratch = fs.mkdtempSync(path.join(tempRoot, 'stelaxis-p19-verify-'));
   if (path.dirname(fs.realpathSync(scratch)) !== tempRoot) throw new Error('离线验证目录必须在临时根内');
   try {
     const source = path.join(scratch, 'source');
@@ -70,9 +70,9 @@ export function verifyLifecycle(pack, official) {
     });
     if (child.error?.code === 'ETIMEDOUT') throw new Error('离线契约验证超时');
     if (child.error || child.signal) throw new Error('无法完成隔离的插件运行验证');
-    const lines = child.stdout?.split(/\r?\n/u).filter((line) => line.startsWith('NOVA_CONTRACT ')) ?? [];
+    const lines = child.stdout?.split(/\r?\n/u).filter((line) => line.startsWith('STELAXIS_CONTRACT ')) ?? [];
     if (lines.length !== 1) throw new Error('离线验证进程未返回完整结论');
-    const result = JSON.parse(lines[0].slice('NOVA_CONTRACT '.length));
+    const result = JSON.parse(lines[0].slice('STELAXIS_CONTRACT '.length));
     if (child.status !== 0 || !result.ok) throw new Error(result.error || '离线契约验证失败');
     return result.result;
   } finally {

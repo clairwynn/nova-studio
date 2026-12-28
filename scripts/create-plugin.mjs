@@ -16,8 +16,8 @@ const groupsByCategory = {
 };
 
 const hostPeers = {
-  '@nova/plugin-sdk': '^2.0.0',
-  '@nova/ui': '^2.0.0',
+  '@stelaxis/plugin-sdk': '^3.0.0',
+  '@stelaxis/ui': '^3.0.0',
   react: '^19.1.0',
   'react-dom': '^19.1.0',
   'lucide-react': '^0.511.0',
@@ -38,7 +38,7 @@ function validateId(id) {
     throw new Error('外部插件 ID 必须为 <发布者>.<名称>，使用小写字母、数字和连字符。');
   }
   const vendor = id.split('.')[0];
-  if (vendor === 'nova' || /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/.test(vendor)) {
+  if (vendor === 'stelaxis' || /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/.test(vendor)) {
     throw new Error('不可使用此保留的外部插件 ID。');
   }
 }
@@ -76,7 +76,7 @@ async function createProject(answers) {
   const name = answers.name || id;
   const version = '0.1.0';
   const manifest = PluginManifestSchema.parse({
-    id, name, version, apiVersion: '2', category,
+    id, name, version, apiVersion: '3', category,
     description: '查看插件服务状态。',
     entry: { server: './dist/server.mjs', client: './dist/client.mjs' },
     contributes: {
@@ -97,7 +97,7 @@ async function createProject(answers) {
     await readFile(new URL('./plugin-template/' + name + '.template', import.meta.url), 'utf8'),
   ]));
   const json = (value) => JSON.stringify(value, null, 2) + '\n';
-  sources.push(['nova.plugin.json', json(manifest)], ['package.json', json(packageJson)]);
+  sources.push(['stelaxis.plugin.json', json(manifest)], ['package.json', json(packageJson)]);
   const out = path.resolve(answers.out || 'external-plugins');
   await mkdir(out, { recursive: true });
   const project = path.join(await realpath(out), id);

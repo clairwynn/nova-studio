@@ -1,14 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import type { PluginClientHandoff, PluginClientHost, PluginDescriptor } from '@nova/plugin-sdk';
+import type { PluginClientHandoff, PluginClientHost, PluginDescriptor } from '@stelaxis/plugin-sdk';
 import { AppShell } from './components/AppShell.js';
 import { apiFetch } from './lib/api.js';
 import { getApiBase, openExternalUrl, pickDirectory, pickFile } from './lib/desktopBridge.js';
 import { useEventStream } from './lib/eventStream.js';
 import type { PluginsApiResponse } from './lib/hostDiscovery.js';
 import { activePluginVersion, fetchActivePlugin, pluginIdFromPath } from './lib/pluginRequests.js';
-import { retainActivePluginClients } from './lib/pluginHost.js';
+import { PluginDirectory, renderPluginSlot, retainActivePluginClients } from './lib/pluginHost.js';
 import { useToast } from './lib/toast.js';
 import { DashboardPage } from './pages/DashboardPage.js';
 import { PluginRoutePage } from './pages/PluginRoutePage.js';
@@ -53,7 +53,7 @@ export const App: React.FC = () => {
       }
       return fetchActivePlugin<T>(readVersion, subscribe, requestPath, init);
     },
-    toast, pickDirectory, pickFile, openExternal: openExternalUrl, subscribe,
+    toast, pickDirectory, pickFile, openExternal: openExternalUrl, subscribe, renderPluginSlot,
     isPluginActive: (id) => readVersion(id) !== undefined,
     navigate: (destination, data) => {
       const id = pluginIdFromPath(destination, '/p/');
@@ -66,6 +66,7 @@ export const App: React.FC = () => {
       navigate(destination);
     },
   }), [qc, readVersion, toast, subscribe, navigate]);
+  const directory = useMemo(() => ({ plugins, host, readVersion }), [plugins, host, readVersion]);
 
   const runOp = async (id?: string) => {
     const verb = id ? '重载' : '扫描';
@@ -83,14 +84,16 @@ export const App: React.FC = () => {
   };
 
   return (
-    <AppShell plugins={plugins} groups={groups} navigation={navigation} pluginsLoading={pluginsLoading} pluginsError={pluginsError} host={host} readPluginVersion={readVersion} onScanPlugins={() => runOp()} onReloadPlugin={runOp}>
-      <Routes>
-        <Route path="/" element={<DashboardPage plugins={plugins} groups={groups} navigation={navigation} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRetryPlugins={retry} />} />
-        <Route path="/plugins" element={<PluginsPage plugins={plugins} groups={groups} compatibility={compatibility} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRefresh={retry} />} />
-        <Route path="/settings" element={<SettingsPage />} />
-        <Route path="/p/:pluginId/*" element={<PluginRoutePage plugins={plugins} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRetryPlugins={retry} host={host} readPluginVersion={readVersion} handoff={handoff} onReloadPlugin={runOp} />} />
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Routes>
-    </AppShell>
+    <PluginDirectory.Provider value={directory}>
+      <AppShell plugins={plugins} groups={groups} navigation={navigation} pluginsLoading={pluginsLoading} pluginsError={pluginsError} host={host} readPluginVersion={readVersion} onScanPlugins={() => runOp()} onReloadPlugin={runOp}>
+        <Routes>
+          <Route path="/" element={<DashboardPage plugins={plugins} groups={groups} navigation={navigation} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRetryPlugins={retry} />} />
+          <Route path="/plugins" element={<PluginsPage plugins={plugins} groups={groups} compatibility={compatibility} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRefresh={retry} />} />
+          <Route path="/settings" element={<SettingsPage />} />
+          <Route path="/p/:pluginId/*" element={<PluginRoutePage plugins={plugins} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRetryPlugins={retry} host={host} readPluginVersion={readVersion} handoff={handoff} onReloadPlugin={runOp} />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </AppShell>
+    </PluginDirectory.Provider>
   );
 };

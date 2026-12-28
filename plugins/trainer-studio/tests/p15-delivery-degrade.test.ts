@@ -15,7 +15,7 @@ import type {
   Disposable,
   ExecOptions,
   ExecResult,
-  NovaEvent,
+  StelaxisEvent,
   PluginContext,
   PluginDescriptor,
   PluginManifest,
@@ -29,10 +29,10 @@ import type {
   TrainingEngine,
   TrainingWorkloadPort,
   WorkflowAutomationPort,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import trainerPlugin from '../src/server.js';
 
-const TMP_PREFIX = 'nova-p15-deg-test-';
+const TMP_PREFIX = 'stelaxis-p15-deg-test-';
 const TRAINER_PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WORKSPACE_PLUGINS_ROOT = path.resolve(TRAINER_PLUGIN_ROOT, '..');
 const DEFAULT_ACCOUNT_ID = 'acc-p15-1';
@@ -173,7 +173,7 @@ async function loadRealSiblingPlugin(dirName: string): Promise<{
   moduleExports: Record<string, unknown>;
 }> {
   const rootDir = path.join(WORKSPACE_PLUGINS_ROOT, dirName);
-  const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'nova.plugin.json'), 'utf8')) as PluginManifest;
+  const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'stelaxis.plugin.json'), 'utf8')) as PluginManifest;
   const entryPath = path.join(rootDir, 'src', 'server.ts');
   const loaded = (await import(pathToFileURL(entryPath).href)) as Record<string, unknown> & { default: PluginServerModule };
   return { rootDir, manifest, plugin: loaded.default, moduleExports: loaded };
@@ -270,19 +270,19 @@ function createMockComputeProvider(initial: MockComputeBehavior = {}): MockCompu
           stderr: '',
         };
       }
-      if (script.includes('NOVA_DELIVERY_INVENTORY:BEGIN')) {
+      if (script.includes('STELAXIS_DELIVERY_INVENTORY:BEGIN')) {
         downloadSeq += 1;
         finalWeight = makeCurrentWeight('run-final');
         const runDir = script.match(/\bR='([^']+)'/)?.[1];
         if (!runDir) throw new Error('Mock production delivery must inventory the run log');
         return { ok: true, exitCode: 0, stdout: [
-          'NOVA_DELIVERY_INVENTORY:BEGIN',
-          'NOVA_DELIVERY_INVENTORY:FILE:weight:' + finalWeight.length + ':' + sha256Buf(finalWeight) + ':lora_final.safetensors',
-          'NOVA_DELIVERY_INVENTORY:LOG:' + trainLog.length + ':' + sha256Buf(trainLog) + ':' + runDir + '/train.log',
-          'NOVA_DELIVERY_INVENTORY:END',
+          'STELAXIS_DELIVERY_INVENTORY:BEGIN',
+          'STELAXIS_DELIVERY_INVENTORY:FILE:weight:' + finalWeight.length + ':' + sha256Buf(finalWeight) + ':lora_final.safetensors',
+          'STELAXIS_DELIVERY_INVENTORY:LOG:' + trainLog.length + ':' + sha256Buf(trainLog) + ':' + runDir + '/train.log',
+          'STELAXIS_DELIVERY_INVENTORY:END',
         ].join('\n'), stderr: '' };
       }
-      if (script.includes('NOVA_DRIVE_') || script.includes('drive.flush_and_unmount')) {
+      if (script.includes('STELAXIS_DRIVE_') || script.includes('drive.flush_and_unmount')) {
         const weightBuf = finalWeight;
         const hex = sha256Buf(weightBuf);
         if (behavior.driveFlushFail) {
@@ -290,10 +290,10 @@ function createMockComputeProvider(initial: MockComputeBehavior = {}): MockCompu
             ok: true,
             exitCode: 0,
             stdout: [
-              `NOVA_DRIVE_VERIFIED:${hex}:${weightBuf.length}:lora_final.safetensors`,
-              'NOVA_DRIVE_WEIGHTS:lora_final.safetensors',
-              'NOVA_DRIVE_FLUSH_FAILED:Transport endpoint is not connected',
-              'NOVA_DRIVE_FLUSH_ABORTED',
+              `STELAXIS_DRIVE_VERIFIED:${hex}:${weightBuf.length}:lora_final.safetensors`,
+              'STELAXIS_DRIVE_WEIGHTS:lora_final.safetensors',
+              'STELAXIS_DRIVE_FLUSH_FAILED:Transport endpoint is not connected',
+              'STELAXIS_DRIVE_FLUSH_ABORTED',
             ].join('\n'),
             stderr: '',
           };
@@ -302,15 +302,15 @@ function createMockComputeProvider(initial: MockComputeBehavior = {}): MockCompu
           ok: true,
           exitCode: 0,
           stdout: [
-            `NOVA_DRIVE_VERIFIED:${hex}:${weightBuf.length}:lora_final.safetensors`,
-            'NOVA_DRIVE_WEIGHTS:lora_final.safetensors',
-            'NOVA_DRIVE_FLUSH_OK',
-            'NOVA_DRIVE_SYNCED',
+            `STELAXIS_DRIVE_VERIFIED:${hex}:${weightBuf.length}:lora_final.safetensors`,
+            'STELAXIS_DRIVE_WEIGHTS:lora_final.safetensors',
+            'STELAXIS_DRIVE_FLUSH_OK',
+            'STELAXIS_DRIVE_SYNCED',
           ].join('\n'),
           stderr: '',
         };
       }
-      if (script.includes('NOVA_POLL:')) {
+      if (script.includes('STELAXIS_POLL:')) {
         const chunk = '100/100 [00:05<00:00, 0.05s/it, loss: 0.0321]\n';
         const payload = {
           offset: Buffer.byteLength(chunk, 'utf8'),
@@ -320,7 +320,7 @@ function createMockComputeProvider(initial: MockComputeBehavior = {}): MockCompu
           chunk,
           partial: false,
         };
-        return { ok: true, exitCode: 0, stdout: `NOVA_POLL:${JSON.stringify(payload)}`, stderr: '' };
+        return { ok: true, exitCode: 0, stdout: `STELAXIS_POLL:${JSON.stringify(payload)}`, stderr: '' };
       }
       if (script.includes('kill -TERM')) {
         return { ok: true, exitCode: 0, stdout: '', stderr: '' };
@@ -387,7 +387,7 @@ interface RealP15World {
   registry: CapabilityRegistry;
   runs: RunOrchestratorPort;
   events: ScopedEventBus;
-  emittedEvents: NovaEvent[];
+  emittedEvents: StelaxisEvent[];
   archiveCalls: ArchiveCallRecord[];
   compute: MockComputeHarness;
   activeDescriptors: PluginDescriptor[];
@@ -477,18 +477,18 @@ async function createRealP15World(opts: RealP15WorldOptions = {}): Promise<RealP
     listTrainingWorkloads: () => Array.from(trainingWorkloads.values()),
   };
 
-  const listeners = new Map<NovaEvent['type'], Set<(ev: NovaEvent) => void>>();
-  const emittedEvents: NovaEvent[] = [];
+  const listeners = new Map<StelaxisEvent['type'], Set<(ev: StelaxisEvent) => void>>();
+  const emittedEvents: StelaxisEvent[] = [];
   const events: ScopedEventBus = {
     emit(ev) {
       emittedEvents.push(structuredClone(ev));
       for (const fn of Array.from(listeners.get(ev.type) ?? [])) fn(ev);
     },
     on(type, handler) {
-      const wrapped = (ev: NovaEvent) => {
-        if (ev.type === type) handler(ev as Extract<NovaEvent, { type: typeof type }>);
+      const wrapped = (ev: StelaxisEvent) => {
+        if (ev.type === type) handler(ev as Extract<StelaxisEvent, { type: typeof type }>);
       };
-      const set = listeners.get(type) ?? new Set<(ev: NovaEvent) => void>();
+      const set = listeners.get(type) ?? new Set<(ev: StelaxisEvent) => void>();
       set.add(wrapped);
       listeners.set(type, set);
       return { dispose: () => { set.delete(wrapped); } };
@@ -642,7 +642,7 @@ async function createRealP15World(opts: RealP15WorldOptions = {}): Promise<RealP
     activeDescriptors.push(makeActiveDescriptor(comfy.manifest, comfy.rootDir));
   }
 
-  const trainerManifest = JSON.parse(fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'nova.plugin.json'), 'utf8')) as PluginManifest;
+  const trainerManifest = JSON.parse(fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'stelaxis.plugin.json'), 'utf8')) as PluginManifest;
   await trainerPlugin.activate(makePluginCtx(trainerManifest, TRAINER_PLUGIN_ROOT));
   activeDescriptors.push(makeActiveDescriptor(trainerManifest, TRAINER_PLUGIN_ROOT));
 
@@ -663,9 +663,9 @@ async function createRealP15World(opts: RealP15WorldOptions = {}): Promise<RealP
   const dsDir = path.join(datasetsRoot, datasetId);
   fs.mkdirSync(dsDir, { recursive: true });
   fs.writeFileSync(path.join(dsDir, 'img01.png'), createValidPngBuffer(1024, 1024));
-  fs.writeFileSync(path.join(dsDir, 'img01.txt'), 'nova_trigger, anime portrait', 'utf8');
+  fs.writeFileSync(path.join(dsDir, 'img01.txt'), 'stelaxis_trigger, anime portrait', 'utf8');
   fs.writeFileSync(path.join(dsDir, 'img02.png'), createValidPngBuffer(1024, 1024));
-  fs.writeFileSync(path.join(dsDir, 'img02.txt'), 'nova_trigger, full body', 'utf8');
+  fs.writeFileSync(path.join(dsDir, 'img02.txt'), 'stelaxis_trigger, full body', 'utf8');
 
   const invokePlugin = async <T = Record<string, unknown>>(
     pluginId: string,
@@ -750,7 +750,7 @@ async function createRealP15World(opts: RealP15WorldOptions = {}): Promise<RealP
       events.emit({ type: 'plugin.changed', plugins: structuredClone(descriptors) });
     },
     setStorageSetting: (key, value) => {
-      const rec = pluginSettingsMap.get('nova.storage-cloud');
+      const rec = pluginSettingsMap.get('stelaxis.storage-cloud');
       if (rec) rec[key] = value;
     },
     cleanup,
@@ -764,7 +764,7 @@ function buildBaseStartPayload(
 ): Record<string, unknown> {
   return {
     jobName: 'p15_lora_job',
-    engineId: 'nova.engine-headless-lora',
+    engineId: 'stelaxis.engine-headless-lora',
     profileId: SAFE_PROFILE_ID,
     recipeId: SAFE_PROFILE_ID,
     datasetId,
@@ -801,31 +801,31 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
 
     // Even with an active training run or stopped comfyui run, hasComfyUi must stay false
     world.runs.createRun({
-      id: 'train-active-1', pluginId: 'nova.trainer-studio', kind: 'train', title: 'train',
+      id: 'train-active-1', pluginId: 'stelaxis.trainer-studio', kind: 'train', title: 'train',
       status: 'running', providerId: 'mock.compute', session: null, config: {}, metrics: {}, autoStop: false,
     });
     world.runs.createRun({
-      id: 'comfy-old-1', pluginId: 'nova.workload-comfyui', kind: 'comfyui', title: 'old comfy',
+      id: 'comfy-old-1', pluginId: 'stelaxis.workload-comfyui', kind: 'comfyui', title: 'old comfy',
       status: 'stopped', providerId: 'mock.compute', session: null, config: {}, metrics: {}, autoStop: false,
     });
-    const cat0 = await world.invokePlugin<CatalogBody>('nova.trainer-studio', 'GET', '/catalog');
+    const cat0 = await world.invokePlugin<CatalogBody>('stelaxis.trainer-studio', 'GET', '/catalog');
     expect(cat0.status).toBe(200);
     expect(cat0.body.hasComfyUi).toBe(false);
 
     // Fallback without plugin.changed: comfyui.ready marks hasComfyUi = true
     world.events.emit({ type: 'comfyui.ready', runId: 'comfy-live-1', localUrl: 'http://127.0.0.1:8188', sessionName: 's1' });
-    const catReady = await world.invokePlugin<CatalogBody>('nova.trainer-studio', 'GET', '/catalog');
+    const catReady = await world.invokePlugin<CatalogBody>('stelaxis.trainer-studio', 'GET', '/catalog');
     expect(catReady.body.hasComfyUi).toBe(true);
 
     // Authoritative plugin.changed disable immediately flips back to false
     const comfyManifest = JSON.parse(
-      fs.readFileSync(path.join(WORKSPACE_PLUGINS_ROOT, 'workload-comfyui', 'nova.plugin.json'), 'utf8'),
+      fs.readFileSync(path.join(WORKSPACE_PLUGINS_ROOT, 'workload-comfyui', 'stelaxis.plugin.json'), 'utf8'),
     ) as PluginManifest;
     world.emitPluginChanged([
       ...world.activeDescriptors,
       makeActiveDescriptor(comfyManifest, path.join(WORKSPACE_PLUGINS_ROOT, 'workload-comfyui'), 'disabled'),
     ]);
-    const catDisabled = await world.invokePlugin<CatalogBody>('nova.trainer-studio', 'GET', '/catalog');
+    const catDisabled = await world.invokePlugin<CatalogBody>('stelaxis.trainer-studio', 'GET', '/catalog');
     expect(catDisabled.body.hasComfyUi).toBe(false);
 
     // Re-enabling via plugin.changed flips hasComfyUi back to true
@@ -833,13 +833,13 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
       ...world.activeDescriptors,
       makeActiveDescriptor(comfyManifest, path.join(WORKSPACE_PLUGINS_ROOT, 'workload-comfyui'), 'active'),
     ]);
-    const catEnabled = await world.invokePlugin<CatalogBody>('nova.trainer-studio', 'GET', '/catalog');
+    const catEnabled = await world.invokePlugin<CatalogBody>('stelaxis.trainer-studio', 'GET', '/catalog');
     expect(catEnabled.body.hasComfyUi).toBe(true);
   });
 
   it('[a] 归档最后必需目标失败 -> 0 交付事件 0 停卡 -> POST /runs/:id/retry-delivery 仅补失败目标（已成功目标 0 复写、事件严格 === 1）-> 二次重试幂等', async () => {
-    const prevDisableOsOpen = process.env.NOVA_DISABLE_OS_OPEN;
-    process.env.NOVA_DISABLE_OS_OPEN = '1';
+    const prevDisableOsOpen = process.env.STELAXIS_DISABLE_OS_OPEN;
+    process.env.STELAXIS_DISABLE_OS_OPEN = '1';
     try {
       const externalRoot = fs.mkdtempSync(path.join(os.tmpdir(), `${TMP_PREFIX}ext-`));
       activeCleanups.push(() => fs.rmSync(externalRoot, { recursive: true, force: true }));
@@ -854,7 +854,7 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
         storageSettings: { cloudArchiveRootDir: unmountedCloudRoot, comfyLoraDir },
       });
 
-      const startRes = await world.invokePlugin<{ ok: boolean; run: RunRecord }>('nova.trainer-studio', 'POST', '/start', {
+      const startRes = await world.invokePlugin<{ ok: boolean; run: RunRecord }>('stelaxis.trainer-studio', 'POST', '/start', {
         body: buildBaseStartPayload(world.datasetId, {
           jobName: 'p15_retry_job',
           autoStopOnFinish: true,
@@ -888,7 +888,7 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
       const localOutDir = afterFailRun.metrics.localOutputPath!;
       expect(localOutDir && fs.existsSync(path.join(localOutDir, 'run_manifest.json'))).toBe(true);
       const localNames = fs.readdirSync(localOutDir);
-      expect(localNames.some((n) => n.endsWith('.tmp') || n.startsWith('.nova-archive-stage-'))).toBe(false);
+      expect(localNames.some((n) => n.endsWith('.tmp') || n.startsWith('.stelaxis-archive-stage-'))).toBe(false);
 
       const comfyDest = world.archiveCalls
         .flatMap((c) => c.result.destinations)
@@ -911,7 +911,7 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
         deliveryState?: RunDeliveryStateLike;
         run?: RunRecord;
       }>(
-        'nova.trainer-studio',
+        'stelaxis.trainer-studio',
         'POST',
         '/runs/:id/retry-delivery',
         { params: { id: runId }, body: {} },
@@ -945,7 +945,7 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
       expect(dsAfter1?.deliveredEventEmitted).toBe(true);
       expect(dsAfter1?.comfyImported).toBe(true);
       const deliveredAfterRetry1 = world.emittedEvents.filter(
-        (e): e is Extract<NovaEvent, { type: 'train.artifact.delivered' }> => e.type === 'train.artifact.delivered',
+        (e): e is Extract<StelaxisEvent, { type: 'train.artifact.delivered' }> => e.type === 'train.artifact.delivered',
       );
       expect(deliveredAfterRetry1).toHaveLength(1);
       expect(deliveredAfterRetry1[0]!.comfyImported).toBe(true);
@@ -953,7 +953,7 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
       // Second retry -> strictly idempotent: 0 extra writes, delivered events still === 1
       const archiveCountAfterRetry1 = world.archiveCalls.length;
       const retry2 = await world.invokePlugin<{ ok: boolean; alreadyDelivered?: boolean; retriedTargets?: string[] }>(
-        'nova.trainer-studio',
+        'stelaxis.trainer-studio',
         'POST',
         '/runs/:id/retry-delivery',
         { params: { id: runId }, body: {} },
@@ -967,7 +967,7 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
 
       // Verify POST /runs/:id/open-folder works cleanly in offline test mode (never spawns explorer)
       const openDry = await world.invokePlugin<{ ok: boolean; runId: string; path: string; opened: boolean; mode: string }>(
-        'nova.trainer-studio',
+        'stelaxis.trainer-studio',
         'POST',
         '/runs/:id/open-folder',
         { params: { id: runId }, body: { dryRun: true } },
@@ -980,7 +980,7 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
       expect(path.resolve(openDry.body.path)).toBe(path.resolve(localOutDir));
 
       const openDisabled = await world.invokePlugin<{ ok: boolean; runId: string; path: string; opened: boolean; mode: string }>(
-        'nova.trainer-studio',
+        'stelaxis.trainer-studio',
         'POST',
         '/runs/:id/open-folder',
         { params: { id: runId }, body: {} },
@@ -989,8 +989,8 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
       expect(openDisabled.body.opened).toBe(false);
       expect(openDisabled.body.mode).toBe('disabled');
     } finally {
-      if (prevDisableOsOpen === undefined) delete process.env.NOVA_DISABLE_OS_OPEN;
-      else process.env.NOVA_DISABLE_OS_OPEN = prevDisableOsOpen;
+      if (prevDisableOsOpen === undefined) delete process.env.STELAXIS_DISABLE_OS_OPEN;
+      else process.env.STELAXIS_DISABLE_OS_OPEN = prevDisableOsOpen;
     }
   });
 
@@ -1002,7 +1002,7 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
       computeBehavior: { driveFlushFail: true },
     });
 
-    const startRes = await world.invokePlugin<{ ok: boolean; run: RunRecord }>('nova.trainer-studio', 'POST', '/start', {
+    const startRes = await world.invokePlugin<{ ok: boolean; run: RunRecord }>('stelaxis.trainer-studio', 'POST', '/start', {
       body: buildBaseStartPayload(world.datasetId, {
         jobName: 'p15_drive_flush_fail',
         useDrive: true,
@@ -1029,7 +1029,7 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
     // Because cloud session was preserved, retrying after Drive recovers completes delivery strictly once
     world.compute.setBehavior({ driveFlushFail: false });
     const retryDrive = await world.invokePlugin<{ ok: boolean; retriedTargets?: string[]; alreadyDelivered?: boolean }>(
-      'nova.trainer-studio',
+      'stelaxis.trainer-studio',
       'POST',
       '/runs/:id/retry-delivery',
       { params: { id: runId }, body: {} },
@@ -1048,14 +1048,14 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
       enableWorkflowAutomation: true,
     });
 
-    const cat = await world.invokePlugin<CatalogBody>('nova.trainer-studio', 'GET', '/catalog');
+    const cat = await world.invokePlugin<CatalogBody>('stelaxis.trainer-studio', 'GET', '/catalog');
     expect(cat.body.hasStorageCloud).toBe(true);
     expect(cat.body.hasComfyUi).toBe(true);
     expect(cat.body.hasWorkflowAutomation).toBe(true);
     expect(cat.body.hasDatasetProvider).toBe(true);
 
     // Enqueue 2 sequential jobs via REAL workflow-automation POST /queue
-    const q1 = await world.invokePlugin<{ ok: boolean; queueId: string }>('nova.workflow-automation', 'POST', '/queue', {
+    const q1 = await world.invokePlugin<{ ok: boolean; queueId: string }>('stelaxis.workflow-automation', 'POST', '/queue', {
       body: {
         kind: 'train_single',
         title: 'P15 全插件队列任务 1',
@@ -1065,7 +1065,7 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
     expect(q1.status).toBe(200);
     expect(q1.body.ok).toBe(true);
 
-    const q2 = await world.invokePlugin<{ ok: boolean; queueId: string }>('nova.workflow-automation', 'POST', '/queue', {
+    const q2 = await world.invokePlugin<{ ok: boolean; queueId: string }>('stelaxis.workflow-automation', 'POST', '/queue', {
       body: {
         kind: 'train_single',
         title: 'P15 全插件队列任务 2',
@@ -1078,7 +1078,7 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
     // Wait for workflow-automation to complete Job 1 AND advance to complete Job 2
     await world.waitForCondition(async () => {
       const qState = await world.invokePlugin<{ counts: { completed: number; queued: number; running: number } }>(
-        'nova.workflow-automation',
+        'stelaxis.workflow-automation',
         'GET',
         '/queue',
       );
@@ -1086,7 +1086,7 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
     }, 10_000, 'workflow-automation advancing both queued jobs to completed');
 
     const deliveredEvents = world.emittedEvents.filter(
-      (e): e is Extract<NovaEvent, { type: 'train.artifact.delivered' }> => e.type === 'train.artifact.delivered',
+      (e): e is Extract<StelaxisEvent, { type: 'train.artifact.delivered' }> => e.type === 'train.artifact.delivered',
     );
     expect(deliveredEvents).toHaveLength(2);
     expect(new Set(deliveredEvents.map((e) => e.runId)).size).toBe(2);
@@ -1094,7 +1094,7 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
     // Verify workload-comfyui cached BOTH delivered LoRAs via normalizeDeliveredLoraRelPath
     const comfyMeta = await world.invokePlugin<{
       recentTrainedLoras: Array<{ runId: string; jobName: string; relPath: string; fileName: string; comfyImported: boolean }>;
-    }>('nova.workload-comfyui', 'GET', '/meta');
+    }>('stelaxis.workload-comfyui', 'GET', '/meta');
     expect(comfyMeta.status).toBe(200);
     expect(comfyMeta.body.recentTrainedLoras.length).toBeGreaterThanOrEqual(2);
 
@@ -1111,7 +1111,7 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
     const targetRelPath = comfyMeta.body.recentTrainedLoras[0]!.relPath;
     world.runs.createRun({
       id: 'comfy-live-sync-1',
-      pluginId: 'nova.workload-comfyui',
+      pluginId: 'stelaxis.workload-comfyui',
       kind: 'comfyui',
       title: 'ComfyUI Live',
       status: 'running',
@@ -1125,7 +1125,7 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
       autoStop: false,
     });
     const syncRes = await world.invokePlugin<{ ok: boolean; loraFiles: number; uploaded: Array<{ relPath: string; remotePath: string }> }>(
-      'nova.workload-comfyui',
+      'stelaxis.workload-comfyui',
       'POST',
       '/sync-lora',
       { body: { runId: 'comfy-live-sync-1', loras: [targetRelPath] } },
@@ -1151,13 +1151,13 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
   ])('[d] 可选插件平滑降级矩阵：$name', async ({ name, ...pluginOptions }) => {
     const world = await createRealP15World(pluginOptions);
 
-    const cat = await world.invokePlugin<CatalogBody>('nova.trainer-studio', 'GET', '/catalog');
+    const cat = await world.invokePlugin<CatalogBody>('stelaxis.trainer-studio', 'GET', '/catalog');
     expect(cat.body.hasStorageCloud, name).toBe(pluginOptions.enableStorageCloud);
     expect(cat.body.hasComfyUi, name).toBe(pluginOptions.enableComfyUi);
     expect(cat.body.hasWorkflowAutomation, name).toBe(pluginOptions.enableWorkflowAutomation);
 
     // L4 fresh card -> smooth local delivery + safe auto-stop (releaseCalls === 1)
-    const startL4 = await world.invokePlugin<{ ok: boolean; run: RunRecord }>('nova.trainer-studio', 'POST', '/start', {
+    const startL4 = await world.invokePlugin<{ ok: boolean; run: RunRecord }>('stelaxis.trainer-studio', 'POST', '/start', {
       body: buildBaseStartPayload(world.datasetId, { jobName: `deg_${name}_l4`, autoStopOnFinish: true }),
     });
     expect(startL4.status, `${name}: ${JSON.stringify(startL4.body)}`).toBe(200);
@@ -1172,7 +1172,7 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
 
     if (pluginOptions.enableComfyUi) {
       const meta = await world.invokePlugin<{ recentTrainedLoras: Array<{ relPath: string }> }>(
-        'nova.workload-comfyui',
+        'stelaxis.workload-comfyui',
         'GET',
         '/meta',
       );
@@ -1195,7 +1195,7 @@ describe('P15 交付事件联调、可恢复重试、hasComfyUi 安全感知与�
       });
     }
 
-    const start = await world.invokePlugin<{ ok: boolean; run: RunRecord }>('nova.trainer-studio', 'POST', '/start', {
+    const start = await world.invokePlugin<{ ok: boolean; run: RunRecord }>('stelaxis.trainer-studio', 'POST', '/start', {
       body: buildBaseStartPayload(world.datasetId, {
         jobName,
         hardware,

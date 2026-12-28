@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Clock, Database, HardDrive, Loader2, RefreshCw, Trash2 } from 'lucide-react';
-import type { PluginClientHost } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, EmptyState, Modal } from '@nova/ui';
+import type { PluginClientHost } from '@stelaxis/plugin-sdk';
+import { Badge, Button, Card, CardContent, EmptyState, Modal } from '@stelaxis/ui';
 import type { CacheEntryItem, CacheStatusResponse, CloudSourceType, EvictCacheResponse } from './types.js';
 
 const SOURCE_LABELS: Record<CloudSourceType, string> = {
@@ -90,7 +90,7 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
         <CardContent className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <Database className="w-4 h-4 flex-shrink-0" style={{ color: 'var(--nova-accent)' }} />
+              <Database className="w-4 h-4 flex-shrink-0" style={{ color: 'var(--stelaxis-accent)' }} />
               <span className="text-[14px] font-semibold tabular-nums" data-testid="cache-total-summary">
                 总占用 {fmtBytes(cache?.totalBytes ?? 0)} · {cache?.entryCount ?? 0} 项
               </span>
@@ -121,7 +121,7 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
           {cache ? (
             <div
               className="flex flex-wrap items-center justify-between gap-2 text-xs"
-              style={{ color: 'var(--nova-text-secondary)' }}
+              style={{ color: 'var(--stelaxis-text-secondary)' }}
             >
               <span className="font-mono truncate" title={cache.cacheDir}>
                 目录：{cache.cacheDir}
@@ -138,7 +138,7 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
       {loadError ? (
         <Card elevated>
           <CardContent className="flex items-center justify-between gap-3">
-            <span className="text-xs" style={{ color: 'var(--nova-red)' }}>
+            <span className="text-xs" style={{ color: 'var(--stelaxis-red)' }}>
               读取云端缓存失败：{loadError}
             </span>
             <Button variant="secondary" size="sm" disabled={isBusy} onClick={() => void loadCache()}>
@@ -150,7 +150,7 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
 
       {!cache && loading ? (
         <Card elevated>
-          <CardContent className="flex items-center justify-center gap-2 py-10 text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
+          <CardContent className="flex items-center justify-center gap-2 py-10 text-xs" style={{ color: 'var(--stelaxis-text-secondary)' }}>
             <Loader2 className="w-4 h-4 animate-spin" />
             正在读取缓存索引...
           </CardContent>
@@ -188,7 +188,7 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 space-y-1">
                       <div className="flex items-center gap-2 min-w-0">
-                        <HardDrive className="w-3.5 h-3.5 flex-shrink-0" style={{ color: 'var(--nova-text-muted)' }} />
+                        <HardDrive className="w-3.5 h-3.5 flex-shrink-0" style={{ color: 'var(--stelaxis-text-muted)' }} />
                         <span className="text-[14px] font-semibold truncate" title={entry.name || entry.repoOrUrl}>
                           {entry.name || entry.repoOrUrl}
                         </span>
@@ -196,7 +196,7 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
                       <div
                         className="text-xs font-mono truncate"
                         title={entry.repoOrUrl}
-                        style={{ color: 'var(--nova-text-secondary)' }}
+                        style={{ color: 'var(--stelaxis-text-secondary)' }}
                       >
                         {entry.repoOrUrl}
                         {entry.filename ? ` · ${entry.filename}` : ''}
@@ -216,19 +216,19 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
 
                   <div
                     className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums"
-                    style={{ color: 'var(--nova-text-secondary)' }}
+                    style={{ color: 'var(--stelaxis-text-secondary)' }}
                   >
                     <span className="inline-flex items-center gap-1">
                       <Clock className="w-3 h-3 flex-shrink-0" />
                       最近命中：{entry.lastHitAt ? fmtTime(entry.lastHitAt) : '尚未命中'}
                     </span>
-                    <span style={{ color: 'var(--nova-text-muted)' }}>
+                    <span style={{ color: 'var(--stelaxis-text-muted)' }}>
                       更新：{fmtTime(entry.updatedAt)}
                     </span>
                   </div>
 
                   <div className="flex items-center justify-between gap-2 pt-1">
-                    <span className="text-[11px] font-mono truncate" title={entry.key} style={{ color: 'var(--nova-text-muted)' }}>
+                    <span className="text-[11px] font-mono truncate" title={entry.key} style={{ color: 'var(--stelaxis-text-muted)' }}>
                       #{entry.key.slice(0, 12)}
                     </span>
                     <Button
@@ -257,17 +257,17 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
       >
         {confirmTarget ? (
           <div className="space-y-4">
-            <p className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
+            <p className="text-xs" style={{ color: 'var(--stelaxis-text-secondary)' }}>
               确认从持久化缓存卷中清理「{confirmTarget.name || confirmTarget.repoOrUrl}」（{fmtBytes(confirmTarget.sizeBytes)}）？清理后下次下载将重新回源拉取。
             </p>
             <div className="flex justify-end gap-2">
-              <Button type="button" data-nova-cancel variant="secondary" disabled={evictingKey !== null} onClick={() => { if (!evictLockRef.current) setConfirmTarget(null); }}>
+              <Button type="button" data-stelaxis-cancel variant="secondary" disabled={evictingKey !== null} onClick={() => { if (!evictLockRef.current) setConfirmTarget(null); }}>
                 取消
               </Button>
               <Button
                 variant="danger"
                 disabled={evictingKey !== null}
-                type="button" data-nova-confirm data-testid="cache-evict-confirm"
+                type="button" data-stelaxis-confirm data-testid="cache-evict-confirm"
                 onClick={() => void handleEvict()}
               >
                 {evictingKey ? '清理中...' : '确认清理'}

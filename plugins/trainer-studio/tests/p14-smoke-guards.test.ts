@@ -16,7 +16,7 @@ import type {
   ExecOptions,
   ExecResult,
   ModelProfile,
-  NovaEvent,
+  StelaxisEvent,
   PluginContext,
   PluginManifest,
   PluginRouteDefinition,
@@ -31,7 +31,7 @@ import type {
   TrainingEngine,
   TrainingRecipe,
   WorkflowAutomationPort,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { isProtectedGpu, shouldReleaseOnPrelaunchFailure } from '../src/policy.js';
 import {
   INTERNAL_SMOKE_PROBE_ID_KEY,
@@ -53,7 +53,7 @@ import { isVerifiedSmokePass } from '../src/ui/PreflightDownloadBanner.js';
 import { resolveDefaultEnableSmokeTest } from '../src/ui/wizardModels.js';
 import trainerPlugin, { evaluateTrainingEstimate } from '../src/server.js';
 
-const TMP_PREFIX = 'nova-p14-smoke-test-';
+const TMP_PREFIX = 'stelaxis-p14-smoke-test-';
 const TRAINER_PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WORKSPACE_PLUGINS_ROOT = path.resolve(TRAINER_PLUGIN_ROOT, '..');
 
@@ -121,11 +121,11 @@ function createDeferred<T = void>(): {
 
 function isSmokeScript(script: string): boolean {
   return (
-    script.includes('NOVA_SMOKE_TEST_OK') ||
+    script.includes('STELAXIS_SMOKE_TEST_OK') ||
     script.includes('smoke_config.yaml') ||
     script.includes(SMOKE_RESULT_PREFIX) ||
-    script.includes('.nova_smoke_') ||
-    script.includes('NOVA_SMOKE_ID') ||
+    script.includes('.stelaxis_smoke_') ||
+    script.includes('STELAXIS_SMOKE_ID') ||
     script.includes('[smoke]')
   );
 }
@@ -139,7 +139,7 @@ function isInstallScript(script: string): boolean {
     !isSmokeScript(script) &&
     !isLaunchScript(script) &&
     (script.includes('ensure_venv') ||
-      script.includes('nova_trainer_kernel') ||
+      script.includes('stelaxis_trainer_kernel') ||
       script.includes('manager.spec.build_spec') ||
       script.includes('MOCK_UNSUPPORTED_INSTALL'))
   );
@@ -160,18 +160,18 @@ function extractSmokeContextFromScript(script: string): {
   isolatedOutputDir: string;
 } {
   const probeMatch =
-    script.match(/NOVA_SMOKE_ID=(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9._-]+))/) ??
-    script.match(/NOVA_SMOKE_PROBE_ID=(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9._-]+))/) ??
-    script.match(/\.nova_smoke_([A-Za-z0-9._-]+)/) ??
+    script.match(/STELAXIS_SMOKE_ID=(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9._-]+))/) ??
+    script.match(/STELAXIS_SMOKE_PROBE_ID=(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9._-]+))/) ??
+    script.match(/\.stelaxis_smoke_([A-Za-z0-9._-]+)/) ??
     script.match(/\b(smoke-[A-Za-z0-9._-]+)\b/);
   const probeId = probeMatch?.[1] || probeMatch?.[2] || probeMatch?.[3] || 'smoke-missing';
 
   const runMatch =
-    script.match(/NOVA_RUN_ID=(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9._-]+))/) ??
+    script.match(/STELAXIS_RUN_ID=(?:'([^']+)'|"([^"]+)"|([A-Za-z0-9._-]+))/) ??
     script.match(/\/content\/runs\/([A-Za-z0-9._-]+)/);
   const runId = runMatch?.[1] || runMatch?.[2] || runMatch?.[3] || 'run-missing';
   const remoteRunDir = `/content/runs/${runId}`;
-  const isolatedOutputDir = `${remoteRunDir}/.nova_smoke_${probeId}/output`;
+  const isolatedOutputDir = `${remoteRunDir}/.stelaxis_smoke_${probeId}/output`;
   return { runId, probeId, remoteRunDir, isolatedOutputDir };
 }
 
@@ -191,7 +191,7 @@ function buildValidSmokeOkStdout(
     version: 1,
     kind: 'one_step_train',
     status: 'ok',
-    engine: 'nova.engine-headless-lora',
+    engine: 'stelaxis.engine-headless-lora',
     runId: ctx.runId,
     probeId: ctx.probeId,
     cuda: true,
@@ -215,7 +215,7 @@ function buildValidSmokeOkStdout(
     ...extraLines,
     `1/1 [00:06<00:00, ${stepSec}s/it, loss: 0.12]`,
     formatSmokeRecordLine(record as unknown as Record<string, unknown>),
-    '[+] NOVA_SMOKE_TEST_OK',
+    '[+] STELAXIS_SMOKE_TEST_OK',
     '',
   ].join('\n');
 }
@@ -230,7 +230,7 @@ function buildRawSmokeRecordStdout(
     version: 1,
     kind: 'one_step_train',
     status: 'ok',
-    engine: 'nova.engine-headless-lora',
+    engine: 'stelaxis.engine-headless-lora',
     runId: ctx.runId,
     probeId: ctx.probeId,
     cuda: true,
@@ -255,7 +255,7 @@ function buildRawSmokeRecordStdout(
   const lines = [
     ...(opts.extraLines ?? []),
     formatSmokeRecordLine(record),
-    ...(opts.includeOkMarker === false ? [] : ['[+] NOVA_SMOKE_TEST_OK']),
+    ...(opts.includeOkMarker === false ? [] : ['[+] STELAXIS_SMOKE_TEST_OK']),
     '',
   ];
   return lines.join('\n');
@@ -274,7 +274,7 @@ function loadRealSiblingPlugin(dirName: string): Promise<LoadedSiblingPlugin> {
   if (cached) return cached;
   const loading = (async () => {
     const rootDir = path.join(WORKSPACE_PLUGINS_ROOT, dirName);
-    const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'nova.plugin.json'), 'utf8')) as PluginManifest;
+    const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'stelaxis.plugin.json'), 'utf8')) as PluginManifest;
     const entryPath = path.join(rootDir, 'src', 'server.ts');
     const loaded = (await import(pathToFileURL(entryPath).href)) as { default: PluginServerModule };
     return { rootDir, manifest, plugin: loaded.default };
@@ -335,7 +335,7 @@ function createUnsupportedMockEngine(opts: {
         : 'smoke-unsupported';
       return [
         '#!/usr/bin/env bash',
-        `# NOVA_RUN_ID='${runCtx.runId}' NOVA_SMOKE_ID='${probeId}'`,
+        `# STELAXIS_RUN_ID='${runCtx.runId}' STELAXIS_SMOKE_ID='${probeId}'`,
         `echo '${SMOKE_RESULT_PREFIX} {"version":1,"kind":"unsupported","status":"unsupported","engine":"${opts.id}","runId":"${runCtx.runId}","probeId":"${probeId}","cuda":false,"executedSteps":0,"reason":"unsupported"}'`,
         'exit 3',
       ].join('\n');
@@ -530,7 +530,7 @@ function createMockComputeHarness(initial: MockComputeBehavior = {}): MockComput
           stderr: '',
         };
       }
-      if (script.includes('NOVA_POLL:')) {
+      if (script.includes('STELAXIS_POLL:')) {
         const chunk = '100/100 [00:10<00:00, 0.10s/it, loss: 0.042]\n';
         const payload = {
           offset: Buffer.byteLength(chunk, 'utf8'),
@@ -540,7 +540,7 @@ function createMockComputeHarness(initial: MockComputeBehavior = {}): MockComput
           chunk,
           partial: false,
         };
-        return { ok: true, exitCode: 0, stdout: `NOVA_POLL:${JSON.stringify(payload)}`, stderr: '' };
+        return { ok: true, exitCode: 0, stdout: `STELAXIS_POLL:${JSON.stringify(payload)}`, stderr: '' };
       }
       return { ok: true, exitCode: 0, stdout: '', stderr: '' };
     },
@@ -606,8 +606,8 @@ async function createSmokeTestWorld(opts: {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
   const appDataRoot = path.join(rootDir, 'app-data');
   const datasetsRoot = path.join(appDataRoot, 'datasets');
-  const trainerDataDir = path.join(appDataRoot, 'plugins', 'nova.trainer-studio');
-  const headlessDataDir = path.join(appDataRoot, 'plugins', 'nova.engine-headless-lora');
+  const trainerDataDir = path.join(appDataRoot, 'plugins', 'stelaxis.trainer-studio');
+  const headlessDataDir = path.join(appDataRoot, 'plugins', 'stelaxis.engine-headless-lora');
   fs.mkdirSync(datasetsRoot, { recursive: true });
   fs.mkdirSync(trainerDataDir, { recursive: true });
   fs.mkdirSync(headlessDataDir, { recursive: true });
@@ -643,16 +643,16 @@ async function createSmokeTestWorld(opts: {
     listWorkflowPorts: () => Array.from(workflowPorts.values()),
   };
 
-  const listeners = new Map<NovaEvent['type'], Set<(ev: NovaEvent) => void>>();
+  const listeners = new Map<StelaxisEvent['type'], Set<(ev: StelaxisEvent) => void>>();
   const events: ScopedEventBus = {
     emit(ev) {
       for (const fn of listeners.get(ev.type) ?? []) fn(ev);
     },
     on(type, handler) {
-      const wrapped = (ev: NovaEvent) => {
-        if (ev.type === type) handler(ev as Extract<NovaEvent, { type: typeof type }>);
+      const wrapped = (ev: StelaxisEvent) => {
+        if (ev.type === type) handler(ev as Extract<StelaxisEvent, { type: typeof type }>);
       };
-      const set = listeners.get(type) ?? new Set<(ev: NovaEvent) => void>();
+      const set = listeners.get(type) ?? new Set<(ev: StelaxisEvent) => void>();
       set.add(wrapped);
       listeners.set(type, set);
       return { dispose: () => { set.delete(wrapped); } };
@@ -768,7 +768,7 @@ async function createSmokeTestWorld(opts: {
   if (opts.enableStorageCloud !== false) {
     allDisposables.push(
       registry.registerStorageProvider({
-        id: 'nova.storage-cloud',
+        id: 'stelaxis.storage-cloud',
         displayName: 'Mock Storage Cloud',
         ensureAssetsOnSession: async (req) => {
           storageEnsureCalls += 1;
@@ -798,7 +798,7 @@ async function createSmokeTestWorld(opts: {
     allDisposables.push(registry.registerTrainingEngine(extraEng));
   }
 
-  const trainerManifest = JSON.parse(fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'nova.plugin.json'), 'utf8')) as PluginManifest;
+  const trainerManifest = JSON.parse(fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'stelaxis.plugin.json'), 'utf8')) as PluginManifest;
   await trainerPlugin.activate(makePluginCtx(trainerManifest, TRAINER_PLUGIN_ROOT, trainerDataDir, true));
 
   const invokeTrainer = async <T = Record<string, unknown>>(
@@ -887,7 +887,7 @@ async function createSmokeTestWorld(opts: {
 function baseStartPayload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     jobName: 'smoke_guard_job',
-    engineId: 'nova.engine-headless-lora',
+    engineId: 'stelaxis.engine-headless-lora',
     profileId: 'anima',
     datasetId: 'smoke_ds',
     providerId: 'mock.compute',
@@ -1086,13 +1086,13 @@ describe('P14 adversarial: 1-step smoke lifecycle, OOM/ImportError/slowWarning, 
     expect(m.smokeSummary?.stepDurationSec ?? 0).toBeGreaterThan(18.75);
   });
 
-  it('blocks launch on smoke CUDA OOM, emits a genuinely VRAM-reducing autoFixPatch, redacts secrets, and releases fresh L4', async () => {
+  it('blocks launch on smoke CUDA OOM, emits a genuinely VRAM-reducing autoFixPatch, redacts secrets, and keeps fresh L4', async () => {
     const fakeSecret = 'hf_smoke_oom_secret_token_999888';
     const oomTraceback = [
       'Traceback (most recent call last):',
-      '  File "/content/nova_trainer_kernel/run.py", line 142, in <module>',
+      '  File "/content/stelaxis_trainer_kernel/run.py", line 142, in <module>',
       '    main()',
-      '  File "/content/nova_trainer_kernel/toolkit/train.py", line 418, in step',
+      '  File "/content/stelaxis_trainer_kernel/toolkit/train.py", line 418, in step',
       `    # token=${fakeSecret}`,
       '    loss.backward()',
       'torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.40 GiB (GPU 0; 22.49 GiB total capacity; 20.11 GiB already allocated)',
@@ -1123,10 +1123,10 @@ describe('P14 adversarial: 1-step smoke lifecycle, OOM/ImportError/slowWarning, 
     expect(run.status).toBe('failed');
     expect(world.compute.smokeExecCalls.length).toBe(1);
     expect(world.compute.launchExecCalls.length).toBe(0);
-    expect(world.compute.releaseCalls).toBe(1);
+    expect(world.compute.releaseCalls).toBe(0);
 
     const m = run.metrics as SmokeGuardMetrics;
-    expect(m.autoStopped).toBe(true);
+    expect(m.autoStopped).toBe(false);
     expect(m.smokeSummary?.ok).toBe(false);
     expect(m.smokeSummary?.executed).toBe(true);
     expect(m.smokeSummary?.oomDetected).toBe(true);
@@ -1144,7 +1144,7 @@ describe('P14 adversarial: 1-step smoke lifecycle, OOM/ImportError/slowWarning, 
     expect(patch).not.toHaveProperty('jobName');
     expect(patch).not.toHaveProperty('datasetId');
 
-    const engine = world.registry.getTrainingEngine('nova.engine-headless-lora')!;
+    const engine = world.registry.getTrainingEngine('stelaxis.engine-headless-lora')!;
     const profiles = await engine.listModelProfiles!();
     const anima = profiles.find((p) => p.id === 'anima')!;
     const beforeCfg = {
@@ -1183,9 +1183,9 @@ describe('P14 adversarial: 1-step smoke lifecycle, OOM/ImportError/slowWarning, 
         label: 'ModuleNotFoundError',
         stderr: [
           'Traceback (most recent call last):',
-          '  File "/content/nova_trainer_kernel/run.py", line 12, in <module>',
+          '  File "/content/stelaxis_trainer_kernel/run.py", line 12, in <module>',
           '    from toolkit.job import run_job',
-          '  File "/content/nova_trainer_kernel/toolkit/job.py", line 8, in <module>',
+          '  File "/content/stelaxis_trainer_kernel/toolkit/job.py", line 8, in <module>',
           '    import bitsandbytes as bnb',
           "ModuleNotFoundError: No module named 'bitsandbytes'",
         ].join('\n'),
@@ -1194,7 +1194,7 @@ describe('P14 adversarial: 1-step smoke lifecycle, OOM/ImportError/slowWarning, 
         label: 'ImportError',
         stderr: [
           'Traceback (most recent call last):',
-          '  File "/content/nova_trainer_kernel/run.py", line 18, in <module>',
+          '  File "/content/stelaxis_trainer_kernel/run.py", line 18, in <module>',
           '    from diffusers import AnimaPipeline',
           "ImportError: cannot import name 'AnimaPipeline' from 'diffusers'",
         ].join('\n'),
@@ -1217,7 +1217,7 @@ describe('P14 adversarial: 1-step smoke lifecycle, OOM/ImportError/slowWarning, 
       const run = await world.waitForRunTerminal(start.body.run!.id);
       expect(run.status).toBe('failed');
       expect(world.compute.launchExecCalls.length).toBe(0);
-      expect(world.compute.releaseCalls).toBe(1);
+      expect(world.compute.releaseCalls).toBe(0);
 
       const m = run.metrics as SmokeGuardMetrics;
       expect(m.smokeSummary?.ok).toBe(false);
@@ -1738,7 +1738,7 @@ describe('P14 adversarial: cancel in downloading / installing / smoke stops all 
 describe('P14 adversarial unit guards: smokeTest parser, 2.5x boundary, autofix & redaction', () => {
   it('parses VRAM/step metrics accurately and does not false-positive OOM on header or preset names', () => {
     const clean = parseSmokeMetrics(
-      '[smoke] GPU=NVIDIA L4 VRAM=22.5GB job=moss_防OOM_preset\n1/1 [00:08<00:00, 8.20s/it, loss: 0.11]\n[+] NOVA_SMOKE_TEST_OK',
+      '[smoke] GPU=NVIDIA L4 VRAM=22.5GB job=moss_防OOM_preset\n1/1 [00:08<00:00, 8.20s/it, loss: 0.11]\n[+] STELAXIS_SMOKE_TEST_OK',
       '',
     );
     expect(clean.oomDetected).toBe(false);
@@ -1766,7 +1766,7 @@ describe('P14 adversarial unit guards: smokeTest parser, 2.5x boundary, autofix 
     );
 
     const world = await createSmokeTestWorld();
-    const engine = world.registry.getTrainingEngine('nova.engine-headless-lora')!;
+    const engine = world.registry.getTrainingEngine('stelaxis.engine-headless-lora')!;
     const profiles = await engine.listModelProfiles!();
     const anima = profiles.find((p) => p.id === 'anima')!;
 
@@ -1846,18 +1846,18 @@ describe('P14 adversarial unit guards: smokeTest parser, 2.5x boundary, autofix 
   });
 });
 
-describe('0033 adversarial unit matrix: verifiable __NOVA_SMOKE_RESULT__ record parser & fail-closed gates', () => {
+describe('0033 adversarial unit matrix: verifiable __STELAXIS_SMOKE_RESULT__ record parser & fail-closed gates', () => {
   const baseRunId = 'train-0033-unit';
   const baseProbeId = 'smoke-a1b2c3d4';
   const formalOutputDir = `/content/runs/${baseRunId}/output`;
   const driveOutputDir = `/content/drive/MyDrive/ai-toolkit/output/job__${baseRunId}`;
-  const validIsolatedDir = `/content/runs/${baseRunId}/.nova_smoke_${baseProbeId}/output`;
+  const validIsolatedDir = `/content/runs/${baseRunId}/.stelaxis_smoke_${baseProbeId}/output`;
 
   const makeValidRec = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
     version: 1,
     kind: 'one_step_train',
     status: 'ok',
-    engine: 'nova.engine-headless-lora',
+    engine: 'stelaxis.engine-headless-lora',
     runId: baseRunId,
     probeId: baseProbeId,
     cuda: true,
@@ -1888,8 +1888,8 @@ describe('0033 adversarial unit matrix: verifiable __NOVA_SMOKE_RESULT__ record 
       gpuTotalVramGb: 22.5,
     });
 
-  it('accepts strictly valid one_step_train record and rejects empty logs or NOVA_SMOKE_TEST_OK-only stdout', () => {
-    const okRes = verify(`${formatSmokeRecordLine(makeValidRec())}\n[+] NOVA_SMOKE_TEST_OK\n`);
+  it('accepts strictly valid one_step_train record and rejects empty logs or STELAXIS_SMOKE_TEST_OK-only stdout', () => {
+    const okRes = verify(`${formatSmokeRecordLine(makeValidRec())}\n[+] STELAXIS_SMOKE_TEST_OK\n`);
     expect(okRes.ok).toBe(true);
     if (okRes.ok) {
       expect(okRes.record.executedSteps).toBe(1);
@@ -1902,8 +1902,8 @@ describe('0033 adversarial unit matrix: verifiable __NOVA_SMOKE_RESULT__ record 
     expect(emptyRes.ok).toBe(false);
     if (!emptyRes.ok) expect(emptyRes.code).toBe('SMOKE_RECORD_MISSING');
 
-    // Legacy NOVA_SMOKE_TEST_OK + raw text metrics without structured JSON record
-    const okOnlyRes = verify('peak_vram_gb=14.2 step_duration_sec=5.1\n[+] NOVA_SMOKE_TEST_OK\n', '');
+    // Legacy STELAXIS_SMOKE_TEST_OK + raw text metrics without structured JSON record
+    const okOnlyRes = verify('peak_vram_gb=14.2 step_duration_sec=5.1\n[+] STELAXIS_SMOKE_TEST_OK\n', '');
     expect(okOnlyRes.ok).toBe(false);
     if (!okOnlyRes.ok) expect(okOnlyRes.code).toBe('SMOKE_RECORD_MISSING');
   });
@@ -1960,7 +1960,7 @@ describe('0033 adversarial unit matrix: verifiable __NOVA_SMOKE_RESULT__ record 
     expect(diffRun.ok).toBe(false);
     if (!diffRun.ok) expect(diffRun.code).toBe('SMOKE_RECORD_CONTRADICTORY');
 
-    // 6. Status ok contradicted by OOM / ImportError in stderr, or status error contradicted by NOVA_SMOKE_TEST_OK
+    // 6. Status ok contradicted by OOM / ImportError in stderr, or status error contradicted by STELAXIS_SMOKE_TEST_OK
     const okWithOom = verify(
       formatSmokeRecordLine(makeValidRec()),
       'torch.cuda.OutOfMemoryError: CUDA out of memory',
@@ -1976,13 +1976,13 @@ describe('0033 adversarial unit matrix: verifiable __NOVA_SMOKE_RESULT__ record 
     if (!okWithImport.ok) expect(okWithImport.code).toBe('SMOKE_RECORD_CONTRADICTORY');
 
     const errWithOkMarker = verify(
-      `${formatSmokeRecordLine(makeValidRec({ status: 'error' }))}\n[+] NOVA_SMOKE_TEST_OK\n`,
+      `${formatSmokeRecordLine(makeValidRec({ status: 'error' }))}\n[+] STELAXIS_SMOKE_TEST_OK\n`,
     );
     expect(errWithOkMarker.ok).toBe(false);
     if (!errWithOkMarker.ok) expect(errWithOkMarker.code).toBe('SMOKE_RECORD_CONTRADICTORY');
 
-    // 7. Same-line prefix smuggling before __NOVA_SMOKE_RESULT__ & zero-progress startStep===endStep contradiction (#871/#876)
-    const smuggledFail = verify(`NOVA_SMOKE_TEST_FAILED ${formatSmokeRecordLine(makeValidRec())}`);
+    // 7. Same-line prefix smuggling before __STELAXIS_SMOKE_RESULT__ & zero-progress startStep===endStep contradiction (#871/#876)
+    const smuggledFail = verify(`STELAXIS_SMOKE_TEST_FAILED ${formatSmokeRecordLine(makeValidRec())}`);
     expect(smuggledFail.ok).toBe(false);
     if (!smuggledFail.ok) expect(smuggledFail.code).toBe('SMOKE_RECORD_CONTRADICTORY');
 
@@ -2036,7 +2036,7 @@ describe('0033 adversarial unit matrix: verifiable __NOVA_SMOKE_RESULT__ record 
       makeValidRec({ savedCheckpoints: 2 }),
       makeValidRec({ isolatedOutputDir: formalOutputDir }),
       makeValidRec({ isolatedOutputDir: `${formalOutputDir}/nested` }),
-      makeValidRec({ isolatedOutputDir: `/content/runs/${baseRunId}/.nova_smoke_${baseProbeId}/../output` }),
+      makeValidRec({ isolatedOutputDir: `/content/runs/${baseRunId}/.stelaxis_smoke_${baseProbeId}/../output` }),
       makeValidRec({ isolatedOutputDir: '../output' }),
       makeValidRec({ isolatedOutputDir: driveOutputDir }),
       makeValidRec({ isolatedOutputDir: `${driveOutputDir}/smoke_sub` }),
@@ -2056,7 +2056,7 @@ describe('0033 adversarial unit matrix: verifiable __NOVA_SMOKE_RESULT__ record 
 
   it('refuses silent skip on unsupported engines when enableSmokeTest is true (no method, empty script, or unsupported record)', async () => {
     const world = await createSmokeTestWorld();
-    const headless = world.registry.getTrainingEngine('nova.engine-headless-lora')!;
+    const headless = world.registry.getTrainingEngine('stelaxis.engine-headless-lora')!;
     const profiles = await headless.listModelProfiles!();
     const anima = profiles.find((p) => p.id === 'anima')!;
 
@@ -2164,12 +2164,12 @@ describe('0033 adversarial E2E matrix: fail-closed pipeline blocks, zero-launch,
         buildResult: () => ({ ok: true, exitCode: 0, stdout: '', stderr: '' }),
       },
       {
-        name: 'nova_smoke_ok_without_record',
+        name: 'stelaxis_smoke_ok_without_record',
         expectedCode: 'SMOKE_RECORD_MISSING',
         buildResult: () => ({
           ok: true,
           exitCode: 0,
-          stdout: '[smoke] GPU=NVIDIA L4 VRAM=22.5GB peak_vram_gb=14.6 step_duration_sec=6.8\n[+] NOVA_SMOKE_TEST_OK\n',
+          stdout: '[smoke] GPU=NVIDIA L4 VRAM=22.5GB peak_vram_gb=14.6 step_duration_sec=6.8\n[+] STELAXIS_SMOKE_TEST_OK\n',
           stderr: '',
         }),
       },
@@ -2199,7 +2199,7 @@ describe('0033 adversarial E2E matrix: fail-closed pipeline blocks, zero-launch,
                 version: 1,
                 kind: 'env_check',
                 status: 'error',
-                engine: 'nova.engine-headless-lora',
+                engine: 'stelaxis.engine-headless-lora',
                 runId: ctx.runId,
                 probeId: ctx.probeId,
                 cuda: false,
@@ -2342,10 +2342,10 @@ describe('0033 adversarial E2E matrix: fail-closed pipeline blocks, zero-launch,
       expect(run.status, `case=${tc.name}`).toBe('failed');
       expect(world.compute.smokeExecCalls.length, `case=${tc.name}`).toBe(1);
       expect(world.compute.launchExecCalls.length, `case=${tc.name}`).toBe(0);
-      expect(world.compute.releaseCalls, `case=${tc.name}`).toBe(1);
+      expect(world.compute.releaseCalls, `case=${tc.name}`).toBe(0);
 
       const m = run.metrics as SmokeGuardMetrics;
-      expect(m.autoStopped, `case=${tc.name}`).toBe(true);
+      expect(m.autoStopped, `case=${tc.name}`).toBe(false);
       expect(m.preflightOk, `case=${tc.name}`).toBe(false);
       expect(m.smokeSummary?.ok, `case=${tc.name}`).toBe(false);
       expect(m.smokeSummary?.code, `case=${tc.name}`).toBe(tc.expectedCode);
@@ -2356,13 +2356,13 @@ describe('0033 adversarial E2E matrix: fail-closed pipeline blocks, zero-launch,
     }
   }, 45_000);
 
-  it('strips caller-injected __novaSmokeProbeId from POST /start extraConfig so replaying injected probeId is rejected', async () => {
+  it('strips caller-injected __stelaxisSmokeProbeId from POST /start extraConfig so replaying injected probeId is rejected', async () => {
     const attackerProbeId = 'smoke-attacker-fixed-id';
     const world = await createSmokeTestWorld({
       computeBehavior: {
         onExec: (_session, script) => {
           if (!isSmokeScript(script)) return null;
-          // Server must NEVER adopt caller-supplied __novaSmokeProbeId
+          // Server must NEVER adopt caller-supplied __stelaxisSmokeProbeId
           expect(script).not.toContain(attackerProbeId);
           return {
             ok: true,
@@ -2402,7 +2402,7 @@ describe('0033 adversarial E2E matrix: fail-closed pipeline blocks, zero-launch,
       engines: Array<{ id: string; supportsOneStepSmoke?: boolean }>;
     }>('GET', '/catalog');
     expect(cat.status).toBe(200);
-    const headlessEntry = cat.body.engines.find((e) => e.id === 'nova.engine-headless-lora');
+    const headlessEntry = cat.body.engines.find((e) => e.id === 'stelaxis.engine-headless-lora');
     const noMethodEntry = cat.body.engines.find((e) => e.id === noMethodEng.id);
     expect(headlessEntry?.supportsOneStepSmoke).toBe(true);
     expect(noMethodEntry?.supportsOneStepSmoke).toBe(false);
@@ -2465,7 +2465,7 @@ describe('0033 adversarial E2E matrix: fail-closed pipeline blocks, zero-launch,
       const runUnsup = await world.waitForRunTerminal(startUnsup.body.run!.id);
       expect(runUnsup.status).toBe('failed');
       expect(world.compute.launchExecCalls.length).toBe(0);
-      expect(world.compute.releaseCalls).toBe(1);
+      expect(world.compute.releaseCalls).toBe(0);
       const m = runUnsup.metrics as SmokeGuardMetrics;
       expect(m.smokeSummary?.ok).toBe(false);
       expect(m.smokeSummary?.unsupported).toBe(true);
@@ -2558,7 +2558,7 @@ describe('0033 adversarial E2E matrix: fail-closed pipeline blocks, zero-launch,
               version: 1,
               kind: 'unsupported',
               status: 'unsupported',
-              engine: 'nova.engine-headless-lora',
+              engine: 'stelaxis.engine-headless-lora',
               runId: sc.runId,
               probeId: sc.probeId,
               cuda: false,
@@ -2590,14 +2590,14 @@ describe('0033 adversarial E2E matrix: fail-closed pipeline blocks, zero-launch,
     reusedUnsup.cleanup();
 
     // 4. Adversarial runtime executed=false + unsupported=true (empty script on real runId) -> trainLaunch MUST block via !smokeRes.ok
-    //    Verify both fresh L4 (releases === 1) and G4 (releases === 0), zero launch, zero smokeSeen!
+    //    Verify both fresh L4 (releases === 0) and G4 (releases === 0), zero launch, zero smokeSeen!
     const makeRuntimeEmptyEngine = (id: string): TrainingEngine => {
       const baseEng = createUnsupportedMockEngine({ id, mode: 'empty_script' });
       baseEng.buildSmokeTestScript = (_spec, runCtx) => {
         // Return a non-empty probe script if preflight/catalog invokes with synthetic probe runId,
         // and return empty script during real train-* run to directly test trainLaunch !smokeRes.ok when executed === false.
         if (!runCtx.runId.startsWith('train-')) {
-          return '#!/usr/bin/env bash\necho "__NOVA_SMOKE_RESULT__ {}"\n';
+          return '#!/usr/bin/env bash\necho "__STELAXIS_SMOKE_RESULT__ {}"\n';
         }
         return '   \n';
       };
@@ -2620,7 +2620,7 @@ describe('0033 adversarial E2E matrix: fail-closed pipeline blocks, zero-launch,
     const r4 = await rtL4World.waitForRunTerminal(s4.body.run!.id);
     expect(r4.status).toBe('failed');
     expect(rtL4World.compute.launchExecCalls.length).toBe(0);
-    expect(rtL4World.compute.releaseCalls).toBe(1);
+    expect(rtL4World.compute.releaseCalls).toBe(0);
     const m4 = r4.metrics as SmokeGuardMetrics;
     expect(m4.smokeSummary?.ok).toBe(false);
     expect(m4.smokeSummary?.executed).toBe(false);
@@ -2744,14 +2744,14 @@ describe('0034 adversarial matrix: strict 1-step evidence, extra-step blocking, 
   const unitProbeId = 'smoke-0034unit';
   const formalOutputDir = `/content/runs/${unitRunId}/output`;
   const driveOutputDir = `/content/drive/MyDrive/ai-toolkit/output/job__${unitRunId}`;
-  const validIsolatedDir = `/content/runs/${unitRunId}/.nova_smoke_${unitProbeId}/output`;
+  const validIsolatedDir = `/content/runs/${unitRunId}/.stelaxis_smoke_${unitProbeId}/output`;
 
   const make0034Rec = (patch: Record<string, unknown> = {}): Record<string, unknown> => {
     const rec: Record<string, unknown> = {
       version: 1,
       kind: 'one_step_train',
       status: 'ok',
-      engine: 'nova.engine-headless-lora',
+      engine: 'stelaxis.engine-headless-lora',
       runId: unitRunId,
       probeId: unitProbeId,
       cuda: true,
@@ -2779,7 +2779,7 @@ describe('0034 adversarial matrix: strict 1-step evidence, extra-step blocking, 
   const verify0034 = (record: Record<string, unknown>, opts: { includeOkMarker?: boolean; stderr?: string } = {}) => {
     const stdout = [
       formatSmokeRecordLine(record),
-      ...(opts.includeOkMarker === false ? [] : ['[+] NOVA_SMOKE_TEST_OK']),
+      ...(opts.includeOkMarker === false ? [] : ['[+] STELAXIS_SMOKE_TEST_OK']),
     ].join('\n');
     return parseAndVerifySmokeCompletion({
       stdout,
@@ -2872,7 +2872,7 @@ describe('0034 adversarial matrix: strict 1-step evidence, extra-step blocking, 
     // Custom engine controlled_script remains accepted (0033 backward compatibility)
     const customOk = verify0034(
       make0034Rec({
-        engine: 'nova.engine-custom-script',
+        engine: 'stelaxis.engine-custom-script',
         stepEvidenceSource: 'controlled_script',
         forwardSteps: undefined,
         backwardSteps: undefined,
@@ -2884,7 +2884,7 @@ describe('0034 adversarial matrix: strict 1-step evidence, extra-step blocking, 
     // 2. All banned stepEvidenceSource values rejected for both default and custom engines
     const bannedSources = ['planned_steps', 'exit_code', 'vram_only', 'wrapper_assumed', 'filename_hint', 'unknown', ''];
     for (const banned of bannedSources) {
-      for (const engine of ['nova.engine-headless-lora', 'nova.engine-custom-script']) {
+      for (const engine of ['stelaxis.engine-headless-lora', 'stelaxis.engine-custom-script']) {
         const res = verify0034(make0034Rec({ engine, stepEvidenceSource: banned }));
         expect(res.ok, `engine=${engine} source=${banned}`).toBe(false);
         if (!res.ok) expect(res.code, `engine=${engine} source=${banned}`).toBe('SMOKE_ENV_OR_ZERO_STEP');
@@ -2981,10 +2981,10 @@ describe('0034 adversarial matrix: strict 1-step evidence, extra-step blocking, 
         expect(run.status, `case=${tc.name}`).toBe('failed');
         expect(l4MatrixWorld.compute.smokeExecCalls.length, `case=${tc.name}`).toBe(1);
         expect(l4MatrixWorld.compute.launchExecCalls.length, `case=${tc.name}`).toBe(0);
-        expect(l4MatrixWorld.compute.releaseCalls, `case=${tc.name}`).toBe(1);
+        expect(l4MatrixWorld.compute.releaseCalls, `case=${tc.name}`).toBe(0);
 
         const m = run.metrics as SmokeGuardMetrics;
-        expect(m.autoStopped, `case=${tc.name}`).toBe(true);
+        expect(m.autoStopped, `case=${tc.name}`).toBe(false);
         expect(m.preflightOk, `case=${tc.name}`).toBe(false);
         expect(m.smokeSummary?.ok, `case=${tc.name}`).toBe(false);
         expect(m.smokeSummary?.code, `case=${tc.name}`).toBe(tc.expectedCode);
@@ -3086,7 +3086,7 @@ describe('0034 adversarial matrix: strict 1-step evidence, extra-step blocking, 
           version: 1,
           kind: 'unsupported',
           status: 'unsupported',
-          engine: 'nova.engine-headless-lora',
+          engine: 'stelaxis.engine-headless-lora',
           runId: sc.runId,
           probeId: sc.probeId,
           cuda: true,
@@ -3099,7 +3099,7 @@ describe('0034 adversarial matrix: strict 1-step evidence, extra-step blocking, 
 
     // 1. Direct executeCloudSmokeTest unit verification + smokeResultToCheckItem
     const unitWorld = await createSmokeTestWorld({ computeBehavior: { onExec: missingHooksExec } });
-    const headless = unitWorld.registry.getTrainingEngine('nova.engine-headless-lora')!;
+    const headless = unitWorld.registry.getTrainingEngine('stelaxis.engine-headless-lora')!;
     const anima = (await headless.listModelProfiles!()).find((p) => p.id === 'anima')!;
     const unitCtx = makeUnitSmokeContext(headless, anima);
     const execUnitRes = await executeCloudSmokeTest({
@@ -3127,7 +3127,7 @@ describe('0034 adversarial matrix: strict 1-step evidence, extra-step blocking, 
     expect(unitCheck.action?.kind).toBe('disable_smoke');
     unitWorld.cleanup();
 
-    // 2. E2E POST /start on fresh L4 -> SMOKE_UNSUPPORTED + disable_smoke, zero launch, zero smokeSeen, releases === 1
+    // 2. E2E POST /start on fresh L4 -> SMOKE_UNSUPPORTED + disable_smoke, zero launch, zero smokeSeen, releases === 0
     const l4World = await createSmokeTestWorld({ computeBehavior: { onExec: missingHooksExec } });
     const sL4 = await l4World.invokeTrainer<{ ok: boolean; run?: RunRecord }>('POST', '/start', {
       body: baseStartPayload({ hardware: 'L4', enableSmokeTest: true, autoStopOnFinish: true }),
@@ -3137,7 +3137,7 @@ describe('0034 adversarial matrix: strict 1-step evidence, extra-step blocking, 
     expect(rL4.status).toBe('failed');
     expect(l4World.compute.smokeExecCalls.length).toBe(1);
     expect(l4World.compute.launchExecCalls.length).toBe(0);
-    expect(l4World.compute.releaseCalls).toBe(1);
+    expect(l4World.compute.releaseCalls).toBe(0);
     const mL4 = rL4.metrics as SmokeGuardMetrics;
     expect(mL4.smokeSummary?.ok).toBe(false);
     expect(mL4.smokeSummary?.executed).toBe(false);

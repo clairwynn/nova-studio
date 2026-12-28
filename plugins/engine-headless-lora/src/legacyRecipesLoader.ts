@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { TrainingRecipeSchema, type TrainingRecipe } from '@nova/plugin-sdk';
+import { TrainingRecipeSchema, type TrainingRecipe } from '@stelaxis/plugin-sdk';
 import {
   isBuiltinProfileId,
   type ProfileDiagnosticCode,

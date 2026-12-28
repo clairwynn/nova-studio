@@ -17,7 +17,7 @@ import {
   type RemoteTrainContext,
   type TrainingEngine,
   type TrainJobSpec,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import {
   buildGracefulStopScriptText,
   buildLaunchScriptText,
@@ -45,9 +45,9 @@ import plugin, {
   validateRepoUrl,
 } from '../src/server.js';
 
-const MANIFEST_PATH = path.resolve(import.meta.dirname, '..', 'nova.plugin.json');
+const MANIFEST_PATH = path.resolve(import.meta.dirname, '..', 'stelaxis.plugin.json');
 const MANIFEST = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8')) as PluginManifest;
-const TMP_PREFIX = 'nova-p06-test-';
+const TMP_PREFIX = 'stelaxis-p06-test-';
 
 const BASE_RUN_CTX: RemoteTrainContext = {
   runId: 'r1',
@@ -61,7 +61,7 @@ function makeSpec(overrides: Partial<TrainJobSpec> = {}): TrainJobSpec {
   return {
     runId: 'r1',
     jobName: 'j1',
-    engineId: 'nova.engine-headless-lora',
+    engineId: 'stelaxis.engine-headless-lora',
     recipeId: 'anima',
     datasetId: 'ds1',
     datasetName: 'ds1',
@@ -689,14 +689,14 @@ describe('Telemetry parser, scripts & lastKnownGoodRef rollback', () => {
       const install = eng.buildInstallScript(BASE_RUN_CTX);
       expect(install).toContain("git remote set-url origin 'https://github.com/ostris/ai-toolkit.git'");
       expect(install).toContain("git fetch --depth 1 origin '5124595'");
-      expect(install).toContain('NOVA_INSTALL_REF_FAILED');
+      expect(install).toContain('STELAXIS_INSTALL_REF_FAILED');
       expect(install).toMatch(/last_known_good="?['"]?5124595['"]?/);
 
       const launch = eng.buildLaunchScript(makeSpec(), BASE_RUN_CTX);
       expect(launch).toContain('chmod 600');
       expect(launch).toContain('trap cleanup EXIT');
       expect(launch).toContain('rm -f');
-      expect(launch).toContain('/content/.nova_graceful_stop');
+      expect(launch).toContain('/content/.stelaxis_graceful_stop');
 
       const smoke = eng.buildSmokeTestScript!(makeSpec({ jobName: "job's test" }), BASE_RUN_CTX);
       expect(smoke).toContain('chmod 600');
@@ -707,32 +707,32 @@ describe('Telemetry parser, scripts & lastKnownGoodRef rollback', () => {
       expect(smoke).not.toContain('total_memory');
       expect(smoke).toContain('"steps": 1');
       expect(smoke).not.toContain('else expected_steps');
-      expect(smoke).toContain('_nova_install_smoke_hooks');
+      expect(smoke).toContain('_stelaxis_install_smoke_hooks');
       expect(smoke).toContain('test -s "$SMOKE_RESULT"');
       expect(smoke).toContain('"disable_sampling": True');
       expect(smoke).toContain('"save_every": 1000000');
       expect(smoke).toContain('"max_step_saves_to_keep": 0');
       expect(smoke).toContain('"save_final": False');
       expect(smoke).toContain('"save_on_exit": False');
-      expect(smoke).toContain('__nova_smoke__');
-      expect(smoke).toContain('.nova_smoke_');
+      expect(smoke).toContain('__stelaxis_smoke__');
+      expect(smoke).toContain('.stelaxis_smoke_');
       expect(smoke).toContain('torch.cuda.reset_peak_memory_stats(0)');
       expect(smoke).toContain('"peakVramSource": "cuda_max_memory"');
       expect(smoke).toContain(SMOKE_RESULT_PREFIX);
-      expect(smoke).toContain('NOVA_SMOKE_TEST_OK');
+      expect(smoke).toContain('STELAXIS_SMOKE_TEST_OK');
       expect(smoke).toContain("'job'\\''s test'");
 
       const stop = eng.buildGracefulStopScript!({ ...BASE_RUN_CTX, runId: "r1';id" });
       expect(stop).toContain('ignoreCancel: true');
-      expect(stop).toContain('/content/.nova_graceful_stop');
+      expect(stop).toContain('/content/.stelaxis_graceful_stop');
       expect(stop).toContain('kill -USR1');
       expect(stop).toContain('seq 1 90');
       expect(stop).toContain('kill -TERM');
       expect(stop).toContain("'r1'\\'';id'");
 
       const sample = eng.buildOnDemandSampleScript!(BASE_RUN_CTX, "cat'; rm -rf /");
-      expect(sample).toContain("NOVA_SAMPLE_PROMPT='cat'\\''; rm -rf /'");
-      expect(sample).toContain('NOVA_SAMPLE_REQUESTED');
+      expect(sample).toContain("STELAXIS_SAMPLE_PROMPT='cat'\\''; rm -rf /'");
+      expect(sample).toContain('STELAXIS_SAMPLE_REQUESTED');
 
       // Pin validation & rollback lifecycle
       expect((await h.invokeRoute('POST', '/pin-ref', { ref: '   ' })).status).toBe(400);
@@ -2051,18 +2051,18 @@ describe('0029 P09 regression: graceful stop script status markers and exit code
 
   it('emits explicit status markers and non-zero exit codes (0/124/2) without letting cleanup mask failures', () => {
     const script = buildGracefulStopScriptText(BASE_RUN_CTX, 15);
-    expect(script).toContain('NOVA_GRACEFUL_STOP_STATUS=not_running');
+    expect(script).toContain('STELAXIS_GRACEFUL_STOP_STATUS=not_running');
     expect(script).toContain('exit 2');
-    expect(script).toContain('NOVA_GRACEFUL_STOP_STATUS=exited_gracefully');
+    expect(script).toContain('STELAXIS_GRACEFUL_STOP_STATUS=exited_gracefully');
     expect(script).toContain('exit 0');
-    expect(script).toContain('NOVA_GRACEFUL_STOP_STATUS=forced_kill');
+    expect(script).toContain('STELAXIS_GRACEFUL_STOP_STATUS=forced_kill');
     expect(script).toContain('exit 124');
     expect(script).toContain('trap cleanup EXIT');
     expect(script).toContain('seq 1 15');
     expect(script).toContain('kill -USR1');
     expect(script).toContain('kill -TERM');
     expect(script).toContain('kill -KILL');
-    expect(script.indexOf('NOVA_GRACEFUL_STOP_STATUS=forced_kill')).toBeLessThan(script.lastIndexOf('exit 124'));
+    expect(script.indexOf('STELAXIS_GRACEFUL_STOP_STATUS=forced_kill')).toBeLessThan(script.lastIndexOf('exit 124'));
     expect(buildGracefulStopScriptText(BASE_RUN_CTX, 999)).toContain('seq 1 300');
   });
 
@@ -2085,7 +2085,7 @@ describe('0029 P09 regression: graceful stop script status markers and exit code
         };
       };
 
-      // 1. not_running: missing train.pid, non-numeric pid, pid=1, and dead pid -> exit 2 + NOVA_GRACEFUL_STOP_STATUS=not_running
+      // 1. not_running: missing train.pid, non-numeric pid, pid=1, and dead pid -> exit 2 + STELAXIS_GRACEFUL_STOP_STATUS=not_running
       for (const [label, pidContent] of [
         ['missing-pid', null],
         ['non-numeric-pid', 'not-a-pid\n'],
@@ -2098,8 +2098,8 @@ describe('0029 P09 regression: graceful stop script status markers and exit code
         fs.writeFileSync(stopFile, buildGracefulStopScriptText(ctx, 1), 'utf8');
         const res = spawnSync(bashExe, [toSlash(stopFile)], { encoding: 'utf8', timeout: 10_000 });
         expect(res.status, label).toBe(2);
-        expect(res.stdout, label).toContain('NOVA_GRACEFUL_STOP_STATUS=not_running');
-        expect(fs.existsSync(path.join(dir, '.nova_graceful_stop')), label).toBe(false);
+        expect(res.stdout, label).toContain('STELAXIS_GRACEFUL_STOP_STATUS=not_running');
+        expect(fs.existsSync(path.join(dir, '.stelaxis_graceful_stop')), label).toBe(false);
       }
 
       // 2. exited_gracefully: live process responds to USR1 / run stop flag and exits within window -> exit 0
@@ -2109,7 +2109,7 @@ describe('0029 P09 regression: graceful stop script status markers and exit code
         fs.writeFileSync(stopFile, buildGracefulStopScriptText(ctx, 5), 'utf8');
         const dirPosix = toSlash(dir);
         const driver = [
-          `bash -c 'trap "exit 0" USR1; echo $$ > "${dirPosix}/train.pid"; for _ in $(seq 1 100); do [ -f "${dirPosix}/.nova_graceful_stop" ] && exit 0; sleep 0.05; done' >/dev/null 2>&1 &`,
+          `bash -c 'trap "exit 0" USR1; echo $$ > "${dirPosix}/train.pid"; for _ in $(seq 1 100); do [ -f "${dirPosix}/.stelaxis_graceful_stop" ] && exit 0; sleep 0.05; done' >/dev/null 2>&1 &`,
           'DPID=$!',
           `for _ in $(seq 1 60); do [ -s "${dirPosix}/train.pid" ] && break; sleep 0.05; done`,
           `bash "${toSlash(stopFile)}"`,
@@ -2119,8 +2119,8 @@ describe('0029 P09 regression: graceful stop script status markers and exit code
         ].join('\n');
         const res = spawnSync(bashExe, ['-c', driver], { encoding: 'utf8', timeout: 15_000 });
         expect(res.status, res.stderr).toBe(0);
-        expect(res.stdout).toContain('NOVA_GRACEFUL_STOP_STATUS=exited_gracefully');
-        expect(fs.existsSync(path.join(dir, '.nova_graceful_stop'))).toBe(false);
+        expect(res.stdout).toContain('STELAXIS_GRACEFUL_STOP_STATUS=exited_gracefully');
+        expect(fs.existsSync(path.join(dir, '.stelaxis_graceful_stop'))).toBe(false);
       }
 
       // 3. forced_kill: live process ignores USR1 and outlives graceSec=1 -> kill -TERM/-KILL, exit 124 + forced_kill
@@ -2141,8 +2141,8 @@ describe('0029 P09 regression: graceful stop script status markers and exit code
         ].join('\n');
         const res = spawnSync(bashExe, ['-c', driver], { encoding: 'utf8', timeout: 15_000 });
         expect(res.status, res.stderr).toBe(124);
-        expect(res.stdout).toContain('NOVA_GRACEFUL_STOP_STATUS=forced_kill');
-        expect(fs.existsSync(path.join(dir, '.nova_graceful_stop'))).toBe(false);
+        expect(res.stdout).toContain('STELAXIS_GRACEFUL_STOP_STATUS=forced_kill');
+        expect(fs.existsSync(path.join(dir, '.stelaxis_graceful_stop'))).toBe(false);
       }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -2512,7 +2512,7 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
 
     const fakeTorchPy = [
       ...cudaSnippet,
-      '_nova_test_counters = {"forward": 0, "backward": 0, "optimizer": 0}',
+      '_stelaxis_test_counters = {"forward": 0, "backward": 0, "optimizer": 0}',
       '_grad_enabled = [True]',
       '_fwd_hooks = []',
       '_opt_pre_hooks = []',
@@ -2535,7 +2535,7 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
       '        _grad_enabled[0] = self._prev',
       '        return False',
       'def _autograd_backward(tensors, *args, **kwargs):',
-      '    _nova_test_counters["backward"] += 1',
+      '    _stelaxis_test_counters["backward"] += 1',
       '    return None',
       'autograd = types.SimpleNamespace(backward=_autograd_backward)',
       'class Tensor:',
@@ -2548,7 +2548,7 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
       '    def forward(self, *args, **kwargs):',
       '        raise NotImplementedError("Module.forward must be overridden")',
       '    def __call__(self, *args, **kwargs):',
-      '        _nova_test_counters["forward"] += 1',
+      '        _stelaxis_test_counters["forward"] += 1',
       '        out = self.forward(*args, **kwargs)',
       '        for hook in list(_fwd_hooks):',
       '            hook(self, args, out)',
@@ -2561,7 +2561,7 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
       '        for hook in list(_opt_pre_hooks):',
       '            hook(self, (), {})',
       '        self.update_count += 1',
-      '        _nova_test_counters["optimizer"] += 1',
+      '        _stelaxis_test_counters["optimizer"] += 1',
       '        for hook in list(_opt_post_hooks):',
       '            hook(self, (), {})',
       '        return None',
@@ -2573,7 +2573,7 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
       '        for hook in list(_opt_pre_hooks):',
       '            hook(self, (), {})',
       '        self.update_count += 1',
-      '        _nova_test_counters["optimizer"] += 1',
+      '        _stelaxis_test_counters["optimizer"] += 1',
       '        for hook in list(_opt_post_hooks):',
       '            hook(self, (), {})',
       '        return None',
@@ -2667,8 +2667,8 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
       'use_custom_opt = os.environ.get("FAKE_USE_CUSTOM_OPT", "0") == "1"',
       'state = {',
       '    "argv": sys.argv[:],',
-      '    "smokeMode": os.environ.get("NOVA_SMOKE_MODE", ""),',
-      '    "smokeId": os.environ.get("NOVA_SMOKE_ID", ""),',
+      '    "smokeMode": os.environ.get("STELAXIS_SMOKE_MODE", ""),',
+      '    "smokeId": os.environ.get("STELAXIS_SMOKE_ID", ""),',
       '    "hfToken": os.environ.get("HF_TOKEN", ""),',
       '    "resetPeakCalled": bool(getattr(torch.cuda, "_reset_called", False)),',
       '    "actualForwardCalls": 0,',
@@ -2737,19 +2737,19 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
       '    elif mode == "forged_var":',
       '        time.sleep(0.002)',
       '        _record_vram()',
-      '        __nova_smoke_executed_steps__ = 1',
+      '        __stelaxis_smoke_executed_steps__ = 1',
       '    elif mode == "explicit_zero":',
       '        time.sleep(0.002)',
       '        _record_vram()',
-      '        __nova_smoke_executed_steps__ = 0',
+      '        __stelaxis_smoke_executed_steps__ = 0',
       '    elif mode == "explicit_zero_conflict":',
       '        time.sleep(0.002)',
       '        _run_one_real_step(_TinyTrainModel(), _make_opt(), accum=1, record_vram=True)',
-      '        __nova_smoke_executed_steps__ = 0',
+      '        __stelaxis_smoke_executed_steps__ = 0',
       '    elif mode == "conflict_var_two":',
       '        time.sleep(0.002)',
       '        _run_one_real_step(_TinyTrainModel(), _make_opt(), accum=1, record_vram=True)',
-      '        __nova_smoke_executed_steps__ = 2',
+      '        __stelaxis_smoke_executed_steps__ = 2',
       '    elif mode == "two_steps":',
       '        time.sleep(0.002)',
       '        model, opt = _TinyTrainModel(), _make_opt()',
@@ -2796,7 +2796,7 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
       '        for _ in range(planned):',
       '            _run_one_real_step(model, opt, accum=grad_accum, record_vram=True)',
       'finally:',
-      '    counters = getattr(torch, "_nova_test_counters", {})',
+      '    counters = getattr(torch, "_stelaxis_test_counters", {})',
       '    state["actualForwardCalls"] = int(counters.get("forward", 0))',
       '    state["actualBackwardCalls"] = int(counters.get("backward", 0))',
       '    state["actualOptimizerUpdates"] = int(counters.get("optimizer", 0))',
@@ -2825,7 +2825,7 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
       expect(fs.readdirSync(driveOutputDir)).toEqual(['drive_model.safetensors']);
       expect(fs.existsSync(mainSecretsPath)).toBe(true);
       expect(fs.readFileSync(mainSecretsPath, 'utf8')).toBe(MAIN_SECRETS_CONTENT);
-      const leftoverSmokeDirs = fs.readdirSync(runDir).filter((n) => n.startsWith('.nova_smoke_'));
+      const leftoverSmokeDirs = fs.readdirSync(runDir).filter((n) => n.startsWith('.stelaxis_smoke_'));
       expect(leftoverSmokeDirs).toEqual([]);
       if (expectSmokeSecretsDeleted) {
         expect(fs.existsSync(smokeSecretsPath)).toBe(false);
@@ -2862,7 +2862,7 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
   ) => {
     const pyExe = resolvePythonExe();
     const [block1, block2] = extractPyBlocks(script);
-    const smokeDir = path.join(sb.runDir, `.nova_smoke_${probeId}`);
+    const smokeDir = path.join(sb.runDir, `.stelaxis_smoke_${probeId}`);
     const smokeOut = path.join(smokeDir, 'output');
     const smokeCfg = path.join(smokeDir, 'smoke_config.yaml');
     const smokeResult = path.join(smokeDir, 'smoke_result.json');
@@ -2871,17 +2871,17 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
       ...process.env,
       PYTHONUTF8: '1',
       PYTHONIOENCODING: 'utf-8',
-      NOVA_RUN_ID: spec.runId,
-      NOVA_SMOKE_ID: probeId,
-      NOVA_ENGINE_ID: HEADLESS_ENGINE_ID,
-      NOVA_SMOKE_MODE: '1',
-      NOVA_CFG: toSlash(sb.jobConfigPath),
-      NOVA_JOB: spec.jobName,
-      NOVA_FORMAL_OUT: sb.runCtx.remoteOutputDir,
-      NOVA_DRIVE_OUT: sb.runCtx.driveOutputDir ?? '',
-      NOVA_SMOKE_OUT: toSlash(smokeOut),
-      NOVA_SMOKE_CFG: toSlash(smokeCfg),
-      NOVA_SMOKE_RESULT: toSlash(smokeResult),
+      STELAXIS_RUN_ID: spec.runId,
+      STELAXIS_SMOKE_ID: probeId,
+      STELAXIS_ENGINE_ID: HEADLESS_ENGINE_ID,
+      STELAXIS_SMOKE_MODE: '1',
+      STELAXIS_CFG: toSlash(sb.jobConfigPath),
+      STELAXIS_JOB: spec.jobName,
+      STELAXIS_FORMAL_OUT: sb.runCtx.remoteOutputDir,
+      STELAXIS_DRIVE_OUT: sb.runCtx.driveOutputDir ?? '',
+      STELAXIS_SMOKE_OUT: toSlash(smokeOut),
+      STELAXIS_SMOKE_CFG: toSlash(smokeCfg),
+      STELAXIS_SMOKE_RESULT: toSlash(smokeResult),
       PYTHONPATH: sb.fakeSiteTorch,
       FAKE_INSPECT_FILE: toSlash(sb.inspectPath),
       FAKE_CUDA_AVAILABLE: '1',
@@ -2967,9 +2967,9 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
             SystemRoot: process.env.SystemRoot ?? '',
             PATH: process.env.PATH ?? '',
             PYTHONUTF8: '1',
-            NOVA_CFG: cfgFile,
-            NOVA_SMOKE_CFG: smokeFile,
-            NOVA_JOB: jobName,
+            STELAXIS_CFG: cfgFile,
+            STELAXIS_SMOKE_CFG: smokeFile,
+            STELAXIS_JOB: jobName,
           },
         });
         expect(pyRes.status, pyRes.stderr).toBe(0);
@@ -2993,7 +2993,7 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
       const baseCfg = {
         config: {
           name: 'formal_job',
-          drive_output_dir: '/content/drive/MyDrive/Nova/formal_job',
+          drive_output_dir: '/content/drive/MyDrive/Stelaxis/formal_job',
           push_to_hub: true,
           auto_resume: true,
           resume_from_checkpoint: '/content/runs/r1/output/formal_job/step_0500.safetensors',
@@ -3002,7 +3002,7 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
               training_folder: BASE_RUN_CTX.remoteOutputDir,
               auto_resume: true,
               resume_from_checkpoint: '/content/runs/r1/output/formal_job/step_0500.safetensors',
-              drive_output_dir: '/content/drive/MyDrive/Nova/formal_job',
+              drive_output_dir: '/content/drive/MyDrive/Stelaxis/formal_job',
               sync_to_drive: true,
               train: { steps: 1000, disable_sampling: false, auto_resume: true, resume_from_checkpoint: '/old' },
               sample: { sample_every: 50, sample_at_first: true, prompts: ['sks portrait'] },
@@ -3036,11 +3036,11 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
         );
         const doc = await runStandalonePy(script, structuredClone(baseCfg), tc.jobName);
         const proc = doc.config.process[0]!;
-        expect(doc.config.name, tc.jobName).toBe(`__nova_smoke__${tc.jobName}__${tc.probeId}`);
+        expect(doc.config.name, tc.jobName).toBe(`__stelaxis_smoke__${tc.jobName}__${tc.probeId}`);
         expect(doc.config.name, tc.jobName).not.toBe(tc.jobName);
         expect(doc.config.drive_output_dir, tc.jobName).toBeUndefined();
         expect(doc.config.push_to_hub, tc.jobName).toBeUndefined();
-        expect(proc.training_folder, tc.jobName).toBe(`/content/runs/r1/.nova_smoke_${tc.probeId}/output`);
+        expect(proc.training_folder, tc.jobName).toBe(`/content/runs/r1/.stelaxis_smoke_${tc.probeId}/output`);
         expect(proc.training_folder, tc.jobName).not.toBe(BASE_RUN_CTX.remoteOutputDir);
         expect(proc.training_folder.startsWith(BASE_RUN_CTX.remoteOutputDir), tc.jobName).toBe(false);
         expect(proc.auto_resume, tc.jobName).toBe(false);
@@ -3110,8 +3110,8 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
                 ...process.env,
                 PYTHONUTF8: '1',
                 PYTHONIOENCODING: 'utf-8',
-                NOVA_KERNEL_DIR: toSlash(sb.kernelDir),
-                NOVA_PYTHON_BIN: toSlash(sb.pyShimPath),
+                STELAXIS_KERNEL_DIR: toSlash(sb.kernelDir),
+                STELAXIS_PYTHON_BIN: toSlash(sb.pyShimPath),
                 PYTHONPATH: sb.fakeSiteTorch,
                 FAKE_INSPECT_FILE: toSlash(sb.inspectPath),
                 FAKE_CUDA_AVAILABLE: '1',
@@ -3124,7 +3124,7 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
 
         expect(res.status, `${tc.label}: stdout=${res.stdout}\nstderr=${res.stderr}`).toBe(0);
         if (tc.viaBash) {
-          expect(res.stdout, tc.label).toContain('[+] NOVA_SMOKE_TEST_OK');
+          expect(res.stdout, tc.label).toContain('[+] STELAXIS_SMOKE_TEST_OK');
         }
         expect(res.stdout, tc.label).not.toContain('\uFFFD');
 
@@ -3154,7 +3154,7 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
         expect(rec.peakVramGb, tc.label).not.toBe(24);
         expect(typeof rec.stepDurationSec, tc.label).toBe('number');
         expect(rec.stepDurationSec!, tc.label).toBeGreaterThan(0);
-        expect(rec.isolatedOutputDir, tc.label).toBe(`${toSlash(sb.runDir)}/.nova_smoke_${tc.probeId}/output`);
+        expect(rec.isolatedOutputDir, tc.label).toBe(`${toSlash(sb.runDir)}/.stelaxis_smoke_${tc.probeId}/output`);
         expect(rec.isolatedOutputDir?.startsWith(sb.runCtx.remoteOutputDir), tc.label).toBe(false);
         expect(rec.isolatedOutputDir?.startsWith(sb.runCtx.driveOutputDir!), tc.label).toBe(false);
 
@@ -3183,7 +3183,7 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
     }
   }, 180_000);
 
-  it('rejects all fake-step and incomplete-training patterns with non-zero exit and zero NOVA_SMOKE_TEST_OK', async () => {
+  it('rejects all fake-step and incomplete-training patterns with non-zero exit and zero STELAXIS_SMOKE_TEST_OK', async () => {
     const bashExe = resolveBashExe();
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
     try {
@@ -3228,8 +3228,8 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
                 ...process.env,
                 PYTHONUTF8: '1',
                 PYTHONIOENCODING: 'utf-8',
-                NOVA_KERNEL_DIR: toSlash(sb.kernelDir),
-                NOVA_PYTHON_BIN: toSlash(sb.pyShimPath),
+                STELAXIS_KERNEL_DIR: toSlash(sb.kernelDir),
+                STELAXIS_PYTHON_BIN: toSlash(sb.pyShimPath),
                 PYTHONPATH: sb.fakeSiteTorch,
                 FAKE_INSPECT_FILE: toSlash(sb.inspectPath),
                 FAKE_CUDA_AVAILABLE: '1',
@@ -3246,7 +3246,7 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
             });
 
         expect(res.status, `${tc.label}: stdout=${res.stdout}\nstderr=${res.stderr}`).toBe(tc.expectedExit);
-        expect(res.stdout, tc.label).not.toContain('NOVA_SMOKE_TEST_OK');
+        expect(res.stdout, tc.label).not.toContain('STELAXIS_SMOKE_TEST_OK');
 
         const records = parseSmokeResultLines(res.stdout);
         expect(records, tc.label).toHaveLength(1);
@@ -3316,8 +3316,8 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
                 ...process.env,
                 PYTHONUTF8: '1',
                 PYTHONIOENCODING: 'utf-8',
-                NOVA_KERNEL_DIR: toSlash(sb.kernelDir),
-                NOVA_PYTHON_BIN: toSlash(sb.pyShimPath),
+                STELAXIS_KERNEL_DIR: toSlash(sb.kernelDir),
+                STELAXIS_PYTHON_BIN: toSlash(sb.pyShimPath),
                 PYTHONPATH: sb.fakeSiteTorch,
                 FAKE_INSPECT_FILE: toSlash(sb.inspectPath),
                 FAKE_CUDA_AVAILABLE: '1',
@@ -3336,7 +3336,7 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
             });
 
         expect(res.status, `${tc.label}: stdout=${res.stdout}\nstderr=${res.stderr}`).toBe(4);
-        expect(res.stdout, tc.label).not.toContain('NOVA_SMOKE_TEST_OK');
+        expect(res.stdout, tc.label).not.toContain('STELAXIS_SMOKE_TEST_OK');
 
         const records = parseSmokeResultLines(res.stdout);
         expect(records, tc.label).toHaveLength(1);
@@ -3482,8 +3482,8 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
                 ...process.env,
                 PYTHONUTF8: '1',
                 PYTHONIOENCODING: 'utf-8',
-                NOVA_KERNEL_DIR: toSlash(sb.kernelDir),
-                NOVA_PYTHON_BIN: toSlash(sb.pyShimPath),
+                STELAXIS_KERNEL_DIR: toSlash(sb.kernelDir),
+                STELAXIS_PYTHON_BIN: toSlash(sb.pyShimPath),
                 PYTHONPATH: sb.fakeSiteTorch,
                 FAKE_INSPECT_FILE: toSlash(sb.inspectPath),
                 FAKE_CUDA_AVAILABLE: '1',
@@ -3502,7 +3502,7 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
 
         expect(res.status, `${tc.label}: stdout=${res.stdout}\nstderr=${res.stderr}`).toBe(0);
         if (tc.viaBash) {
-          expect(res.stdout, tc.label).toContain('[+] NOVA_SMOKE_TEST_OK');
+          expect(res.stdout, tc.label).toContain('[+] STELAXIS_SMOKE_TEST_OK');
         }
 
         const records = parseSmokeResultLines(res.stdout);
@@ -3571,8 +3571,8 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
           ...process.env,
           PYTHONUTF8: '1',
           PYTHONIOENCODING: 'utf-8',
-          NOVA_KERNEL_DIR: toSlash(sb.kernelDir),
-          NOVA_PYTHON_BIN: toSlash(sb.pyShimPath),
+          STELAXIS_KERNEL_DIR: toSlash(sb.kernelDir),
+          STELAXIS_PYTHON_BIN: toSlash(sb.pyShimPath),
           PYTHONPATH: sb.fakeSiteMinimalTorch,
           FAKE_INSPECT_FILE: toSlash(sb.inspectPath),
           FAKE_RUN_EXECUTED_FILE: toSlash(sb.runExecutedPath),
@@ -3583,7 +3583,7 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
       });
 
       expect(res.status, `stdout=${res.stdout}\nstderr=${res.stderr}`).toBe(3);
-      expect(res.stdout).not.toContain('NOVA_SMOKE_TEST_OK');
+      expect(res.stdout).not.toContain('STELAXIS_SMOKE_TEST_OK');
       expect(fs.existsSync(sb.runExecutedPath)).toBe(false);
       expect(fs.existsSync(sb.inspectPath)).toBe(false);
 
@@ -3635,8 +3635,8 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
             ...process.env,
             PYTHONUTF8: '1',
             PYTHONIOENCODING: 'utf-8',
-            NOVA_KERNEL_DIR: toSlash(sb.kernelDir),
-            NOVA_PYTHON_BIN: toSlash(sb.pyShimPath),
+            STELAXIS_KERNEL_DIR: toSlash(sb.kernelDir),
+            STELAXIS_PYTHON_BIN: toSlash(sb.pyShimPath),
             PYTHONPATH: tc.useTorchSite ? sb.fakeSiteTorch : sb.fakeSiteNoTorch,
             FAKE_INSPECT_FILE: toSlash(sb.inspectPath),
             FAKE_CUDA_AVAILABLE: tc.cudaAvailable,
@@ -3650,7 +3650,7 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
         const combined = `${res.stdout}\n${res.stderr}`;
         expect(res.status, `${tc.label}: ${combined}`).not.toBe(0);
         expect(combined, tc.label).toMatch(tc.expectedOutput);
-        expect(res.stdout, tc.label).not.toContain('NOVA_SMOKE_TEST_OK');
+        expect(res.stdout, tc.label).not.toContain('STELAXIS_SMOKE_TEST_OK');
         expect(parseSmokeResultLines(res.stdout).some((r) => r.status === 'ok'), tc.label).toBe(false);
         sb.assertPreserved(true);
       }
@@ -3736,8 +3736,8 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
             ...process.env,
             PYTHONUTF8: '1',
             PYTHONIOENCODING: 'utf-8',
-            NOVA_KERNEL_DIR: toSlash(sb.kernelDir),
-            NOVA_PYTHON_BIN: toSlash(sb.pyShimPath),
+            STELAXIS_KERNEL_DIR: toSlash(sb.kernelDir),
+            STELAXIS_PYTHON_BIN: toSlash(sb.pyShimPath),
             PYTHONPATH: sb.fakeSiteTorch,
             FAKE_INSPECT_FILE: toSlash(sb.inspectPath),
             FAKE_READY_FILE: toSlash(sb.readyPath),
@@ -3748,12 +3748,12 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
 
         const capturedOut = fs.existsSync(outLog) ? fs.readFileSync(outLog, 'utf8') : '';
         expect(res.status, `cancel stderr=${res.stderr}\nout=${capturedOut}`).not.toBe(0);
-        expect(capturedOut).not.toContain('NOVA_SMOKE_TEST_OK');
+        expect(capturedOut).not.toContain('STELAXIS_SMOKE_TEST_OK');
         expect(parseSmokeResultLines(capturedOut).some((r) => r.status === 'ok')).toBe(false);
         sb.assertPreserved(true);
       }
 
-      // 2. Shell & path-traversal injection in jobName and __novaSmokeProbeId cannot execute commands or escape runDir
+      // 2. Shell & path-traversal injection in jobName and __stelaxisSmokeProbeId cannot execute commands or escape runDir
       {
         const pwnJob = path.join(tmpRoot, 'pwn_job');
         const pwnProbe = path.join(tmpRoot, 'pwn_probe');
@@ -3773,8 +3773,8 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
             ...process.env,
             PYTHONUTF8: '1',
             PYTHONIOENCODING: 'utf-8',
-            NOVA_KERNEL_DIR: toSlash(sb.kernelDir),
-            NOVA_PYTHON_BIN: toSlash(sb.pyShimPath),
+            STELAXIS_KERNEL_DIR: toSlash(sb.kernelDir),
+            STELAXIS_PYTHON_BIN: toSlash(sb.pyShimPath),
             PYTHONPATH: sb.fakeSiteTorch,
             FAKE_INSPECT_FILE: toSlash(sb.inspectPath),
             FAKE_CUDA_AVAILABLE: '1',
@@ -3791,7 +3791,7 @@ describe('0034 P14 regression: real PyTorch/ai-toolkit 1-step evidence, resume c
         const records = parseSmokeResultLines(res.stdout);
         expect(records).toHaveLength(1);
         expect(records[0]!.probeId).toMatch(/^smoke-run-smoke-inject-[0-9a-f]{8}$/);
-        expect(records[0]!.isolatedOutputDir).toContain(`${toSlash(sb.runDir)}/.nova_smoke_smoke-run-smoke-inject-`);
+        expect(records[0]!.isolatedOutputDir).toContain(`${toSlash(sb.runDir)}/.stelaxis_smoke_smoke-run-smoke-inject-`);
         expect(records[0]!.isolatedOutputDir).not.toContain('..');
         sb.assertPreserved(true);
       }

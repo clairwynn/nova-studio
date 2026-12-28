@@ -14,14 +14,14 @@ import {
   type ExecOptions,
   type ExecResult,
   type ModelAssetSource,
-  type NovaEvent,
+  type StelaxisEvent,
   type PluginContext,
   type PluginDiagnosticItem,
   type PluginHttpRequest,
   type PluginManifest,
   type PluginRouteDefinition,
   type StorageCloudProvider,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import {
   ARCHIVE_MANIFEST_FILENAME,
   archiveArtifacts,
@@ -63,7 +63,7 @@ afterEach(() => {
   }
 });
 
-function makeTmp(prefix = 'nova-p12-'): string {
+function makeTmp(prefix = 'stelaxis-p12-'): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tmpDirs.push(dir);
   return dir;
@@ -153,11 +153,11 @@ function createHarness(opts: {
   computeProviders?: ComputeProvider[];
 }) {
   const manifest = PluginManifestSchema.parse(
-    JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'nova.plugin.json'), 'utf8')),
+    JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'stelaxis.plugin.json'), 'utf8')),
   ) as PluginManifest;
   const routes: PluginRouteDefinition[] = [];
   const diagnostics: (() => Promise<PluginDiagnosticItem[]> | PluginDiagnosticItem[])[] = [];
-  const emitted: NovaEvent[] = [];
+  const emitted: StelaxisEvent[] = [];
   const storageProviders = new Map<string, StorageCloudProvider>();
   const computeMap = new Map<string, ComputeProvider>((opts.computeProviders ?? []).map((p) => [p.id, p]));
   const pluginSettings = new Map<string, unknown>(Object.entries(opts.pluginSettings ?? {}));
@@ -292,7 +292,7 @@ function listTempLeftovers(rootDir: string): string[] {
         entry.name.includes('.bak.') ||
         entry.name.startsWith('.tmp.') ||
         entry.name.startsWith('.stale.') ||
-        entry.name.startsWith('.nova-archive-stage-') ||
+        entry.name.startsWith('.stelaxis-archive-stage-') ||
         entry.name.endsWith('.aria2')
       ) {
         out.push(path.relative(rootDir, full).split(path.sep).join('/'));
@@ -313,7 +313,7 @@ interface RemoteCacheSandboxResult {
   cacheDir: string;
   urlopenCount: number;
   repoSnapCount: number;
-  events: Extract<NovaEvent, { type: 'storage.download.progress' }>[];
+  events: Extract<StelaxisEvent, { type: 'storage.download.progress' }>[];
   modelsLeftovers: string[];
   cacheLeftovers: string[];
 }
@@ -331,18 +331,18 @@ async function runRemoteCacheSandbox(opts: {
 }): Promise<RemoteCacheSandboxResult | null> {
   const pyBin = findPythonBin();
   if (!pyBin) return null;
-  const cwd = makeTmp('nova-p12-py-');
+  const cwd = makeTmp('stelaxis-p12-py-');
   const modelsDir = opts.existingModelsDir ?? path.join(cwd, 'models');
   fs.mkdirSync(modelsDir, { recursive: true });
   const remoteCacheDir = opts.remoteCacheDir ?? DEFAULT_REMOTE_CACHE_DIR;
 
   let lastStdout = '';
   let lastStderr = '';
-  const events: Extract<NovaEvent, { type: 'storage.download.progress' }>[] = [];
+  const events: Extract<StelaxisEvent, { type: 'storage.download.progress' }>[] = [];
   const fake = makeFakeCompute({
     execImpl: async (script, execOpts) => {
-      const b64Match = /NOVA_DL_TASKS_B64='([^']+)'/.exec(script);
-      const pyMatch = /python3 - <<'__NOVA_PY_EOF__'\n([\s\S]*?)\n__NOVA_PY_EOF__/.exec(script);
+      const b64Match = /STELAXIS_DL_TASKS_B64='([^']+)'/.exec(script);
+      const pyMatch = /python3 - <<'__STELAXIS_PY_EOF__'\n([\s\S]*?)\n__STELAXIS_PY_EOF__/.exec(script);
       expect(b64Match).not.toBeNull();
       expect(pyMatch).not.toBeNull();
       const decoded = Buffer.from(b64Match![1]!, 'base64')
@@ -350,9 +350,9 @@ async function runRemoteCacheSandbox(opts: {
         .replaceAll('/content/models', modelsDir.replaceAll('\\', '/'));
       const tasksB64 = Buffer.from(decoded, 'utf8').toString('base64');
 
-      const cacheEnabledEnv = parseEnvVarFromScript(script, 'NOVA_DL_CACHE_ENABLED') ?? '0';
-      const cacheWriteBackEnv = parseEnvVarFromScript(script, 'NOVA_DL_CACHE_WRITEBACK') ?? '0';
-      const rawCacheDirEnv = parseEnvVarFromScript(script, 'NOVA_DL_CACHE_DIR') ?? '';
+      const cacheEnabledEnv = parseEnvVarFromScript(script, 'STELAXIS_DL_CACHE_ENABLED') ?? '0';
+      const cacheWriteBackEnv = parseEnvVarFromScript(script, 'STELAXIS_DL_CACHE_WRITEBACK') ?? '0';
+      const rawCacheDirEnv = parseEnvVarFromScript(script, 'STELAXIS_DL_CACHE_DIR') ?? '';
       const mappedCacheDir = rawCacheDirEnv === remoteCacheDir ? opts.localCacheDir : rawCacheDirEnv;
 
       const r = await spawnPythonAsync(pyBin, cwd, `${opts.pyHeader}\n${pyMatch![1]!}`, {
@@ -361,14 +361,14 @@ async function runRemoteCacheSandbox(opts: {
         HOME: cwd,
         TEMP: cwd,
         TMP: cwd,
-        NOVA_DL_TASK_ID: opts.taskId ?? 'p12_box_01',
-        NOVA_DL_TASKS_B64: tasksB64,
-        NOVA_DL_CONCURRENCY: '1',
-        NOVA_DL_SECRET_FILE: path.join(cwd, 'missing-secrets.json'),
-        NOVA_DL_ARIA_CONF: path.join(cwd, 'aria.conf'),
-        NOVA_DL_CACHE_ENABLED: cacheEnabledEnv,
-        NOVA_DL_CACHE_DIR: mappedCacheDir,
-        NOVA_DL_CACHE_WRITEBACK: cacheWriteBackEnv,
+        STELAXIS_DL_TASK_ID: opts.taskId ?? 'p12_box_01',
+        STELAXIS_DL_TASKS_B64: tasksB64,
+        STELAXIS_DL_CONCURRENCY: '1',
+        STELAXIS_DL_SECRET_FILE: path.join(cwd, 'missing-secrets.json'),
+        STELAXIS_DL_ARIA_CONF: path.join(cwd, 'aria.conf'),
+        STELAXIS_DL_CACHE_ENABLED: cacheEnabledEnv,
+        STELAXIS_DL_CACHE_DIR: mappedCacheDir,
+        STELAXIS_DL_CACHE_WRITEBACK: cacheWriteBackEnv,
       });
       lastStdout = r.stdout;
       lastStderr = r.stderr;
@@ -506,20 +506,20 @@ describe('P12-1: deterministic cacheKey computation & script propagation', () =>
       remoteCacheDir: DEFAULT_REMOTE_CACHE_DIR,
       remoteCacheWriteBack: true,
     } as Parameters<typeof buildRemoteDownloadScript>[0]);
-    const b64 = /NOVA_DL_TASKS_B64='([^']+)'/.exec(built.script);
+    const b64 = /STELAXIS_DL_TASKS_B64='([^']+)'/.exec(built.script);
     expect(b64).not.toBeNull();
     const tasks = JSON.parse(Buffer.from(b64![1]!, 'base64').toString('utf8')) as { cacheKey?: string }[];
     expect(tasks[0]?.cacheKey).toBe(key1);
-    expect(parseEnvVarFromScript(built.script, 'NOVA_DL_CACHE_ENABLED')).toBe('1');
-    expect(parseEnvVarFromScript(built.script, 'NOVA_DL_CACHE_WRITEBACK')).toBe('1');
-    expect(parseEnvVarFromScript(built.script, 'NOVA_DL_CACHE_DIR')).toBe(DEFAULT_REMOTE_CACHE_DIR);
+    expect(parseEnvVarFromScript(built.script, 'STELAXIS_DL_CACHE_ENABLED')).toBe('1');
+    expect(parseEnvVarFromScript(built.script, 'STELAXIS_DL_CACHE_WRITEBACK')).toBe('1');
+    expect(parseEnvVarFromScript(built.script, 'STELAXIS_DL_CACHE_DIR')).toBe(DEFAULT_REMOTE_CACHE_DIR);
   });
 });
 
 describe('P12-2: persistent volume cache hit (0 network), fallback & P11 batch guards', () => {
   it('serves verified single-file & sharded-repo cache hits with 0 network calls, updates lastHitAt, and falls back when disabled or unmounted', async () => {
-    const cacheVol = makeTmp('nova-p12-vol-');
-    const srcSeed = makeTmp('nova-p12-seed-');
+    const cacheVol = makeTmp('stelaxis-p12-vol-');
+    const srcSeed = makeTmp('stelaxis-p12-seed-');
 
     // Seed single-file weight in temp persistent volume
     const singleContent = 'CACHED_FLUX_SINGLE_WEIGHTS_V1';
@@ -627,7 +627,7 @@ describe('P12-2: persistent volume cache hit (0 network), fallback & P11 batch g
     expect(optOutRun!.result.cacheHits).toBe(0);
 
     // 5) Unmounted volume (dir does not exist) -> falls back to P11 download and NEVER auto-creates cache dir
-    const unmountedDir = path.join(makeTmp('nova-p12-unmounted-'), 'not-mounted-yet');
+    const unmountedDir = path.join(makeTmp('stelaxis-p12-unmounted-'), 'not-mounted-yet');
     const unmountedRun = await runRemoteCacheSandbox({
       assets: [makeAsset({ role: 'transformer', sourceType: 'direct_url', repoOrUrl: 'https://example.org/flux-dev.safetensors' })],
       remoteCacheEnabled: true,
@@ -641,7 +641,7 @@ describe('P12-2: persistent volume cache hit (0 network), fallback & P11 batch g
     expect(fs.existsSync(unmountedDir)).toBe(false);
 
     // 6) Batch integrity guard preserved: cache hit on task 0 must NOT publish if task 1 fails SHA validation
-    const existingModels = makeTmp('nova-p12-batch-');
+    const existingModels = makeTmp('stelaxis-p12-batch-');
     fs.writeFileSync(path.join(existingModels, 'flux-dev.safetensors'), 'OLD_TARGET_0', 'utf8');
     fs.writeFileSync(path.join(existingModels, 'vae-bad.safetensors'), 'OLD_TARGET_1', 'utf8');
     const batchFail = await runRemoteCacheSandbox({
@@ -662,8 +662,8 @@ describe('P12-2: persistent volume cache hit (0 network), fallback & P11 batch g
 
 describe('P12-3: corrupt markers, missing shards, 0B weights & explicit atomic write-back', () => {
   it('rejects all corrupt/incomplete cache entries, isolates bad entries in listCachedModels, and enforces explicit write-back', async () => {
-    const cacheVol = makeTmp('nova-p12-corrupt-');
-    const seedDir = makeTmp('nova-p12-corrupt-seed-');
+    const cacheVol = makeTmp('stelaxis-p12-corrupt-');
+    const seedDir = makeTmp('stelaxis-p12-corrupt-seed-');
     const modelsRoot = path.join(cacheVol, CACHE_MODELS_DIRNAME);
     fs.mkdirSync(modelsRoot, { recursive: true });
 
@@ -835,9 +835,9 @@ describe('P12-3: corrupt markers, missing shards, 0B weights & explicit atomic w
 
 describe('P12-4: cache eviction, traversal defense, provider & REST GET /cache / DELETE /cache/:key', () => {
   it('exposes total size and lastHitAt via REST & provider, blocks traversal keys, emits SSE event, and re-downloads after eviction', async () => {
-    const dataDir = makeTmp('nova-p12-srv-');
-    const cacheVol = makeTmp('nova-p12-cache-rest-');
-    const seedDir = makeTmp('nova-p12-rest-seed-');
+    const dataDir = makeTmp('stelaxis-p12-srv-');
+    const cacheVol = makeTmp('stelaxis-p12-cache-rest-');
+    const seedDir = makeTmp('stelaxis-p12-rest-seed-');
 
     // Default safe-off state: zero FS touch, mounted=false, entries=[]
     const offH = createHarness({ dataDir });
@@ -951,7 +951,7 @@ describe('P12-4: cache eviction, traversal defense, provider & REST GET /cache /
 
 describe('P12-5: multi-target artifact archiving, empty rejection, conflict preservation & partial-failure retry', () => {
   it('archives atomically to local + cloud + ComfyUI LoRA isolated by jobName and never touches installations.json', async () => {
-    const root = makeTmp('nova-p12-arc-');
+    const root = makeTmp('stelaxis-p12-arc-');
     const srcDir = path.join(root, 'artifacts');
     const localOut = path.join(root, 'local-out');
     const cloudRoot = path.join(root, 'mock-drive');
@@ -969,7 +969,7 @@ describe('P12-5: multi-target artifact archiving, empty rejection, conflict pres
         jobName: '../evil/flux-style-job',
         targets: {
           localOutputDir: localOut,
-          cloudDriveSubdir: 'NovaOutputs/2026',
+          cloudDriveSubdir: 'StelaxisOutputs/2026',
           comfyLoraDir: comfyLora,
         },
       },
@@ -981,11 +981,11 @@ describe('P12-5: multi-target artifact archiving, empty rejection, conflict pres
     expect(res.safeJobName).toBe(sanitizeJobName('../evil/flux-style-job', 'run-arc-1'));
     expect(res.safeJobName).not.toContain('..');
     expect(res.safeJobName).not.toContain('/');
-    expect(sanitizeCloudSubdir('NovaOutputs/2026')).toBe('NovaOutputs/2026');
+    expect(sanitizeCloudSubdir('StelaxisOutputs/2026')).toBe('StelaxisOutputs/2026');
 
     const expectedLocal = path.join(localOut, res.safeJobName!);
-    const expectedCloud = path.join(cloudRoot, 'NovaOutputs', '2026', res.safeJobName!);
-    const expectedComfy = path.join(comfyLora, 'nova', res.safeJobName!);
+    const expectedCloud = path.join(cloudRoot, 'StelaxisOutputs', '2026', res.safeJobName!);
+    const expectedComfy = path.join(comfyLora, 'stelaxis', res.safeJobName!);
     for (const dir of [expectedLocal, expectedCloud, expectedComfy]) {
       expect(fs.readFileSync(path.join(dir, 'flux_lora_v1.safetensors'), 'utf8')).toBe('LORA_WEIGHTS_CONTENT_V1');
       expect(fs.existsSync(path.join(dir, ARCHIVE_MANIFEST_FILENAME))).toBe(true);
@@ -1015,7 +1015,7 @@ describe('P12-5: multi-target artifact archiving, empty rejection, conflict pres
   });
 
   it('rejects empty directories, docs-only folders, and 0-byte .safetensors without touching targets', async () => {
-    const root = makeTmp('nova-p12-empty-');
+    const root = makeTmp('stelaxis-p12-empty-');
     const targetOut = path.join(root, 'should-not-create');
 
     const emptySrc = path.join(root, 'empty-src');
@@ -1044,7 +1044,7 @@ describe('P12-5: multi-target artifact archiving, empty rejection, conflict pres
   });
 
   it('preserves existing historical weights on same-name different-content conflict and supports partial-failure cleanup + idempotent retry via REST & provider', async () => {
-    const root = makeTmp('nova-p12-retry-');
+    const root = makeTmp('stelaxis-p12-retry-');
     const dataDir = path.join(root, 'plugin-data');
     const srcDir = path.join(root, 'src-art');
     const localOut = path.join(root, 'local-out');
@@ -1113,7 +1113,7 @@ describe('P12-5: multi-target artifact archiving, empty rejection, conflict pres
     expect(recovered.destinations).toHaveLength(3);
     expect(fs.readFileSync(path.join(localOut, 'multi-job', 'lora.safetensors'), 'utf8')).toBe('NEW_TRAINED_LORA_BYTES');
     expect(fs.readFileSync(path.join(cloudRoot, 'LoRA', 'Batch1', 'multi-job', 'lora.safetensors'), 'utf8')).toBe('NEW_TRAINED_LORA_BYTES');
-    expect(fs.readFileSync(path.join(comfyLora, 'nova', 'multi-job', 'lora.safetensors'), 'utf8')).toBe('NEW_TRAINED_LORA_BYTES');
+    expect(fs.readFileSync(path.join(comfyLora, 'stelaxis', 'multi-job', 'lora.safetensors'), 'utf8')).toBe('NEW_TRAINED_LORA_BYTES');
     expect(listTempLeftovers(root)).toEqual([]);
 
     // 4) Full idempotent replay via REST returns 200 and skips already-verified targets cleanly
@@ -1142,7 +1142,7 @@ describe('P12-6: audit rework regressions (#440 disabled remoteCacheDir gate & t
     const asset = makeAsset({ sourceType: 'direct_url', repoOrUrl: 'https://example.org/p11-safe.safetensors' });
     const plan = resolveModelAssetSource(asset);
 
-    for (const badDir of ['/content/drive/My Drive/NovaCache', 'D:\\NovaCache']) {
+    for (const badDir of ['/content/drive/My Drive/StelaxisCache', 'D:\\StelaxisCache']) {
       const builtOff = buildRemoteDownloadScript({
         taskId: 'p12_off_dir',
         plans: [plan],
@@ -1151,13 +1151,13 @@ describe('P12-6: audit rework regressions (#440 disabled remoteCacheDir gate & t
         remoteCacheDir: badDir,
         remoteCacheWriteBack: true,
       });
-      expect(parseEnvVarFromScript(builtOff.script, 'NOVA_DL_CACHE_ENABLED')).toBe('0');
-      expect(parseEnvVarFromScript(builtOff.script, 'NOVA_DL_CACHE_WRITEBACK')).toBe('0');
-      expect(parseEnvVarFromScript(builtOff.script, 'NOVA_DL_CACHE_DIR')).toBe(DEFAULT_REMOTE_CACHE_DIR);
+      expect(parseEnvVarFromScript(builtOff.script, 'STELAXIS_DL_CACHE_ENABLED')).toBe('0');
+      expect(parseEnvVarFromScript(builtOff.script, 'STELAXIS_DL_CACHE_WRITEBACK')).toBe('0');
+      expect(parseEnvVarFromScript(builtOff.script, 'STELAXIS_DL_CACHE_DIR')).toBe(DEFAULT_REMOTE_CACHE_DIR);
       expect(builtOff.script).not.toContain(badDir);
 
       // Provider & REST route with remoteCacheEnabled: false + badDir succeed without touching cache
-      const dataDir = makeTmp('nova-p12-d1-');
+      const dataDir = makeTmp('stelaxis-p12-d1-');
       const fake = makeFakeCompute();
       const h = createHarness({
         dataDir,
@@ -1186,7 +1186,7 @@ describe('P12-6: audit rework regressions (#440 disabled remoteCacheDir gate & t
       serverPlugin.deactivate?.();
       const optOutFake = makeFakeCompute();
       const hOptOut = createHarness({
-        dataDir: makeTmp('nova-p12-d1-optout-'),
+        dataDir: makeTmp('stelaxis-p12-d1-optout-'),
         pluginSettings: { remoteCacheEnabled: true, remoteCacheDir: badDir },
         computeProviders: [optOutFake.provider],
       });
@@ -1222,7 +1222,7 @@ describe('P12-6: audit rework regressions (#440 disabled remoteCacheDir gate & t
     expect(computeModelCacheKey({ sourceType: 'civitai', repoOrUrl: 'https://civitai.com/api/download/models/12345?' }))
       .toBe(computeModelCacheKey({ sourceType: 'civitai', repoOrUrl: 'civitai:12345' }));
 
-    const cacheVol = makeTmp('nova-p12-d2-vol-');
+    const cacheVol = makeTmp('stelaxis-p12-d2-vol-');
     for (const [label, url, payload] of [
       ['empty-query', 'https://example.org/empty-query.safetensors?', 'EMPTY_QUERY_WEIGHTS'],
       ['dot-seg', 'https://example.org/sub/./dot-seg.safetensors?', 'DOT_SEG_WEIGHTS'],
@@ -1280,7 +1280,7 @@ describe('P12-7: 0025 strict archive manifest ownership, disk verification, part
   }
 
   it('enforces pre-write conflict_preserved (HTTP 409) in A->B->A across all 3 targets for both different and identical filenames, then verifies and skips on A retry', async () => {
-    const root = makeTmp('nova-p12-0025-aba-');
+    const root = makeTmp('stelaxis-p12-0025-aba-');
     const dataDir = path.join(root, 'plugin-data');
     const cloudRoot = path.join(root, 'cloud');
     const localOut = path.join(root, 'out');
@@ -1410,7 +1410,7 @@ describe('P12-7: 0025 strict archive manifest ownership, disk verification, part
   });
 
   it('blocks sanitized-name collisions, tampered manifest jobName/target, and empty/whitespace runId', async () => {
-    const root = makeTmp('nova-p12-0025-jobname-');
+    const root = makeTmp('stelaxis-p12-0025-jobname-');
     const dataDir = path.join(root, 'plugin-data');
     const cloudRoot = path.join(root, 'cloud');
     const localOut = path.join(root, 'out');
@@ -1514,7 +1514,7 @@ describe('P12-7: 0025 strict archive manifest ownership, disk verification, part
 
   it('rejects retry A with conflict_preserved when manifest is missing, corrupt JSON, invalid UTF-8, or symlink, or when disk files are tampered, missing, extra, or source set drifts', async () => {
     const setupCase = async (label: string) => {
-      const root = makeTmp(`nova-p12-0025-${label}-`);
+      const root = makeTmp(`stelaxis-p12-0025-${label}-`);
       const srcDir = path.join(root, 'srcA');
       const localOut = path.join(root, 'out');
       fs.mkdirSync(srcDir, { recursive: true });
@@ -1643,7 +1643,7 @@ describe('P12-7: 0025 strict archive manifest ownership, disk verification, part
   });
 
   it('protects partial targets 1 & 2 against B conflict while target 3 is unmounted, then verifies/skips 1 & 2 and completes target 3 after remount', async () => {
-    const root = makeTmp('nova-p12-0025-partial-');
+    const root = makeTmp('stelaxis-p12-0025-partial-');
     const localOut = path.join(root, 'out');
     const comfyLora = path.join(root, 'comfy');
     const cloudRoot = path.join(root, 'cloud-not-mounted');
@@ -1670,7 +1670,7 @@ describe('P12-7: 0025 strict archive manifest ownership, disk verification, part
     expect(listTempLeftovers(root)).toEqual([]);
 
     const dirLocal = path.join(localOut, 'partial-job');
-    const dirComfy = path.join(comfyLora, 'nova', 'partial-job');
+    const dirComfy = path.join(comfyLora, 'stelaxis', 'partial-job');
     const snapLocalManifest = fs.readFileSync(path.join(dirLocal, ARCHIVE_MANIFEST_FILENAME));
     const snapComfyManifest = fs.readFileSync(path.join(dirComfy, ARCHIVE_MANIFEST_FILENAME));
 
@@ -1713,7 +1713,7 @@ describe('P12-7: 0025 strict archive manifest ownership, disk verification, part
   });
 
   it('evicts distinct cache revisions independently and atomically repairs equal-length corrupted cache entries', () => {
-    const root = makeTmp('nova-p12-0025-cache-repair-');
+    const root = makeTmp('stelaxis-p12-0025-cache-repair-');
     const cacheRoot = path.join(root, 'cache');
     const srcA = path.join(root, 'srcA');
     fs.mkdirSync(cacheRoot, { recursive: true });

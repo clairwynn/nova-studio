@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Copy, FileCode, Plus, Save, Trash2 } from 'lucide-react';
-import { Button, InfoTooltip, Input, Switch, Textarea } from '@nova/ui';
+import { Button, InfoTooltip, Input, Switch, Textarea } from '@stelaxis/ui';
 import type { ComfyCustomNodeSpec } from './comfyTypes.js';
 
 export interface ComfyCustomNodesEditorProps {
@@ -129,11 +129,11 @@ export const ComfyCustomNodesEditor: React.FC<ComfyCustomNodesEditorProps> = ({
   };
 
   return (
-    <div style={{ background: 'var(--nova-surface)', borderColor: 'var(--nova-border)' }} className="rounded-xl border p-3.5 space-y-3">
+    <div style={{ background: 'var(--stelaxis-surface)', borderColor: 'var(--stelaxis-border)' }} className="rounded-xl border p-3.5 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 text-xs font-medium">
           <span>自定义节点清单</span>
-          <span className="tabular-nums" style={{ color: 'var(--nova-text-muted)' }}>({nodes.length})</span>
+          <span className="tabular-nums" style={{ color: 'var(--stelaxis-text-muted)' }}>({nodes.length})</span>
           <InfoTooltip content="仅允许公网 https:// Git 仓库与合法分支或提交哈希" />
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -173,7 +173,7 @@ export const ComfyCustomNodesEditor: React.FC<ComfyCustomNodesEditorProps> = ({
             placeholder='[{"name":"ComfyUI-Manager","repoUrl":"https://github.com/ltdrdata/ComfyUI-Manager.git","ref":"main"}]'
             className="font-mono text-xs"
           />
-          {jsonError ? <div className="text-xs" style={{ color: 'var(--nova-red)' }}>{jsonError}</div> : null}
+          {jsonError ? <div className="text-xs" style={{ color: 'var(--stelaxis-red)' }}>{jsonError}</div> : null}
           <div className="flex justify-end gap-2">
             <Button type="button" variant="ghost" size="sm" onClick={() => setJsonMode(false)}>取消</Button>
             <Button type="button" variant="primary" size="sm" disabled={Boolean(jsonError)} onClick={handleApplyJson}>应用清单</Button>
@@ -186,15 +186,15 @@ export const ComfyCustomNodesEditor: React.FC<ComfyCustomNodesEditorProps> = ({
               {nodes.map((node, idx) => (
                 <div
                   key={`${node.name}-${idx}`}
-                  style={{ background: 'var(--nova-surface-elevated)', borderColor: 'var(--nova-border)' }}
+                  style={{ background: 'var(--stelaxis-surface-elevated)', borderColor: 'var(--stelaxis-border)' }}
                   className="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs min-w-0"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="font-medium truncate">
                       {node.name}{' '}
-                      <span className="font-mono text-[11px]" style={{ color: 'var(--nova-text-muted)' }}>@{node.ref}</span>
+                      <span className="font-mono text-[11px]" style={{ color: 'var(--stelaxis-text-muted)' }}>@{node.ref}</span>
                     </div>
-                    <div className="font-mono text-[11px] truncate" style={{ color: 'var(--nova-text-secondary)' }}>{node.repoUrl}</div>
+                    <div className="font-mono text-[11px] truncate" style={{ color: 'var(--stelaxis-text-secondary)' }}>{node.repoUrl}</div>
                   </div>
                   <Button type="button" variant="ghost" size="sm" aria-label={`移除节点 ${node.name}`} onClick={() => onChange(nodes.filter((_, i) => i !== idx))}>
                     <Trash2 className="w-3.5 h-3.5" />
@@ -203,7 +203,7 @@ export const ComfyCustomNodesEditor: React.FC<ComfyCustomNodesEditorProps> = ({
               ))}
             </div>
           ) : (
-            <div className="text-xs py-1.5 text-center" style={{ color: 'var(--nova-text-muted)' }}>暂未添加自定义节点</div>
+            <div className="text-xs py-1.5 text-center" style={{ color: 'var(--stelaxis-text-muted)' }}>暂未添加自定义节点</div>
           )}
           <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
             <Input value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="节点目录名" className="sm:col-span-3 h-8 text-xs" />
@@ -217,12 +217,12 @@ export const ComfyCustomNodesEditor: React.FC<ComfyCustomNodesEditorProps> = ({
               添加节点
             </Button>
           </div>
-          {addError ? <div className="text-xs" style={{ color: 'var(--nova-red)' }}>{addError}</div> : null}
+          {addError ? <div className="text-xs" style={{ color: 'var(--stelaxis-red)' }}>{addError}</div> : null}
         </div>
       )}
 
       {saveOpen ? (
-        <div style={{ borderColor: 'var(--nova-border)' }} className="pt-2.5 border-t grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+        <div style={{ borderColor: 'var(--stelaxis-border)' }} className="pt-2.5 border-t grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
           <Input value={presetId} onChange={(e) => setPresetId(e.target.value)} placeholder="预设 ID（如 my-flux）" className="sm:col-span-4 h-8 text-xs font-mono" />
           <Input value={presetName} onChange={(e) => setPresetName(e.target.value)} placeholder="显示名称" className="sm:col-span-5 h-8 text-xs" />
           <Button type="button" variant="primary" size="sm" disabled={savingPreset || !presetId.trim() || !presetName.trim()} onClick={() => void handleSave()} className="sm:col-span-3 h-8">

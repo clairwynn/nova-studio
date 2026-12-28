@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { ComputeSession, ProvisionEvent } from '@nova/plugin-sdk';
+import type { ComputeSession, ProvisionEvent } from '@stelaxis/plugin-sdk';
 import type { SavedAccountMeta } from './accountStore.js';
 import {
   countAccountActiveSessions, evaluateAccountPreAlloc, extractStateEndpoint,
@@ -9,7 +9,7 @@ import {
 import {
   buildWslAllocationScript, dispatchWslAllocScript, fetchAccountAssignments, formatIdempotencyConflictError, lookupEndpointInAccountStateFile,
   readAccountUsageWithOptionalRefresh, resolveActiveAccountOrNull,
-  runValidateStartPreconditions, toReusedComputeSession, tryAutoSwitchAccount, type PreconditionIdempotencyState,
+  runValidateStartPreconditions, tryAutoSwitchAccount, type PreconditionIdempotencyState,
 } from './provisionerOps.js';
 import {
   clearPendingAllocation, findPendingAllocation, formatPendingAllocationBlockError, isPendingManagedSentinel,
@@ -20,6 +20,7 @@ import { finalizeAllocatedSession, IdempotencyTracker } from './provisionerPostA
 import type { RemoteAssignment } from './usageTracker.js';
 import { isValidAccountId, normalizeExpectedAccountId } from './validators.js';
 import { runPatchScript } from './wslHost.js';
+import { protectReusedSession } from './sessionChanges.js';
 
 export {
   buildColabNewArgs, diffNewEndpoints, isCapacityQueueError, isDefiniteAllocationRejection, isHttp412LimitError,
@@ -94,8 +95,7 @@ export class ColabProvisioner {
       if (pendingReuse) this.throwPending(pendingReuse, initialId, onEvent);
       const m = this.deps.ledger.getManaged(reuseKey, initialId);
       if (!m || m.accountId !== initialId || isPendingManagedSentinel(m)) throw new Error(`当前活跃账号下找不到可复用的会话：${reuseKey}`);
-      onEvent({ stage: 'ready', gpuName: m.gpuName, vramMib: m.vramMib, message: `已复用云端会话 ${m.name}（${m.gpuName || m.hardware}）` });
-      return toReusedComputeSession(this.deps.providerId, m, initialAcc);
+      return protectReusedSession(this.deps, m, initialAcc, onEvent, externalSignal);
     }
     const idemKey = req.idempotencyKey?.trim();
     if (idemKey) {
@@ -109,8 +109,7 @@ export class ColabProvisioner {
       if (hit.status === 'match') {
         const ownerAcc = saved.find((a) => a.id === hit.session.accountId);
         if (!ownerAcc || ownerAcc.id !== initialId) failIdem(hit.session.accountId, hit.session);
-        onEvent({ stage: 'ready', gpuName: hit.session.gpuName, vramMib: hit.session.vramMib, message: `幂等复用云端会话 ${hit.session.name}` });
-        return toReusedComputeSession(this.deps.providerId, hit.session, ownerAcc!);
+        return protectReusedSession(this.deps, hit.session, ownerAcc!, onEvent, externalSignal);
       }
       const inflight = this.idempotency.lookupInflight(initialId, idemKey);
       if (inflight.status === 'account_mismatch') failIdem(inflight.accountId);
@@ -128,7 +127,7 @@ export class ColabProvisioner {
     onEvent: (e: ProvisionEvent) => void, externalSignal?: AbortSignal,
   ): Promise<ComputeSession> {
     const defaults = this.deps.ledger.getDefaults();
-    const baseName = req.sessionName?.trim() || `${req.labelPrefix || 'nova'}-${req.hardware.toLowerCase()}-${crypto.randomBytes(2).toString('hex')}`;
+    const baseName = req.sessionName?.trim() || `${req.labelPrefix || 'stelaxis'}-${req.hardware.toLowerCase()}-${crypto.randomBytes(2).toString('hex')}`;
     if (!validateSessionName(baseName)) throw new Error('会话名仅允许 1-63 位字母、数字、点、下划线或连字符，且须以字母或数字开头');
     const taskAbort = new AbortController();
     const onExtAbort = () => taskAbort.abort();
@@ -214,6 +213,7 @@ export class ColabProvisioner {
           });
           const res = await dispatchWslAllocScript({
             accounts: this.deps.accounts, activeId, expectedAccountId: req.expectedAccountId,
+            readBalance: () => this.deps.getAccountUsage?.(activeId) ?? null, effectiveMinBalanceCu,
             distro: this.deps.getDistro(), cmd, signal: taskAbort.signal, execWsl: this.deps.runWslScript,
           });
           if (res.status === 'cancelled_before_dispatch') throw new Error('开卡已取消');

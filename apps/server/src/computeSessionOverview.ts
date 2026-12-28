@@ -1,4 +1,4 @@
-import { VALID_GPU_TIERS, type ComputeConfirmedRelease, type ComputeProvider, type ComputeSession } from '@nova/plugin-sdk';
+import { VALID_GPU_TIERS, type ComputeConfirmedRelease, type ComputeProvider, type ComputeSession } from '@stelaxis/plugin-sdk';
 
 const PROVIDER_OVERVIEW_TIMEOUT_MS = 5_000;
 const unavailable = '无法读取算力会话';

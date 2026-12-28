@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type { PluginContext } from '@nova/plugin-sdk';
+import type { PluginContext } from '@stelaxis/plugin-sdk';
 import { getTrainerWorkload, readDeliveryChoices, TRAINER_PLUGIN_ID } from './comfySelections.js';
 import { buildRemoteLoraPath } from './helpers.js';
 

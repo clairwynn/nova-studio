@@ -19,7 +19,7 @@ function run(root) {
 
 async function fixture(context) {
   const parent = tmpdir();
-  const base = await mkdtemp(path.join(parent, 'nova-ui-audit-'));
+  const base = await mkdtemp(path.join(parent, 'stelaxis-ui-audit-'));
   context.after(() => rm(base, { recursive: true, force: true }));
   for (const target of targets) {
     const folder = path.join(base, target);
@@ -53,14 +53,14 @@ test('the scanner evaluates conditionals, referenced timers, CSS and mixed type 
     'const repeat = window["setInterval"];',
     'repeat(load, 1000);',
     'export const Page = ({ ready }: { ready: boolean }) => (',
-    '  <section style={{ background: ready ? "var(--nova-bg)" : "#f0f" }}>',
+    '  <section style={{ background: ready ? "var(--stelaxis-bg)" : "#f0f" }}>',
     '    <h1>{ready ? "主页" : alternate}</h1>',
     '    {ready ? <p>准备</p> : <p>原生驱动 · 账号池 · 代理桥接</p>}',
     '    <button className={cn("rounded", ready && "bg-[#abcdef]")}>{ready ? "保存" : longAction}</button>',
     '  </section>',
     ');',
   ].join('\n'), 'utf8');
-  await writeFile(path.join(root, 'packages/ui/src/theme.css'), ':root { --nova-test: #ffffff; }\n.card { background: #123456; }\n', 'utf8');
+  await writeFile(path.join(root, 'packages/ui/src/theme.css'), ':root { --stelaxis-test: #ffffff; }\n.card { background: #123456; }\n', 'utf8');
   const dirty = run(root);
   assert.equal(dirty.status, 1, dirty.stderr);
   const result = JSON.parse(dirty.stdout);

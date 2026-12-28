@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { VALID_GPU_TIERS, type GpuTier, type LossHistoryPoint, type ModelProfile, type PluginContext, type RunRecord, type RunStatus } from '@nova/plugin-sdk';
+import { VALID_GPU_TIERS, type GpuTier, type LossHistoryPoint, type ModelProfile, type PluginContext, type RunRecord, type RunStatus } from '@stelaxis/plugin-sdk';
 import { classifyArtifactPath, INTERNAL_RESUME_FINGERPRINT_KEY, isExcludedArtifactDirName, isUnchangedResumeInput, parseWeightStep, resolveResumeInputFingerprint, type WeightFingerprint } from './artifactPolicy.js';
 import { verifySyncedCheckpointFile, type SyncedCheckpointRecord } from './checkpointSync.js';
 import { resolveEngineProfile } from './datasetHealth.js';

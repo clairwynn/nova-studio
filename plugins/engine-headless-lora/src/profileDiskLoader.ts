@@ -3,7 +3,7 @@ import path from 'node:path';
 import {
   ModelProfileSchema,
   type ModelProfile,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import {
   isDefinitelyMissing,
   readUtf8FileStrict,

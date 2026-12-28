@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type { ComputeSession, PortForwardInfo, ProvisionEvent } from '@nova/plugin-sdk';
+import type { ComputeSession, PortForwardInfo, ProvisionEvent } from '@stelaxis/plugin-sdk';
 import { selectBestAccount, type AccountCooldownTracker, type AccountRoutingResult } from './accountRouter.js';
 import type { AccountStore, SavedAccountMeta } from './accountStore.js';
 import type { ColabLedgerStore, ManagedSessionRecord } from './ledger.js';
@@ -17,7 +17,7 @@ import { isValidAccountId, normalizeExpectedAccountId } from './validators.js';
 import { buildAccountStatePathExpr, buildColabResolveSnippet } from './wslHost.js';
 import { runWslScript, shellQuote, winPathToWsl } from './wslTransport.js';
 
-const BOUND_ASSIGNMENT_REFUSED = '[nova-studio] bound allocation refused';
+const BOUND_ASSIGNMENT_REFUSED = '[stelaxis] bound allocation refused';
 const BOUND_ASSIGNMENT_REFUSED_EXIT = 77;
 
 export function buildWslAllocationScript(opts: {
@@ -26,13 +26,13 @@ export function buildWslAllocationScript(opts: {
 }): string {
   const { req, sessionName, accountId } = opts;
   const args = buildColabNewArgs({ sessionName, hardware: req.hardware, highMem: req.highMem }).map(shellQuote).join(' ');
-  const guard = winPathToWsl(path.join(opts.pluginRootDir, 'scripts', 'nova_bound_alloc.py'));
+  const guard = winPathToWsl(path.join(opts.pluginRootDir, 'scripts', 'stelaxis_bound_alloc.py'));
   const invoke = req.expectedAccountId
     ? [
-        '[ -x "$NOVA_PY" ] && [ -r ' + shellQuote(guard) + ' ] || { echo ' + shellQuote(BOUND_ASSIGNMENT_REFUSED) + ' >&2; exit 77; }',
-        '"$NOVA_PY" -B ' + shellQuote(guard) + ' ' + shellQuote(req.expectedAccountId),
+        '[ -x "$STELAXIS_PY" ] && [ -r ' + shellQuote(guard) + ' ] || { echo ' + shellQuote(BOUND_ASSIGNMENT_REFUSED) + ' >&2; exit 77; }',
+        '"$STELAXIS_PY" -B ' + shellQuote(guard) + ' ' + shellQuote(req.expectedAccountId),
       ].join('\n')
-    : '"$NOVA_COLAB"';
+    : '"$STELAXIS_COLAB"';
   return [
     'set -euo pipefail',
     buildColabResolveSnippet(opts.colabPath, opts.pythonPath, opts.proxyUrl),
@@ -58,6 +58,8 @@ export type WslAllocDispatchResult =
 export async function dispatchWslAllocScript(opts: {
   accounts: AccountStore;
   activeId: string;
+  readBalance: () => AccountUsageSnapshot | null;
+  effectiveMinBalanceCu: number;
   expectedAccountId?: string;
   distro: string;
   cmd: string;
@@ -68,6 +70,12 @@ export async function dispatchWslAllocScript(opts: {
     if (opts.signal.aborted) return { status: 'cancelled_before_dispatch' };
     if ((opts.expectedAccountId && opts.activeId !== opts.expectedAccountId) || opts.accounts.getActiveAccountId() !== opts.activeId) {
       return { status: 'account_switched', error: '开卡期间活跃 Google 账号已切换，已安全中止本次申请' };
+    }
+    // An allocation can sit in the queue long past the initial fresh reading.
+    const latest = opts.readBalance();
+    if (!latest || latest.accountId !== opts.activeId || latest.stale !== false ||
+        latest.balanceCu === null || !Number.isFinite(latest.balanceCu) || latest.balanceCu <= opts.effectiveMinBalanceCu) {
+      throw new Error('派发前余额已过期、未知或触及保底下限，本次申请已中止');
     }
     try {
       const raw = await (opts.execWsl ?? runWslScript)(opts.distro, opts.cmd, { timeoutMs: 900_000, signal: opts.signal });

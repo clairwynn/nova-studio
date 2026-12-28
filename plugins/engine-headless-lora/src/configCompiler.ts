@@ -1,7 +1,7 @@
 import YAML from 'yaml';
 import type {
   ModelAssetRole, ModelAssetSource, ModelProfile, RemoteTrainContext, TrainingRecipe, TrainJobSpec,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import {
   parseOptionalDtype, parseOptionalSafeString, parseOptionalSampleEvery, parseOptionalSeed,
   parseSamplePrompts, resolveLegacyGradientCheckpointing, resolveLegacyQuantizeTe,

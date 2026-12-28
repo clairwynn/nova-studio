@@ -1,6 +1,6 @@
 import Fastify from 'fastify';
-import { NovaDatabase } from '@nova/core';
-import { PluginManifestSchema, type PluginDescriptor } from '@nova/plugin-sdk';
+import { StelaxisDatabase } from '@stelaxis/core';
+import { PluginManifestSchema, type PluginDescriptor } from '@stelaxis/plugin-sdk';
 import { describe, expect, it } from 'vitest';
 import { pluginCompatibility, registerPluginDiagnosticsExport } from '../src/pluginDiagnosticsExport.js';
 
@@ -21,7 +21,7 @@ function plugin(sourceType: PluginDescriptor['sourceType'] = 'user'): PluginDesc
 describe('P19 external-plugin diagnostic projection', () => {
   it('exports status, compatibility and recent upgrade summaries without paths or setting values', async () => {
     const app = Fastify();
-    const db = new NovaDatabase(':memory:');
+    const db = new StelaxisDatabase(':memory:');
     const descriptor = plugin();
     descriptor.manifest.settingsSchemaVersion = 3;
     const snapshots = [{
@@ -38,7 +38,7 @@ describe('P19 external-plugin diagnostic projection', () => {
       const response = await app.inject('/api/core/plugins/' + id + '/diagnostics-export');
       expect(response.statusCode).toBe(200);
       expect(response.headers['cache-control']).toBe('no-store');
-      expect(response.headers['content-disposition']).toContain('nova-ext.local-demo-diagnostics.json');
+      expect(response.headers['content-disposition']).toContain('stelaxis-ext.local-demo-diagnostics.json');
       expect(response.json()).toMatchObject({
         schema: 1, pluginId: id, version: '1.2.3', enabled: false, status: 'error',
         compatibility: { api: 'native-v2', declaredSettingsVersion: 3, storedSettingsVersion: 2, settings: 'migration-pending' },
@@ -51,6 +51,11 @@ describe('P19 external-plugin diagnostic projection', () => {
       descriptor.manifest.apiVersion = '1';
       descriptor.manifest.settingsSchemaVersion = 1;
       expect(pluginCompatibility(descriptor, db)).toMatchObject({ api: 'compat-v1', settings: 'newer-settings' });
+      descriptor.manifest.apiVersion = '3';
+      descriptor.manifest.settingsSchemaVersion = 2;
+      expect((await app.inject('/api/core/plugins/' + id + '/diagnostics-export')).json().compatibility)
+        .toMatchObject({ api: 'native-v3', apiVersion: '3', settings: 'current' });
+      expect(pluginCompatibility(plugin('builtin'), db)).toMatchObject({ api: 'native-v2' });
       expect((await app.inject('/api/core/plugins/ext.missing/diagnostics-export')).statusCode).toBe(404);
     } finally {
       await app.close();

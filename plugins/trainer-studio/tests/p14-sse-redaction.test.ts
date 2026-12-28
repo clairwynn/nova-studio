@@ -16,7 +16,7 @@ import type {
   ExecOptions,
   ExecResult,
   ModelProfile,
-  NovaEvent,
+  StelaxisEvent,
   PluginClientHost,
   PluginContext,
   PluginManifest,
@@ -27,7 +27,7 @@ import type {
   RunStatus,
   StorageCloudProvider,
   TrainingEngine,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import trainerPlugin from '../src/server.js';
 import type { DownloadBannerState, TrainerPreflightRunMetrics } from '../src/preflightTypes.js';
 import {
@@ -36,7 +36,7 @@ import {
   TRAIN_PIPELINE_STAGES,
 } from '../src/ui/monitorTypes.js';
 
-const TMP_PREFIX = 'nova-p14-test20-';
+const TMP_PREFIX = 'stelaxis-p14-test20-';
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const TRAINER_PLUGIN_ROOT = path.resolve(THIS_DIR, '..');
 const WORKSPACE_ROOT = path.resolve(TRAINER_PLUGIN_ROOT, '..', '..');
@@ -52,22 +52,22 @@ const FORBIDDEN_SECRETS: readonly string[] = [
   BEARER_TOKEN_BODY,
 ];
 
-interface NovaServerDbLike {
+interface StelaxisServerDbLike {
   getSetting<T = unknown>(scope: string, key: string, fallback?: T): T;
   setSetting(scope: string, key: string, value: unknown, secret?: boolean): void;
   getScopeSettings(scope: string, maskSecrets?: boolean, secretKeys?: ReadonlySet<string>): Record<string, unknown>;
 }
 
-interface NovaServerEventsLike {
-  emit(event: NovaEvent): void;
-  subscribeAll(listener: (event: NovaEvent) => void): Disposable;
-  on<T extends NovaEvent['type']>(
+interface StelaxisServerEventsLike {
+  emit(event: StelaxisEvent): void;
+  subscribeAll(listener: (event: StelaxisEvent) => void): Disposable;
+  on<T extends StelaxisEvent['type']>(
     type: T,
-    handler: (event: Extract<NovaEvent, { type: T }>) => void,
+    handler: (event: Extract<StelaxisEvent, { type: T }>) => void,
   ): Disposable;
 }
 
-interface NovaServerAppLike {
+interface StelaxisServerAppLike {
   listen(opts: { host: string; port: number }): Promise<string>;
   server: { address(): string | { port: number } | null };
   inject(opts: {
@@ -78,7 +78,7 @@ interface NovaServerAppLike {
   }): Promise<{ statusCode: number; body: string; json<T = unknown>(): T }>;
 }
 
-interface NovaServerPluginsLike {
+interface StelaxisServerPluginsLike {
   matchRoute(
     pluginId: string,
     method: string,
@@ -86,28 +86,28 @@ interface NovaServerPluginsLike {
   ): { route: PluginRouteDefinition; params: Record<string, string>; signal: AbortSignal } | null;
 }
 
-interface NovaServerHandle {
-  app: NovaServerAppLike;
-  db: NovaServerDbLike;
-  events: NovaServerEventsLike;
+interface StelaxisServerHandle {
+  app: StelaxisServerAppLike;
+  db: StelaxisServerDbLike;
+  events: StelaxisServerEventsLike;
   registry: CapabilityRegistry;
   runs: RunOrchestratorPort;
-  plugins: NovaServerPluginsLike;
+  plugins: StelaxisServerPluginsLike;
   publishControlToken(port: number): void;
   close(): Promise<void>;
 }
 
-type CreateNovaServerFn = (opts: {
+type CreateStelaxisServerFn = (opts: {
   rootDir: string;
   dataDir: string;
   builtinPluginsDir?: string;
   userPluginsDir?: string;
-}) => Promise<NovaServerHandle>;
+}) => Promise<StelaxisServerHandle>;
 
 interface SseClientHandle {
   rawFrames: string[];
-  events: NovaEvent[];
-  waitForEvent: (predicate: (ev: NovaEvent) => boolean, timeoutMs?: number) => Promise<NovaEvent>;
+  events: StelaxisEvent[];
+  waitForEvent: (predicate: (ev: StelaxisEvent) => boolean, timeoutMs?: number) => Promise<StelaxisEvent>;
   disconnect: () => Promise<void>;
 }
 
@@ -219,16 +219,16 @@ function makeMiniSafetensors(fillByte = 0x42): Buffer {
   return Buffer.concat([lenBuf, headerBuf, Buffer.alloc(dataBytes, fillByte)]);
 }
 
-let cachedCreateNovaServer: CreateNovaServerFn | null = null;
+let cachedCreateStelaxisServer: CreateStelaxisServerFn | null = null;
 
-async function loadCreateNovaServer(): Promise<CreateNovaServerFn> {
-  if (cachedCreateNovaServer) return cachedCreateNovaServer;
+async function loadCreateStelaxisServer(): Promise<CreateStelaxisServerFn> {
+  if (cachedCreateStelaxisServer) return cachedCreateStelaxisServer;
   const serverEntry = path.join(WORKSPACE_ROOT, 'apps', 'server', 'src', 'app.ts');
   const mod = (await import(pathToFileURL(serverEntry).href)) as {
-    createNovaServer: CreateNovaServerFn;
+    createStelaxisServer: CreateStelaxisServerFn;
   };
-  cachedCreateNovaServer = mod.createNovaServer;
-  return cachedCreateNovaServer;
+  cachedCreateStelaxisServer = mod.createStelaxisServer;
+  return cachedCreateStelaxisServer;
 }
 
 async function connectSse(baseUrl: string): Promise<SseClientHandle> {
@@ -243,10 +243,10 @@ async function connectSse(baseUrl: string): Promise<SseClientHandle> {
   }
 
   const rawFrames: string[] = [];
-  const events: NovaEvent[] = [];
+  const events: StelaxisEvent[] = [];
   const waiters = new Set<{
-    predicate: (ev: NovaEvent) => boolean;
-    resolve: (ev: NovaEvent) => void;
+    predicate: (ev: StelaxisEvent) => boolean;
+    resolve: (ev: StelaxisEvent) => void;
     reject: (err: Error) => void;
     timer: ReturnType<typeof setTimeout>;
   }>();
@@ -275,9 +275,9 @@ async function connectSse(baseUrl: string): Promise<SseClientHandle> {
             }
             if (eventName === 'connected') {
               connected.resolve();
-            } else if (eventName === 'nova' && dataLines.length > 0) {
+            } else if (eventName === 'stelaxis' && dataLines.length > 0) {
               try {
-                const parsed = JSON.parse(dataLines.join('\n')) as NovaEvent;
+                const parsed = JSON.parse(dataLines.join('\n')) as StelaxisEvent;
                 events.push(parsed);
                 for (const w of Array.from(waiters)) {
                   if (w.predicate(parsed)) {
@@ -316,10 +316,10 @@ async function connectSse(baseUrl: string): Promise<SseClientHandle> {
   return {
     rawFrames,
     events,
-    waitForEvent(predicate, timeoutMs = 10_000): Promise<NovaEvent> {
+    waitForEvent(predicate, timeoutMs = 10_000): Promise<StelaxisEvent> {
       const existing = events.find(predicate);
       if (existing) return Promise.resolve(existing);
-      return new Promise<NovaEvent>((resolve, reject) => {
+      return new Promise<StelaxisEvent>((resolve, reject) => {
         const timer = setTimeout(() => {
           waiters.delete(entry);
           reject(new Error(`Timed out after ${timeoutMs}ms waiting for SSE event`));
@@ -448,10 +448,10 @@ interface RealServerHarness {
   rootDir: string;
   dataDir: string;
   baseUrl: string;
-  server: NovaServerHandle;
+  server: StelaxisServerHandle;
   datasetId: string;
   capturedLoggerLines: string[];
-  busEvents: NovaEvent[];
+  busEvents: StelaxisEvent[];
   execCalls: Array<{ script: string; opts?: ExecOptions }>;
   lastBuiltSpec: { current: { extraConfig: Record<string, unknown> } | null };
   getAcquireCalls: () => number;
@@ -477,7 +477,7 @@ let preExistingTmpDirs = new Set<string>();
 
 beforeAll(async () => {
   preExistingTmpDirs = new Set(fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith(TMP_PREFIX)));
-  await loadCreateNovaServer();
+  await loadCreateStelaxisServer();
 }, 30_000);
 
 afterEach(async () => {
@@ -507,28 +507,28 @@ function parseScriptEnvVar(script: string, name: string): string | undefined {
 function isSmokeTestScript(script: string): boolean {
   if (script.includes('setsid') || script.includes('_run_train.sh')) return false;
   return (
-    script.includes('#NOVA_P14_SMOKE_SCRIPT#') ||
-    script.includes('NOVA_SMOKE_ID') ||
-    script.includes('__NOVA_SMOKE_RESULT__') ||
-    script.includes('NOVA_SMOKE_TEST_OK')
+    script.includes('#STELAXIS_P14_SMOKE_SCRIPT#') ||
+    script.includes('STELAXIS_SMOKE_ID') ||
+    script.includes('__STELAXIS_SMOKE_RESULT__') ||
+    script.includes('STELAXIS_SMOKE_TEST_OK')
   );
 }
 
 function buildMockSmokeOkStdout(script: string, defaultEngine = 'mock.engine'): string {
-  const runId = parseScriptEnvVar(script, 'NOVA_RUN_ID') ?? 'mock-run';
-  const probeId = parseScriptEnvVar(script, 'NOVA_SMOKE_ID') ?? 'smoke-mock';
-  const engine = parseScriptEnvVar(script, 'NOVA_ENGINE_ID') ?? defaultEngine;
-  const smokeDir = parseScriptEnvVar(script, 'SMOKE_DIR') ?? parseScriptEnvVar(script, 'NOVA_SMOKE_DIR');
-  const rawSmokeOut = parseScriptEnvVar(script, 'NOVA_SMOKE_OUTPUT_DIR') ?? parseScriptEnvVar(script, 'NOVA_SMOKE_OUT');
+  const runId = parseScriptEnvVar(script, 'STELAXIS_RUN_ID') ?? 'mock-run';
+  const probeId = parseScriptEnvVar(script, 'STELAXIS_SMOKE_ID') ?? 'smoke-mock';
+  const engine = parseScriptEnvVar(script, 'STELAXIS_ENGINE_ID') ?? defaultEngine;
+  const smokeDir = parseScriptEnvVar(script, 'SMOKE_DIR') ?? parseScriptEnvVar(script, 'STELAXIS_SMOKE_DIR');
+  const rawSmokeOut = parseScriptEnvVar(script, 'STELAXIS_SMOKE_OUTPUT_DIR') ?? parseScriptEnvVar(script, 'STELAXIS_SMOKE_OUT');
   const isolatedOutputDir =
     rawSmokeOut && !rawSmokeOut.includes('$')
       ? rawSmokeOut
       : smokeDir && !smokeDir.includes('$')
         ? `${smokeDir.replace(/\/+$/, '')}/output`
-        : `/content/runs/${runId}/.nova_smoke_${probeId}/output`;
-  const resumeStep = Number.parseInt(parseScriptEnvVar(script, 'NOVA_SMOKE_RESUME_STEP') ?? '0', 10);
+        : `/content/runs/${runId}/.stelaxis_smoke_${probeId}/output`;
+  const resumeStep = Number.parseInt(parseScriptEnvVar(script, 'STELAXIS_SMOKE_RESUME_STEP') ?? '0', 10);
   const startStep = Number.isInteger(resumeStep) && resumeStep >= 0 ? resumeStep : 0;
-  const isCustomEngine = engine === 'nova.engine-custom-script';
+  const isCustomEngine = engine === 'stelaxis.engine-custom-script';
   const record = {
     version: 1,
     kind: 'one_step_train',
@@ -555,7 +555,7 @@ function buildMockSmokeOkStdout(script: string, defaultEngine = 'mock.engine'): 
     isolatedOutputDir,
     savedCheckpoints: 0,
   };
-  return `__NOVA_SMOKE_RESULT__ ${JSON.stringify(record)}\n[+] NOVA_SMOKE_TEST_OK\n`;
+  return `__STELAXIS_SMOKE_RESULT__ ${JSON.stringify(record)}\n[+] STELAXIS_SMOKE_TEST_OK\n`;
 }
 
 async function createRealServerHarness(opts: {
@@ -580,8 +580,8 @@ async function createRealServerHarness(opts: {
     fs.writeFileSync(path.join(datasetDir, `img_${i}.txt`), `p14_style sample ${i}`, 'utf8');
   }
 
-  const createNovaServer = await loadCreateNovaServer();
-  const server = await createNovaServer({
+  const createStelaxisServer = await loadCreateStelaxisServer();
+  const server = await createStelaxisServer({
     rootDir,
     dataDir,
     builtinPluginsDir: emptyBuiltinDir,
@@ -593,11 +593,11 @@ async function createRealServerHarness(opts: {
     server.db.setSetting('core', k, v.value, Boolean(v.secret));
   }
   for (const [k, v] of Object.entries(opts.storageSettings ?? {})) {
-    server.db.setSetting('nova.storage-cloud', k, v.value, Boolean(v.secret));
+    server.db.setSetting('stelaxis.storage-cloud', k, v.value, Boolean(v.secret));
   }
 
   const capturedLoggerLines: string[] = [];
-  const busEvents: NovaEvent[] = [];
+  const busEvents: StelaxisEvent[] = [];
   const execCalls: Array<{ script: string; opts?: ExecOptions }> = [];
   const lastBuiltSpec: { current: { extraConfig: Record<string, unknown> } | null } = { current: null };
   let acquireCalls = 0;
@@ -667,7 +667,7 @@ async function createRealServerHarness(opts: {
           stderr: '',
         };
       }
-      if (script.includes('NOVA_POLL:')) {
+      if (script.includes('STELAXIS_POLL:')) {
         const chunk = 'step 50/100 loss=0.092 1.20s/it\nstep 100/100 loss=0.041 1.15s/it\n';
         const payload = {
           offset: Buffer.byteLength(chunk, 'utf8'),
@@ -677,7 +677,7 @@ async function createRealServerHarness(opts: {
           chunk,
           partial: false,
         };
-        return { ok: true, exitCode: 0, stdout: `NOVA_POLL:${JSON.stringify(payload)}`, stderr: '' };
+        return { ok: true, exitCode: 0, stdout: `STELAXIS_POLL:${JSON.stringify(payload)}`, stderr: '' };
       }
       return { ok: true, exitCode: 0, stdout: 'ok\n', stderr: '' };
     },
@@ -747,18 +747,18 @@ async function createRealServerHarness(opts: {
     listModelProfiles: async () => opts.profiles,
     buildInstallScript: () => 'echo "[install] mock engine ready"',
     buildSmokeTestScript: (spec, runCtx) => {
-      const rawProbe = spec.extraConfig?.__novaSmokeProbeId;
+      const rawProbe = spec.extraConfig?.__stelaxisSmokeProbeId;
       const probeId = typeof rawProbe === 'string' && rawProbe.trim() ? rawProbe.trim() : 'smoke-mock';
       const runId = spec.runId || runCtx.runId;
-      const smokeDir = `${runCtx.remoteRunDir.replace(/\/+$/, '')}/.nova_smoke_${probeId}`;
+      const smokeDir = `${runCtx.remoteRunDir.replace(/\/+$/, '')}/.stelaxis_smoke_${probeId}`;
       return [
-        '#NOVA_P14_SMOKE_SCRIPT#',
-        `export NOVA_RUN_ID='${runId}'`,
-        `export NOVA_SMOKE_ID='${probeId}'`,
-        `export NOVA_ENGINE_ID='${spec.engineId || 'mock.engine'}'`,
+        '#STELAXIS_P14_SMOKE_SCRIPT#',
+        `export STELAXIS_RUN_ID='${runId}'`,
+        `export STELAXIS_SMOKE_ID='${probeId}'`,
+        `export STELAXIS_ENGINE_ID='${spec.engineId || 'mock.engine'}'`,
         `export SMOKE_DIR='${smokeDir}'`,
-        `export NOVA_SMOKE_OUT='${smokeDir}/output'`,
-        "export NOVA_SMOKE_CAPABILITY='one_step_train'",
+        `export STELAXIS_SMOKE_OUT='${smokeDir}/output'`,
+        "export STELAXIS_SMOKE_CAPABILITY='one_step_train'",
         'echo "smoke"',
       ].join('\n');
     },
@@ -793,7 +793,7 @@ async function createRealServerHarness(opts: {
   ];
 
   const trainerManifest = JSON.parse(
-    fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'nova.plugin.json'), 'utf8'),
+    fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'stelaxis.plugin.json'), 'utf8'),
   ) as PluginManifest;
   const trainerDataDir = path.join(dataDir, 'plugin-data', trainerManifest.id);
   fs.mkdirSync(trainerDataDir, { recursive: true });
@@ -946,7 +946,7 @@ async function createRealServerHarness(opts: {
   };
 }
 
-function dedupeConsecutiveStatuses(events: readonly NovaEvent[], runId: string): RunStatus[] {
+function dedupeConsecutiveStatuses(events: readonly StelaxisEvent[], runId: string): RunStatus[] {
   const out: RunStatus[] = [];
   for (const ev of events) {
     if (ev.type !== 'run.updated' || ev.run.id !== runId) continue;
@@ -956,7 +956,7 @@ function dedupeConsecutiveStatuses(events: readonly NovaEvent[], runId: string):
 }
 
 describe('P14 adversarial verification: state sequence, live SSE download progress, reconnect recovery & zero-leak credential redaction', () => {
-  it('streams strict preflight -> grabbing -> downloading -> installing -> running -> completed order with real-time storage.download.progress over createNovaServer SSE', async () => {
+  it('streams strict preflight -> grabbing -> downloading -> installing -> running -> completed order with real-time storage.download.progress over createStelaxisServer SSE', async () => {
     const profile = buildTestProfile({ id: 'p14-e2e-stream', requiresAuth: true });
     const transformerBytes = 10 * 1024 ** 3;
     const vaeBytes = 2 * 1024 ** 3;
@@ -1042,7 +1042,7 @@ describe('P14 adversarial verification: state sequence, live SSE download progre
     });
 
     const sse = await h.openSse();
-    const startRes = await h.postJson<{ ok: boolean; run?: RunRecord }>('/api/plugins/nova.trainer-studio/start', {
+    const startRes = await h.postJson<{ ok: boolean; run?: RunRecord }>('/api/plugins/stelaxis.trainer-studio/start', {
       engineId: 'mock.engine',
       profileId: profile.id,
       datasetId: h.datasetId,
@@ -1086,7 +1086,7 @@ describe('P14 adversarial verification: state sequence, live SSE download progre
 
     // 2. Real-time storage.download.progress SSE events occurred strictly during downloading phase
     const downloadEvs = sse.events.filter(
-      (ev): ev is Extract<NovaEvent, { type: 'storage.download.progress' }> =>
+      (ev): ev is Extract<StelaxisEvent, { type: 'storage.download.progress' }> =>
         ev.type === 'storage.download.progress' && ev.runId === runId,
     );
     expect(downloadEvs.length).toBeGreaterThanOrEqual(2);
@@ -1204,7 +1204,7 @@ describe('P14 adversarial verification: state sequence, live SSE download progre
 
     // Phase 1: SSE Client #1 connects and receives initial downloading progress
     const sse1 = await h.openSse();
-    const startRes = await h.postJson<{ ok: boolean; run?: RunRecord }>('/api/plugins/nova.trainer-studio/start', {
+    const startRes = await h.postJson<{ ok: boolean; run?: RunRecord }>('/api/plugins/stelaxis.trainer-studio/start', {
       engineId: 'mock.engine',
       profileId: profile.id,
       datasetId: h.datasetId,
@@ -1232,7 +1232,7 @@ describe('P14 adversarial verification: state sequence, live SSE download progre
 
     // Phase 3: Reconnecting client recovers state strictly from HTTP /api/core/runs & /logs
     const listRes = await h.getJson<{ runs: RunRecord[] }>(
-      '/api/core/runs?kind=train&pluginId=nova.trainer-studio&limit=50',
+      '/api/core/runs?kind=train&pluginId=stelaxis.trainer-studio&limit=50',
     );
     expect(listRes.status).toBe(200);
     const recoveredFromList = listRes.json.runs.find((r) => r.id === runId);
@@ -1320,7 +1320,7 @@ describe('P14 adversarial verification: state sequence, live SSE download progre
       storageProvider,
     });
     const sse = await h.openSse();
-    const startRes = await h.postJson<{ ok: boolean; run?: RunRecord }>('/api/plugins/nova.trainer-studio/start', {
+    const startRes = await h.postJson<{ ok: boolean; run?: RunRecord }>('/api/plugins/stelaxis.trainer-studio/start', {
       engineId: 'mock.engine',
       profileId: profile.id,
       datasetId: h.datasetId,
@@ -1338,7 +1338,7 @@ describe('P14 adversarial verification: state sequence, live SSE download progre
     );
 
     const cacheEv = sse.events.find(
-      (ev): ev is Extract<NovaEvent, { type: 'storage.download.progress' }> =>
+      (ev): ev is Extract<StelaxisEvent, { type: 'storage.download.progress' }> =>
         ev.type === 'storage.download.progress' && ev.runId === runId && ev.progress.cacheHit === true,
     );
     expect(cacheEv).toBeDefined();
@@ -1497,7 +1497,7 @@ describe('P14 adversarial verification: state sequence, live SSE download progre
         };
       };
 
-      const subscribers = new Set<(ev: NovaEvent) => void>();
+      const subscribers = new Set<(ev: StelaxisEvent) => void>();
       const mockHost: PluginClientHost = {
         apiBase: '',
         fetchJson: async <T,>(url: string) => {
@@ -1525,7 +1525,7 @@ describe('P14 adversarial verification: state sequence, live SSE download progre
         effectCursor = 0;
         return useTrainerMonitor({
           host: mockHost,
-          pluginId: 'nova.trainer-studio',
+          pluginId: 'stelaxis.trainer-studio',
           catalog: {
             engines: [],
             profiles: [],
@@ -1715,7 +1715,7 @@ describe('P14 adversarial verification: state sequence, live SSE download progre
 
     // 4b. /preflight & /start blocked by 401/403 with secret-polluted provider detail
     const preflightBlocked = await h.postJson<{ ok: boolean; report?: { ok: boolean } }>(
-      '/api/plugins/nova.trainer-studio/preflight',
+      '/api/plugins/stelaxis.trainer-studio/preflight',
       {
         engineId: 'mock.engine',
         profileId: profile.id,
@@ -1727,7 +1727,7 @@ describe('P14 adversarial verification: state sequence, live SSE download progre
     expect(preflightBlocked.json.report?.ok).toBe(false);
     assertNoSecretLeak('POST /preflight (401/403 blocked)', preflightBlocked.raw);
 
-    const startBlocked = await h.postJson('/api/plugins/nova.trainer-studio/start', {
+    const startBlocked = await h.postJson('/api/plugins/stelaxis.trainer-studio/start', {
       engineId: 'mock.engine',
       profileId: profile.id,
       datasetId: h.datasetId,
@@ -1741,7 +1741,7 @@ describe('P14 adversarial verification: state sequence, live SSE download progre
 
     // 4c. /preflight when checkSourceAccess throws secret-polluted error
     accessMode = 'throw_leaky';
-    const preflightThrown = await h.postJson('/api/plugins/nova.trainer-studio/preflight', {
+    const preflightThrown = await h.postJson('/api/plugins/stelaxis.trainer-studio/preflight', {
       engineId: 'mock.engine',
       profileId: profile.id,
       datasetId: h.datasetId,
@@ -1754,7 +1754,7 @@ describe('P14 adversarial verification: state sequence, live SSE download progre
     accessMode = 'allow_leaky';
     downloadMode = 'fail_leaky';
     const startFailRes = await h.postJson<{ ok: boolean; run?: RunRecord }>(
-      '/api/plugins/nova.trainer-studio/start',
+      '/api/plugins/stelaxis.trainer-studio/start',
       {
         engineId: 'mock.engine',
         profileId: profile.id,
@@ -1784,7 +1784,7 @@ describe('P14 adversarial verification: state sequence, live SSE download progre
       error: `df probe error ?token=${CIVITAI_SECRET} ${BEARER_SECRET}`,
     }));
     const startThrowRes = await h.postJson<{ ok: boolean; run?: RunRecord }>(
-      '/api/plugins/nova.trainer-studio/start',
+      '/api/plugins/stelaxis.trainer-studio/start',
       {
         engineId: 'mock.engine',
         profileId: profile.id,
@@ -1816,7 +1816,7 @@ describe('P14 adversarial verification: state sequence, live SSE download progre
     }));
 
     const startSmokeRes = await h.postJson<{ ok: boolean; run?: RunRecord }>(
-      '/api/plugins/nova.trainer-studio/start',
+      '/api/plugins/stelaxis.trainer-studio/start',
       {
         engineId: 'mock.engine',
         profileId: profile.id,
@@ -1837,10 +1837,10 @@ describe('P14 adversarial verification: state sequence, live SSE download progre
     );
 
     // Audit EVERY surface for ZERO plaintext credential leaks
-    const runsListRes = await h.getJson('/api/core/runs?kind=train&pluginId=nova.trainer-studio&limit=50');
-    const historyRes = await h.getJson('/api/plugins/nova.trainer-studio/runs/history?limit=50');
+    const runsListRes = await h.getJson('/api/core/runs?kind=train&pluginId=stelaxis.trainer-studio&limit=50');
+    const historyRes = await h.getJson('/api/plugins/stelaxis.trainer-studio/runs/history?limit=50');
     assertNoSecretLeak('GET /api/core/runs', runsListRes.raw);
-    assertNoSecretLeak('GET /api/plugins/nova.trainer-studio/runs/history', historyRes.raw);
+    assertNoSecretLeak('GET /api/plugins/stelaxis.trainer-studio/runs/history', historyRes.raw);
 
     for (const rid of [failRunId, throwRunId, smokeRunId]) {
       const runRes = await h.getJson(`/api/core/runs/${encodeURIComponent(rid)}`);

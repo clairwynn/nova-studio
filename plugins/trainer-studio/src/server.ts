@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { defineServerPlugin, type PluginContext } from '@nova/plugin-sdk';
+import { defineServerPlugin, type PluginContext } from '@stelaxis/plugin-sdk';
 import { registerCatalogRoutes } from './catalogRoutes.js';
 import { registerDiagnosticFixRoute } from './diagnosticFixRoute.js';
 import { registerDeliveryRoutes } from './deliveryRoutes.js';
@@ -77,7 +77,7 @@ export default defineServerPlugin({
 
     const workloadDisposable = ctx.registry.registerTrainingWorkload?.({
       id: ctx.pluginId,
-      displayName: ctx.manifest?.name || '云端炼丹工坊',
+      displayName: ctx.manifest?.name || '训练',
       verifyRelayCheckpoint: (checkpoint) => verifyApprovedRelayCheckpoint(ctx, checkpoint),
       startTraining: async (payload, opts) => {
         const res = await startController.startTraining(payload, opts);

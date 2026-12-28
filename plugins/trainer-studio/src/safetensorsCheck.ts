@@ -198,7 +198,7 @@ export function buildBashSafetensorsCheckSnippet(): string {
   return [
     `_STD='${dtypeJson}'`,
     '_STP=;for _p in python3 python;do if $_p -I -c 0 &>/dev/null;then _STP=$_p;break;fi;done',
-    'nova_check_safetensors(){',
+    'stelaxis_check_safetensors(){',
     `if [ -n "$_STP" ];then $_STP -I -c 'exec("""${BASH_PY_VALIDATOR}""")' "$1" "$_STD" &>/dev/null`,
     `elif command -v node &>/dev/null;then node -e '${BASH_NODE_VALIDATOR}' -- "$1" "$_STD" &>/dev/null`,
     'else return 1;fi;}',

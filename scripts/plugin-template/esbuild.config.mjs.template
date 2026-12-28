@@ -5,12 +5,12 @@ const { hostExternalsPlugin } = await import(hostBuildScript);
 const { build } = requireTool('esbuild');
 
 const sdkRuntimePlugin = {
-  name: 'nova-sdk-runtime',
+  name: 'stelaxis-sdk-runtime',
   setup(builder) {
-    builder.onResolve({ filter: /^@nova\/plugin-sdk$/ }, () => (
+    builder.onResolve({ filter: /^@stelaxis\/plugin-sdk$/ }, () => (
       existsSync(sdkRuntime)
         ? { path: sdkRuntime }
-        : { errors: [{ text: 'Build the Nova workspace packages with pnpm build:packages before using SDK runtime exports.' }] }
+        : { errors: [{ text: 'Build the Stelaxis workspace packages with pnpm build:packages before using SDK runtime exports.' }] }
     ));
   },
 };

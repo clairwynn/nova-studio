@@ -1,4 +1,4 @@
-import { isActiveRunStatus, isTerminalRunStatus, type PluginContext, type RunRecord } from '@nova/plugin-sdk';
+import { isActiveRunStatus, isTerminalRunStatus, type PluginContext, type RunRecord } from '@stelaxis/plugin-sdk';
 import type { WorkflowQueueStore } from './queueStore.js';
 import type { WorkflowJobExecutor, WorkflowQueueItem } from './types.js';
 

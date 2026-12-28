@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { crc32, inflateRawSync } from 'node:zlib';
 import AdmZip from 'adm-zip';
-import { PluginManifestSchema, type PluginManifest } from '@nova/plugin-sdk';
+import { PluginManifestSchema, type PluginManifest } from '@stelaxis/plugin-sdk';
 import { assertExternalRelease } from './pluginRelease.js';
 
 const MAX_ZIP_ENTRIES = 2000;
@@ -23,9 +23,9 @@ function assertEntryFileExists(dirPath: string, relativeEntry: string, label: st
 }
 
 export function validatePluginDir(dirPath: string): PluginManifest {
-  const manifestPath = path.join(dirPath, 'nova.plugin.json');
+  const manifestPath = path.join(dirPath, 'stelaxis.plugin.json');
   if (!fs.existsSync(manifestPath)) {
-    throw new Error('目标目录缺少 nova.plugin.json 清单文件');
+    throw new Error('目标目录缺少 stelaxis.plugin.json 清单文件');
   }
   const raw = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as unknown;
   const parsed = PluginManifestSchema.safeParse(raw);
@@ -49,8 +49,8 @@ function assertExternalPluginIdAllowed(manifestId: string, builtinIds?: Readonly
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*(?:\.[a-z0-9]+(?:-[a-z0-9]+)*)+$/.test(manifestId)) {
     throw new Error('外部插件标识必须采用 vendor.name 格式');
   }
-  if (manifestId.startsWith('nova.')) {
-    throw new Error(`外部插件 ID「${manifestId}」禁止使用官方保留前缀「nova.」`);
+  if (manifestId.startsWith('stelaxis.')) {
+    throw new Error(`外部插件 ID「${manifestId}」禁止使用官方保留前缀「stelaxis.」`);
   }
 }
 
@@ -191,7 +191,7 @@ export function stagePluginFromZip(
     }
 
     let pluginRoot = stagingDir;
-    if (!fs.existsSync(path.join(stagingDir, 'nova.plugin.json'))) {
+    if (!fs.existsSync(path.join(stagingDir, 'stelaxis.plugin.json'))) {
       const children = fs.readdirSync(stagingDir, { withFileTypes: true });
       if (children.length === 1 && children[0]!.isDirectory()) pluginRoot = path.join(stagingDir, children[0]!.name);
     }

@@ -3,7 +3,7 @@ import {
   type GpuTier,
   type ModelProfile,
   type TrainingRecipe,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import {
   DTYPE_SET,
   parseSeedInput,

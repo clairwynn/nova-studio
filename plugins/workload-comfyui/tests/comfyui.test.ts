@@ -15,7 +15,7 @@ import type {
   ExecOptions,
   ExecResult,
   ModelAssetSource,
-  NovaEvent,
+  StelaxisEvent,
   PluginClientHost,
   PluginContext,
   PluginHttpResponse,
@@ -26,7 +26,7 @@ import type {
   RunEventRecord,
   RunRecord,
   StorageCloudProvider,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { ColabLedgerStore } from '../../provider-colab/src/ledger.js';
 import { ColabProvisioner, type ProvisionerDeps } from '../../provider-colab/src/provisioner.js';
 import { G4ReleaseProtectedError } from '../../provider-colab/src/server.js';
@@ -55,7 +55,7 @@ import {
   suggestAvailablePort,
   validateForwardPort,
 } from '../src/portProbe.js';
-import { Button } from '@nova/ui';
+import { Button } from '@stelaxis/ui';
 import { createComfyServerPlugin, type ComfyServerDeps } from '../src/server.js';
 import {
   isCrossTaskControlResponse,
@@ -227,11 +227,11 @@ vi.mock('react', async (importOriginal) => {
   };
 });
 
-const PLUGIN_ID = 'nova.workload-comfyui';
+const PLUGIN_ID = 'stelaxis.workload-comfyui';
 const tmpDirs: string[] = [];
 const activeDisposables: Disposable[] = [];
 
-function makeTmpDir(prefix = 'nova-p10-test-'): string {
+function makeTmpDir(prefix = 'stelaxis-p10-test-'): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tmpDirs.push(dir);
   return dir;
@@ -271,9 +271,9 @@ interface MockHarness {
   dataDir: string;
   appDataRoot: string;
   ctx: PluginContext;
-  emittedEvents: NovaEvent[];
-  emitEvent(event: NovaEvent): void;
-  onAnyEvent(listener: (event: NovaEvent) => void): () => void;
+  emittedEvents: StelaxisEvent[];
+  emitEvent(event: StelaxisEvent): void;
+  onAnyEvent(listener: (event: StelaxisEvent) => void): () => void;
   getRun(id: string): RunRecord | null;
   listLogs(runId: string): RunEventRecord[];
   reattach(run: RunRecord): Promise<void>;
@@ -300,7 +300,7 @@ function matchRoutePath(pattern: string, actual: string): Record<string, string>
 }
 
 function createHarness(options: MockHarnessOptions = {}): MockHarness {
-  const baseDir = makeTmpDir('nova-p10-harness-');
+  const baseDir = makeTmpDir('stelaxis-p10-harness-');
   const rootDir = path.join(baseDir, 'plugin');
   const dataDir = path.join(baseDir, 'data');
   const appDataRoot = path.join(baseDir, 'appdata');
@@ -313,9 +313,9 @@ function createHarness(options: MockHarnessOptions = {}): MockHarness {
   const computeProviders: ComputeProvider[] = [...(options.computeProviders ?? [])];
   const storageProviders: StorageCloudProvider[] = [...(options.storageProviders ?? [])];
   const routes: PluginRouteDefinition[] = [];
-  const emittedEvents: NovaEvent[] = [];
-  const listeners = new Map<string, Set<(ev: NovaEvent) => void>>();
-  const anyListeners = new Set<(ev: NovaEvent) => void>();
+  const emittedEvents: StelaxisEvent[] = [];
+  const listeners = new Map<string, Set<(ev: StelaxisEvent) => void>>();
+  const anyListeners = new Set<(ev: StelaxisEvent) => void>();
   const runs = new Map<string, RunRecord>();
   const runOrder: string[] = [];
   const logs = new Map<string, RunEventRecord[]>();
@@ -331,13 +331,13 @@ function createHarness(options: MockHarnessOptions = {}): MockHarness {
     apiVersion: '1',
     category: 'workload',
     description: 'test',
-    author: 'Nova Studio',
+    author: 'Stelaxis',
     entry: { server: './dist/server.mjs', client: './dist/client.mjs' },
     contributes: { group: 'comfyui', navItems: [], topbarWidget: false, settings: [] },
     permissions: ['process.exec', 'network.local', 'network.remote', 'fs.output'],
   };
 
-  const emitEvent = (event: NovaEvent): void => {
+  const emitEvent = (event: StelaxisEvent): void => {
     emittedEvents.push(event);
     const set = listeners.get(event.type);
     if (set) {
@@ -361,7 +361,7 @@ function createHarness(options: MockHarnessOptions = {}): MockHarness {
           set = new Set();
           listeners.set(type, set);
         }
-        const wrapped = (ev: NovaEvent) => handler(ev as Extract<NovaEvent, { type: typeof type }>);
+        const wrapped = (ev: StelaxisEvent) => handler(ev as Extract<StelaxisEvent, { type: typeof type }>);
         set.add(wrapped);
         return { dispose: () => { set?.delete(wrapped); } };
       },
@@ -628,7 +628,7 @@ function createMockComputeProvider(hooks: MockComputeHooks = {}): MockComputeSpy
       }
       const session: ComputeSession = {
         id: `sess-${spy.acquireCalls}`,
-        name: typedReq.reuseSession || `nova-comfy-mock-${spy.acquireCalls}`,
+        name: typedReq.reuseSession || `stelaxis-comfy-mock-${spy.acquireCalls}`,
         providerId: 'mock-compute',
         hardware: typedReq.hardware,
         gpuName: `NVIDIA ${typedReq.hardware}`,
@@ -769,8 +769,8 @@ describe('workload-comfyui helpers & security invariants', () => {
   it('preserves job subfolder hierarchy and rejects traversal/option-injection/metachar LoRA paths', () => {
     const a = buildRemoteLoraPath('anima_job_a/step_1000.safetensors');
     const b = buildRemoteLoraPath('moss_job_b\\step_1000.safetensors');
-    expect(a).toBe('/content/ComfyUI/models/loras/nova/anima_job_a/step_1000.safetensors');
-    expect(b).toBe('/content/ComfyUI/models/loras/nova/moss_job_b/step_1000.safetensors');
+    expect(a).toBe('/content/ComfyUI/models/loras/stelaxis/anima_job_a/step_1000.safetensors');
+    expect(b).toBe('/content/ComfyUI/models/loras/stelaxis/moss_job_b/step_1000.safetensors');
     expect(a).not.toBe(b);
 
     expect(() => buildRemoteLoraPath('../escape.safetensors')).toThrow();
@@ -978,7 +978,7 @@ describe('workload-comfyui port probing, conflict suggestion, and 8080 ban', () 
 
 describe('workload-comfyui localDesktopReader strict read-only and symlink isolation', () => {
   it('scans temp workflows/LoRAs, skips out-of-root symlinks/junctions, keeps installations.json byte-identical, and never probes host %APPDATA%', async () => {
-    const sandbox = makeTmpDir('nova-p10-desktop-');
+    const sandbox = makeTmpDir('stelaxis-p10-desktop-');
     const wfDir = path.join(sandbox, 'workflows');
     const outDir = path.join(sandbox, 'output');
     const localLorasDir = path.join(sandbox, 'comfy-loras');
@@ -1149,7 +1149,7 @@ describe('workload-comfyui presets & security validation', () => {
 
 describe('P17 ComfyUI cross-plugin selections', () => {
   it('uses the verified selected LoRA for launch and hot sync, and blocks changed files before acquiring', async () => {
-    const outputDir = makeTmpDir('nova-p17-comfy-delivery-');
+    const outputDir = makeTmpDir('stelaxis-p17-comfy-delivery-');
     const jobDir = path.join(outputDir, 'job-45');
     fs.mkdirSync(jobDir);
     const runId = 'train-p17-delivery';
@@ -1164,14 +1164,14 @@ describe('P17 ComfyUI cross-plugin selections', () => {
     const uploadedWeights: { path: string; sha256: string }[] = [];
     const originalUpload = compute.provider.uploadFile.bind(compute.provider);
     compute.provider.uploadFile = async (session, local, remote, opts) => {
-      if (remote.includes('/loras/nova/')) {
+      if (remote.includes('/loras/stelaxis/')) {
         uploadedWeights.push({ path: remote, sha256: crypto.createHash('sha256').update(fs.readFileSync(local)).digest('hex') });
       }
       await originalUpload(session, local, remote, opts);
     };
     let trainerEnabled = true;
     const trainer = {
-      id: 'nova.trainer-studio',
+      id: 'stelaxis.trainer-studio',
       startTraining: async () => { throw new Error('training should not start'); },
       cancelTraining: async () => { throw new Error('training should not cancel'); },
       findRunByIdempotencyKey: () => null,
@@ -1193,7 +1193,7 @@ describe('P17 ComfyUI cross-plugin selections', () => {
     const earlyPick = { deliverySelection: { runId, index: 0 } };
     const launch = { hardware: 'L4', presetId: 'standard-image', localPort: 8188 };
     const preview = await h.call('POST', '/launch-selection', { body: defaultPick });
-    expect(preview.body).toEqual({ ok: true, delivery: { label: '炼丹交付', fileName: 'final.safetensors' } });
+    expect(preview.body).toEqual({ ok: true, delivery: { label: '训练交付', fileName: 'final.safetensors' } });
     expect(compute.acquireCalls).toBe(0);
     expect((await h.call('GET', '/meta')).body.recentTrainedLoras).toEqual([
       expect.objectContaining({ runId, index: 1, primary: true }),
@@ -1209,14 +1209,14 @@ describe('P17 ComfyUI cross-plugin selections', () => {
     expect(start.status).toBe(200);
     const comfyRunId = (start.body.run as RunRecord).id;
     await h.waitForRun(comfyRunId, (run) => run.status === 'running');
-    expect(uploadedWeights).toEqual([{ path: '/content/ComfyUI/models/loras/nova/job-45/final.safetensors', sha256: artifacts[1]?.sha256 }]);
+    expect(uploadedWeights).toEqual([{ path: '/content/ComfyUI/models/loras/stelaxis/job-45/final.safetensors', sha256: artifacts[1]?.sha256 }]);
 
     const hot = (pick: typeof earlyPick | typeof defaultPick) => h.call('POST', '/sync-lora', { body: { runId: comfyRunId, ...pick } });
     expect((await hot(earlyPick)).status).toBe(400);
     fs.writeFileSync(path.join(jobDir, 'early.safetensors'), Buffer.alloc(64, 1));
     expect((await hot(earlyPick)).body).toMatchObject({ ok: true, syncedCount: 1 });
     expect(uploadedWeights).toHaveLength(2);
-    expect(uploadedWeights[1]).toEqual({ path: '/content/ComfyUI/models/loras/nova/job-45/early.safetensors', sha256: artifacts[0]?.sha256 });
+    expect(uploadedWeights[1]).toEqual({ path: '/content/ComfyUI/models/loras/stelaxis/job-45/early.safetensors', sha256: artifacts[0]?.sha256 });
 
     trainerEnabled = false;
     expect((await h.call('GET', '/meta')).body.recentTrainedLoras).toEqual([]);
@@ -1228,7 +1228,7 @@ describe('P17 ComfyUI cross-plugin selections', () => {
   });
 
   it('fails before allocation for vanished manual LoRAs and an explicitly chosen reuse session', async () => {
-    const outputDir = makeTmpDir('nova-p17-comfy-retained-selection-');
+    const outputDir = makeTmpDir('stelaxis-p17-comfy-retained-selection-');
     const selectedPath = path.join(outputDir, 'picked.safetensors');
     fs.writeFileSync(selectedPath, Buffer.alloc(64, 1));
     const compute = createMockComputeProvider();
@@ -1287,10 +1287,10 @@ describe('P17 ComfyUI cross-plugin selections', () => {
     replacement = false;
     expect(compute.acquireCalls).toBe(0);
     expect(storage.ensureCalls).toEqual([]);
-    const start = await h.call('POST', '/start', { body: { ...launch, ...pick, __novaStorageProviderId: 'spoofed-input' } });
+    const start = await h.call('POST', '/start', { body: { ...launch, ...pick, __stelaxisStorageProviderId: 'spoofed-input' } });
     expect(start.status).toBe(200);
     const comfyRun = start.body.run as RunRecord;
-    expect(comfyRun.config.__novaStorageProviderId).toBe(storage.provider.id);
+    expect(comfyRun.config.__stelaxisStorageProviderId).toBe(storage.provider.id);
     await h.waitForRun(comfyRun.id, (run) => run.status === 'running');
     expect(storage.ensureCalls).toHaveLength(1);
     expect(storage.ensureCalls[0]?.remoteTargetDir).toBe('/content/ComfyUI/models/loras');
@@ -1432,7 +1432,7 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
     failStartExec = false;
     probeReady = false;
     const r2 = await h.call('POST', '/start', {
-      body: { hardware: 'L4', presetId: 'standard-image', localPort: 8188, reuseSession: 'nova-comfy-mock-1' },
+      body: { hardware: 'L4', presetId: 'standard-image', localPort: 8188, reuseSession: 'stelaxis-comfy-mock-1' },
     });
     expect(r2.status).toBe(200);
     const run2Id = (r2.body.run as RunRecord).id;
@@ -1444,7 +1444,7 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
     // Attempt 3: clean retry with probeReady = true succeeds and emits comfyui.ready, still releaseCalls === 0
     probeReady = true;
     const r3 = await h.call('POST', '/start', {
-      body: { hardware: 'L4', presetId: 'standard-image', localPort: 8188, reuseSession: 'nova-comfy-mock-1' },
+      body: { hardware: 'L4', presetId: 'standard-image', localPort: 8188, reuseSession: 'stelaxis-comfy-mock-1' },
     });
     expect(r3.status).toBe(200);
     const run3Id = (r3.body.run as RunRecord).id;
@@ -1458,7 +1458,7 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
       type: 'comfyui.ready',
       runId: run3Id,
       localUrl: 'http://127.0.0.1:8188',
-      sessionName: 'nova-comfy-mock-1',
+      sessionName: 'stelaxis-comfy-mock-1',
     });
   });
 
@@ -1489,7 +1489,7 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
 
     releaseAcquire({
       id: 'sess-concurrent-1',
-      name: 'nova-comfy-single',
+      name: 'stelaxis-comfy-single',
       providerId: 'mock-compute',
       hardware: 'L4',
       status: 'running',
@@ -1546,7 +1546,7 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
   });
 
   it('supports hot POST /sync-lora (subfolder isolation, no restart, rejects traversal), POST /restart-service (releaseCalls === 0), train.artifact.delivered caching, and explicit POST /stop', async () => {
-    const sandbox = makeTmpDir('nova-p10-lora-');
+    const sandbox = makeTmpDir('stelaxis-p10-lora-');
     const outputDir = path.join(sandbox, 'output');
     const localLorasDir = path.join(sandbox, 'comfy-loras');
     fs.mkdirSync(path.join(outputDir, 'job_a'), { recursive: true });
@@ -1607,9 +1607,9 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
     expect(syncRes.body.syncedCount).toBe(3);
     expect(compute.execScripts.length).toBe(execCountBeforeSync); // zero remote restart!
     expect(compute.uploadedFiles.map((u) => u.remotePath)).toEqual([
-      '/content/ComfyUI/models/loras/nova/job_a/step_500.safetensors',
-      '/content/ComfyUI/models/loras/nova/job_b/step_500.safetensors',
-      '/content/ComfyUI/models/loras/nova/local/desk.safetensors',
+      '/content/ComfyUI/models/loras/stelaxis/job_a/step_500.safetensors',
+      '/content/ComfyUI/models/loras/stelaxis/job_b/step_500.safetensors',
+      '/content/ComfyUI/models/loras/stelaxis/local/desk.safetensors',
     ]);
 
     // Path traversal / option-like / non-safetensors / missing file rejected with 400
@@ -1648,7 +1648,7 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
     expect(stopRelease.status).toBe(200);
     expect(stopRelease.body).toEqual({ ok: true, stopSession: true, released: true });
     expect(compute.releaseCalls).toBe(1);
-    expect(compute.releasedSessions).toEqual(['nova-comfy-mock-1']);
+    expect(compute.releasedSessions).toEqual(['stelaxis-comfy-mock-1']);
   });
 
   it('recovers cleanly after mid-install exec failure with releaseCalls === 0', async () => {
@@ -1675,7 +1675,7 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
     // Retry cleanly after transient install error
     failInstall = false;
     const second = await h.call('POST', '/start', {
-      body: { hardware: 'L4', presetId: 'standard-image', localPort: 8188, reuseSession: 'nova-comfy-mock-1' },
+      body: { hardware: 'L4', presetId: 'standard-image', localPort: 8188, reuseSession: 'stelaxis-comfy-mock-1' },
     });
     expect(second.status).toBe(200);
     const run2Id = (second.body.run as RunRecord).id;
@@ -1685,7 +1685,7 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
   });
 
   it('supports POST /sync-assets workflow staging (skipping symlinks), corrupt preset store recovery, reattach without release, and UI helper parity', async () => {
-    const sandbox = makeTmpDir('nova-p10-compat-');
+    const sandbox = makeTmpDir('stelaxis-p10-compat-');
     const wfDir = path.join(sandbox, 'workflows');
     const outsideDir = path.join(sandbox, 'outside');
     const outDir = path.join(sandbox, 'output');
@@ -1792,7 +1792,7 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
         }
         return {
           id: 'sess-after-stop',
-          name: req.reuseSession || 'nova-comfy-after-stop',
+          name: req.reuseSession || 'stelaxis-comfy-after-stop',
           providerId: 'mock-compute',
           hardware: req.hardware,
           status: 'running',
@@ -1815,7 +1815,7 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
     // Now resolve the stale acquire() (simulating a provider that resolved right as stop arrived)
     resolveAcquire({
       id: 'sess-stale-1',
-      name: 'nova-comfy-stale',
+      name: 'stelaxis-comfy-stale',
       providerId: 'mock-compute',
       hardware: 'L4',
       status: 'running',
@@ -1923,7 +1923,7 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
     // 3. Start cleanly so we have an active running ComfyUI
     failChmod = false;
     const okStart = await h.call('POST', '/start', {
-      body: { hardware: 'L4', presetId: 'standard-image', localPort: 8188, reuseSession: 'nova-comfy-mock-1' },
+      body: { hardware: 'L4', presetId: 'standard-image', localPort: 8188, reuseSession: 'stelaxis-comfy-mock-1' },
     });
     expect(okStart.status).toBe(200);
     const runningId = (okStart.body.run as RunRecord).id;
@@ -1960,7 +1960,7 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
       providerId: 'mock-compute',
       session: {
         id: 'sess-1',
-        name: 'nova-comfy-mock-1',
+        name: 'stelaxis-comfy-mock-1',
         providerId: 'mock-compute',
         hardware: 'L4',
         status: 'running',
@@ -2113,7 +2113,7 @@ interface RealP04ColabFixtureOpts {
 }
 
 function createRealP04ColabFixture(opts: RealP04ColabFixtureOpts = {}) {
-  const dir = makeTmpDir('nova-p10-p04-real-');
+  const dir = makeTmpDir('stelaxis-p10-p04-real-');
   const ledger = new ColabLedgerStore(dir);
   const liveAssignments: RemoteAssignment[] = [];
   const state = {
@@ -2138,7 +2138,7 @@ function createRealP04ColabFixture(opts: RealP04ColabFixtureOpts = {}) {
   };
 
   const provisionerDeps: ProvisionerDeps = {
-    providerId: 'nova.provider-colab',
+    providerId: 'stelaxis.provider-colab',
     pluginRootDir: dir,
     getDistro: () => '',
     getColabPath: () => '',
@@ -2161,7 +2161,7 @@ function createRealP04ColabFixture(opts: RealP04ColabFixtureOpts = {}) {
     runPatchScript: async () => ({ ok: true, degraded: false, summary: 'patched' }),
     orphanReapGraceMs: 0,
     runWslScript: async (_distro, script) => {
-      if (script.includes('NOVA_STATE_EP:')) {
+      if (script.includes('STELAXIS_STATE_EP:')) {
         return { ok: true, exitCode: 0, stdout: '', stderr: '' };
       }
       state.allocCalls += 1;
@@ -2182,14 +2182,14 @@ function createRealP04ColabFixture(opts: RealP04ColabFixtureOpts = {}) {
   const provisioner = new ColabProvisioner(provisionerDeps);
 
   const provider: ComputeProvider & { listPendingAllocations?: () => ReturnType<ColabProvisioner['listPendingAllocations']> } = {
-    id: 'nova.provider-colab',
+    id: 'stelaxis.provider-colab',
     displayName: 'Google Colab (Real P04 Provisioner)',
     getOverview: async (): Promise<ComputeOverview> => {
       const sessions: ComputeSession[] = opts.exposeSessionsOnOverview
         ? ledger.listManaged().map((m) => ({
             id: m.endpoint || m.name,
             name: m.name,
-            providerId: 'nova.provider-colab',
+            providerId: 'stelaxis.provider-colab',
             accountId: m.accountId,
             accountEmail: 'alpha@example.invalid',
             hardware: m.hardware,
@@ -2200,7 +2200,7 @@ function createRealP04ColabFixture(opts: RealP04ColabFixtureOpts = {}) {
           }))
         : [];
       const baseOverview: ComputeOverview = {
-        providerId: 'nova.provider-colab',
+        providerId: 'stelaxis.provider-colab',
         connected: true,
         canMutate: true,
         activeAccountId: 'acct-alpha',
@@ -2826,7 +2826,7 @@ function createRaceComputeProvider(hooks: RaceProviderHooks = {}): RaceProviderS
       spy.acquireCalls += 1;
       const session: ComputeSession = {
         id: `race-sess-${spy.acquireCalls}`,
-        name: req.reuseSession || `nova-comfy-race-${spy.acquireCalls}`,
+        name: req.reuseSession || `stelaxis-comfy-race-${spy.acquireCalls}`,
         providerId: 'mock-race-compute',
         hardware: req.hardware,
         gpuName: req.hardware === 'G4' ? 'NVIDIA RTX PRO 6000' : `NVIDIA ${req.hardware}`,
@@ -3106,7 +3106,7 @@ describe('P10 0028 concurrency, stale-op preemption, tunnel close errors, and UI
       });
       const failedAtStop = h.getRun(runId)!;
       expect(failedAtStop.status).toBe('failed');
-      expect(failedAtStop.session?.name).toBe('nova-comfy-race-1');
+      expect(failedAtStop.session?.name).toBe('stelaxis-comfy-race-1');
       expect(failedAtStop.metrics.forwardUrl).toBeUndefined();
       expect(failedAtStop.metrics.message).toContain('云卡释放失败');
 
@@ -3121,7 +3121,7 @@ describe('P10 0028 concurrency, stale-op preemption, tunnel close errors, and UI
       expect(h.getRun(runId)?.status).toBe('failed');
       expect(h.getRun(runId)?.metrics.message).toContain('云卡释放失败');
       expect(h.getRun(runId)?.metrics.forwardUrl).toBeUndefined();
-      expect(h.getRun(runId)?.session?.name).toBe('nova-comfy-race-1');
+      expect(h.getRun(runId)?.session?.name).toBe('stelaxis-comfy-race-1');
 
       vi.advanceTimersByTime(20 * 60 * 1000);
       await new Promise<void>((r) => setImmediate(r));
@@ -3146,7 +3146,7 @@ describe('P10 0028 concurrency, stale-op preemption, tunnel close errors, and UI
       gateA3.resolve({
         localPort: 8188,
         remotePort: 8188,
-        sessionName: 'nova-comfy-race-1',
+        sessionName: 'stelaxis-comfy-race-1',
         url: 'http://127.0.0.1:8188',
         healthPath: '/system_stats',
         health: 'healthy',
@@ -3410,13 +3410,13 @@ describe('P10 0028 concurrency, stale-op preemption, tunnel close errors, and UI
       released: false,
       tunnelClosed: false,
       sessionPreserved: true,
-      sessionName: 'nova-comfy-race-1',
+      sessionName: 'stelaxis-comfy-race-1',
     });
     expect(String(stopKeepFail.body.error ?? '')).toContain('cannot close local forward 8188');
     expect(compute.releaseCalls).toBe(0);
     const failedKeep = h.getRun(runId)!;
     expect(failedKeep.status).toBe('failed');
-    expect(failedKeep.session?.name).toBe('nova-comfy-race-1');
+    expect(failedKeep.session?.name).toBe('stelaxis-comfy-race-1');
     expect(failedKeep.metrics.forwardUrl).toBeUndefined();
     expect(failedKeep.metrics.autoStopped).toBe(false);
 
@@ -3449,10 +3449,10 @@ describe('P10 0028 concurrency, stale-op preemption, tunnel close errors, and UI
       released: false,
       tunnelClosed: false,
       sessionPreserved: true,
-      sessionName: 'nova-comfy-race-1',
+      sessionName: 'stelaxis-comfy-race-1',
     });
     expect(h.getRun(runId)?.status).toBe('failed');
-    expect(h.getRun(runId)?.session?.name).toBe('nova-comfy-race-1');
+    expect(h.getRun(runId)?.session?.name).toBe('stelaxis-comfy-race-1');
     expect(h.getRun(runId)?.metrics.forwardUrl).toBeUndefined();
 
     // 3. stopSession: true + closePortForward throws + release network error -> 502, ok: false, tunnelClosed: false, released: false, sessionPreserved: true
@@ -3465,10 +3465,10 @@ describe('P10 0028 concurrency, stale-op preemption, tunnel close errors, and UI
       released: false,
       tunnelClosed: false,
       sessionPreserved: true,
-      sessionName: 'nova-comfy-race-1',
+      sessionName: 'stelaxis-comfy-race-1',
     });
     expect(h.getRun(runId)?.status).toBe('failed');
-    expect(h.getRun(runId)?.session?.name).toBe('nova-comfy-race-1');
+    expect(h.getRun(runId)?.session?.name).toBe('stelaxis-comfy-race-1');
 
     // 4. stopSession: true + closePortForward throws + release succeeds -> 502, ok: false, tunnelClosed: false, released: true, session: null
     releaseErrMode = 'none';
@@ -3481,7 +3481,7 @@ describe('P10 0028 concurrency, stale-op preemption, tunnel close errors, and UI
       released: true,
       tunnelClosed: false,
       sessionPreserved: false,
-      sessionName: 'nova-comfy-race-1',
+      sessionName: 'stelaxis-comfy-race-1',
     });
     expect(compute.releaseCalls).toBe(releasesBeforeFinal + 1);
     expect(h.getRun(runId)?.status).toBe('failed');
@@ -3493,7 +3493,7 @@ describe('P10 0028 concurrency, stale-op preemption, tunnel close errors, and UI
     // 1. Direct component tree verification: ComfyRunningPanel + ComfySyncStopModals with restarting=true
     const baseSession: ComputeSession = {
       id: 'ui-sess-1',
-      name: 'nova-comfy-ui-1',
+      name: 'stelaxis-comfy-ui-1',
       providerId: 'mock-race-compute',
       hardware: 'L4',
       gpuName: 'NVIDIA L4',
@@ -3602,7 +3602,7 @@ describe('P10 0028 concurrency, stale-op preemption, tunnel close errors, and UI
     const failedPreservedRun: RunRecord = {
       ...runningRun,
       status: 'failed',
-      metrics: { localPort: 8188, message: '关闭本地隧道失败（云卡 nova-comfy-ui-1 已保留）' },
+      metrics: { localPort: 8188, message: '关闭本地隧道失败（云卡 stelaxis-comfy-ui-1 已保留）' },
     };
     const failedIdle = renderPanelButtons({ run: failedPreservedRun, readyUrl: null, busy: false, restarting: false });
     expect(failedIdle.buttons.find((b) => b.label === '热重启恢复')?.disabled).toBe(false);
@@ -3676,11 +3676,11 @@ describe('P10 0028 concurrency, stale-op preemption, tunnel close errors, and UI
     expect(bridge.toasts.some((t) => t.level === 'error' && t.title.includes('关闭本地隧道失败') && t.title.includes('云卡已保留'))).toBe(true);
     expect(ui.render().readyUrl).toBeNull();
     expect(ui.render().activeRun?.status).toBe('failed');
-    expect(ui.render().activeRun?.session?.name).toBe('nova-comfy-race-1');
+    expect(ui.render().activeRun?.session?.name).toBe('stelaxis-comfy-race-1');
     expect(ui.render().showRunningPanel).toBe(true);
 
     // Stale SSE comfyui.ready while run is failed MUST NOT turn readyUrl green
-    h.emitEvent({ type: 'comfyui.ready', runId, localUrl: 'http://127.0.0.1:8188', sessionName: 'nova-comfy-race-1' });
+    h.emitEvent({ type: 'comfyui.ready', runId, localUrl: 'http://127.0.0.1:8188', sessionName: 'stelaxis-comfy-race-1' });
     await ui.flush();
     expect(ui.render().readyUrl).toBeNull();
 
@@ -3766,7 +3766,7 @@ describe('P10 0028 concurrency, stale-op preemption, tunnel close errors, and UI
     expect(h1.getRun(run1Id)?.status).toBe('failed');
     expect(h1.getRun(run1Id)?.metrics.message).toContain('云卡释放失败');
     expect(h1.getRun(run1Id)?.metrics.message).not.toContain('已切换至新的 ComfyUI 会话');
-    expect(h1.getRun(run1Id)?.session?.name).toBe('nova-comfy-race-1');
+    expect(h1.getRun(run1Id)?.session?.name).toBe('stelaxis-comfy-race-1');
     expect(h1.ctx.runs.listRuns({ kind: 'comfyui', pluginId: PLUGIN_ID, limit: 20 }).length).toBe(runCountBeforeRace);
 
     // 2. Unknown runId stop({ runId: 'some-other-run' }) during in-flight restartService(run2Id) MUST return 404 with zero state mutation (0029 ownership invariant)
@@ -3987,7 +3987,7 @@ describe('P10 0029 cross-run ownership guard, stale request isolation, and front
       warmCompute.sessions.push(warmRuns.sessionA, warmRuns.sessionB);
       hWarm.ctx.runs.createRun({
         id: 'trainer-foreign-1',
-        pluginId: 'nova.trainer-studio',
+        pluginId: 'stelaxis.trainer-studio',
         kind: 'train',
         title: 'Foreign Trainer Run',
         status: 'running',
@@ -4545,7 +4545,7 @@ describe('P10 0030 strict control target validation, tunnelClosePending retry & 
     const NON_OBJECT_BODIES: readonly unknown[] = [null, [], 'run-B', 123, true];
     const NON_BOOL_STOP_SESSIONS: readonly unknown[] = ['true', 'false', 1, 0, null, {}, []];
 
-    const assetRoot = makeTmpDir('nova-p10-0030-assets-');
+    const assetRoot = makeTmpDir('stelaxis-p10-0030-assets-');
     const wfDir = path.join(assetRoot, 'workflows');
     const outDir = path.join(assetRoot, 'output');
     fs.mkdirSync(path.join(outDir, 'job_a'), { recursive: true });
@@ -4595,7 +4595,7 @@ describe('P10 0030 strict control target validation, tunnelClosePending retry & 
       });
       h.ctx.runs.createRun({
         id: 'trainer-foreign-0030',
-        pluginId: 'nova.trainer-studio',
+        pluginId: 'stelaxis.trainer-studio',
         kind: 'train',
         title: 'Foreign Trainer',
         status: 'running',

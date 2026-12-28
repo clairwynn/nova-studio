@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createNovaServer, type NovaServerContext } from '../src/app.js';
+import { createStelaxisServer, type StelaxisServerContext } from '../src/app.js';
 
 interface FixtureZip { addFile(name: string, content: Buffer): void; toBuffer(): Buffer; }
 const AdmZip = createRequire(new URL('../../../packages/core/package.json', import.meta.url))('adm-zip') as new () => FixtureZip;
@@ -11,7 +11,7 @@ const scope = 'ext.p19-fixture';
 const secret = 'local-fixture-private-value';
 const writtenByCandidate = 'local-fixture-private-candidate';
 const host = { host: '127.0.0.1:8675' };
-const fixtureKey = Symbol.for('nova.test.p19-upgrade');
+const fixtureKey = Symbol.for('stelaxis.test.p19-upgrade');
 const globalFixture = globalThis as Record<symbol, unknown>;
 
 interface Deferred { promise: Promise<void>; resolve: () => void; }
@@ -65,7 +65,7 @@ function makeArchive(version: string, settingsSchemaVersion: number, opts: {
   };
   const server = `
     import { runtimeVersion } from './status.mjs';
-    const state = globalThis[Symbol.for('nova.test.p19-upgrade')];
+    const state = globalThis[Symbol.for('stelaxis.test.p19-upgrade')];
     state.loads.push(${v});
     export default {
       onMigrateSettings(from, to, current) {
@@ -95,13 +95,13 @@ function makeArchive(version: string, settingsSchemaVersion: number, opts: {
     };
   `;
   const zip = new AdmZip();
-  zip.addFile('nova.plugin.json', Buffer.from(JSON.stringify(manifest)));
+  zip.addFile('stelaxis.plugin.json', Buffer.from(JSON.stringify(manifest)));
   zip.addFile('dist/server.mjs', Buffer.from(server));
   zip.addFile('dist/status.mjs', Buffer.from('export const runtimeVersion = ' + v + ';'));
   return zip.toBuffer();
 }
 
-const servers: NovaServerContext[] = [];
+const servers: StelaxisServerContext[] = [];
 const temps: string[] = [];
 
 afterEach(async () => {
@@ -110,7 +110,7 @@ afterEach(async () => {
   delete globalFixture[fixtureKey];
   while (temps.length) {
     const root = temps.pop()!;
-    if (path.dirname(root) !== path.resolve(os.tmpdir()) || !path.basename(root).startsWith('nova-p19-upgrade-')) {
+    if (path.dirname(root) !== path.resolve(os.tmpdir()) || !path.basename(root).startsWith('stelaxis-p19-upgrade-')) {
       throw new Error('unexpected test directory');
     }
     fs.rmSync(root, { recursive: true, force: true });
@@ -118,14 +118,14 @@ afterEach(async () => {
 });
 
 async function boot(computeAlias?: string) {
-  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-p19-upgrade-'));
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-p19-upgrade-'));
   temps.push(rootDir);
   const dataDir = path.join(rootDir, 'data');
   const userPluginsDir = path.join(dataDir, 'user-plugins');
   const options = { rootDir, dataDir, userPluginsDir };
   const counters: Counters = { loads: [], starts: [], stops: [], seenSettings: [], migrations: [], entered: deferred(), release: deferred(), replayStartupWrites: true };
   globalFixture[fixtureKey] = counters;
-  const context = await createNovaServer(options);
+  const context = await createStelaxisServer(options);
   servers.push(context);
   expect((await upload(context, makeArchive('1.0.0', 1, { computeAlias }), false)).statusCode).toBe(200);
   context.db.setSetting(scope, 'privateValue', secret, true);
@@ -137,7 +137,7 @@ async function boot(computeAlias?: string) {
   return { context, counters, options };
 }
 
-function upload(ctx: NovaServerContext, zip: Buffer, guarded = true) {
+function upload(ctx: StelaxisServerContext, zip: Buffer, guarded = true) {
   const query = guarded ? '?expectedPluginId=' + scope + '&expectedVersion=1.0.0' : '';
   return ctx.app.inject({
     method: 'POST', url: '/api/core/plugins/install-zip' + query,
@@ -145,7 +145,7 @@ function upload(ctx: NovaServerContext, zip: Buffer, guarded = true) {
   });
 }
 
-function getVersion(ctx: NovaServerContext) {
+function getVersion(ctx: StelaxisServerContext) {
   return ctx.app.inject({ method: 'GET', url: '/api/plugins/' + scope + '/version', headers: host });
 }
 
@@ -157,10 +157,10 @@ function assertOnlyInstalledAndActive(userPluginsDir: string): void {
 }
 
 function diskVersion(userPluginsDir: string): string {
-  return (JSON.parse(fs.readFileSync(path.join(userPluginsDir, scope, 'nova.plugin.json'), 'utf8')) as { version: string }).version;
+  return (JSON.parse(fs.readFileSync(path.join(userPluginsDir, scope, 'stelaxis.plugin.json'), 'utf8')) as { version: string }).version;
 }
 
-function assertPrivateConfig(ctx: NovaServerContext, version: number, expectedPlain: string): void {
+function assertPrivateConfig(ctx: StelaxisServerContext, version: number, expectedPlain: string): void {
   expect(ctx.db.getScopeSchemaVersion(scope)).toBe(version);
   expect(ctx.db.getSetting(scope, 'plain')).toBe(expectedPlain);
   expect(ctx.db.getSetting(scope, 'privateValue')).toBe(secret);
@@ -210,7 +210,7 @@ describe('P19 real ZIP upgrade and rollback', () => {
     await servers.pop()!.close();
     expect(fs.readdirSync(options.userPluginsDir)).toEqual([scope]);
     counters.replayStartupWrites = false;
-    const reopened = await createNovaServer(options);
+    const reopened = await createStelaxisServer(options);
     servers.push(reopened);
     await reopened.plugins.discoverAndLoadAll();
     expect((await getVersion(reopened)).json()).toEqual({ version: '1.0.0', plain: 'original' });
@@ -282,7 +282,7 @@ describe('P19 real ZIP upgrade and rollback', () => {
     expect(diskVersion(options.userPluginsDir)).toBe('2.0.0');
     assertOnlyInstalledAndActive(options.userPluginsDir);
     await servers.pop()!.close();
-    const reopened = await createNovaServer(options);
+    const reopened = await createStelaxisServer(options);
     servers.push(reopened);
     await reopened.plugins.discoverAndLoadAll();
     assertPrivateConfig(reopened, 2, 'migrated');
@@ -342,7 +342,7 @@ describe('P19 real ZIP upgrade and rollback', () => {
     expect(chained.json()).toMatchObject({ code: 'PLUGIN_UPGRADE_PENDING_ENABLE' });
     await servers.pop()!.close();
 
-    const reopened = await createNovaServer(options);
+    const reopened = await createStelaxisServer(options);
     servers.push(reopened);
     await reopened.plugins.discoverAndLoadAll();
     expect(reopened.plugins.getPlugin(scope)).toMatchObject({ enabled: false, status: 'disabled', manifest: { version: '2.0.0' } });
@@ -370,7 +370,7 @@ describe('P19 real ZIP upgrade and rollback', () => {
     await servers.pop()!.close();
 
     counters.replayStartupWrites = false;
-    const old = await createNovaServer(options);
+    const old = await createStelaxisServer(options);
     servers.push(old);
     await old.plugins.discoverAndLoadAll();
     await old.plugins.enablePlugin(scope);
@@ -431,7 +431,7 @@ describe('P19 real ZIP upgrade and rollback', () => {
     });
     create('p19-correct-compute', alias, 'ext.unknown-engine');
     create('p19-wrong-engine-kind', 'ext.unknown-compute', alias);
-    const uninstall = (ctx: NovaServerContext) => ctx.app.inject({
+    const uninstall = (ctx: StelaxisServerContext) => ctx.app.inject({
       method: 'POST', url: '/api/core/plugins/' + scope + '/uninstall', headers: host, payload: {},
     });
     for (const response of [await upload(context, makeArchive('2.0.0', 2)), await uninstall(context)]) {
@@ -446,7 +446,7 @@ describe('P19 real ZIP upgrade and rollback', () => {
     // Legacy force-disable is explicit. It must not erase ownership while this run is still active.
     await context.plugins.disablePlugin(scope, { force: true });
     await servers.pop()!.close();
-    const reopened = await createNovaServer(options);
+    const reopened = await createStelaxisServer(options);
     servers.push(reopened);
     await reopened.plugins.discoverAndLoadAll();
     expect(reopened.registry.getComputeProvider(alias)).toBeNull();

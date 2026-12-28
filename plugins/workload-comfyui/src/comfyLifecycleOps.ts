@@ -1,4 +1,4 @@
-import type { ComputeProvider, ComputeSession, PluginContext, RunRecord } from '@nova/plugin-sdk';
+import type { ComputeProvider, ComputeSession, PluginContext, RunRecord } from '@stelaxis/plugin-sdk';
 import { classifyReleaseFailureStatus } from './comfyProviderInspect.js';
 import { buildStartComfyScript } from './comfyScripts.js';
 import {

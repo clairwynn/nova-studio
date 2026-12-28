@@ -1,4 +1,4 @@
-import type { RunRecord } from '@nova/plugin-sdk';
+import type { RunRecord } from '@stelaxis/plugin-sdk';
 import { isTerminalOrCancelledRunStatus, readLocalRun } from './runLookup.js';
 import type { WorkflowSchedulerOptions } from './scheduler.js';
 import type { WorkflowQueueItem } from './types.js';

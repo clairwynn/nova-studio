@@ -35,34 +35,23 @@ export function isProtectedGpu(hardware?: string, gpuName?: string): boolean {
   return hw.toUpperCase() === 'G4' || PROTECTED_GPU_RE.test(hw) || PROTECTED_GPU_RE.test(name);
 }
 
-/**
- * Zero-data-loss auto-stop guard (P15 fail-closed):
- * - Protected G4 / RTX PRO 6000 instances are NEVER auto-stopped or released.
- * - On user cancel, honors explicit `stopSessionOnCancel` for non-protected GPUs
- *   (caller-side cancel routes & finishCancelledRun also guard reused sessions).
- * - On normal/graceful finish, never auto-stop when `!autoStop`, `reused`, or protected GPU.
- * - When either `deliveryVerified` or `archivedAllRequiredTargets` is present on `input`,
- *   strictly requires BOTH `deliveryVerified === true && archivedAllRequiredTargets === true`
- *   (fail-closed when either is false or undefined).
- * - When neither P15 gate field is present, preserves legacy `downloadedLocal || syncedDrive`.
- */
+const verifiedTier = (hardware?: string) => /^(?:T4|L4|A100|H100|V5E1|V6E1|CPU)$/i.test(hardware ?? '');
+
+/** Automatic release requires two independent receipts from the delivery transaction. */
 export function shouldAutoStopAfterFinish(input: AutoStopDecisionInput): boolean {
-  if (isProtectedGpu(input.hardware, input.gpuName)) return false;
-  if (input.cancelledByUser) return Boolean(input.stopSessionOnCancel);
-  if (!input.autoStop || input.reused) return false;
-  const hasStrictDeliveryGates =
-    'deliveryVerified' in input || 'archivedAllRequiredTargets' in input;
-  if (hasStrictDeliveryGates) {
-    return input.deliveryVerified === true && input.archivedAllRequiredTargets === true;
-  }
-  return Boolean(input.downloadedLocal || input.syncedDrive);
+  if (input.reused !== false || !verifiedTier(input.hardware) || isProtectedGpu(input.hardware, input.gpuName)) return false;
+  if (input.cancelledByUser !== false) return false;
+  return input.autoStop === true && input.deliveryVerified === true && input.archivedAllRequiredTargets === true;
 }
 
-/** Never auto-release protected G4 or reused sessions on pre-launch failure. */
+/** A distinct action after an explicit stop confirmation. */
+export function shouldReleaseOnExplicitStop(input: Omit<PrelaunchReleaseDecisionInput, "trainingLaunched" | "autoStop">): boolean {
+  return input.cancelledByUser === true && input.stopSessionOnCancel === true
+    && input.reused === false && verifiedTier(input.hardware) && !isProtectedGpu(input.hardware, input.gpuName);
+}
+
 export function shouldReleaseOnPrelaunchFailure(input: PrelaunchReleaseDecisionInput): boolean {
-  if (isProtectedGpu(input.hardware, input.gpuName)) return false;
-  if (input.cancelledByUser) return Boolean(input.stopSessionOnCancel);
-  return Boolean(!input.reused && !input.trainingLaunched && input.autoStop);
+  return shouldReleaseOnExplicitStop(input);
 }
 
 /** Requires at least one extracted file (`fileCount > 0`) to count as valid download. */
@@ -79,7 +68,7 @@ export function sanitizeJobName(raw: string | undefined, fallback: string): stri
     .replace(/\.{2,}/g, '_')
     .slice(0, 64);
   if (cleaned) return cleaned;
-  return fallback.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64) || 'nova_run';
+  return fallback.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64) || 'stelaxis_run';
 }
 
 /** Confines localOutputDir strictly inside outputRoot (blocks path traversal). */

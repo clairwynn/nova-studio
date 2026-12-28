@@ -1,5 +1,5 @@
-import type { CoreCapabilityRegistry } from '@nova/core';
-import type { ComputeOverview } from '@nova/plugin-sdk';
+import type { CoreCapabilityRegistry } from '@stelaxis/core';
+import type { ComputeOverview } from '@stelaxis/plugin-sdk';
 
 const DASHBOARD_READ_TIMEOUT_MS = 800;
 const BALANCE_MAX_AGE_MS = 5 * 60_000;

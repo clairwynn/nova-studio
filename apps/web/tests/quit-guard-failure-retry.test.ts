@@ -1,4 +1,4 @@
-import type { ComputeSession } from '@nova/plugin-sdk';
+import type { ComputeSession } from '@stelaxis/plugin-sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 type Cleanup = () => void;
@@ -78,7 +78,7 @@ const mocks = vi.hoisted(() => {
 
 vi.mock('react', () => ({ default: {}, useState: mocks.useState, useRef: mocks.useRef, useEffect: mocks.useEffect }));
 vi.mock('lucide-react', () => ({ AlertTriangle: 'AlertTriangle', ShieldCheck: 'ShieldCheck', Shield: 'Shield' }));
-vi.mock('@nova/ui', () => ({ Modal: 'Modal', Button: 'Button', Badge: 'Badge' }));
+vi.mock('@stelaxis/ui', () => ({ Modal: 'Modal', Button: 'Button', Badge: 'Badge' }));
 vi.mock('../src/lib/eventStream.js', () => ({ useEventStream: () => ({ subscribe: () => () => {} }) }));
 vi.mock('../src/lib/toast.js', () => ({ useToast: () => ({ toast: mocks.toast }) }));
 vi.mock('../src/lib/api.js', () => ({ apiFetch: mocks.apiFetch }));

@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type { ModelAssetSource } from '@nova/plugin-sdk';
+import type { ModelAssetSource } from '@stelaxis/plugin-sdk';
 import {
   HF_MIRROR_ENDPOINT,
   type CheckAccessResponse,

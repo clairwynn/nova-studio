@@ -1,15 +1,15 @@
 .sidebar-visitor {
-  --nova-visitor-fur: #fdfcff;
-  --nova-visitor-outline: #756984;
-  --nova-visitor-fur-shadow: #f4eef8;
-  --nova-visitor-inner-ear: #f1ccdb;
-  --nova-visitor-blush: #f4bdce;
-  --nova-visitor-eye: #393142;
-  --nova-visitor-highlight: #fff;
-  --nova-visitor-wink: #44394d;
-  --nova-visitor-nose: #b17491;
-  --nova-visitor-mouth: #5d4b63;
-  --nova-visitor-paw-line: #aa91aa;
+  --stelaxis-visitor-fur: #fdfcff;
+  --stelaxis-visitor-outline: #756984;
+  --stelaxis-visitor-fur-shadow: #f4eef8;
+  --stelaxis-visitor-inner-ear: #f1ccdb;
+  --stelaxis-visitor-blush: #f4bdce;
+  --stelaxis-visitor-eye: #393142;
+  --stelaxis-visitor-highlight: #fff;
+  --stelaxis-visitor-wink: #44394d;
+  --stelaxis-visitor-nose: #b17491;
+  --stelaxis-visitor-mouth: #5d4b63;
+  --stelaxis-visitor-paw-line: #aa91aa;
 
   display: grid;
   grid-template-columns: 63px max-content;
@@ -32,54 +32,54 @@
   position: absolute;
   inset: auto 2px 1px 2px;
   height: 1px;
-  background: linear-gradient(90deg, transparent, var(--nova-border-strong) 27% 74%, transparent);
+  background: linear-gradient(90deg, transparent, var(--stelaxis-border-strong) 27% 74%, transparent);
   content: "";
-  animation: nova-sidebar-visitor-ledge 4s both;
+  animation: stelaxis-sidebar-visitor-ledge 4s both;
 }
 
 .sidebar-visitor__cat {
   display: block;
   width: 63px;
   height: 51px;
-  animation: nova-sidebar-visitor-peek 4s both;
+  animation: stelaxis-sidebar-visitor-peek 4s both;
 }
 
 .sidebar-visitor__fur {
-  fill: var(--nova-visitor-fur);
-  stroke: var(--nova-visitor-outline);
+  fill: var(--stelaxis-visitor-fur);
+  stroke: var(--stelaxis-visitor-outline);
   stroke-width: 1.15;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
 .sidebar-visitor__star {
-  fill: var(--nova-accent);
+  fill: var(--stelaxis-accent);
   opacity: .76;
 }
 
 .sidebar-visitor__eye-open {
   opacity: 0;
-  animation: nova-sidebar-visitor-open-eye 4s step-end both;
+  animation: stelaxis-sidebar-visitor-open-eye 4s step-end both;
 }
 
 .sidebar-visitor__eye-wink {
-  animation: nova-sidebar-visitor-wink 4s step-end both;
+  animation: stelaxis-sidebar-visitor-wink 4s step-end both;
 }
 
 .sidebar-visitor__copy {
   position: relative;
   margin-top: 4px;
   padding: 6px;
-  border: 1px solid var(--nova-border);
+  border: 1px solid var(--stelaxis-border);
   border-radius: 9px;
-  background: var(--nova-surface-elevated);
-  box-shadow: var(--nova-shadow-sm);
-  color: var(--nova-text-secondary);
+  background: var(--stelaxis-surface-elevated);
+  box-shadow: var(--stelaxis-shadow-sm);
+  color: var(--stelaxis-text-secondary);
   font-size: 11px;
   font-weight: 500;
   line-height: 1.3;
   white-space: nowrap;
-  animation: nova-sidebar-visitor-speech 4s both;
+  animation: stelaxis-sidebar-visitor-speech 4s both;
 }
 
 .sidebar-visitor__copy::before {
@@ -89,13 +89,13 @@
   width: 6px;
   height: 6px;
   transform: rotate(45deg);
-  border-bottom: 1px solid var(--nova-border);
-  border-left: 1px solid var(--nova-border);
+  border-bottom: 1px solid var(--stelaxis-border);
+  border-left: 1px solid var(--stelaxis-border);
   background: inherit;
   content: "";
 }
 
-@keyframes nova-sidebar-visitor-peek {
+@keyframes stelaxis-sidebar-visitor-peek {
   0% {
     opacity: 0;
     transform: translateY(48px);
@@ -117,23 +117,23 @@
   }
 }
 
-@keyframes nova-sidebar-visitor-speech {
+@keyframes stelaxis-sidebar-visitor-speech {
   0%, 9% { opacity: 0; transform: translateY(3px); }
   17%, 81% { opacity: 1; transform: translateY(0); }
   94%, 100% { opacity: 0; transform: translateY(3px); }
 }
 
-@keyframes nova-sidebar-visitor-ledge {
+@keyframes stelaxis-sidebar-visitor-ledge {
   0%, 100% { opacity: 0; }
   11%, 85% { opacity: 1; }
 }
 
-@keyframes nova-sidebar-visitor-open-eye {
+@keyframes stelaxis-sidebar-visitor-open-eye {
   0%, 38%, 100% { opacity: 1; }
   29% { opacity: 0; }
 }
 
-@keyframes nova-sidebar-visitor-wink {
+@keyframes stelaxis-sidebar-visitor-wink {
   0%, 38%, 100% { opacity: 0; }
   29% { opacity: 1; }
 }
@@ -146,4 +146,13 @@
   .sidebar-visitor__copy {
     animation: none;
   }
+}
+
+.dark .sidebar-visitor {
+  --stelaxis-visitor-fur: #e5e3f4;
+  --stelaxis-visitor-outline: #918aa8;
+  --stelaxis-visitor-fur-shadow: #c7c3e0;
+  --stelaxis-visitor-inner-ear: #ecb3cc;
+  --stelaxis-visitor-blush: #f1a9c5;
+  --stelaxis-visitor-paw-line: #9086ac;
 }

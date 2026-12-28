@@ -1,7 +1,7 @@
 import {
   TrainingDiagnosticPatchSchema, type ModelProfile, type TrainingDiagnostic,
   type TrainingDiagnosticCode, type TrainingDiagnosticInput, type TrainingDiagnosticPatch, type TrainingLossPoint,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 
 const CUDA_OOM = /cuda(?: error:)?\s+(?:out of memory|oom)|torch\.cuda\.OutOfMemoryError|cud[an][\w_]*_status_alloc_failed|cublas_status_alloc_failed/i;
 const GENERIC_OOM = /\bOutOfMemoryError\b|\boom[\s_-]*killer\b/i;

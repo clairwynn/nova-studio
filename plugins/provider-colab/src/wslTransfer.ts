@@ -2,59 +2,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { TransferOptions } from '@nova/plugin-sdk';
+import type { TransferOptions } from '@stelaxis/plugin-sdk';
 import { buildColabCmdSnippet, runWslScript, shellQuote, winPathToWsl } from './wslTransport.js';
-
-export const CHUNK_SIZE_BYTES = 12 * 1024 * 1024; // 12 MiB
-
-export async function sha256File(filePath: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash('sha256');
-    const rs = fs.createReadStream(filePath);
-    rs.on('error', reject);
-    rs.on('data', (chunk) => hash.update(chunk));
-    rs.on('end', () => resolve(hash.digest('hex')));
-  });
-}
-
-export function buildRemoteSha256VerifyCmd(expectedSha: string, remotePath: string): string {
-  return `printf '%s  %s\\n' ${shellQuote(expectedSha)} ${shellQuote(remotePath)} | sha256sum -c -`;
-}
-
-export function buildColabUploadCommand(sessionName: string, wslSrc: string, remotePath: string): string {
-  return `"\${COLAB_CMD[@]}" upload -s ${shellQuote(sessionName)} ${shellQuote(wslSrc)} ${shellQuote(remotePath)}`;
-}
-
-export function buildColabDownloadCommand(sessionName: string, remotePath: string, wslDest: string): string {
-  return `"\${COLAB_CMD[@]}" download -s ${shellQuote(sessionName)} ${shellQuote(remotePath)} ${shellQuote(wslDest)}`;
-}
-
-function readExactSync(fd: number, buf: Buffer, offset: number, length: number, position: number): number {
-  let total = 0;
-  while (total < length) {
-    const n = fs.readSync(fd, buf, offset + total, length - total, position + total);
-    if (n === 0) break;
-    total += n;
-  }
-  return total;
-}
-
-function renameWithRetrySync(src: string, dst: string): void {
-  const retryable = new Set(['EPERM', 'EACCES', 'EBUSY']);
-  let lastErr: unknown = null;
-  for (let i = 0; i < 5; i++) {
-    try {
-      fs.renameSync(src, dst);
-      return;
-    } catch (err) {
-      lastErr = err;
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (!code || !retryable.has(code) || i === 4) break;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (i + 1));
-    }
-  }
-  throw lastErr;
-}
+import {
+  appendFileToStream, buildColabDownloadCommand, buildColabUploadCommand, buildRemoteSha256VerifyCmd,
+  CHUNK_SIZE_BYTES, closeStreamQuietly, readExactSync, renameWithRetrySync, sha256File,
+} from './transferFiles.js';
+export {
+  CHUNK_SIZE_BYTES, sha256File, buildRemoteSha256VerifyCmd, buildColabUploadCommand, buildColabDownloadCommand,
+} from './transferFiles.js';
 
 export async function uploadFileSmart(opts: {
   distro: string;
@@ -95,7 +51,7 @@ export async function uploadFileSmart(opts: {
 
   const totalChunks = Math.ceil(stat.size / CHUNK_SIZE_BYTES);
   const transferId = crypto.randomBytes(4).toString('hex');
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `nova-up-${transferId}-`));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `stelaxis-up-${transferId}-`));
   try {
     const fd = fs.openSync(opts.localPath, 'r');
     try {
@@ -174,19 +130,19 @@ export async function downloadFileSmart(opts: {
     `set -euo pipefail
 SZ=$(stat -c%s ${shellQuote(opts.remotePath)})
 SHA=$(sha256sum ${shellQuote(opts.remotePath)} | awk '{print $1}')
-echo "NOVA_META:$SZ:$SHA"
+echo "STELAXIS_META:$SZ:$SHA"
 if [ "$SZ" -gt ${CHUNK_SIZE_BYTES} ]; then
   split -b ${CHUNK_SIZE_BYTES} -d -a 4 ${shellQuote(opts.remotePath)} /content/_dl_${transferId}_
-  ls -1 /content/_dl_${transferId}_* | wc -l | awk '{print "NOVA_PARTS:"$1}'
+  ls -1 /content/_dl_${transferId}_* | wc -l | awk '{print "STELAXIS_PARTS:"$1}'
 else
-  echo "NOVA_PARTS:1"
+  echo "STELAXIS_PARTS:1"
 fi`,
     180_000,
   );
   if (!prep.ok) throw new Error(`远端文件切片失败：${prep.error || ''}`);
   const out = prep.stdout || '';
-  const metaMatch = out.match(/NOVA_META:(\d+):([0-9a-f]{64})/i);
-  const partsMatch = out.match(/NOVA_PARTS:(\d+)/);
+  const metaMatch = out.match(/STELAXIS_META:(\d+):([0-9a-f]{64})/i);
+  const partsMatch = out.match(/STELAXIS_PARTS:(\d+)/);
   if (!metaMatch || !partsMatch) throw new Error('无法解析远端文件元信息');
 
   const totalBytes = Number(metaMatch[1]);
@@ -220,7 +176,7 @@ fi`,
     }
   }
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `nova-dl-${transferId}-`));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `stelaxis-dl-${transferId}-`));
   const tmpJoined = `${opts.localPath}.part-${transferId}`;
   const outStream = fs.createWriteStream(tmpJoined);
   let streamErr: Error | null = null;
@@ -280,42 +236,4 @@ fi`,
     fs.rmSync(tmpDir, { recursive: true, force: true });
     await opts.runRemoteBash(`rm -f /content/_dl_${transferId}_*`, 30_000, true).catch(() => {});
   }
-}
-
-function closeStreamQuietly(stream: fs.WriteStream): Promise<void> {
-  return new Promise((resolve) => {
-    if (stream.closed || stream.destroyed) return resolve();
-    const timer = setTimeout(resolve, 1_500);
-    stream.once('close', () => {
-      clearTimeout(timer);
-      resolve();
-    });
-    stream.destroy();
-  });
-}
-
-function appendFileToStream(
-  srcPath: string,
-  dest: fs.WriteStream,
-  getErr: () => Error | null,
-): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const existingErr = getErr();
-    if (existingErr) return reject(existingErr);
-    const rs = fs.createReadStream(srcPath);
-    const onDestErr = (e: Error) => {
-      rs.destroy();
-      reject(e);
-    };
-    dest.once('error', onDestErr);
-    rs.on('error', (e) => {
-      dest.off('error', onDestErr);
-      reject(e);
-    });
-    rs.on('end', () => {
-      dest.off('error', onDestErr);
-      resolve();
-    });
-    rs.pipe(dest, { end: false });
-  });
 }

@@ -1,0 +1,39 @@
+{
+  "id": "stelaxis.dataset-studio",
+  "name": "数据集",
+  "version": "2.0.0",
+  "apiVersion": "3",
+  "category": "dataset",
+  "description": "管理本机素材、标注、重复图片与数据质量",
+  "author": "Stelaxis",
+  "entry": {
+    "server": "./dist/server.mjs",
+    "client": "./dist/client.mjs"
+  },
+  "contributes": {
+    "group": "training",
+    "spotlight": { "datasetList": "/list" },
+    "navItems": [
+      {
+        "id": "datasets",
+        "label": "数据集",
+        "description": "本机联接、压缩包导入与图文标注",
+        "path": "/p/stelaxis.dataset-studio",
+        "icon": "Images",
+        "order": 20,
+        "section": "assets"
+      }
+    ],
+    "topbarWidget": false,
+    "settings": [
+      {
+        "key": "datasetsDir",
+        "label": "自定义数据集根目录",
+        "description": "留空则使用默认 data/datasets",
+        "type": "folder",
+        "placeholder": "默认 data/datasets"
+      }
+    ]
+  },
+  "permissions": ["fs.datasets", "fs.external"]
+}

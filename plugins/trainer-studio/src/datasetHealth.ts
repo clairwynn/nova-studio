@@ -3,7 +3,7 @@ import type {
   ModelProfile,
   TrainingEngine,
   TrainingRecipe,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { recipeToSyntheticProfile } from './requestSchemas.js';
 
 export interface DatasetHealthSummary {

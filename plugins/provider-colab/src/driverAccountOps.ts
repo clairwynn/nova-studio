@@ -1,5 +1,6 @@
-import type { ComputeOverview, ComputeSession, GpuTier, PortForwardInfo } from '@nova/plugin-sdk';
+import type { ComputeOverview, ComputeSession, GpuTier, PortForwardInfo } from '@stelaxis/plugin-sdk';
 import type { AccountRoutingResult } from './accountRouter.js';
+import { sumAccountValues } from './balances.js';
 import type { KeyringSlotStatus, SavedAccountMeta } from './accountStore.js';
 import type { AutoSelectAccountOptions, AutoSelectAccountResult, SelectBestAccountForTierOptions } from './driverPool.js';
 import type { SwitchImpactPreview } from './driverTypes.js';
@@ -77,8 +78,6 @@ export async function buildFreshComputeOverview(deps: {
   const usage = deps.forceRefresh ? await deps.refreshUsage() : { ...deps.buildUsageSnapshot(), sessionsFresh: false };
   const { accounts, sessions, sessionsFresh } = usage;
   const activeAcc = accounts.find((a) => a.active);
-  const knownBalances = accounts.map((a) => a.balanceCu).filter((v): v is number => typeof v === 'number');
-  const knownRates = accounts.map((a) => a.burnRateCuPerHour).filter((v): v is number => typeof v === 'number');
   return {
     providerId: deps.providerId,
     connected: true,
@@ -89,8 +88,8 @@ export async function buildFreshComputeOverview(deps: {
     accounts,
     sessions,
     forwards: deps.listTunnels(),
-    totalBalanceCu: knownBalances.length > 0 ? Math.round(knownBalances.reduce((a, b) => a + b, 0) * 10) / 10 : null,
-    totalBurnRateCuPerHour: knownRates.length > 0 ? Math.round(knownRates.reduce((a, b) => a + b, 0) * 100) / 100 : null,
+    totalBalanceCu: sumAccountValues(accounts, 'balanceCu'),
+    totalBurnRateCuPerHour: sumAccountValues(accounts, 'burnRateCuPerHour'),
   };
 }
 

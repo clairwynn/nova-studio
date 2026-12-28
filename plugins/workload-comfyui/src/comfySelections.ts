@@ -5,12 +5,12 @@ import path from 'node:path';
 import {
   ModelAssetSourceSchema, StorageFavoriteIdSchema, StorageFavoriteIdentitySchema, type ComputeProvider, type ComputeSession,
   type ModelAssetSource, type PluginContext, type RunRecord, type StorageCloudProvider,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { resolveLocalLoraFile } from './localDesktopReader.js';
 import { buildRemoteLoraPath, validateHttpsRepoUrl } from './helpers.js';
 import { parseDeliverySelection, type ComfyLinkedSelection, type ComfySelectionPreview, type DeliverySelection } from './comfySelectionTypes.js';
 
-export const TRAINER_PLUGIN_ID = 'nova.trainer-studio';
+export const TRAINER_PLUGIN_ID = 'stelaxis.trainer-studio';
 const COMFY_MODELS_DIR = '/content/ComfyUI/models';
 const SHA = /^[a-f0-9]{64}$/i;
 const SAFE_MODEL_FILE = /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,175}\.(?:safetensors|ckpt|pt|pth|bin|gguf)$/i;
@@ -71,16 +71,16 @@ function existingOwnedFile(root: string, filename: string): string {
 }
 
 function resolveDelivery(ctx: PluginContext, outputRoot: string, selection: DeliverySelection): VerifiedDelivery {
-  if (!getTrainerWorkload(ctx)) throw new Error('炼丹插件未启用，请清除原交付选择');
+  if (!getTrainerWorkload(ctx)) throw new Error('训练插件未启用，请清除原交付选择');
   const run = ctx.runs.getRun(selection.runId);
   const state = run && deliveryState(run);
   if (!run || !state || typeof state.manifestSha256 !== 'string' || !SHA.test(state.manifestSha256)
-    || typeof run.metrics.localOutputPath !== 'string') throw new Error('这次炼丹交付未通过核验或已不可用');
+    || typeof run.metrics.localOutputPath !== 'string') throw new Error('这次训练交付未通过核验或已不可用');
   const choices = readDeliveryChoices(run, outputRoot);
   const selected = selection.index !== undefined
     ? choices.find((item) => item.index === selection.index)
     : choices.find((item) => item.primary) ?? (choices.length === 1 ? choices[0] : undefined);
-  if (!selected) throw new Error('未找到指定的交付权重，请返回炼丹重新选择');
+  if (!selected) throw new Error('未找到指定的交付权重，请返回训练重新选择');
   try {
     const root = fs.realpathSync(outputRoot);
     const out = fs.realpathSync(run.metrics.localOutputPath);
@@ -125,9 +125,9 @@ async function verifyBytes(filename: string, delivery: VerifiedDelivery, signal?
 export async function prepareDeliveredLora(ctx: PluginContext, outputRoot: string, selection: DeliverySelection, signal?: AbortSignal): Promise<PreparedDelivery> {
   const delivery = resolveDelivery(ctx, outputRoot, selection);
   const temp = fs.realpathSync(os.tmpdir());
-  const scratch = fs.mkdtempSync(path.join(temp, 'nova-comfy-handoff-'));
+  const scratch = fs.mkdtempSync(path.join(temp, 'stelaxis-comfy-handoff-'));
   const dispose = () => {
-    if (path.dirname(scratch) === temp && path.basename(scratch).startsWith('nova-comfy-handoff-')) {
+    if (path.dirname(scratch) === temp && path.basename(scratch).startsWith('stelaxis-comfy-handoff-')) {
       try { fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 2 }); } catch { /* owned cache cleanup */ }
     }
   };
@@ -225,7 +225,7 @@ export async function refreshFavoriteSelection(ctx: PluginContext, favorite: Res
 }
 
 export function ensureLinksActive(ctx: PluginContext, links: PreparedComfyLinks): void {
-  if (links.delivery && !getTrainerWorkload(ctx)) throw new Error('炼丹插件已停用，请重新选择');
+  if (links.delivery && !getTrainerWorkload(ctx)) throw new Error('训练插件已停用，请重新选择');
   if (links.favorite && !ctx.registry.listStorageProviders().includes(links.favorite.provider)) throw new Error('存储插件已切换，请重新选择收藏');
 }
 
@@ -252,11 +252,11 @@ export async function previewComfyLinkedSelection(ctx: PluginContext, output: st
     const delivery = deliverySelection ? resolveDelivery(ctx, output, deliverySelection) : undefined;
     if (delivery) await verifyBytes(delivery.localPath, delivery, signal);
     const storage = storageFavorite ? await resolveComfyFavorite(ctx, storageFavorite, storageFavoriteIdentity) : undefined;
-    if (delivery && !getTrainerWorkload(ctx)) throw new Error('炼丹插件已停用，请清除原交付选择');
+    if (delivery && !getTrainerWorkload(ctx)) throw new Error('训练插件已停用，请清除原交付选择');
     if (signal?.aborted) return { ok: false, error: '已取消核对' };
     return {
       ok: true,
-      ...(delivery ? { delivery: { label: '炼丹交付', fileName: delivery.fileName } } : {}),
+      ...(delivery ? { delivery: { label: '训练交付', fileName: delivery.fileName } } : {}),
       ...(storage ? { storage: { label: storage.label, category: storage.category, identity: storage.identity } } : {}),
     };
   } catch (e) {

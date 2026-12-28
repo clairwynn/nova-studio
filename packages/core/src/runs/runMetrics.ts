@@ -5,7 +5,7 @@ import {
   type LossHistoryPoint,
   type RunRecord,
   type SampleImageEvent,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 
 type RunMetrics = RunRecord['metrics'];
 

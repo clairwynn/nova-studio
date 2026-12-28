@@ -1,5 +1,5 @@
-import type { PluginDescriptor, PluginManifest } from '@nova/plugin-sdk';
-import type { NovaDatabase, PluginStateRow } from '../db/database.js';
+import type { PluginDescriptor, PluginManifest } from '@stelaxis/plugin-sdk';
+import type { StelaxisDatabase, PluginStateRow } from '../db/database.js';
 import type { EventBus } from '../events/eventBus.js';
 import type { RunCapabilityReference } from '../registry/runCapabilityOwnership.js';
 import type { StagedUserPlugin } from './pluginInstaller.js';
@@ -36,7 +36,7 @@ interface UpgradeEntry { descriptor: PluginDescriptor; transitioning?: boolean; 
 export async function upgradePlugin<T extends UpgradeEntry>(input: {
   old: T;
   incoming: StagedUserPlugin;
-  storage: NovaDatabase;
+  storage: StelaxisDatabase;
   events: EventBus;
   capabilityReferences: () => readonly RunCapabilityReference[];
   userPluginsDir: string;
@@ -125,7 +125,7 @@ export async function upgradePlugin<T extends UpgradeEntry>(input: {
 export async function enablePendingUpgrade<T extends UpgradeEntry>(input: {
   candidate: T;
   pending: PendingDisabledUpgrade;
-  storage: NovaDatabase;
+  storage: StelaxisDatabase;
   events: EventBus;
   capabilityReferences: () => readonly RunCapabilityReference[];
   create: (manifest: PluginManifest, sourcePath: string, enabled: boolean) => T;

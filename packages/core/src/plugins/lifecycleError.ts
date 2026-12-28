@@ -224,8 +224,8 @@ export function formatSafeLifecycleError(pluginId: string, stage: PluginLifecycl
   }
 }
 
-export function sanitizeLifecycleMessage(raw: string): string {
-  let redacted = extractNormalizedWindow(raw);
+export function redactSensitiveText(raw: string): string {
+  let redacted = raw;
   if (!redacted) return '';
   if (redacted.includes('://')) redacted = redactUrlLevel(redacted, 0);
   if (redacted.includes('%')) redacted = redactUrlLevel(redactUrlLevel(redacted, 1), 2);
@@ -273,7 +273,11 @@ export function sanitizeLifecycleMessage(raw: string): string {
     redacted = scanReplace(redacted, ENC2_PARAM_KEY_RE, (m, s) =>
       isSensitiveLifecycleKey(m[1]!) ? scanTokenValue(s, m.index + m[0].length, PARAM_STOP_RE, ENC2_PARAM_STOP_RE) : null);
   }
-  const collapsed = redacted.replace(TOKEN_PREFIX_RE, REDACTED).replace(/[\u0000-\u001F\u007F\s]+/g, ' ').trim();
+  return redacted.replace(TOKEN_PREFIX_RE, REDACTED);
+}
+
+export function sanitizeLifecycleMessage(raw: string): string {
+  const collapsed = redactSensitiveText(extractNormalizedWindow(raw)).replace(/[\u0000-\u001F\u007F\s]+/g, ' ').trim();
   return collapsed.length <= MAX_LIFECYCLE_ERROR_LEN ? collapsed : `${collapsed.slice(0, MAX_LIFECYCLE_ERROR_LEN - 3)}...`;
 }
 

@@ -10,7 +10,7 @@ import {
   type TrainJobSpec,
   type TrainProgressEvent,
   type TrainTelemetryEvent,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import {
   buildCustomGracefulStopScript, buildCustomInstallScript, buildCustomSmokeTestScript,
   buildRedactedEnvPreview, buildStandardEnvVars, CUSTOM_SMOKE_ENGINE_ID,
@@ -48,10 +48,10 @@ type CustomScriptTrainingEngine = TrainingEngine & {
 
 const DEFAULT_CUSTOM_RECIPE: TrainingRecipe = {
   id: 'custom-script-default',
-  engineId: 'nova.engine-custom-script',
+  engineId: 'stelaxis.engine-custom-script',
   name: '自定义脚本通用模板',
   modelArch: 'custom',
-  description: '零代码填写安装脚本与启动命令模板，自动接入标准 __NOVA_TELEMETRY__ 遥测、早停与零丢数据回收（通用非受控脚本不支持自动 1 步冒烟）',
+  description: '零代码填写安装脚本与启动命令模板，自动接入标准 __STELAXIS_TELEMETRY__ 遥测、早停与零丢数据回收（通用非受控脚本不支持自动 1 步冒烟）',
   recommendedGpu: 'L4',
   minVramGb: 16,
   estimatedSecPerStepL4: 4.0,
@@ -79,7 +79,7 @@ const DEFAULT_CUSTOM_RECIPE: TrainingRecipe = {
     },
   ],
   warnings: [
-    '请确保自定义脚本将权重输出写入 {{OUTPUT_DIR}}，并按需监听 $NOVA_GRACEFUL_STOP_FILE 实现优雅早停。',
+    '请确保自定义脚本将权重输出写入 {{OUTPUT_DIR}}，并按需监听 $STELAXIS_GRACEFUL_STOP_FILE 实现优雅早停。',
     '未声明受控 1 步冒烟能力的通用自定义脚本不支持自动 1 步冒烟探测；如需直接启动原训练路径，请保持关闭 1 步冒烟探测。',
   ],
 };
@@ -123,7 +123,7 @@ export default defineServerPlugin({
     const engine: CustomScriptTrainingEngine = {
       id: ctx.pluginId,
       displayName: '万能自定义脚本引擎（零代码扩展）',
-      description: '通过自定义安装脚本 + 启动命令模板 + __NOVA_TELEMETRY__ JSONL 遥测与安全正则，零代码接入任意训练器（非受控脚本不支持自动 1 步冒烟）',
+      description: '通过自定义安装脚本 + 启动命令模板 + __STELAXIS_TELEMETRY__ JSONL 遥测与安全正则，零代码接入任意训练器（非受控脚本不支持自动 1 步冒烟）',
       supportsOneStepSmoke: false,
       smokeCapability: 'unsupported',
       smokeUnsupportedReason: CUSTOM_SMOKE_UNSUPPORTED_REASON,
@@ -167,10 +167,10 @@ export default defineServerPlugin({
           ...buildOptionalTemplateEnvVars(spec),
         };
         const cmd = renderCommandTemplate(tpl, {
-          RUN_ID: envVars.NOVA_RUN_ID ?? runCtx.runId,
+          RUN_ID: envVars.STELAXIS_RUN_ID ?? runCtx.runId,
           DATASET_DIR: runCtx.remoteDatasetDir,
           OUTPUT_DIR: runCtx.remoteOutputDir,
-          MODELS_DIR: envVars.NOVA_MODELS_DIR ?? '',
+          MODELS_DIR: envVars.STELAXIS_MODELS_DIR ?? '',
           RUN_DIR: runCtx.remoteRunDir,
           STEPS: spec.steps,
           LR: spec.learningRate,
@@ -182,8 +182,8 @@ export default defineServerPlugin({
           GRAD_ACCUM: spec.gradAccum,
           SAVE_EVERY: spec.saveEvery,
           RESOLUTION: spec.resolution,
-          RESUME_PATH: envVars.NOVA_RESUME_PATH ?? '',
-          GRACEFUL_STOP_FILE: envVars.NOVA_GRACEFUL_STOP_FILE ?? resolveGracefulStopFile(runCtx),
+          RESUME_PATH: envVars.STELAXIS_RESUME_PATH ?? '',
+          GRACEFUL_STOP_FILE: envVars.STELAXIS_GRACEFUL_STOP_FILE ?? resolveGracefulStopFile(runCtx),
         });
         return assembleLaunchScript({ runCtx, envVars, renderedCommand: cmd });
       },

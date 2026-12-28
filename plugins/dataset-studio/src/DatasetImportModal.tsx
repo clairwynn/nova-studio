@@ -1,7 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { FolderOpen, Image as ImageIcon, Upload } from 'lucide-react';
-import type { DatasetRecord, PluginClientHost } from '@nova/plugin-sdk';
-import { Button, InfoTooltip, Input, Modal, SegmentedControl, Textarea } from '@nova/ui';
+import type { DatasetRecord, PluginClientHost } from '@stelaxis/plugin-sdk';
+import { Button, InfoTooltip, Input, Modal, SegmentedControl, Textarea } from '@stelaxis/ui';
 
 export type DatasetWithImages = DatasetRecord & { imageCount: number; broken?: boolean };
 
@@ -121,7 +121,7 @@ export const DatasetImportModal: React.FC<DatasetImportModalProps> = ({
               </div>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
+              <span className="text-xs" style={{ color: 'var(--stelaxis-text-secondary)' }}>
                 方式
               </span>
               <SegmentedControl
@@ -145,12 +145,12 @@ export const DatasetImportModal: React.FC<DatasetImportModalProps> = ({
           </>
         ) : (
           <div
-            style={{ borderColor: 'var(--nova-border-strong)', background: 'var(--nova-surface)' }}
+            style={{ borderColor: 'var(--stelaxis-border-strong)', background: 'var(--stelaxis-surface)' }}
             className="rounded-xl border border-dashed p-6 text-center space-y-2"
           >
             <input ref={zipRef} type="file" accept=".zip,.tar,.tgz,.tar.gz" className="hidden" onChange={(e) => { const file = e.currentTarget.files?.[0]; e.currentTarget.value = ''; if (file) void handleArchiveUpload(file); }} />
             <ImageIcon className="w-6 h-6 mx-auto opacity-50" />
-            <div className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
+            <div className="text-xs" style={{ color: 'var(--stelaxis-text-secondary)' }}>
               .zip / .tar / .tar.gz / .tgz
             </div>
             <Button variant="primary" disabled={busy} onClick={() => zipRef.current?.click()}>
@@ -160,7 +160,7 @@ export const DatasetImportModal: React.FC<DatasetImportModalProps> = ({
             {formError && archiveFile && <Button type="button" variant="secondary" disabled={busy} onClick={() => void handleArchiveUpload(archiveFile)}>重试导入</Button>}
           </div>
         )}
-        {formError && <p role="alert" data-testid="dataset-import-error" className="rounded-lg px-3 py-2 text-sm [overflow-wrap:anywhere]" style={{ color: 'var(--nova-red)', background: 'var(--nova-red-soft)' }}>{formError}</p>}
+        {formError && <p role="alert" data-testid="dataset-import-error" className="rounded-lg px-3 py-2 text-sm [overflow-wrap:anywhere]" style={{ color: 'var(--stelaxis-red)', background: 'var(--stelaxis-red-soft)' }}>{formError}</p>}
       </div>
     </Modal>
   );
@@ -177,16 +177,16 @@ export const DatasetDeleteModal: React.FC<DatasetDeleteModalProps> = ({ target, 
   <Modal dangerous open={target !== null} title="移除数据集？" onClose={onClose} closeDisabled={busy}>
     {target ? (
       <div className="space-y-4">
-        <p className="text-xs leading-relaxed" style={{ color: 'var(--nova-text-secondary)' }}>
+        <p className="text-xs leading-relaxed" style={{ color: 'var(--stelaxis-text-secondary)' }}>
           {target.importMode === 'junction'
             ? `「${target.name}」仅解除联接，不修改原文件夹。`
             : `「${target.name}」含 ${target.fileCount} 个文件，删除后不可恢复。`}
         </p>
         <div className="flex justify-end gap-2">
-          <Button type="button" data-nova-cancel variant="secondary" disabled={busy} onClick={onClose}>
+          <Button type="button" data-stelaxis-cancel variant="secondary" disabled={busy} onClick={onClose}>
             取消
           </Button>
-          <Button type="button" data-nova-confirm variant="danger" disabled={busy} onClick={() => void onConfirm()}>
+          <Button type="button" data-stelaxis-confirm variant="danger" disabled={busy} onClick={() => void onConfirm()}>
             {target.importMode === 'junction' ? '解除联接' : '确认删除'}
           </Button>
         </div>

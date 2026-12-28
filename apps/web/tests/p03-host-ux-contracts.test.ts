@@ -5,7 +5,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { PluginDescriptor } from '@nova/plugin-sdk';
+import type { PluginDescriptor } from '@stelaxis/plugin-sdk';
 import { SpotlightModal } from '../src/components/SpotlightModal.js';
 import { installPluginHostGlobals } from '../src/lib/pluginHost.js';
 
@@ -43,12 +43,12 @@ const NEW_P03_UI_EXPORTS = ['MetricSparkline', 'VramBudgetBar', 'StepWizard', 'I
 
 // Build forbidden IDs dynamically so this test file itself stays free of literal plugin IDs.
 const FORBIDDEN_HOST_PLUGIN_IDS = [
-  ['nova', 'trainer-studio'].join('.'),
-  ['nova', 'workload-comfyui'].join('.'),
-  ['nova', 'provider-colab'].join('.'),
-  ['nova', 'dataset-studio'].join('.'),
-  ['nova', 'storage-cloud'].join('.'),
-  ['nova', 'workflow-automation'].join('.'),
+  ['stelaxis', 'trainer-studio'].join('.'),
+  ['stelaxis', 'workload-comfyui'].join('.'),
+  ['stelaxis', 'provider-colab'].join('.'),
+  ['stelaxis', 'dataset-studio'].join('.'),
+  ['stelaxis', 'storage-cloud'].join('.'),
+  ['stelaxis', 'workflow-automation'].join('.'),
 ];
 
 function walkFiles(dir: string): string[] {
@@ -92,7 +92,7 @@ function getAttr(opening: ts.JsxOpeningLikeElement, name: string): ts.JsxAttribu
 }
 
 function extractUiShimNames(scriptSource: string): string[] {
-  const match = /args\.path\s*===\s*'@nova\/ui'[\s\S]*?export\s+const\s*\{([^}]+)\}\s*=\s*mod/.exec(scriptSource);
+  const match = /args\.path\s*===\s*'@stelaxis\/ui'[\s\S]*?export\s+const\s*\{([^}]+)\}\s*=\s*mod/.exec(scriptSource);
   if (!match) return [];
   return match[1]!
     .split(',')
@@ -138,27 +138,27 @@ function makeSpotPlugin(id: string, name: string, status: 'active' | 'disabled' 
 }
 
 describe('plugin host UI exposure and build-plugins shim compatibility', () => {
-  const prevHost = globalThis.__NOVA_HOST__;
+  const prevHost = globalThis.__STELAXIS_HOST__;
   afterEach(() => {
-    globalThis.__NOVA_HOST__ = prevHost;
+    globalThis.__STELAXIS_HOST__ = prevHost;
   });
 
-  it('exposes all 4 new P03 components and all 22 legacy @nova/ui exports on __NOVA_HOST__.ui', () => {
+  it('exposes all 4 new P03 components and all 22 legacy @stelaxis/ui exports on __STELAXIS_HOST__.ui', () => {
     installPluginHostGlobals();
-    expect(globalThis.__NOVA_HOST__).toBeDefined();
-    const uiMap = globalThis.__NOVA_HOST__!.ui as Record<string, unknown>;
+    expect(globalThis.__STELAXIS_HOST__).toBeDefined();
+    const uiMap = globalThis.__STELAXIS_HOST__!.ui as Record<string, unknown>;
     for (const name of [...LEGACY_UI_EXPORTS, ...NEW_P03_UI_EXPORTS]) {
-      expect(uiMap[name], `missing __NOVA_HOST__.ui.${name}`).toBeDefined();
+      expect(uiMap[name], `missing __STELAXIS_HOST__.ui.${name}`).toBeDefined();
       expect(['function', 'object']).toContain(typeof uiMap[name]);
     }
   });
 
-  it('keeps scripts/build-plugins.mjs @nova/ui shim aligned with new and legacy exports', () => {
+  it('keeps scripts/build-plugins.mjs @stelaxis/ui shim aligned with new and legacy exports', () => {
     const script = fs.readFileSync(BUILD_PLUGINS_PATH, 'utf8');
     const exported = extractUiShimNames(script);
     expect(exported.length).toBeGreaterThanOrEqual(LEGACY_UI_EXPORTS.length + NEW_P03_UI_EXPORTS.length);
     for (const name of [...LEGACY_UI_EXPORTS, ...NEW_P03_UI_EXPORTS]) {
-      expect(exported, `scripts/build-plugins.mjs missing @nova/ui export ${name}`).toContain(name);
+      expect(exported, `scripts/build-plugins.mjs missing @stelaxis/ui export ${name}`).toContain(name);
     }
   });
 });
@@ -186,13 +186,13 @@ describe('apps/web/src static redlines', () => {
     expect(hits).toEqual([]);
   });
 
-  it('uses type-only imports for @nova/plugin-sdk across apps/web/src to prevent Zod bundling', () => {
+  it('uses type-only imports for @stelaxis/plugin-sdk across apps/web/src to prevent Zod bundling', () => {
     const hits: string[] = [];
     for (const file of files) {
       if (!/\.(ts|tsx)$/.test(file)) continue;
       const sf = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true, file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
       for (const st of sf.statements) {
-        if (!ts.isImportDeclaration(st) || !ts.isStringLiteral(st.moduleSpecifier) || st.moduleSpecifier.text !== '@nova/plugin-sdk') continue;
+        if (!ts.isImportDeclaration(st) || !ts.isStringLiteral(st.moduleSpecifier) || st.moduleSpecifier.text !== '@stelaxis/plugin-sdk') continue;
         const clause = st.importClause;
         const typeOnly = Boolean(clause && (clause.isTypeOnly || (!clause.name && clause.namedBindings && ts.isNamedImports(clause.namedBindings) && clause.namedBindings.elements.length > 0 && clause.namedBindings.elements.every((el) => el.isTypeOnly))));
         if (!typeOnly) hits.push(path.relative(WEB_SRC, file));

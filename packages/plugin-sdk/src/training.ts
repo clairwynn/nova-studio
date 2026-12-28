@@ -2,6 +2,8 @@ import { z } from 'zod';
 import { SettingsFieldSchema } from './manifest.js';
 import type { NonFiniteTrainingLoss, TrainingDiagnostic, TrainingDiagnosticInput } from './trainingDiagnostics.js';
 import type { ModelAssetRole, ModelProfile } from './modelProfile.js';
+import type { TrainingEngineV3Extensions } from './trainingV3.js';
+import type { TrainTelemetryEventV3 } from './trainProtocol.js';
 
 export const TrainingRecipeSchema = z.object({
   id: z.string().min(1),
@@ -122,7 +124,8 @@ export interface TrainingEngineV2Extensions {
   analyzeTrainingDiagnostic?(input: TrainingDiagnosticInput): TrainingDiagnostic | null;
 }
 
-export interface TrainingEngine extends TrainingEngineV2Extensions {
+export interface TrainingEngine extends TrainingEngineV2Extensions, Partial<Omit<TrainingEngineV3Extensions, 'parseTelemetryLine'>> {
+  parseTelemetryLine?(line: string): TrainTelemetryEventV3 | null;
   readonly id: string;
   readonly displayName: string;
   readonly description: string;

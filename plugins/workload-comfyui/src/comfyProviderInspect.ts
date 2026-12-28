@@ -1,4 +1,4 @@
-import type { ComputeOverview, ComputeProvider, ComputeSession, RunRecord } from '@nova/plugin-sdk';
+import type { ComputeOverview, ComputeProvider, ComputeSession, RunRecord } from '@stelaxis/plugin-sdk';
 import { DEFAULT_COMFY_PORT } from './portProbe.js';
 
 export interface PendingAllocationSummary {

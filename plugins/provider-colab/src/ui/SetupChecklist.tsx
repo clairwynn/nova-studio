@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Download, Globe, Key, RefreshCw, Square, Wrench, XCircle } from 'lucide-react';
-import type { PluginClientHost } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, InfoTooltip, SegmentedControl, TerminalLog } from '@nova/ui';
+import type { PluginClientHost } from '@stelaxis/plugin-sdk';
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, InfoTooltip, SegmentedControl, TerminalLog } from '@stelaxis/ui';
 import type { CliInstallState, EnvironmentReport, KeyringSlotStatus } from './types.js';
 import { ProviderActionDialog } from './ProviderActionDialog.js';
 
@@ -115,7 +115,7 @@ export const SetupChecklist: React.FC<SetupChecklistProps> = ({
             : '环境状态异常');
     return (
       <div
-        style={{ background: 'rgba(255,149,0,0.09)', color: 'var(--nova-amber)', border: '1px solid rgba(255,149,0,0.2)' }}
+        style={{ background: 'rgba(255,149,0,0.09)', color: 'var(--stelaxis-amber)', border: '1px solid rgba(255,149,0,0.2)' }}
         className="rounded-xl px-3.5 py-2 text-xs flex flex-wrap items-center justify-between gap-2"
       >
         <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -182,24 +182,24 @@ export const SetupChecklist: React.FC<SetupChecklistProps> = ({
       <CardContent className="space-y-4">
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
           {steps.map((s) => (
-            <div key={s.id} style={{ background: 'var(--nova-surface)', border: '1px solid var(--nova-border)' }} className="rounded-xl p-3 flex items-start gap-2.5 min-w-0">
+            <div key={s.id} style={{ background: 'var(--stelaxis-surface)', border: '1px solid var(--stelaxis-border)' }} className="rounded-xl p-3 flex items-start gap-2.5 min-w-0">
               {s.ok ? (
-                s.warn ? <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" style={{ color: 'var(--nova-amber)' }} />
-                  : <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0" style={{ color: 'var(--nova-green)' }} />
+                s.warn ? <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" style={{ color: 'var(--stelaxis-amber)' }} />
+                  : <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0" style={{ color: 'var(--stelaxis-green)' }} />
               ) : (
-                <XCircle className="w-4 h-4 mt-0.5 shrink-0" style={{ color: 'var(--nova-amber)' }} />
+                <XCircle className="w-4 h-4 mt-0.5 shrink-0" style={{ color: 'var(--stelaxis-amber)' }} />
               )}
               <div className="min-w-0">
                 <div className="text-xs font-semibold">{s.label}</div>
-                <div className="text-[11px] mt-0.5 break-all" style={{ color: 'var(--nova-text-secondary)' }}>{s.detail}</div>
+                <div className="text-[11px] mt-0.5 break-all" style={{ color: 'var(--stelaxis-text-secondary)' }}>{s.detail}</div>
               </div>
             </div>
           ))}
         </div>
 
         {!env.wslOk && env.distros.length > 0 ? (
-          <div style={{ background: 'var(--nova-surface)', border: '1px solid var(--nova-border)' }} className="rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span style={{ color: 'var(--nova-text-secondary)' }}>未找到 {env.wslDistro}，可选用：</span>
+          <div style={{ background: 'var(--stelaxis-surface)', border: '1px solid var(--stelaxis-border)' }} className="rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span style={{ color: 'var(--stelaxis-text-secondary)' }}>未找到 {env.wslDistro}，可选用：</span>
             <div className="flex flex-wrap gap-2">
               {env.distros.map((d) => (
                 <Button key={d} variant="primary" size="sm" disabled={anyBusy} onClick={() => void handleSwitchDistro(d)}>
@@ -211,7 +211,7 @@ export const SetupChecklist: React.FC<SetupChecklistProps> = ({
         ) : null}
 
         {env.wslOk && env.networkOk === false ? (
-          <div style={{ background: 'rgba(255,149,0,0.09)', color: 'var(--nova-amber)' }} className="rounded-xl p-3 text-xs flex flex-wrap items-center justify-between gap-2">
+          <div style={{ background: 'rgba(255,149,0,0.09)', color: 'var(--stelaxis-amber)' }} className="rounded-xl p-3 text-xs flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <Globe className="w-4 h-4 shrink-0" /><span className="truncate">{env.networkDetail || '网络不可达'}</span>
             </div>
@@ -220,7 +220,7 @@ export const SetupChecklist: React.FC<SetupChecklistProps> = ({
         ) : null}
 
         {showInstaller ? (
-          <div style={{ background: 'var(--nova-surface)', border: '1px solid var(--nova-border)' }} className="rounded-xl p-3.5 space-y-3">
+          <div style={{ background: 'var(--stelaxis-surface)', border: '1px solid var(--stelaxis-border)' }} className="rounded-xl p-3.5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <span className="text-xs font-semibold">{env.cliOk ? '修复密钥环' : '安装 Colab CLI'}</span>

@@ -1,5 +1,5 @@
 import net from 'node:net';
-import type { ModelAssetSource } from '@nova/plugin-sdk';
+import type { ModelAssetSource } from '@stelaxis/plugin-sdk';
 
 const SHELL_UNSAFE_RE = /[\s\u0000-\u001f\u007f'"`\\;$|&<>()]/;
 const ENCODED_CTL_RE = /%(?:00|0a|0d)/i;

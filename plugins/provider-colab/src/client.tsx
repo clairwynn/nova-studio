@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Plus, RefreshCw } from 'lucide-react';
-import type { ComputeSession, PluginClientHost } from '@nova/plugin-sdk';
-import { Button, ErrorState, SegmentedControl, Skeleton } from '@nova/ui';
+import type { ComputeSession, PluginClientHost } from '@stelaxis/plugin-sdk';
+import { Button, ErrorState, SegmentedControl, Skeleton } from '@stelaxis/ui';
 import { AccountsTab, SwitchAccountModal } from './ui/AccountsTab.js';
 import { GuardDefaultsTab } from './ui/GuardDefaultsTab.js';
 import { NewSessionModal } from './ui/NewSessionModal.js';
@@ -171,7 +171,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       </div>
 
       {!state ? (
-        <div style={{ background: 'var(--nova-surface-elevated)', border: '1px solid var(--nova-border)' }} className="rounded-2xl p-8 text-center space-y-3">
+        <div style={{ background: 'var(--stelaxis-surface-elevated)', border: '1px solid var(--stelaxis-border)' }} className="rounded-2xl p-8 text-center space-y-3">
           {loadError ? <ErrorState title="暂无法读取云端算力" description={loadError} onRetry={() => void load(true, true)} />
             : <Skeleton lines={4} label="正在检查云端算力" />}
         </div>

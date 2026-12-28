@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ComputeProvider, ComputeSession, RunRecord, RunStatus } from '@nova/plugin-sdk';
-import { createNovaServer, type NovaServerContext } from '../src/app.js';
+import type { ComputeProvider, ComputeSession, RunRecord, RunStatus } from '@stelaxis/plugin-sdk';
+import { createStelaxisServer, type StelaxisServerContext } from '../src/app.js';
 import {
   createQuitGuardController,
   type AggregatedSessionsResponse,
@@ -21,22 +21,22 @@ afterEach(() => {
   }
 });
 
-async function createIsolatedServer(): Promise<NovaServerContext> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-p01-health-'));
+async function createIsolatedServer(): Promise<StelaxisServerContext> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-p01-health-'));
   tmpDirs.push(dir);
   const dataDir = path.join(dir, 'data');
   const builtinPluginsDir = path.join(dir, 'plugins');
   fs.mkdirSync(builtinPluginsDir, { recursive: true });
-  return createNovaServer({
+  return createStelaxisServer({
     rootDir: dir,
     dataDir,
     builtinPluginsDir,
     userPluginsDir: path.join(dataDir, 'user-plugins'),
-    dbPath: path.join(dataDir, 'nova.db'),
+    dbPath: path.join(dataDir, 'stelaxis.db'),
   });
 }
 
-function seedRun(ctx: NovaServerContext, id: string, status: RunStatus): RunRecord {
+function seedRun(ctx: StelaxisServerContext, id: string, status: RunStatus): RunRecord {
   return ctx.runs.createRun({
     id, pluginId: 'ext.trainer', kind: 'train', title: `Run ${id}`, status,
     providerId: 'ext.mock-compute', session: null, config: {}, metrics: {}, autoStop: true,
@@ -82,7 +82,7 @@ interface MountedQuitGuard {
   unmount: () => void;
 }
 
-async function mountQuitGuard(ctx: NovaServerContext): Promise<MountedQuitGuard> {
+async function mountQuitGuard(ctx: StelaxisServerContext): Promise<MountedQuitGuard> {
   let quitHandler: (() => void) | null = null;
   const confirmQuit = vi.fn<() => Promise<void>>(async () => {});
   const onPrompt = vi.fn<(state: QuitGuardState) => void>();
@@ -116,13 +116,13 @@ async function mountQuitGuard(ctx: NovaServerContext): Promise<MountedQuitGuard>
   return { triggerQuit, confirmQuit, onPrompt, unlisten, unmount };
 }
 
-async function getHealth(ctx: NovaServerContext): Promise<CoreHealthResponse> {
+async function getHealth(ctx: StelaxisServerContext): Promise<CoreHealthResponse> {
   const res = await ctx.app.inject({ method: 'GET', url: '/api/core/health', headers: HOST_HEADER });
   expect(res.statusCode).toBe(200);
   return res.json<CoreHealthResponse>();
 }
 
-async function withServerAndGuard(fn: (ctx: NovaServerContext, guard: MountedQuitGuard) => Promise<void>): Promise<void> {
+async function withServerAndGuard(fn: (ctx: StelaxisServerContext, guard: MountedQuitGuard) => Promise<void>): Promise<void> {
   const ctx = await createIsolatedServer();
   const guard = await mountQuitGuard(ctx);
   try {
@@ -215,7 +215,7 @@ describe('Phase 01 health full-history counting and real quit guard integration'
   it('preserves real billingSessions from ComputeProvider when runsActive is 0 or 2', async () => {
     await withServerAndGuard(async (ctx, guard) => {
       const billingSession: ComputeSession = {
-        id: 'sess-l4-01', name: 'nova-l4-session', providerId: 'ext.mock-compute',
+        id: 'sess-l4-01', name: 'stelaxis-l4-session', providerId: 'ext.mock-compute',
         hardware: 'L4', gpuName: 'NVIDIA L4', vramMib: 23034, status: 'running',
         watchdogArmed: false, estimatedRateCuPerHour: 1.96,
       };

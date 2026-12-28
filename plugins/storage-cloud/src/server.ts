@@ -3,7 +3,7 @@ import {
   type PluginContext,
   type PluginDiagnosticItem,
   type StorageCloudProvider,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { archiveArtifacts } from './artifactArchiver.js';
 import { evictCacheEntry, listCachedModels } from './cacheIndex.js';
 import { buildStorageFavorite } from './favoriteIdentity.js';

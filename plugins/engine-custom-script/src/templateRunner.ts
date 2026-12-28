@@ -1,11 +1,11 @@
-export const PYTHON_RESOLVER_BASH = `PYTHON_BIN="\${NOVA_PYTHON_BIN:-}"
+export const PYTHON_RESOLVER_BASH = `PYTHON_BIN="\${STELAXIS_PYTHON_BIN:-}"
 if [ -z "$PYTHON_BIN" ]; then
   if command -v python3 >/dev/null 2>&1 && python3 -c "import sys" >/dev/null 2>&1; then
     PYTHON_BIN="python3"
   elif command -v python >/dev/null 2>&1 && python -c "import sys" >/dev/null 2>&1; then
     PYTHON_BIN="python"
   else
-    echo "[nova] ERROR: python3/python executable not found" >&2
+    echo "[stelaxis] ERROR: python3/python executable not found" >&2
     exit 127
   fi
 fi`;
@@ -26,12 +26,12 @@ import importlib.util, json, math, os, pathlib, re, shutil, signal, subprocess, 
 
 tag = ${JSON.stringify(tag)}
 artifact_profile = ${JSON.stringify(artifactProfile)}
-run_dir = os.environ.get("NOVA_RUN_DIR", "")
-job_name = os.environ.get("NOVA_JOB_NAME", f"{tag}_lora")
-dataset_dir = os.environ.get("NOVA_DATASET_DIR", "/content/dataset")
-output_dir = pathlib.Path(os.environ.get("NOVA_OUTPUT_DIR", "/content/output"))
-models_dir = os.environ.get("NOVA_MODELS_DIR", "")
-trigger = os.environ.get("NOVA_TRIGGER_WORD", "")
+run_dir = os.environ.get("STELAXIS_RUN_DIR", "")
+job_name = os.environ.get("STELAXIS_JOB_NAME", f"{tag}_lora")
+dataset_dir = os.environ.get("STELAXIS_DATASET_DIR", "/content/dataset")
+output_dir = pathlib.Path(os.environ.get("STELAXIS_OUTPUT_DIR", "/content/output"))
+models_dir = os.environ.get("STELAXIS_MODELS_DIR", "")
+trigger = os.environ.get("STELAXIS_TRIGGER_WORD", "")
 def pos_int(key, default_val, min_val=1):
     raw = os.environ.get(key, "").strip()
     try:
@@ -39,24 +39,24 @@ def pos_int(key, default_val, min_val=1):
     except ValueError:
         return max(min_val, default_val)
 
-steps = pos_int("NOVA_STEPS", 1000, 1)
-lr_raw = os.environ.get("NOVA_LR", "0.0001").strip()
+steps = pos_int("STELAXIS_STEPS", 1000, 1)
+lr_raw = os.environ.get("STELAXIS_LR", "0.0001").strip()
 try:
     lr_val = float(lr_raw)
 except ValueError:
     lr_val = float("nan")
 if not math.isfinite(lr_val) or lr_val <= 0:
-    print(f"[{tag}] ERROR: invalid NOVA_LR={lr_raw!r}", file=sys.stderr, flush=True)
+    print(f"[{tag}] ERROR: invalid STELAXIS_LR={lr_raw!r}", file=sys.stderr, flush=True)
     sys.exit(2)
-rank = pos_int("NOVA_RANK", 16, 1)
-resolution = pos_int("NOVA_RESOLUTION", 1024, 64)
-batch_size = pos_int("NOVA_BATCH_SIZE", 1, 1)
-grad_accum = pos_int("NOVA_GRAD_ACCUM", 1, 1)
-save_every = pos_int("NOVA_SAVE_EVERY", 250, 1)
-resume_path = os.environ.get("NOVA_RESUME_PATH", "").strip()
-stop_file = os.environ.get("NOVA_GRACEFUL_STOP_FILE", "").strip()
-term_marker = os.path.join(run_dir, ".nova_term_requested") if run_dir else ""
-grace_sec = min(300, pos_int("NOVA_STOP_GRACE_SEC", 60, 1))
+rank = pos_int("STELAXIS_RANK", 16, 1)
+resolution = pos_int("STELAXIS_RESOLUTION", 1024, 64)
+batch_size = pos_int("STELAXIS_BATCH_SIZE", 1, 1)
+grad_accum = pos_int("STELAXIS_GRAD_ACCUM", 1, 1)
+save_every = pos_int("STELAXIS_SAVE_EVERY", 250, 1)
+resume_path = os.environ.get("STELAXIS_RESUME_PATH", "").strip()
+stop_file = os.environ.get("STELAXIS_GRACEFUL_STOP_FILE", "").strip()
+term_marker = os.path.join(run_dir, ".stelaxis_term_requested") if run_dir else ""
+grace_sec = min(300, pos_int("STELAXIS_STOP_GRACE_SEC", 60, 1))
 ALLOWED_MODEL_EXTS = {".safetensors", ".ckpt", ".pt", ".bin"}
 EXCLUDED_DIR_EXACT = {
     "logs", "log", "runs", "sample", "samples", "sample_images",
@@ -159,7 +159,7 @@ def scan_artifacts(root):
     return found
 
 def format_reported_path(file_path):
-    raw_out = os.environ.get("NOVA_OUTPUT_DIR", "")
+    raw_out = os.environ.get("STELAXIS_OUTPUT_DIR", "")
     if raw_out.startswith("/"):
         try:
             rel = file_path.resolve().relative_to(output_dir.resolve()).as_posix()
@@ -272,7 +272,7 @@ if new_artifacts:
     try:
         if latest_ckpt.is_file() and not latest_ckpt.is_symlink() and latest_ckpt.stat().st_size > 0:
             print(
-                "__NOVA_TELEMETRY__ " + json.dumps({"checkpointPath": format_reported_path(latest_ckpt)}),
+                "__STELAXIS_TELEMETRY__ " + json.dumps({"checkpointPath": format_reported_path(latest_ckpt)}),
                 flush=True,
             )
     except OSError:

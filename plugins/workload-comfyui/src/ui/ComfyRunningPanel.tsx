@@ -3,8 +3,8 @@ import {
   AlertTriangle, Check, CheckCircle2, ChevronDown, Copy, ExternalLink,
   Loader2, Monitor, RotateCcw, RotateCw, Sparkles, Square, Terminal, UploadCloud, X,
 } from 'lucide-react';
-import type { RunEventRecord, RunRecord } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, InfoTooltip, StatusDot, TerminalLog } from '@nova/ui';
+import type { RunEventRecord, RunRecord } from '@stelaxis/plugin-sdk';
+import { Badge, Button, Card, CardContent, InfoTooltip, StatusDot, TerminalLog } from '@stelaxis/ui';
 import type { DeliverySelection } from '../comfySelectionTypes.js';
 import { ComfySyncStopModals, type SyncLoraCandidate } from './ComfySyncStopModals.js';
 import { collectMetaPendingCount, isPendingOutcomeMessage } from './comfyPayload.js';
@@ -114,11 +114,11 @@ export const ComfyRunningPanel: React.FC<ComfyRunningPanelProps> = (p) => {
     <div className="max-w-4xl mx-auto space-y-4">
       {showNewLoraBanner ? (
         <div
-          style={{ background: 'var(--nova-accent-soft)', border: '1px solid rgba(0, 122, 255, 0.25)' }}
+          style={{ background: 'var(--stelaxis-accent-soft)', border: '1px solid rgba(0, 122, 255, 0.25)' }}
           className="rounded-2xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
         >
           <div className="flex items-center gap-2 text-xs font-medium min-w-0">
-            <Sparkles className="w-4 h-4 shrink-0" style={{ color: 'var(--nova-accent)' }} />
+            <Sparkles className="w-4 h-4 shrink-0" style={{ color: 'var(--stelaxis-accent)' }} />
             <span className="break-all">最近交付 · {latest?.fileName}</span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
@@ -139,7 +139,7 @@ export const ComfyRunningPanel: React.FC<ComfyRunningPanelProps> = (p) => {
             {isReady ? (
               <div className="flex flex-wrap items-center gap-2 min-w-0">
                 <div
-                  style={{ background: 'rgba(52, 199, 89, 0.14)', border: '1px solid rgba(52, 199, 89, 0.3)', color: 'var(--nova-green)' }}
+                  style={{ background: 'rgba(52, 199, 89, 0.14)', border: '1px solid rgba(52, 199, 89, 0.3)', color: 'var(--stelaxis-green)' }}
                   className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-semibold tabular-nums"
                 >
                   <StatusDot tone="active" />
@@ -153,7 +153,7 @@ export const ComfyRunningPanel: React.FC<ComfyRunningPanelProps> = (p) => {
             ) : isFailed ? (
               <div className="flex flex-wrap items-center gap-2">
                 <div
-                  style={{ background: 'rgba(255, 59, 48, 0.14)', border: '1px solid rgba(255, 59, 48, 0.3)', color: 'var(--nova-red)' }}
+                  style={{ background: 'rgba(255, 59, 48, 0.14)', border: '1px solid rgba(255, 59, 48, 0.3)', color: 'var(--stelaxis-red)' }}
                   className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-semibold"
                 >
                   <AlertTriangle className="w-3.5 h-3.5" />
@@ -165,7 +165,7 @@ export const ComfyRunningPanel: React.FC<ComfyRunningPanelProps> = (p) => {
             ) : (
               <div className="flex flex-wrap items-center gap-2">
                 <div
-                  style={{ background: 'rgba(255, 149, 0, 0.14)', border: '1px solid rgba(255, 149, 0, 0.3)', color: 'var(--nova-amber)' }}
+                  style={{ background: 'rgba(255, 149, 0, 0.14)', border: '1px solid rgba(255, 149, 0, 0.3)', color: 'var(--stelaxis-amber)' }}
                   className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-semibold"
                 >
                   <StatusDot tone="warning" pulse />
@@ -250,19 +250,19 @@ export const ComfyRunningPanel: React.FC<ComfyRunningPanelProps> = (p) => {
 
           {isFailed ? (
             <div style={{ background: 'rgba(255,59,48,0.08)', border: '1px solid rgba(255,59,48,0.24)' }} className="rounded-xl p-3.5 space-y-1.5 text-xs">
-              <div className="font-medium" style={{ color: 'var(--nova-red)' }}>
+              <div className="font-medium" style={{ color: 'var(--stelaxis-red)' }}>
                 {p.run.metrics.message || (tunnelClosePending ? '云卡已释放，但本地隧道关闭失败' : '部署过程出现异常')}
               </div>
               {tunnelClosePending ? (
-                <div style={{ color: 'var(--nova-text-secondary)' }}>
+                <div style={{ color: 'var(--stelaxis-text-secondary)' }}>
                   云卡已释放，但本地隧道关闭失败，请点击「重试关闭隧道」清理本地端口（不会重复扣费或重复释放）。
                 </div>
               ) : p.run.session ? (
-                <div style={{ color: 'var(--nova-text-secondary)' }}>
+                <div style={{ color: 'var(--stelaxis-text-secondary)' }}>
                   云端实例 {p.run.session.name} 已保留未释放，可点击「热重启恢复」拉起服务、「停卡」重试关闭隧道或释放云卡，或点击「重试」沿用原请求续用。
                 </div>
               ) : (
-                <div style={{ color: 'var(--nova-text-secondary)' }}>
+                <div style={{ color: 'var(--stelaxis-text-secondary)' }}>
                   {isPendingOutcome
                     ? '原开卡请求结果尚待核对：点击「重试」沿用原请求身份核验不重开卡；点击「返回配置」可发起全新部署。'
                     : '点击「重试」将沿用原请求身份重试同一笔任务；如需发起全新部署，请点击「返回配置」。'}
@@ -270,7 +270,7 @@ export const ComfyRunningPanel: React.FC<ComfyRunningPanelProps> = (p) => {
               )}
             </div>
           ) : (
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs" style={{ color: 'var(--stelaxis-text-secondary)' }}>
               <span className="truncate">{p.run.metrics.message || stageLabel}</span>
               <div className="flex items-center gap-2 shrink-0">
                 {p.run.session?.name ? <Badge tone="neutral" className="font-mono">{p.run.session.name}</Badge> : null}
@@ -280,17 +280,17 @@ export const ComfyRunningPanel: React.FC<ComfyRunningPanelProps> = (p) => {
             </div>
           )}
 
-          <div style={{ borderColor: 'var(--nova-border)' }} className="rounded-xl border overflow-hidden">
+          <div style={{ borderColor: 'var(--stelaxis-border)' }} className="rounded-xl border overflow-hidden">
             <button
               type="button"
               onClick={() => setLogsExpanded((v) => !v)}
-              style={{ background: 'var(--nova-surface)' }}
+              style={{ background: 'var(--stelaxis-surface)' }}
               className="w-full px-3.5 py-2 flex items-center justify-between gap-2 text-xs cursor-pointer hover:opacity-90"
             >
               <span className="flex items-center gap-2 font-medium">
-                <Terminal className="w-3.5 h-3.5" style={{ color: 'var(--nova-text-secondary)' }} />
+                <Terminal className="w-3.5 h-3.5" style={{ color: 'var(--stelaxis-text-secondary)' }} />
                 <span>运行日志</span>
-                <span className="tabular-nums" style={{ color: 'var(--nova-text-muted)' }}>({p.logs.length})</span>
+                <span className="tabular-nums" style={{ color: 'var(--stelaxis-text-muted)' }}>({p.logs.length})</span>
               </span>
               <ChevronDown className={`w-3.5 h-3.5 transition-transform ${logsExpanded ? 'rotate-180' : ''}`} />
             </button>

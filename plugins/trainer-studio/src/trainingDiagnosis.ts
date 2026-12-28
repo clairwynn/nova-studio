@@ -2,7 +2,7 @@ import {
   TrainingDiagnosticPatchSchema, TrainingDiagnosticSchema, VALID_GPU_TIERS,
   type ComputeSession, type GpuTier, type ModelProfile, type PluginContext, type RunRecord,
   type TrainingDiagnostic, type TrainingDiagnosticInput, type TrainingDiagnosticPatch, type TrainingEngine,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { resolveEngineProfile } from './datasetHealth.js';
 import { readTrainingSecrets, redactManifestText } from './manifestRedaction.js';
 import { evaluateTrainingEstimate } from './validator.js';

@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { CoreCapabilityRegistry } from '@nova/core';
-import type { ComputeProvider, PluginDiagnosticItem, StorageCloudProvider, WorkflowAutomationPort } from '@nova/plugin-sdk';
-import { createNovaServer, type NovaServerContext } from '../src/app.js';
+import { CoreCapabilityRegistry } from '@stelaxis/core';
+import type { ComputeProvider, PluginDiagnosticItem, StorageCloudProvider, WorkflowAutomationPort } from '@stelaxis/plugin-sdk';
+import { createStelaxisServer, type StelaxisServerContext } from '../src/app.js';
 
 const HOST = { host: '127.0.0.1:8675' };
 const MAX_SAFE_DETAIL_LEN = 243;
@@ -27,10 +27,10 @@ afterEach(() => {
   while (tmpDirs.length > 0) fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
 });
 
-async function withServer(run: (ctx: NovaServerContext) => Promise<void>): Promise<void> {
-  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-p02-diag-iso-'));
+async function withServer(run: (ctx: StelaxisServerContext) => Promise<void>): Promise<void> {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-p02-diag-iso-'));
   tmpDirs.push(rootDir);
-  const ctx = await createNovaServer({ rootDir, dataDir: path.join(rootDir, 'data') });
+  const ctx = await createStelaxisServer({ rootDir, dataDir: path.join(rootDir, 'data') });
   try {
     await ctx.plugins.discoverAndLoadAll();
     await run(ctx);

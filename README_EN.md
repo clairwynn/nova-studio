@@ -1,6 +1,6 @@
 <div align="center">
 
-# Nova Studio (星枢)
+# Stelaxis
 
 **A lightweight, plugin-driven desktop workspace for cloud GPU compute, LoRA training, and ComfyUI tunneling.**
 
@@ -19,7 +19,7 @@
 
 **3.0.0 offline release candidate.** The Windows 10/11 x64 candidate includes an unsigned NSIS installer and a runtime that can be verified separately. Installation, live cloud validation, and publication are separate milestones. [Changelog](./CHANGELOG.md)
 
-**Nova Studio** is a clean, extensible desktop client built with **Tauri 2 (thin Rust shell) + Node.js TypeScript microkernel + React UI**. It brings cloud GPU session management, dataset preparation, LoRA training monitoring, remote ComfyUI workflows, and model asset management into one calm, focused workspace.
+**Stelaxis** is a clean, extensible desktop client built with **Tauri 2 (thin Rust shell) + Node.js TypeScript microkernel + React UI**. It brings cloud GPU session management, dataset preparation, LoRA training monitoring, remote ComfyUI workflows, and model asset management into one calm, focused workspace.
 
 - **Ready to use**: Ships with a Windows installer — no heavy local training environment needed.
 - **Minimal & calm**: Light-first macOS-inspired design (with optional dark mode) and progressive disclosure.
@@ -43,14 +43,14 @@
 
 | Plugin | ID | Description |
 | --- | --- | --- |
-| Compute Pool | `nova.provider-colab` | Multi-account Google Colab sessions, smart routing, and proxy bridge |
-| Dataset Studio | `nova.dataset-studio` | Image health checks, safe UTF-8 caption editing, dedupe, and undo |
-| Headless LoRA Engine | `nova.engine-headless-lora` | Declarative model profiles, VRAM estimation, and config compiler |
-| Custom Script Engine | `nova.engine-custom-script` | Bring any training script via the JSONL telemetry protocol |
-| Trainer Studio | `nova.trainer-studio` | 3-step wizard, live monitor, sample preview, and history resume |
-| ComfyUI Workload | `nova.workload-comfyui` | Standalone remote ComfyUI workflow and LoRA hot-sync |
-| Storage Cloud | `nova.storage-cloud` | Multi-source model downloads, caching, and artifact archiving |
-| Workflow Automation | `nova.workflow-automation` | Queue scheduler, grid sweeps, circuit breaker, and alerts |
+| Compute Pool | `stelaxis.provider-colab` | Multi-account Google Colab sessions, smart routing, and proxy bridge |
+| Dataset Studio | `stelaxis.dataset-studio` | Image health checks, safe UTF-8 caption editing, dedupe, and undo |
+| Headless LoRA Engine | `stelaxis.engine-headless-lora` | Declarative model profiles, VRAM estimation, and config compiler |
+| Custom Script Engine | `stelaxis.engine-custom-script` | Bring any training script via the JSONL telemetry protocol |
+| Trainer Studio | `stelaxis.trainer-studio` | 3-step wizard, live monitor, sample preview, and history resume |
+| ComfyUI Workload | `stelaxis.workload-comfyui` | Standalone remote ComfyUI workflow and LoRA hot-sync |
+| Storage Cloud | `stelaxis.storage-cloud` | Multi-source model downloads, caching, and artifact archiving |
+| Workflow Automation | `stelaxis.workflow-automation` | Queue scheduler, grid sweeps, circuit breaker, and alerts |
 
 ---
 
@@ -66,10 +66,10 @@
 
 ### Option 2: Run from Source
 
-Use the delivered 3.0.0 source snapshot or matching commit. After synchronization, the `nova-p20-0042` branch provides the candidate shown below.
+Use the delivered 3.0.0 source snapshot or matching commit. After synchronization, the `stelaxis-p20-0042` branch provides the candidate shown below.
 
 ```powershell
-git clone --branch nova-p20-0042 https://github.com/clairwynn/nova-studio.git
+git clone --branch stelaxis-p20-0042 https://github.com/clairwynn/nova-studio.git
 cd nova-studio
 pnpm install
 pnpm build
@@ -79,8 +79,8 @@ pnpm dev
 
 # Tauri 2 desktop development is an alternative to Web development.
 # Put the verified x64 WebView2Loader.dll in apps/desktop/src-tauri/resources/loader/.
-# Set NOVA_NODE_RUNTIME_DIR to the Node 24.21.0 x64 distribution with node.exe and LICENSE.
-pnpm stage:desktop -- --node-dir $env:NOVA_NODE_RUNTIME_DIR
+# Set STELAXIS_NODE_RUNTIME_DIR to the Node 24.21.0 x64 distribution with node.exe and LICENSE.
+pnpm stage:desktop -- --node-dir $env:STELAXIS_NODE_RUNTIME_DIR
 # Stop the Web dev process so the desktop can start its own kernel on 8675.
 pnpm dev:desktop
 
@@ -94,7 +94,7 @@ For an offline Windows build, prepare the locked Cargo cache, NSIS tools, and th
 
 ## Privacy & Security
 
-- Nova Studio does **not** collect or upload telemetry about your accounts, datasets, logs, or models.
+- Stelaxis does **not** collect or upload telemetry about your accounts, datasets, logs, or models.
 - All credentials and tokens stay locally in your SQLite database / OS keyring and are automatically redacted from UI and diagnostics.
 - Local third-party configs (such as `Comfy Desktop\installations.json`) are never modified.
 - Please do not include real tokens, cookies, local private paths, or private datasets in issues, PRs, or plugin packages.
@@ -103,7 +103,7 @@ For an offline Windows build, prepare the locked Cargo cache, NSIS tools, and th
 
 ## Documentation
 
-From the root of a clean Nova checkout, use a populated pnpm store and run `pnpm install --offline --frozen-lockfile`, followed by `pnpm build:packages`. This builds the Core, SDK, and UI outputs used by `plugin:verify` and `plugin:pack`. Run `pnpm create-plugin --id ext.my-tool --category utility` for a server and client scaffold with a host-backed build and lifecycle test. Use `pnpm plugin:verify <dir-or-zip>` to check a trusted plugin in an isolated offline Node process. Use `pnpm plugin:pack --dir <dir> --out <file.zip>` to build an installable archive through static validation. Run `pnpm build:plugins` from the Nova root before `plugin:verify --official all` to build all eight official plugins.
+From the root of a clean Stelaxis checkout, use a populated pnpm store and run `pnpm install --offline --frozen-lockfile`, followed by `pnpm build:packages`. This builds the Core, SDK, and UI outputs used by `plugin:verify` and `plugin:pack`. Run `pnpm create-plugin --id ext.my-tool --category utility` for a server and client scaffold with a host-backed build and lifecycle test. Use `pnpm plugin:verify <dir-or-zip>` to check a trusted plugin in an isolated offline Node process. Use `pnpm plugin:pack --dir <dir> --out <file.zip>` to build an installable archive through static validation. Run `pnpm build:plugins` from the Stelaxis root before `plugin:verify --official all` to build all eight official plugins.
 
 The SDK v2 guide covers model profiles (`ModelProfile`), cloud storage providers (`StorageCloudProvider`), workflow ports (`WorkflowAutomationPort`), and navigation grouping (`contributes.group`). [Scaffold and SDK v2 guide](./docs/PLUGIN_DEVELOPMENT.md#5-从脚手架到热安装)
 
@@ -116,5 +116,5 @@ The SDK v2 guide covers model profiles (`ModelProfile`), cloud storage providers
 ## License & Disclaimer
 
 - Released under the [MIT License](./LICENSE) (Copyright (c) 2026 clairwynn).
-- Provided **"AS IS" without warranty**. Cloud GPU usage may incur charges with no hard spending cap; you are solely responsible for complying with third-party platform Terms of Service (Google Colab, HuggingFace, ModelScope, Civitai, etc.) and ensuring lawful use of models, datasets, and generated outputs. Third-party plugins execute locally without OS-level sandboxing — only install plugins from trusted sources. Nova Studio is not affiliated with any third-party platform mentioned above.
+- Provided **"AS IS" without warranty**. Cloud GPU usage may incur charges with no hard spending cap; you are solely responsible for complying with third-party platform Terms of Service (Google Colab, HuggingFace, ModelScope, Civitai, etc.) and ensuring lawful use of models, datasets, and generated outputs. Third-party plugins execute locally without OS-level sandboxing — only install plugins from trusted sources. Stelaxis is not affiliated with any third-party platform mentioned above.
 - Please read the full **[Disclaimer (DISCLAIMER.md)](./DISCLAIMER.md)** before use.

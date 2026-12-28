@@ -3,14 +3,14 @@ import {
   SETTINGS_SCHEMA_VERSION_KEY,
   collectSecretFieldKeys,
   type EventBus,
-  type NovaDatabase,
+  type StelaxisDatabase,
   type PluginManager,
-} from '@nova/core';
-import type { SettingsField } from '@nova/plugin-sdk';
+} from '@stelaxis/core';
+import type { SettingsField } from '@stelaxis/plugin-sdk';
 
 export interface CoreSettingsRouteDeps {
   app: FastifyInstance;
-  db: NovaDatabase;
+  db: StelaxisDatabase;
   events: EventBus;
   plugins: PluginManager;
 }
@@ -19,12 +19,12 @@ export const CORE_SETTINGS_SCHEMA: readonly SettingsField[] = [
   {
     key: 'theme',
     label: '界面外观主题',
-    description: '默认采用 Apple 浅色极简风格，可随时切换深色或跟随系统',
+    description: '默认跟随系统，也可以固定使用浅色或深色',
     type: 'select',
-    defaultValue: 'light',
+    defaultValue: 'system',
     options: [
-      { label: '浅色（Apple 极简优先）', value: 'light' },
-      { label: '深色（哑光深空）', value: 'dark' },
+      { label: '浅色', value: 'light' },
+      { label: '深色', value: 'dark' },
       { label: '跟随系统', value: 'system' },
     ],
   },
@@ -84,7 +84,7 @@ export function registerCoreSettingsRoutes({ app, db, events, plugins }: CoreSet
       {
         scope: 'core',
         title: '通用与外观',
-        description: 'Nova Studio 桌面客户端基础偏好与全局凭据',
+        description: 'Stelaxis 桌面客户端基础偏好与全局凭据',
         fields: CORE_SETTINGS_SCHEMA,
         values: db.getScopeSettings('core', true, CORE_SECRET_KEYS),
       },

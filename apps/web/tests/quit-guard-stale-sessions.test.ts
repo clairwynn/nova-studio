@@ -1,6 +1,6 @@
 import React, { type ReactElement, type ReactNode } from 'react';
-import type { ComputeSession } from '@nova/plugin-sdk';
-import { Button, Modal } from '@nova/ui';
+import type { ComputeSession } from '@stelaxis/plugin-sdk';
+import { Button, Modal } from '@stelaxis/ui';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AggregatedSessionsResponse, CoreHealthResponse } from '../src/components/quitGuardCheck.js';
 

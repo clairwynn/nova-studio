@@ -1,4 +1,5 @@
-import type { ComputeOverview, GpuTier } from '@nova/plugin-sdk';
+import type { ComputeOverview, GpuTier } from '@stelaxis/plugin-sdk';
+import { accountState, poolState, type BalanceState } from './balances.js';
 import {
   getTierRecommendedMinBalanceCu,
   selectBestAccount,
@@ -16,6 +17,8 @@ import type { ProxyMode } from './wslProxyBridge.js';
 export interface PoolSummary {
   ready: boolean;
   totalBalanceCu: number | null;
+  balanceState: BalanceState;
+  balanceUpdatedAt: number | null;
   burnRatePerHour: number | null;
   activeSessionsCount: number;
   proxyMode: ProxyMode;
@@ -98,7 +101,7 @@ export function selectAccountForTierFromPool(opts: {
       return {
         id: acc.id,
         balanceCu: snap ? snap.balanceCu : null,
-        usageStale: snap ? snap.stale : false,
+        usageStale: !snap || snap.accountId !== acc.id || snap.stale,
         activeSessions: countAccountActiveSessions(
           acc.id,
           opts.managed,
@@ -150,15 +153,19 @@ export function buildPoolSummary(opts: {
     issueSummary = env.patchSummary;
   }
 
+  const balanceState = poolState(overview.accounts);
+  const updated = overview.accounts.map((a) => a.usageUpdatedAt).filter((v): v is number => typeof v === 'number');
   return {
     ready,
-    totalBalanceCu: overview.totalBalanceCu ?? null,
+    balanceState,
+    balanceUpdatedAt: updated.length ? Math.min(...updated) : null,
+    totalBalanceCu: balanceState === 'known' ? overview.totalBalanceCu ?? null : null,
     burnRatePerHour: overview.totalBurnRateCuPerHour ?? null,
     activeSessionsCount: overview.sessions.length,
     proxyMode: env.proxyMode,
     activeAccountEmail,
     activeAccountId,
-    activeAccountBalanceCu: typeof activeAcc?.balanceCu === 'number' ? activeAcc.balanceCu : null,
+    activeAccountBalanceCu: activeAcc && accountState(activeAcc) === 'known' ? activeAcc.balanceCu ?? null : null,
     accountsCount: overview.accounts.length,
     activeTunnelsCount: overview.forwards.length,
     issueSummary,

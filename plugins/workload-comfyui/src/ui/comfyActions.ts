@@ -1,4 +1,4 @@
-import type { GpuTier, PluginClientHost, RunRecord } from '@nova/plugin-sdk';
+import type { GpuTier, PluginClientHost, RunRecord } from '@stelaxis/plugin-sdk';
 import type { DeliverySelection } from '../comfySelectionTypes.js';
 import {
   isActiveComfyStatus,

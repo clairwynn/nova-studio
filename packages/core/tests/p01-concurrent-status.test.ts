@@ -8,26 +8,26 @@ import {
   isTerminalRunStatus,
   type ComputeSession,
   type RunStatus,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { afterEach, describe, expect, it } from 'vitest';
-import { EventBus, NovaDatabase, RunOrchestrator } from '../src/index.js';
+import { EventBus, StelaxisDatabase, RunOrchestrator } from '../src/index.js';
 
 const tmpDirs: string[] = [];
-const openDbs: NovaDatabase[] = [];
+const openDbs: StelaxisDatabase[] = [];
 
 function makeTmpDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-p01-concurrent-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-p01-concurrent-'));
   tmpDirs.push(dir);
   return dir;
 }
 
-function openDb(dbPath: string): NovaDatabase {
-  const db = new NovaDatabase(dbPath);
+function openDb(dbPath: string): StelaxisDatabase {
+  const db = new StelaxisDatabase(dbPath);
   openDbs.push(db);
   return db;
 }
 
-function closeDb(db: NovaDatabase): void {
+function closeDb(db: StelaxisDatabase): void {
   const idx = openDbs.indexOf(db);
   if (idx >= 0) openDbs.splice(idx, 1);
   db.close();
@@ -36,11 +36,11 @@ function closeDb(db: NovaDatabase): void {
 function addRun(orch: RunOrchestrator, id: string, status: RunStatus, session: ComputeSession | null = null): void {
   orch.createRun({
     id,
-    pluginId: 'nova.trainer-studio',
+    pluginId: 'stelaxis.trainer-studio',
     kind: 'train',
     title: `Run ${id}`,
     status,
-    providerId: 'nova.provider-colab',
+    providerId: 'stelaxis.provider-colab',
     session,
     config: {},
     metrics: {},
@@ -101,7 +101,7 @@ describe('P01 cold-restart recovery and concurrent full-DB active run counting',
     const orch1 = new RunOrchestrator(db1, new EventBus());
 
     const liveSession: ComputeSession = {
-      id: 'sess-live-1', name: 'nova-l4-live', providerId: 'nova.provider-colab', hardware: 'L4', status: 'running',
+      id: 'sess-live-1', name: 'stelaxis-l4-live', providerId: 'stelaxis.provider-colab', hardware: 'L4', status: 'running',
     };
     addRun(orch1, 'orphan-pre', 'preflight');
     addRun(orch1, 'orphan-dl', 'downloading');
@@ -113,7 +113,7 @@ describe('P01 cold-restart recovery and concurrent full-DB active run counting',
     const db2 = openDb(dbPath);
     const orch2 = new RunOrchestrator(db2, new EventBus());
     const reattachedIds: string[] = [];
-    orch2.registerReattachHandler('nova.trainer-studio', async (run) => {
+    orch2.registerReattachHandler('stelaxis.trainer-studio', async (run) => {
       reattachedIds.push(run.id);
     });
     expect(orch2.countActiveRuns()).toBe(3);

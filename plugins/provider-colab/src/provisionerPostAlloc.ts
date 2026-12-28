@@ -1,4 +1,4 @@
-import type { ComputeSession, ProvisionEvent } from '@nova/plugin-sdk';
+import type { ComputeSession, ProvisionEvent } from '@stelaxis/plugin-sdk';
 import type { ColabExecRunner } from './execRunner.js';
 import type { ColabDefaults, ColabLedgerStore, ManagedSessionRecord } from './ledger.js';
 import {
@@ -20,7 +20,7 @@ export interface PostAllocContext {
   pluginRootDir: string;
   execRunner: ColabExecRunner;
   ledger: ColabLedgerStore;
-  onStopSession: (target: Pick<ComputeSession, 'name' | 'endpoint' | 'accountId'>) => Promise<void>;
+  onStopSession: (target: Pick<ComputeSession, 'name' | 'endpoint' | 'accountId'>, hardware: string) => Promise<void>;
   emit: (ev: ProvisionEvent) => void;
   signal: AbortSignal;
   req: ColabAcquireRequest;
@@ -60,7 +60,7 @@ export async function finalizeAllocatedSession(ctx: PostAllocContext): Promise<P
   }
 
   const isGpuTier = req.hardware !== 'CPU' && req.hardware !== 'V5E1' && req.hardware !== 'V6E1';
-  const isG4 = isG4Tier(req.hardware, assignment.accelerator);
+  let isG4 = isG4Tier(req.hardware, assignment.accelerator) || isG4Tier(assignment.variant);
   let committedToLedger = false;
   let releasedEarly = false;
   let g4WarningEmitted = false;
@@ -69,7 +69,7 @@ export async function finalizeAllocatedSession(ctx: PostAllocContext): Promise<P
   const persistG4Pending = (reason: PendingAllocationReason, detail: string, skipMockManagedWrite = false): void => {
     recordPendingAllocation(
       ctx.ledger,
-      { accountId, idempotencyKey, sessionName, hardware: req.hardware, endpoint: assignment.endpoint, reason, detail },
+      { accountId, idempotencyKey, sessionName, hardware: isG4 ? 'G4' : req.hardware, endpoint: assignment.endpoint, reason, detail },
       skipMockManagedWrite ? { skipMockManagedWrite: true } : undefined,
     );
   };
@@ -101,16 +101,17 @@ export async function finalizeAllocatedSession(ctx: PostAllocContext): Promise<P
         `import subprocess
 try:
     out = subprocess.check_output(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"], text=True, timeout=20).strip()
-    print("NOVA_GPU:" + out.splitlines()[0])
+    print("STELAXIS_GPU:" + out.splitlines()[0])
 except Exception as e:
-    print("NOVA_GPU_ERR:" + str(e))`,
+    print("STELAXIS_GPU_ERR:" + str(e))`,
         { timeoutSec: 45, signal },
       );
       probingGpu = false;
       const stdout = typeof probe.stdout === 'string' ? probe.stdout : '';
-      const gm = stdout.match(/NOVA_GPU:([^,\n]+),\s*(\d+)/);
-      const gpuErrMatch = stdout.match(/NOVA_GPU_ERR:([^\n]*)/);
+      const gm = stdout.match(/STELAXIS_GPU:([^,\n]+),\s*(\d+)/);
+      const gpuErrMatch = stdout.match(/STELAXIS_GPU_ERR:([^\n]*)/);
       if (gm) { gpuName = gm[1]!.trim(); vramMib = Number(gm[2]); }
+      if (isG4Tier(gpuName)) isG4 = true;
       assertNotAborted();
       if (isG4 && (probe.ok === false || (gpuErrMatch && !gm))) {
         const errDetail = gpuErrMatch?.[1]?.trim() || probe.error?.trim() || probe.stderr?.trim() || '未知探测错误';
@@ -140,7 +141,7 @@ except Exception as e:
             : `实得显存 ${(vramMib / 1024).toFixed(1)} GB 低于门槛 ${(ctx.minVramMib / 1024).toFixed(1)} GB`;
         if (isG4) throwG4Preserved(`${reasonText}（按 G4 保护策略不自动释放或重开）`, 'g4_post_alloc_aborted');
         emit({ stage: 'warning', message: `${reasonText}，正在立即释放...` });
-        await ctx.onStopSession({ name: sessionName, endpoint: assignment.endpoint, accountId });
+        await ctx.onStopSession({ name: sessionName, endpoint: assignment.endpoint, accountId }, req.hardware);
         releasedEarly = true;
         if (!isLast) return { status: 'retry_vram' };
         throw new Error(`连续 ${ctx.maxAttempts} 次未满足显存门槛 ${(ctx.minVramMib / 1024).toFixed(1)} GB，已全部释放`);
@@ -148,16 +149,16 @@ except Exception as e:
       emit({ stage: 'warning', message: `显存未达门槛但策略为「保留末次」，已保留当前${isG4 ? ' G4 ' : ''}云卡` });
     }
 
-    const maxRuntimeSec = req.maxRuntimeSec !== undefined ? req.maxRuntimeSec : defaults.maxRuntimeSec;
+    const maxRuntimeSec = isG4 ? null : req.maxRuntimeSec !== undefined ? req.maxRuntimeSec : defaults.maxRuntimeSec;
     const rawIdle = req.idleTimeoutSec !== undefined ? req.idleTimeoutSec : defaults.idleTimeoutSec;
-    const idleTimeoutSec = isGpuTier ? rawIdle : null;
+    const idleTimeoutSec = isGpuTier && !isG4 ? rawIdle : null;
     const maxSpendCu = req.maxSpendCu !== undefined ? req.maxSpendCu : defaults.maxSpendCu;
     const minBalanceCu = req.minBalanceCu !== undefined ? req.minBalanceCu : defaults.minBalanceCu;
     const now = Date.now();
     const autoStopAtMs = maxRuntimeSec ? now + maxRuntimeSec * 1000 : null;
 
     let watchdogArmed = false;
-    if (autoStopAtMs !== null || idleTimeoutSec !== null) {
+    if (!isG4 && (autoStopAtMs !== null || idleTimeoutSec !== null)) {
       watchdogArmed = await ctx.execRunner.deployWatchdog(
         sessionName,
         accountId,
@@ -173,8 +174,8 @@ except Exception as e:
       name: sessionName,
       accountId,
       endpoint: assignment.endpoint,
-      hardware: req.hardware,
-      gpuName: gpuName ?? req.hardware,
+      hardware: isG4 ? 'G4' : req.hardware,
+      gpuName: gpuName ?? (isG4 ? 'G4' : req.hardware),
       vramMib,
       region,
       highMem: Boolean(req.highMem && HIGH_MEM_ALLOWED.has(req.hardware)),
@@ -185,7 +186,7 @@ except Exception as e:
       driveMounted: false,
       estimatedSpendCu: 0,
       lastSpendTickMs: now,
-      guardWarnings: [],
+      guardWarnings: isG4 ? ['G4 不自动停卡，使用期间持续计费'] : [],
       idempotencyKey,
     };
     ctx.ledger.upsertManaged(managedRec);
@@ -209,7 +210,7 @@ except Exception as e:
         providerId: ctx.providerId,
         accountId,
         accountEmail,
-        hardware: req.hardware,
+        hardware: managedRec.hardware,
         gpuName: managedRec.gpuName,
         vramMib,
         region,
@@ -235,7 +236,7 @@ except Exception as e:
         }
       } else {
         try {
-          await ctx.onStopSession({ name: sessionName, endpoint: assignment.endpoint, accountId });
+          await ctx.onStopSession({ name: sessionName, endpoint: assignment.endpoint, accountId }, req.hardware);
         } catch (stopErr) {
           const stopDetail = stopErr instanceof Error ? stopErr.message : String(stopErr);
           const msg = `非 G4 实例 ${assignment.endpoint} 收尾中止后自动释放失败（${stopDetail}），已保留待核对记录防重复开卡；请点击「刷新」核对并手动停卡`;

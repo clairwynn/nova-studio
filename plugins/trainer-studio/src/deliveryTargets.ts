@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type { ArchiveArtifactTargets, ComputeProvider, ComputeSession, PluginContext, RunRecord, StorageCloudProvider } from '@nova/plugin-sdk';
+import type { ArchiveArtifactTargets, ComputeProvider, ComputeSession, PluginContext, RunRecord, StorageCloudProvider } from '@stelaxis/plugin-sdk';
 import type { WeightFingerprint } from './artifactPolicy.js';
 import type { DeliveryArchiveTargetsConfig, DeliveryTargetFailure, DeliveryTargetId } from './delivery.js';
 import { createFrozenArchiveCopy, pathsOverlap, rmSafe } from './deliveryFiles.js';
@@ -51,7 +51,7 @@ export async function runExternalTargets(targets: readonly DeliveryTargetId[], e
       const reqTargets: ArchiveArtifactTargets = {};
       if (target === 'storage_local' || target === 'comfy_lora') {
         const dir = target === 'storage_local' ? env.extTargets.storageLocalDir : env.extTargets.comfyLoraDir;
-        const dstSub = target === 'storage_local' ? env.safeJobName : path.join('nova', env.safeJobName);
+        const dstSub = target === 'storage_local' ? env.safeJobName : path.join('stelaxis', env.safeJobName);
         if (!dir || pathsOverlap(env.localOutputDir, dir) || pathsOverlap(env.localOutputDir, path.join(dir, dstSub))) { failed.push({ target, error: `${target} 目标未配置或与 localOutputDir 重叠，已拒绝归档` }); continue; }
         if (target === 'storage_local') reqTargets.localOutputDir = dir; else reqTargets.comfyLoraDir = dir;
       } else if (env.extTargets.cloudDriveSubdir) { reqTargets.cloudDriveSubdir = env.extTargets.cloudDriveSubdir; }

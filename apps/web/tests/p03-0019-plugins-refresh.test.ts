@@ -9,7 +9,7 @@ import type {
   PluginDescriptor,
   PluginGroup,
   PluginGroupSummary,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { ApiError } from '../src/lib/api.js';
 import * as hostDiscovery from '../src/lib/hostDiscovery.js';
 import type { PluginsApiResponse } from '../src/lib/hostDiscovery.js';
@@ -321,7 +321,7 @@ function createPluginsHarness(opts: PluginsHarnessOpts) {
       useSearchParams: () => [new URLSearchParams(search), setSearchParams] as const,
     },
     'lucide-react': iconProxy,
-    '@nova/ui': uiStub,
+    '@stelaxis/ui': uiStub,
     '../lib/api.js': {
       ApiError,
       apiFetch: async (url: string, init?: RequestInit) => {
@@ -748,7 +748,7 @@ describe('0019 Defect 3: PluginsPage non-empty cache refresh failure', () => {
     }
   });
 
-  it('shows 加载失败 instead of 暂无炼丹插件 when cache is non-empty but active filtered group is empty', () => {
+  it('shows 加载失败 instead of 暂无训练插件 when cache is non-empty but active filtered group is empty', () => {
     const testUtil = makePlugin({
       id: 'test.util',
       name: 'TestUtility',
@@ -768,7 +768,7 @@ describe('0019 Defect 3: PluginsPage non-empty cache refresh failure', () => {
     });
     try {
       const normalFilteredEmpty = h.render();
-      expect(normalFilteredEmpty.fullText).toContain('暂无炼丹插件');
+      expect(normalFilteredEmpty.fullText).toContain('暂无训练插件');
       expect(normalFilteredEmpty.fullText).toContain('查看全部');
 
       const failed = h.render({ pluginsError: '503' });
@@ -776,7 +776,7 @@ describe('0019 Defect 3: PluginsPage non-empty cache refresh failure', () => {
       expect(failed.emptyState!.title).toBe('加载失败');
       expect(failed.emptyState!.description).toBe('503');
       expect(failed.fullText).toContain('重试');
-      expect(failed.fullText).not.toContain('暂无炼丹插件');
+      expect(failed.fullText).not.toContain('暂无训练插件');
       expect(failed.fullText).not.toContain('查看全部');
       expect(failed.groupParam).toBe('training');
       expect(failed.segmented?.value).toBe('training');
@@ -785,7 +785,7 @@ describe('0019 Defect 3: PluginsPage non-empty cache refresh failure', () => {
       expect(onRefresh).toHaveBeenCalledTimes(1);
 
       const recovered = h.render({ pluginsError: null });
-      expect(recovered.fullText).toContain('暂无炼丹插件');
+      expect(recovered.fullText).toContain('暂无训练插件');
       expect(recovered.fullText).toContain('查看全部');
       expect(recovered.fullText).not.toContain('加载失败');
       expect(recovered.buttons.some((b) => b.label === '重试')).toBe(false);
@@ -965,8 +965,8 @@ describe('0019 Defect 3: SSE plugin.changed invalidation, App wiring, and 409 gu
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       try {
         const snapshot = JSON.stringify({ type: 'plugin.changed', plugins: responsePlugins, revision: 1 });
-        es.emit('nova', snapshot);
-        es.emit('nova', snapshot);
+        es.emit('stelaxis', snapshot);
+        es.emit('stelaxis', snapshot);
         expect(pluginsCalls).toBe(2);
         await vi.advanceTimersByTimeAsync(100);
       } finally {

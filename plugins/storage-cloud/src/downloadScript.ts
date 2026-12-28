@@ -194,8 +194,8 @@ export function buildRemoteDownloadScript(params: {
   if (remoteCacheEnabled && (targetDir === remoteCacheDir || targetDir.startsWith(`${remoteCacheDir}/`) || remoteCacheDir.startsWith(`${targetDir}/`))) {
     throw new SourceValidationError('云端目标目录与持久化缓存目录存在嵌套或重叠冲突，已拒绝整批下载');
   }
-  const secretFilePath = `/tmp/.nova_dl_secrets_${taskId}`;
-  const ariaConfPath = `/tmp/.nova_dl_aria_${taskId}.conf`;
+  const secretFilePath = `/tmp/.stelaxis_dl_secrets_${taskId}`;
+  const ariaConfPath = `/tmp/.stelaxis_dl_aria_${taskId}.conf`;
   const partPaths: string[] = [];
 
   const finalPathSet = new Set(batch.entries.map((entry) => entry.finalPath));
@@ -248,7 +248,7 @@ export function buildRemoteDownloadScript(params: {
     ? `rm -f ${secretCleanup}; rm -rf ${partCleanup}`
     : `rm -f ${secretCleanup}`;
   const tasksB64 = Buffer.from(JSON.stringify(tasks), 'utf8').toString('base64');
-  const cacheEnv = `NOVA_DL_CACHE_ENABLED=${shellSingleQuote(remoteCacheEnabled ? '1' : '0')} NOVA_DL_CACHE_DIR=${shellSingleQuote(remoteCacheDir)} NOVA_DL_CACHE_WRITEBACK=${shellSingleQuote(remoteCacheWriteBack ? '1' : '0')}`;
+  const cacheEnv = `STELAXIS_DL_CACHE_ENABLED=${shellSingleQuote(remoteCacheEnabled ? '1' : '0')} STELAXIS_DL_CACHE_DIR=${shellSingleQuote(remoteCacheDir)} STELAXIS_DL_CACHE_WRITEBACK=${shellSingleQuote(remoteCacheWriteBack ? '1' : '0')}`;
 
   const scriptLines = [
     '#!/usr/bin/env bash',
@@ -259,9 +259,9 @@ export function buildRemoteDownloadScript(params: {
     'umask 077',
     'if [ -f "$SECRET_FILE" ]; then chmod 0600 "$SECRET_FILE"; fi',
     `mkdir -p ${shellSingleQuote(targetDir)}`,
-    `NOVA_DL_TASK_ID=${shellSingleQuote(taskId)} NOVA_DL_TASKS_B64=${shellSingleQuote(tasksB64)} NOVA_DL_CONCURRENCY=${concurrency} NOVA_DL_SECRET_FILE="$SECRET_FILE" NOVA_DL_ARIA_CONF="$ARIA_CONF" ${cacheEnv} python3 - <<'__NOVA_PY_EOF__'`,
+    `STELAXIS_DL_TASK_ID=${shellSingleQuote(taskId)} STELAXIS_DL_TASKS_B64=${shellSingleQuote(tasksB64)} STELAXIS_DL_CONCURRENCY=${concurrency} STELAXIS_DL_SECRET_FILE="$SECRET_FILE" STELAXIS_DL_ARIA_CONF="$ARIA_CONF" ${cacheEnv} python3 - <<'__STELAXIS_PY_EOF__'`,
     ...PYTHON_DOWNLOADER_LINES,
-    '__NOVA_PY_EOF__',
+    '__STELAXIS_PY_EOF__',
   ];
 
   return {

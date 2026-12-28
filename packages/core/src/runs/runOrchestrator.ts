@@ -1,12 +1,12 @@
 import {
-  isActiveRunStatus,
-  isTerminalRunStatus,
+  ACTIVE_RUN_STATUSES, isTerminalRunStatus,
   type Disposable,
   type RunEventRecord,
   type RunOrchestratorPort,
   type RunRecord,
-} from '@nova/plugin-sdk';
-import type { NovaDatabase, RunEventRow, RunRow } from '../db/database.js';
+  type SessionLockOwner,
+} from '@stelaxis/plugin-sdk';
+import type { StelaxisDatabase, RunEventRow, RunRow } from '../db/database.js';
 import type { EventBus } from '../events/eventBus.js';
 import {
   countActiveRunsInDb,
@@ -17,23 +17,29 @@ import {
   type ReconcileActiveRunsSummary,
 } from './activeRunQueries.js';
 import { mergeRunMetrics, normalizeRunMetrics } from './runMetrics.js';
+import { assertLiveRun } from './legacyIdentity.js';
+import { SessionLocks } from './sessionLocks.js';
 import type { RunCapabilityReference } from '../registry/runCapabilityOwnership.js';
 
 const MAX_EVENTS_PER_RUN = 5000;
 
 export class RunOrchestrator implements RunOrchestratorPort {
+  private readonly sessions: SessionLocks;
   private globalGrabOwner: string | null = null;
   private readonly reattachHandlers = new Map<string, (run: RunRecord) => Promise<void>>();
   private readonly seqCounter = new Map<string, number>();
 
   constructor(
-    private readonly storage: NovaDatabase,
+    private readonly storage: StelaxisDatabase,
     private readonly events: EventBus,
-  ) {}
+  ) {
+    this.sessions = SessionLocks.forHost(storage);
+  }
 
   createRun(
     input: Omit<RunRecord, 'startedAt' | 'updatedAt' | 'finishedAt' | 'logOffset'>,
   ): RunRecord {
+    assertLiveRun(input.id, input.legacyReadOnly);
     const now = Date.now();
     this.storage.db
       .prepare(
@@ -70,9 +76,13 @@ export class RunOrchestrator implements RunOrchestratorPort {
     return row ? mapRunRow(row) : null;
   }
 
-  listRuns(filter?: { kind?: RunRecord['kind']; pluginId?: string; limit?: number }): RunRecord[] {
+  listRuns(filter?: { kind?: RunRecord['kind']; pluginId?: string; limit?: number; activeOnly?: boolean }): RunRecord[] {
     const where: string[] = [];
     const params: (string | number)[] = [];
+    if (filter?.activeOnly) {
+      where.push('status IN (' + ACTIVE_RUN_STATUSES.map(() => '?').join(',') + ')');
+      params.push(...ACTIVE_RUN_STATUSES);
+    }
     if (filter?.kind) {
       where.push('kind = ?');
       params.push(filter.kind);
@@ -98,28 +108,20 @@ export class RunOrchestrator implements RunOrchestratorPort {
       >
     >,
   ): RunRecord | null {
+    assertLiveRun(id);
     const existing = this.getRun(id);
     if (!existing) return null;
     const now = Date.now();
-    // Prevent terminal runs from regressing back to an active state unless finishedAt is explicitly cleared
-    const requestedStatus = patch.status ?? existing.status;
-    const blockedRegression =
-      isTerminalRunStatus(existing.status) && isActiveRunStatus(requestedStatus) && patch.finishedAt !== null;
-    const nextStatus = blockedRegression ? existing.status : requestedStatus;
+    const nextStatus = patch.status ?? existing.status;
+    // Only an explicit restart may reopen a terminal run. A stale event cannot reclaim a session.
+    if (isTerminalRunStatus(existing.status) && !isTerminalRunStatus(nextStatus) &&
+        (nextStatus === 'paused' || patch.finishedAt !== null)) return existing;
     const nextSession = patch.session !== undefined ? patch.session : existing.session;
     const nextRemoteDir = patch.remoteRunDir !== undefined ? patch.remoteRunDir : existing.remoteRunDir;
     const nextLogOffset = patch.logOffset !== undefined ? patch.logOffset : existing.logOffset;
     const nextConfig = patch.config ? { ...existing.config, ...patch.config } : existing.config;
-    const nextMetrics =
-      !blockedRegression && patch.metrics
-        ? mergeRunMetrics(existing.metrics, patch.metrics)
-        : existing.metrics;
-    const nextFinished =
-      patch.finishedAt !== undefined
-        ? patch.finishedAt
-        : !isActiveRunStatus(nextStatus) && existing.finishedAt === null
-          ? now
-          : existing.finishedAt;
+    const nextMetrics = patch.metrics ? mergeRunMetrics(existing.metrics, patch.metrics) : existing.metrics;
+    const nextFinished = isTerminalRunStatus(nextStatus) ? patch.finishedAt ?? existing.finishedAt ?? now : null;
 
     this.storage.db
       .prepare(
@@ -142,6 +144,10 @@ export class RunOrchestrator implements RunOrchestratorPort {
 
     if (isTerminalRunStatus(nextStatus)) {
       this.seqCounter.delete(id);
+      if (!isTerminalRunStatus(existing.status)) this.sessions.releaseOwner(id);
+    } else if (nextStatus === 'paused' && (!nextSession || nextSession.status === 'stopped') &&
+        (existing.status !== 'paused' || (existing.session && existing.session.status !== 'stopped'))) {
+      this.sessions.releaseOwner(id);
     }
 
     const updated = this.getRun(id)!;
@@ -155,6 +161,7 @@ export class RunOrchestrator implements RunOrchestratorPort {
     message: string,
     metric?: { step?: number; loss?: number },
   ): RunEventRecord {
+    assertLiveRun(runId);
     const now = Date.now();
     const exists = this.storage.db.prepare('SELECT 1 FROM runs WHERE id = ?').get(runId);
     if (!exists) {
@@ -236,7 +243,16 @@ export class RunOrchestrator implements RunOrchestratorPort {
     }));
   }
 
+  acquireSessionLock(sessionKey: string, ownerRunId: string, label: string): Disposable | null {
+    return this.sessions.acquire(sessionKey, ownerRunId, label);
+  }
+
+  getSessionLockOwner(sessionKey: string): SessionLockOwner | null {
+    return this.sessions.owner(sessionKey);
+  }
+
   acquireGlobalGrabLock(ownerId: string): Disposable | null {
+    assertLiveRun(ownerId);
     if (this.globalGrabOwner && this.globalGrabOwner !== ownerId) {
       return null;
     }

@@ -5,8 +5,8 @@ import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { NovaEvent, PluginDescriptor } from '@nova/plugin-sdk';
-import { createNovaServer } from '../src/app.js';
+import type { StelaxisEvent, PluginDescriptor } from '@stelaxis/plugin-sdk';
+import { createStelaxisServer } from '../src/app.js';
 
 const workspace = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const hostHeaders = { host: '127.0.0.1:8675' };
@@ -29,14 +29,14 @@ const routes: Partial<Record<PluginName, string>> = {
   'workflow-automation': '/state', 'storage-cloud': '/sources', 'provider-colab': '/defaults',
 };
 
-const fq = (name: string) => 'nova.' + name;
+const fq = (name: string) => 'stelaxis.' + name;
 const requireLocal = createRequire(import.meta.url);
 const cp: typeof import('node:child_process') = requireLocal('node:child_process');
 let temporary = '';
 let products = '';
 
 beforeAll(() => {
-  temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-p17-real-linkage-'));
+  temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-p17-real-linkage-'));
   products = path.join(temporary, 'products');
   execFileSync(process.execPath, ['scripts/build-plugins.mjs', '--output-root', products], {
     cwd: workspace, timeout: 90_000,
@@ -45,7 +45,7 @@ beforeAll(() => {
     const source = path.join(workspace, 'plugins', name);
     const out = path.join(products, name);
     expect(fs.statSync(path.join(out, 'dist/server.mjs')).size).toBeGreaterThan(100);
-    fs.copyFileSync(path.join(source, 'nova.plugin.json'), path.join(out, 'nova.plugin.json'));
+    fs.copyFileSync(path.join(source, 'stelaxis.plugin.json'), path.join(out, 'stelaxis.plugin.json'));
     if (fs.existsSync(path.join(source, 'scripts'))) fs.cpSync(path.join(source, 'scripts'), path.join(out, 'scripts'), { recursive: true });
   }
 
@@ -53,7 +53,7 @@ beforeAll(() => {
   const identity = path.join(temporary, 'profile');
   fs.mkdirSync(identity);
   for (const env of ['HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA']) vi.stubEnv(env, identity);
-  vi.stubEnv('NOVA_DISABLE_OS_OPEN', '1');
+  vi.stubEnv('STELAXIS_DISABLE_OS_OPEN', '1');
   vi.stubGlobal('fetch', noExternal);
   for (const method of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync'] as const) {
     vi.spyOn(cp, method).mockImplementation(noExternal);
@@ -89,7 +89,7 @@ function world(label: string, enabled: readonly PluginName[]): string {
 
 async function boot(label: string, enabled: readonly PluginName[]) {
   const root = world(label, enabled);
-  const ctx = await createNovaServer({ rootDir: root, dataDir: path.join(root, 'data') });
+  const ctx = await createStelaxisServer({ rootDir: root, dataDir: path.join(root, 'data') });
   await ctx.plugins.discoverAndLoadAll();
   const call = (url: string, method: 'GET' | 'POST' = 'GET') =>
     ctx.app.inject({ url, method, headers: hostHeaders, ...(method === 'POST' ? { payload: {} } : {}) });
@@ -123,7 +123,7 @@ describe('P17 real plugin artifact linkage and lifecycle', () => {
       for (const plugin of plugins.filter((item) => item.manifest.entry.client)) {
         const client = await call(`/api/core/plugins/${plugin.manifest.id}/client.mjs?v=${plugin.loadedAt}`);
         expect(client.statusCode).toBe(200);
-        expect(client.body).toContain('Nova Studio Plugin Client Bundle');
+        expect(client.body).toContain('Stelaxis Plugin Client Bundle');
       }
     } finally {
       const beforeClose = performance.now();
@@ -140,7 +140,7 @@ describe('P17 real plugin artifact linkage and lifecycle', () => {
     const started = path.join(dataDir, 'request-started');
     const retired = path.join(dataDir, 'request-retired');
     fs.mkdirSync(folder);
-    fs.writeFileSync(path.join(folder, 'nova.plugin.json'), JSON.stringify({
+    fs.writeFileSync(path.join(folder, 'stelaxis.plugin.json'), JSON.stringify({
       id, name: 'P17 request lifecycle', version: '1.0.0', apiVersion: '2', category: 'utility',
       entry: { server: 'server.mjs', client: 'client.mjs' }, contributes: { group: 'system' }, permissions: [],
     }));
@@ -154,12 +154,12 @@ describe('P17 real plugin artifact linkage and lifecycle', () => {
       "return { body: { data: 'previous generation' } };",
       "} }); } };",
     ].join('\n'));
-    const ctx = await createNovaServer({ rootDir: root, dataDir });
+    const ctx = await createStelaxisServer({ rootDir: root, dataDir });
     try {
       await ctx.plugins.discoverAndLoadAll();
       const previous = ctx.plugins.getPlugin(id)?.loadedAt;
       expect(previous).toBeTruthy();
-      const headers = { ...hostHeaders, 'x-nova-plugin-activation': String(previous) };
+      const headers = { ...hostHeaders, 'x-stelaxis-plugin-activation': String(previous) };
       const request = ctx.app.inject({ url: `/api/plugins/${id}/delayed`, headers }).then((res) => res);
       await vi.waitFor(() => expect(fs.existsSync(started)).toBe(true));
       await ctx.plugins.disablePlugin(id);
@@ -186,7 +186,7 @@ describe('P17 real plugin artifact linkage and lifecycle', () => {
 
   it('hot-stops all real plugins, keeps a disabled reload inactive, and re-enables each once', async () => {
     const { ctx, call } = await boot('hot-stop', ids);
-    const events: Array<Extract<NovaEvent, { type: 'plugin.changed' }>> = [];
+    const events: Array<Extract<StelaxisEvent, { type: 'plugin.changed' }>> = [];
     const listener = ctx.events.subscribeAll((event) => {
       if (event.type === 'plugin.changed') events.push(event);
     });
@@ -224,7 +224,7 @@ describe('P17 real plugin artifact linkage and lifecycle', () => {
       ctx.runs.createRun({
         id: 'p17-active-run', kind: 'train', title: 'P17 local mock active task',
         status: 'running', pluginId: trainer, providerId: fq('provider-colab'), engineId: fq('engine-headless-lora'),
-        session: null, config: { __novaStorageProviderId: fq('storage-cloud') }, metrics: {}, autoStop: false,
+        session: null, config: { __stelaxisStorageProviderId: fq('storage-cloud') }, metrics: {}, autoStop: false,
       });
       for (const id of [trainer, fq('storage-cloud')]) {
         for (const action of ['reload', 'disable'] as const) {

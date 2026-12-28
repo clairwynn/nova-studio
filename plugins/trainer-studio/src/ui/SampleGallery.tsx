@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Eye, Image, Images, LayoutGrid, Sparkles } from 'lucide-react';
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, Input, Modal, Select } from '@nova/ui';
+import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, Input, Modal, Select } from '@stelaxis/ui';
 import { groupSamplesByStep, type SamplePreviewItem } from './monitorTypes.js';
 
 export interface SampleGalleryProps {
@@ -23,7 +23,7 @@ const SampleFrame: React.FC<SampleFrameProps> = ({ item, failed, onError, classN
   failed ? (
     <div
       data-testid={`sample-fallback-${item.step}-${item.promptIndex}`}
-      style={{ background: 'var(--nova-surface-hover)', color: 'var(--nova-text-muted)' }}
+      style={{ background: 'var(--stelaxis-surface-hover)', color: 'var(--stelaxis-text-muted)' }}
       className={`${className} flex flex-col items-center justify-center gap-1.5 p-3 text-center rounded-xl`}
     >
       <Image className="w-5 h-5 opacity-60" />
@@ -88,7 +88,7 @@ export const SampleGallery: React.FC<SampleGalleryProps> = ({
     <Card elevated className="min-w-0" data-testid="sample-gallery">
       <CardHeader className="flex-wrap">
         <div className="flex items-center gap-2 min-w-0">
-          <Images className="w-4 h-4 shrink-0" style={{ color: 'var(--nova-accent)' }} />
+          <Images className="w-4 h-4 shrink-0" style={{ color: 'var(--stelaxis-accent)' }} />
           <CardTitle>采样画廊</CardTitle>
           <Badge tone="neutral" className="tabular-nums">{samples.length} 张</Badge>
         </div>
@@ -139,7 +139,7 @@ export const SampleGallery: React.FC<SampleGalleryProps> = ({
         </div>
 
         {!canSampleNow && sampleDisabledReason && (
-          <div className="text-[11px]" style={{ color: 'var(--nova-text-secondary)' }} data-testid="sample-disabled-hint">
+          <div className="text-[11px]" style={{ color: 'var(--stelaxis-text-secondary)' }} data-testid="sample-disabled-hint">
             {sampleDisabledReason}
           </div>
         )}
@@ -152,7 +152,7 @@ export const SampleGallery: React.FC<SampleGalleryProps> = ({
               <div key={group.step} className="space-y-2" data-testid={`sample-group-${group.step}`}>
                 <div className="flex items-center justify-between gap-2">
                   <Badge tone="neutral" className="tabular-nums">Step {group.step}</Badge>
-                  <span className="text-[11px] tabular-nums" style={{ color: 'var(--nova-text-muted)' }}>
+                  <span className="text-[11px] tabular-nums" style={{ color: 'var(--stelaxis-text-muted)' }}>
                     {group.items.length} 张
                   </span>
                 </div>
@@ -163,12 +163,12 @@ export const SampleGallery: React.FC<SampleGalleryProps> = ({
                       type="button"
                       data-testid={`sample-card-${item.step}-${item.promptIndex}`}
                       onClick={() => openPreview(item)}
-                      style={{ background: 'var(--nova-surface)', borderColor: 'var(--nova-border)' }}
-                      className="group relative rounded-xl border overflow-hidden p-1 text-left transition cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[var(--nova-accent)] min-w-0"
+                      style={{ background: 'var(--stelaxis-surface)', borderColor: 'var(--stelaxis-border)' }}
+                      className="group relative rounded-xl border overflow-hidden p-1 text-left transition cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[var(--stelaxis-accent)] min-w-0"
                     >
                       <SampleFrame item={item} failed={Boolean(failedKeys[item.key])} onError={markFailed} />
                       <div className="mt-1 flex min-w-0 items-start justify-between gap-1 px-1 text-xs tabular-nums">
-                        <span className="min-w-0 [overflow-wrap:anywhere]" style={{ color: 'var(--nova-text-secondary)' }}>
+                        <span className="min-w-0 [overflow-wrap:anywhere]" style={{ color: 'var(--stelaxis-text-secondary)' }}>
                           #{item.promptIndex + 1} · {item.file}
                         </span>
                         <Eye className="w-3 h-3 shrink-0 opacity-60 group-hover:opacity-100" />
@@ -193,7 +193,7 @@ export const SampleGallery: React.FC<SampleGalleryProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <Badge tone="accent" className="tabular-nums">Step {selectedItem.step}</Badge>
-                <span className="min-w-0 select-text font-mono text-xs [overflow-wrap:anywhere]" style={{ color: 'var(--nova-text-secondary)' }}>
+                <span className="min-w-0 select-text font-mono text-xs [overflow-wrap:anywhere]" style={{ color: 'var(--stelaxis-text-secondary)' }}>
                   {selectedItem.file}
                 </span>
               </div>
@@ -223,7 +223,7 @@ export const SampleGallery: React.FC<SampleGalleryProps> = ({
                       <option key={s.key} value={s.key}>Step {s.step} · #{s.promptIndex + 1} ({s.file})</option>
                     ))}
                   </Select>
-                  <div style={{ borderColor: 'var(--nova-border)', background: 'var(--nova-surface)' }} className="rounded-xl border p-2">
+                  <div style={{ borderColor: 'var(--stelaxis-border)', background: 'var(--stelaxis-surface)' }} className="rounded-xl border p-2">
                     <SampleFrame
                       item={selectedItem}
                       failed={Boolean(failedKeys[selectedItem.key])}
@@ -242,7 +242,7 @@ export const SampleGallery: React.FC<SampleGalleryProps> = ({
                       <option key={s.key} value={s.key}>Step {s.step} · #{s.promptIndex + 1} ({s.file})</option>
                     ))}
                   </Select>
-                  <div style={{ borderColor: 'var(--nova-border)', background: 'var(--nova-surface)' }} className="rounded-xl border p-2">
+                  <div style={{ borderColor: 'var(--stelaxis-border)', background: 'var(--stelaxis-surface)' }} className="rounded-xl border p-2">
                     <SampleFrame
                       item={compareItem}
                       failed={Boolean(failedKeys[compareItem.key])}
@@ -253,7 +253,7 @@ export const SampleGallery: React.FC<SampleGalleryProps> = ({
                 </div>
               </div>
             ) : (
-              <div style={{ borderColor: 'var(--nova-border)', background: 'var(--nova-surface)' }} className="rounded-xl border p-2">
+              <div style={{ borderColor: 'var(--stelaxis-border)', background: 'var(--stelaxis-surface)' }} className="rounded-xl border p-2">
                 <SampleFrame
                   item={selectedItem}
                   failed={Boolean(failedKeys[selectedItem.key])}

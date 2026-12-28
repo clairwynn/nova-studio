@@ -1,4 +1,4 @@
-import type { GpuTier, ModelProfile, ModelProfileDtype, TrainingRecipe } from '@nova/plugin-sdk';
+import type { GpuTier, ModelProfile, ModelProfileDtype, TrainingRecipe } from '@stelaxis/plugin-sdk';
 import {
   MANAGED_ADVANCED_FIELD_KEYS, resolveDefaultEnableSmokeTest, resolveSmokeSupportInfo,
   type BuildStartTrainOptions, type EstimateTrainRequest, type StartTrainRequest,
@@ -7,7 +7,7 @@ import {
 
 export * from './wizardModels.js';
 
-const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype', '__novaSmokeProbeId']);
+const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype', '__stelaxisSmokeProbeId']);
 const PROTECTED_KEYS: ReadonlySet<string> = new Set([
   'jobName', 'triggerWord', 'datasetId', 'datasetProviderId', 'engineId', 'profileId', 'recipeId', 'providerId', 'reuseSession',
 ]);
@@ -33,7 +33,7 @@ function cleanExtra(raw: Record<string, unknown>): Record<string, unknown> {
 export function createDefaultWizardState(overrides: Partial<WizardFormState> = {}): WizardFormState {
   return {
     datasetId: '', datasetProviderId: '', engineId: '', profileId: '', recipeId: '',
-    jobName: 'nova_lora_v1', triggerWord: '', steps: 2000, loraRank: 32, learningRate: 0.0001, resolution: 1024,
+    jobName: 'stelaxis_lora_v1', triggerWord: '', steps: 2000, loraRank: 32, learningRate: 0.0001, resolution: 1024,
     batchSize: 1, gradAccum: 4, optimizer: 'adamw8bit', scheduler: 'constant', dtype: 'bf16', seed: null,
     quantizeMode: 'qfloat8', cacheTextEmbeddings: false, gradientCheckpointing: true,
     saveEvery: 250, disableSampling: true, sampleEvery: 500, samplePrompts: [],
@@ -220,7 +220,7 @@ export function buildStartTrainRequest(state: WizardFormState, opts: BuildStartT
   };
   if (storageFavorite) delete extraConfig.modelNameOrPath;
   return {
-    jobName: state.jobName.trim() || 'nova_lora_v1', engineId: state.engineId, ...(profileId ? { profileId } : {}), recipeId,
+    jobName: state.jobName.trim() || 'stelaxis_lora_v1', engineId: state.engineId, ...(profileId ? { profileId } : {}), recipeId,
     datasetId: localDatasetPath ? '' : state.datasetId,
     ...(localDatasetPath ? { localDatasetPath } : state.datasetProviderId.trim() ? { datasetProviderId: state.datasetProviderId.trim() } : {}),
     ...(storageFavorite ? { storageFavorite, storageFavoriteIdentity: state.storageFavoriteIdentity } : {}),

@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
-import type { CoreCapabilityRegistry, PluginManager } from '@nova/core';
-import type { AutomationQueueItem, ComputeProvider, PluginDiagnosticItem, TrainingEngine } from '@nova/plugin-sdk';
+import type { CoreCapabilityRegistry, PluginManager } from '@stelaxis/core';
+import type { AutomationQueueItem, ComputeProvider, PluginDiagnosticItem } from '@stelaxis/plugin-sdk';
 
 export interface CoreDiscoveryRouteDeps {
   app: FastifyInstance;
@@ -8,11 +8,6 @@ export interface CoreDiscoveryRouteDeps {
   registry: CoreCapabilityRegistry;
   getCompatibility?: () => Readonly<Record<string, unknown>>;
   serverVersion?: string;
-}
-
-interface TrainingEngineCapability {
-  id: string; displayName: string; description: string;
-  supportsModelProfiles: boolean; versionInfo: Awaited<ReturnType<TrainingEngine['getVersionInfo']>>;
 }
 
 interface ProviderSummaryConfig<T extends { id: string }, R> {
@@ -156,7 +151,6 @@ export function formatErrorDetail(reason: unknown): string {
   }
   return safeCall(() => Object.getPrototypeOf(reason) === null, true) ? UNSERIALIZABLE_ERROR_DETAIL : STRUCTURED_ERROR_DETAIL;
 }
-
 function safeList<T>(fn: () => readonly T[], checks: PluginDiagnosticItem[], errId: string, errLabel: string): readonly T[] {
   try { const items = fn(); return Array.isArray(items) ? items : []; }
   catch (reason) {
@@ -245,33 +239,11 @@ async function appendProviderSummary<T extends { id: string }, R>(cfg: ProviderS
 export function registerCoreDiscoveryRoutes({ app, plugins, registry, getCompatibility, serverVersion }: CoreDiscoveryRouteDeps): void {
   app.get('/api/core/plugins', async () => ({ plugins: plugins.listPlugins(), groups: plugins.listPluginGroups(), navigation: plugins.listSidebarNavigation(), compatibility: getCompatibility?.() }));
 
-  app.get('/api/core/capabilities', async () => {
-    const engines = registry.listTrainingEngines();
-    const settled = await Promise.allSettled(engines.map(async (e): Promise<TrainingEngineCapability> => ({
-      id: e.id, displayName: e.displayName, description: e.description,
-      supportsModelProfiles: typeof e.listModelProfiles === 'function', versionInfo: await e.getVersionInfo(),
-    })));
-    const trainingEngines = settled.filter((r): r is PromiseFulfilledResult<TrainingEngineCapability> => r.status === 'fulfilled').map((r) => r.value);
-    const datasetProviders = registry.listDatasetProviders();
-    const storageProviders = registry.listStorageProviders();
-    const workflowPorts = registry.listWorkflowPorts();
-    return {
-      computeProviders: registry.listComputeProviders().map((p) => ({
-        id: p.id, displayName: p.displayName, supportsStorageMount: Boolean(p.mountStorage), supportsDirTransfer: Boolean(p.packAndUploadDir && p.downloadAndExtractDir),
-      })),
-      trainingEngines,
-      datasetProviders: datasetProviders.map((d) => ({ id: d.id })),
-      storageProviders: storageProviders.map((s) => ({ id: s.id, displayName: s.displayName })),
-      workflowPorts: workflowPorts.map((w) => ({ id: w.id })),
-      hasDatasetProvider: datasetProviders.length > 0, hasStorageProvider: storageProviders.length > 0, hasWorkflowPort: workflowPorts.length > 0,
-    };
-  });
-
   app.get('/api/core/diagnostics', async () => {
     const checks: PluginDiagnosticItem[] = [];
     const list = safeList(() => plugins.listPlugins(), checks, 'plugins:list:error', '插件列表读取异常');
     const activeCount = list.filter((p) => p.status === 'active').length;
-    checks.unshift({ id: 'core', label: 'Nova Studio 微内核服务', ok: true, severity: 'ok', detail: `${serverVersion ? 'v' + serverVersion + ' · ' : ''}${activeCount} / ${list.length} 个插件活跃` });
+    checks.unshift({ id: 'core', label: 'Stelaxis 微内核服务', ok: true, severity: 'ok', detail: `${serverVersion ? 'v' + serverVersion + ' · ' : ''}${activeCount} / ${list.length} 个插件活跃` });
 
     await collectComputeDiagnostics(safeList(() => registry.listComputeProviders(), checks, 'compute:list:error', '算力提供器列表异常'), checks);
     const pluginDiags = await collectRegistryDiagnostics(registry, checks);

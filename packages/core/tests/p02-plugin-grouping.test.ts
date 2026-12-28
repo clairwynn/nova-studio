@@ -5,16 +5,16 @@ import { fileURLToPath } from 'node:url';
 import {
   PluginManifestSchema, type PluginCategory, type PluginDescriptor, type PluginGroup,
   type PluginGroupDependencySummary, type PluginGroupSummary, type PluginManifestInput, type PluginNavItem,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  CoreCapabilityRegistry, EventBus, NovaDatabase, PLUGIN_GROUP_DEFINITIONS, PluginManager,
+  CoreCapabilityRegistry, EventBus, StelaxisDatabase, PLUGIN_GROUP_DEFINITIONS, PluginManager,
   RunOrchestrator, buildPluginGroupsView, buildSidebarNavigation, resolvePluginGroup,
 } from '../src/index.js';
 
 const tmpDirs: string[] = [];
 function makeTmpDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-p02-group-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-p02-group-'));
   tmpDirs.push(dir);
   return dir;
 }
@@ -60,13 +60,13 @@ function writePlugin(
 ): void {
   const dir = path.join(parentDir, manifest.id);
   fs.mkdirSync(path.join(dir, 'dist'), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'nova.plugin.json'), JSON.stringify(manifest));
+  fs.writeFileSync(path.join(dir, 'stelaxis.plugin.json'), JSON.stringify(manifest));
   fs.writeFileSync(path.join(dir, 'dist', 'server.mjs'), serverCode);
   if (clientCode !== undefined) fs.writeFileSync(path.join(dir, 'dist', 'client.mjs'), clientCode);
 }
 
-function createPm(root: string): { pm: PluginManager; db: NovaDatabase } {
-  const db = new NovaDatabase(':memory:');
+function createPm(root: string): { pm: PluginManager; db: StelaxisDatabase } {
+  const db = new StelaxisDatabase(':memory:');
   const events = new EventBus();
   const pm = new PluginManager(
     { builtinPluginsDir: path.join(root, 'builtin'), userPluginsDir: path.join(root, 'user'), appDataRoot: root },
@@ -106,39 +106,37 @@ describe('P02 plugin grouping, legacy compatibility, visibility & determinism', 
     ]);
   });
 
-  it('verifies all 8 real built-in plugin manifests preserve apiVersion compatibility and canonical groups', () => {
+  it('verifies all 8 real built-in plugin manifests align to SDK v3 and canonical groups', () => {
     const pluginsDir = fileURLToPath(new URL('../../../plugins', import.meta.url));
     const descriptors = fs.readdirSync(pluginsDir, { withFileTypes: true })
-      .filter((d) => d.isDirectory() && fs.existsSync(path.join(pluginsDir, d.name, 'nova.plugin.json')))
-      .map((d) => mkDesc(JSON.parse(fs.readFileSync(path.join(pluginsDir, d.name, 'nova.plugin.json'), 'utf8')) as PluginManifestInput, 'active', 'builtin'));
+      .filter((d) => d.isDirectory() && fs.existsSync(path.join(pluginsDir, d.name, 'stelaxis.plugin.json')))
+      .map((d) => mkDesc(JSON.parse(fs.readFileSync(path.join(pluginsDir, d.name, 'stelaxis.plugin.json'), 'utf8')) as PluginManifestInput, 'active', 'builtin'));
     expect(descriptors).toHaveLength(8);
     for (const desc of descriptors) {
-      expect(desc.manifest.apiVersion).toBe(
-        desc.manifest.id === 'nova.storage-cloud' || desc.manifest.id === 'nova.workflow-automation' ? '2' : '1',
-      );
+      expect(desc.manifest.apiVersion).toBe('3');
     }
     expect(Object.fromEntries(descriptors.map((d) => [d.manifest.id, resolvePluginGroup(d.manifest)]))).toEqual({
-      'nova.provider-colab': 'compute', 'nova.storage-cloud': 'storage', 'nova.dataset-studio': 'training', 'nova.trainer-studio': 'training',
-      'nova.engine-headless-lora': 'training', 'nova.engine-custom-script': 'training', 'nova.workload-comfyui': 'comfyui',
-      'nova.workflow-automation': 'automation',
+      'stelaxis.provider-colab': 'compute', 'stelaxis.storage-cloud': 'storage', 'stelaxis.dataset-studio': 'training', 'stelaxis.trainer-studio': 'training',
+      'stelaxis.engine-headless-lora': 'training', 'stelaxis.engine-custom-script': 'training', 'stelaxis.workload-comfyui': 'comfyui',
+      'stelaxis.workflow-automation': 'automation',
     });
     expect(PLUGIN_GROUP_DEFINITIONS.map((d) => d.id)).toEqual(['compute', 'storage', 'training', 'comfyui', 'automation', 'system']);
     const groups = buildPluginGroupsView(descriptors);
-    expect(grp(groups, 'compute').pluginIds).toEqual(['nova.provider-colab']);
-    expect(grp(groups, 'storage').pluginIds).toEqual(['nova.storage-cloud']);
+    expect(grp(groups, 'compute').pluginIds).toEqual(['stelaxis.provider-colab']);
+    expect(grp(groups, 'storage').pluginIds).toEqual(['stelaxis.storage-cloud']);
     expect(grp(groups, 'training').pluginIds).toEqual([
-      'nova.dataset-studio', 'nova.engine-custom-script', 'nova.engine-headless-lora', 'nova.trainer-studio',
+      'stelaxis.dataset-studio', 'stelaxis.engine-custom-script', 'stelaxis.engine-headless-lora', 'stelaxis.trainer-studio',
     ]);
-    expect(grp(groups, 'comfyui').pluginIds).toEqual(['nova.workload-comfyui']);
-    expect(grp(groups, 'automation').pluginIds).toEqual(['nova.workflow-automation']);
+    expect(grp(groups, 'comfyui').pluginIds).toEqual(['stelaxis.workload-comfyui']);
+    expect(grp(groups, 'automation').pluginIds).toEqual(['stelaxis.workflow-automation']);
     expect(grp(groups, 'system').totalCount).toBe(0);
     expect(buildSidebarNavigation(descriptors).map((n) => ({ pluginId: n.pluginId, group: n.group, order: n.order }))).toEqual([
-      { pluginId: 'nova.provider-colab', group: 'compute', order: 10 },
-      { pluginId: 'nova.dataset-studio', group: 'training', order: 20 },
-      { pluginId: 'nova.storage-cloud', group: 'storage', order: 25 },
-      { pluginId: 'nova.trainer-studio', group: 'training', order: 30 },
-      { pluginId: 'nova.workflow-automation', group: 'automation', order: 35 },
-      { pluginId: 'nova.workload-comfyui', group: 'comfyui', order: 40 },
+      { pluginId: 'stelaxis.provider-colab', group: 'compute', order: 10 },
+      { pluginId: 'stelaxis.dataset-studio', group: 'training', order: 20 },
+      { pluginId: 'stelaxis.storage-cloud', group: 'storage', order: 25 },
+      { pluginId: 'stelaxis.trainer-studio', group: 'training', order: 30 },
+      { pluginId: 'stelaxis.workflow-automation', group: 'automation', order: 35 },
+      { pluginId: 'stelaxis.workload-comfyui', group: 'comfyui', order: 40 },
     ]);
   });
 

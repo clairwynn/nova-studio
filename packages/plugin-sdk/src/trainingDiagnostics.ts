@@ -26,6 +26,14 @@ export const TrainingDiagnosticPatchSchema = z.object({
   scheduler: optionToken.optional(),
 }).strict().refine((patch) => Object.values(patch).some((value) => value !== undefined));
 
+export const TrainingDiagnosticV3Schema = z.object({
+  code: z.union([TrainingDiagnosticCodeSchema, z.enum(['GRAD_EXPLODE', 'GRAD_ZERO', 'OVERFIT_SIGNAL'])]),
+  title: z.string().trim().min(1).max(80),
+  fact: z.string().trim().min(1).max(1024),
+}).strict();
+export type TrainingDiagnosticV3 = z.infer<typeof TrainingDiagnosticV3Schema>;
+
+/** @deprecated Read previous diagnostics only. New producers use TrainingDiagnosticV3Schema. */
 export const TrainingDiagnosticSchema = z.object({
   code: TrainingDiagnosticCodeSchema,
   title: z.string().trim().min(1).max(12),
@@ -36,6 +44,7 @@ export const TrainingDiagnosticSchema = z.object({
 }).strict();
 
 export type TrainingDiagnosticPatch = z.infer<typeof TrainingDiagnosticPatchSchema>;
+/** @deprecated Retained for the v2 workload until its telemetry producer is retired. */
 export type TrainingDiagnostic = z.infer<typeof TrainingDiagnosticSchema>;
 export type NonFiniteTrainingLoss = 'nan' | 'inf';
 

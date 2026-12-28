@@ -1,3 +1,4 @@
+import { renderQuitSessions } from '../src/components/QuitSessionList.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,7 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
-import type { ComputeSession } from '@nova/plugin-sdk';
+import type { ComputeSession } from '@stelaxis/plugin-sdk';
 import { QuitGuardModal } from '../src/components/QuitGuardModal.js';
 import { createQuitGuardController, runQuitGuardCheck } from '../src/components/quitGuardCheck.js';
 import { getQuitSessionProtection, recheckQuitStopTargets } from '../src/components/quitGuardSessions.js';
@@ -98,10 +99,11 @@ function createModalHarness(opts: HarnessOpts) {
   const deps: Record<string, unknown> = {
     react, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
     'lucide-react': { AlertTriangle: 'AlertTriangle', ShieldCheck: 'ShieldCheck', Shield: 'Shield' },
-    '@nova/ui': { Modal: 'Modal', Button: 'Button', Badge: 'Badge' },
+    '@stelaxis/ui': { Modal: 'Modal', Button: 'Button', Badge: 'Badge' },
     '../lib/eventStream.js': { useEventStream: () => ({ subscribe }) },
     '../lib/toast.js': { useToast: () => ({ toast }) },
     './quitGuardCheck.js': { createQuitGuardController },
+    './QuitSessionList.js': { renderQuitSessions },
     './quitGuardSessions.js': { getQuitSessionProtection, recheckQuitStopTargets },
     '../lib/desktopBridge.js': {
       setCloseToTray: () => {},
@@ -288,14 +290,14 @@ describe('QuitGuardModal React 19 render, 0012 bindings, interactive behavior, a
     for (const [filePath, kind] of [[CHECK_PATH, ts.ScriptKind.TS], [SESSIONS_PATH, ts.ScriptKind.TS], [MODAL_PATH, ts.ScriptKind.TSX]] as const) {
       const sf = parseFile(filePath, kind);
       const imports = collect(sf, ts.isImportDeclaration);
-      const sdkImports = imports.filter((d) => ts.isStringLiteral(d.moduleSpecifier) && isPkg(d.moduleSpecifier.text, '@nova/plugin-sdk'));
+      const sdkImports = imports.filter((d) => ts.isStringLiteral(d.moduleSpecifier) && isPkg(d.moduleSpecifier.text, '@stelaxis/plugin-sdk'));
       expect([sdkImports.length > 0, sdkImports.every(isTypeOnlyImport), imports.filter((d) => ts.isStringLiteral(d.moduleSpecifier) && isPkg(d.moduleSpecifier.text, 'zod')).length]).toEqual([true, true, 0]);
       for (const exp of collect(sf, ts.isExportDeclaration))
-        if (exp.moduleSpecifier && ts.isStringLiteral(exp.moduleSpecifier)) expect(isPkg(exp.moduleSpecifier.text, '@nova/plugin-sdk') || isPkg(exp.moduleSpecifier.text, 'zod')).toBe(false);
+        if (exp.moduleSpecifier && ts.isStringLiteral(exp.moduleSpecifier)) expect(isPkg(exp.moduleSpecifier.text, '@stelaxis/plugin-sdk') || isPkg(exp.moduleSpecifier.text, 'zod')).toBe(false);
       for (const call of collect(sf, ts.isCallExpression)) {
         const arg = call.arguments[0];
         if ((call.expression.kind === ts.SyntaxKind.ImportKeyword || call.expression.getText(sf) === 'require') && arg && ts.isStringLiteralLike(arg))
-          expect(isPkg(arg.text, '@nova/plugin-sdk') || isPkg(arg.text, 'zod')).toBe(false);
+          expect(isPkg(arg.text, '@stelaxis/plugin-sdk') || isPkg(arg.text, 'zod')).toBe(false);
       }
       const ids = collect(sf, ts.isIdentifier).map((id) => id.text);
       const computeStatusNames = new Set(['runningComputeSessionStatus', 'computeSessionStatuses']);

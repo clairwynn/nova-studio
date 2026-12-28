@@ -49,7 +49,7 @@ async function stageSharedZod(stage, build) {
     stdin: {
       contents: "export { default } from 'zod'; export * from 'zod';",
       resolveDir: path.dirname(sdkEntry),
-      sourcefile: 'nova-runtime-zod-entry.mjs',
+      sourcefile: 'stelaxis-runtime-zod-entry.mjs',
       loader: 'js',
     },
     outfile: path.join(stage, zodProduct),
@@ -78,7 +78,7 @@ function useSharedZod(output, shared) {
   const skip = Symbol('original Zod resolution');
   const specifier = relativeModuleSpecifier(output, shared.product);
   return {
-    name: 'nova-desktop-shared-zod',
+    name: 'stelaxis-desktop-shared-zod',
     setup(build) {
       build.onResolve({ filter: /^zod$/ }, async (args) => {
         if (args.pluginData === skip || args.kind !== 'import-statement' || Object.keys(args.with ?? {}).length) return;
@@ -116,7 +116,7 @@ async function stageServer(stage, build, shared) {
     external: ['node:*'],
     plugins: [useSharedZod(output, shared)],
     banner: {
-      js: "import { createRequire as __novaCreateRequire } from 'node:module'; const require = __novaCreateRequire(import.meta.url);",
+      js: "import { createRequire as __stelaxisCreateRequire } from 'node:module'; const require = __stelaxisCreateRequire(import.meta.url);",
     },
   });
   const verified = verifyDesktopBundle(projectRoot, stage, serverProduct, metafile, {
@@ -153,8 +153,8 @@ async function main() {
     console.log(usage);
     return;
   }
-  const input = args['node-dir'] ?? process.env.NOVA_NODE_RUNTIME_DIR;
-  if (!input) throw new Error(usage + '\n或设置 NOVA_NODE_RUNTIME_DIR');
+  const input = args['node-dir'] ?? process.env.STELAXIS_NODE_RUNTIME_DIR;
+  if (!input) throw new Error(usage + '\n或设置 STELAXIS_NODE_RUNTIME_DIR');
   const nodeDir = path.resolve(input);
   if (fs.lstatSync(nodeDir).isSymbolicLink() || !fs.statSync(nodeDir).isDirectory()) throw new Error('需要真实的 Node 分发目录');
   const sdk = await import('../packages/plugin-sdk/dist/index.js');

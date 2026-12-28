@@ -1,5 +1,5 @@
-import type { DatasetRecord, GpuTier, ModelProfile, ModelProfileDtype, TrainingRecipe } from '@nova/plugin-sdk';
-import type { VramBudgetSegment } from '@nova/ui';
+import type { DatasetRecord, GpuTier, ModelProfile, ModelProfileDtype, TrainingRecipe } from '@stelaxis/plugin-sdk';
+import type { VramBudgetSegment } from '@stelaxis/ui';
 import type {
   PreflightActionHint, PreflightActionKind, TrainerPreflightCheckItem, TrainerPreflightReport,
 } from '../preflightTypes.js';
@@ -145,7 +145,7 @@ const ACTION_LABELS: Readonly<Record<PreflightActionKind, string>> = {
 };
 const ACTION_ROUTES: Readonly<Partial<Record<PreflightActionKind, string>>> = {
   open_settings_hf: '/settings', open_settings_civitai: '/settings',
-  open_dataset: '/p/nova.dataset-studio', open_plugins: '/plugins',
+  open_dataset: '/p/stelaxis.dataset-studio', open_plugins: '/plugins',
 };
 
 export const resolveDefaultEnableSmokeTest = (
@@ -276,7 +276,7 @@ export function resolvePreflightBlockingSummary(report: TrainerPreflightReport |
     const kind: PreflightActionKind = /civitai/i.test(`${blockingCheck.detail} ${blockingCheck.code ?? ''}`) ? 'open_settings_civitai' : 'open_settings_hf';
     action = { kind, label: ACTION_LABELS[kind], route: '/settings' };
   } else if (blockingCheck?.id === 'dataset') {
-    action = { kind: 'open_dataset', label: ACTION_LABELS.open_dataset, route: '/p/nova.dataset-studio' };
+    action = { kind: 'open_dataset', label: ACTION_LABELS.open_dataset, route: '/p/stelaxis.dataset-studio' };
   } else if (blockingCheck?.id === 'smoke' && (blockingCheck.code === 'SMOKE_UNSUPPORTED' || report.smokeSummary?.unsupported)) {
     action = { kind: 'disable_smoke', label: ACTION_LABELS.disable_smoke };
   } else if (hasPatch) {

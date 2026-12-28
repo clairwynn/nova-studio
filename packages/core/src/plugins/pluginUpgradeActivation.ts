@@ -1,5 +1,5 @@
-import type { Disposable, NovaEvent } from '@nova/plugin-sdk';
-import { NovaDatabase, type PluginStateRow } from '../db/database.js';
+import type { Disposable, StelaxisEvent } from '@stelaxis/plugin-sdk';
+import { StelaxisDatabase, type PluginStateRow } from '../db/database.js';
 import type { EventBus } from '../events/eventBus.js';
 import { CoreCapabilityRegistry } from '../registry/capabilityRegistry.js';
 import type { RunCapabilityReference } from '../registry/runCapabilityOwnership.js';
@@ -12,21 +12,21 @@ import { SettingsMigrationConflictError } from './settingsMigration.js';
  * permitted and a CAS observes them before replacing the scope.
  */
 export class PluginUpgradeActivation {
-  private shadow: NovaDatabase | null;
+  private shadow: StelaxisDatabase | null;
   private registrations: Array<() => void> = [];
   private startedRegistrations: Array<() => void | Promise<void>> = [];
-  private buffered: NovaEvent[] = [];
+  private buffered: StelaxisEvent[] = [];
   private settingsChanged = false;
   private publishing = false;
   readonly registry = new CoreCapabilityRegistry();
   readonly preservedSecretKeys: ReadonlySet<string>;
-  readonly migrationEvents = { emit: (event: NovaEvent) => this.emit(event) };
+  readonly migrationEvents = { emit: (event: StelaxisEvent) => this.emit(event) };
 
-  constructor(private readonly live: NovaDatabase, private readonly scope: string, private readonly bus: EventBus) {
+  constructor(private readonly live: StelaxisDatabase, private readonly scope: string, private readonly bus: EventBus) {
     const baseline = live.getScopeSettingsBaseline(scope);
     this.baseline = baseline;
     this.preservedSecretKeys = new Set(baseline.entries.filter((row) => row.isSecret === 1).map((row) => row.key));
-    const shadow = new NovaDatabase(':memory:');
+    const shadow = new StelaxisDatabase(':memory:');
     try {
       shadow.seedUpgradeSettings(scope, baseline);
     } catch (err) {
@@ -36,17 +36,17 @@ export class PluginUpgradeActivation {
     this.shadow = shadow;
   }
 
-  private readonly baseline: ReturnType<NovaDatabase['getScopeSettingsBaseline']>;
+  private readonly baseline: ReturnType<StelaxisDatabase['getScopeSettingsBaseline']>;
 
   get pending(): boolean {
     return this.shadow !== null;
   }
 
-  get settings(): NovaDatabase {
+  get settings(): StelaxisDatabase {
     return this.shadow ?? this.live;
   }
 
-  emit(event: NovaEvent): void {
+  emit(event: StelaxisEvent): void {
     if (!this.pending && !this.publishing) this.bus.emit(event);
     else if (event.type === 'settings.changed' && event.scope === this.scope) this.settingsChanged = true;
     else this.buffered.push(event);

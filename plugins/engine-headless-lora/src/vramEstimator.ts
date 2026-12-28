@@ -5,7 +5,7 @@ import {
   type ParamConflictSeverity,
   type VramEstimateBreakdown,
   type VramEstimateConfig,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { applyGcActivationAdjustment, collectCapabilityConflicts } from './configValidation.js';
 import { resolveProfileQuantize } from './quantizeConfig.js';
 

@@ -1,7 +1,7 @@
 import type {
   ModelAssetSource, ModelProfile, PluginContext,
   SourceAccessCheckOptions, SourceAccessCheckResult, StorageCloudProvider,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import type { PreflightActionHint, TrainerPreflightCheckItem } from './preflightTypes.js';
 
 export const DEFAULT_SOURCE_CHECK_TIMEOUT_MS = 8_000;

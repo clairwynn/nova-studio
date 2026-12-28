@@ -9,7 +9,7 @@ import {
 export { buildBashSafetensorsCheckSnippet, MAX_SAFETENSORS_HEADER_BYTES, SAFETENSORS_DTYPE_BYTES, validateSafetensorsFile, type SafetensorsCheckResult, type SafetensorsErrorCode };
 
 export const DELIVERABLE_WEIGHT_EXTS: ReadonlySet<string> = new Set(['.safetensors', '.ckpt', '.pt']);
-export const INTERNAL_RESUME_FINGERPRINT_KEY = '__novaResumeInputFingerprint';
+export const INTERNAL_RESUME_FINGERPRINT_KEY = '__stelaxisResumeInputFingerprint';
 export const NON_MODEL_BASENAME_HINT: readonly string[] = Object.freeze([
   'optimizer', 'optim', 'scheduler', 'lr_scheduler', 'scaler', 'grad_scaler', 'amp_scaler', 'rng_state', 'random_states',
   'trainer_state', 'training_state', 'train_state', 'optim_states', 'state', 'states', 'meta', 'metadata', 'args', 'training_args', 'config',
@@ -17,7 +17,7 @@ export const NON_MODEL_BASENAME_HINT: readonly string[] = Object.freeze([
 export const EXCLUDED_ARTIFACT_DIR_NAMES: readonly string[] = Object.freeze([
   'optimizer_states', 'optimizer_state', 'optimizers', 'optimizer', 'optim_states', 'optim_state', 'trainer_state', 'trainer_states',
   'training_state', 'training_states', 'train_state', 'train_states', 'scheduler_state', 'scheduler_states', 'rng_state', 'rng_states',
-  'random_states', 'random_state', 'resume_input', 'resume_inputs', 'resume', '.nova_resume', 'samples', 'sample', 'sample_images',
+  'random_states', 'random_state', 'resume_input', 'resume_inputs', 'resume', '.stelaxis_resume', 'samples', 'sample', 'sample_images',
   'preview', 'previews', 'logs', 'log', 'tb_logs', 'tensorboard', 'latent_cache', 'latents_cache', 'text_encoder_cache', 'cache', 'tmp', 'temp', '__pycache__', 'deepspeed', 'fsdp', 'states', 'state',
 ]);
 
@@ -74,7 +74,7 @@ export function buildBashArtifactFilterSnippet(): string {
     "_A='optim(izer)?|train(er|ing)?';_B='rng|random|prng';_C='accelerat(or|e)|dataloader|sampler|ema';_D='tb_logs|tensorboard|__pycache__|deepspeed|fsdp';_N='([._-]?[0-9]+)?$';_P='(^|[._-])';_Q='($|[._-])'",
     '_NED="^((($_A|scheduler|$_B)_)?states?|optim(izers?)?|schedulers?|(grad_|amp_)?scaler|resume(_inputs?)?|samples?|sample_images|previews?|logs?|$_D|(latents?|text_encoder)_cache|cache|te?mp)$_N|$_P(($_A|rng|random)_states?|(grad|amp)_scaler|latents?_cache|resume_input|$_D)$_Q"',
     '_NMS="^(optimizer|(lr_)?scheduler|(grad|amp)_scaler|($_B|train(er|ing)?|$_C)_state|train(ing)?_args|train(er|ing)_config|h(yper)?params)|^(optim|scaler)(\\$|[._-]|[0-9]|state)|^(states?|meta(data)?|args|configs?|rng)$_N|$_P(optim(izers?)?|lr_scheduler|schedulers?|(grad_|amp_)?scaler|($_B)_states?[0-9]*|($_A|$_C|checkpoint|step|epoch|lr|rank|grad|shard|amp)_states?|model_states|train(ing)?_args|(zero_pp|mp|pp|dp)_rank[0-9]*|deepspeed|fsdp)$_Q|${_P}states?$_N"',
-    'nova_is_model_rel(){',
+    'stelaxis_is_model_rel(){',
     'local l=${1,,} b s g _d;l=${l#./}',
     'case /$l/ in *//*|*/../*|*/./*)return 1;;esac',
     'b=${l##*/};case $b in ""|.*)return 1;;*.safetensors|*.ckpt|*.pt)s=${b%.*};;*)return 1;;esac',

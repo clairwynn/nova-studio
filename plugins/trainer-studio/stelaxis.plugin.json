@@ -1,0 +1,31 @@
+{
+  "id": "stelaxis.trainer-studio",
+  "name": "训练",
+  "version": "2.0.0",
+  "apiVersion": "3",
+  "category": "workload",
+  "description": "配置训练任务，查看进度、历史与断点",
+  "author": "Stelaxis",
+  "entry": {
+    "server": "./dist/server.mjs",
+    "client": "./dist/client.mjs"
+  },
+  "contributes": {
+    "group": "training",
+    "spotlight": { "trainingCatalog": "/catalog" },
+    "navItems": [
+      {
+        "id": "train",
+        "label": "训练",
+        "description": "极简 3 步云端 LoRA 训练向导",
+        "path": "/p/stelaxis.trainer-studio",
+        "icon": "Flame",
+        "order": 30,
+        "section": "workspace"
+      }
+    ],
+    "topbarWidget": false,
+    "settings": []
+  },
+  "permissions": ["fs.datasets", "fs.output", "network.remote"]
+}

@@ -106,7 +106,57 @@ export interface SourceAccessCheckResult {
   statusCode?: number;
 }
 
-export interface StorageCloudProvider {
+export type CacheMode = 'ephemeral' | 'local' | 'remote_drive';
+export type DownloadTaskAction = 'pause' | 'resume' | 'cancel' | 'retry';
+
+export interface UploadLocalToSessionRequest {
+  session: ComputeSession;
+  localPath: string;
+  remoteTargetPath: string;
+  expectedSha256?: string;
+  signal?: AbortSignal;
+}
+
+export interface UploadLocalToSessionResult {
+  ok: boolean;
+  remotePath: string;
+  bytes: number;
+  sha256: string;
+  error?: string;
+}
+
+export interface ArtifactEntry {
+  id: string;
+  kind: 'weight' | 'comfy_output';
+  filename: string;
+  localPath: string;
+  bytes: number;
+  sha256: string;
+  createdAt: number;
+  starred: boolean;
+  note?: string;
+  previewUrl?: string;
+  runId?: string;
+  modelPackId?: string;
+}
+
+export interface ArtifactFilter {
+  kind?: ArtifactEntry['kind'];
+  starred?: boolean;
+  query?: string;
+}
+
+export interface StorageCloudV3Extensions {
+  uploadLocalToSession(req: UploadLocalToSessionRequest): Promise<UploadLocalToSessionResult>;
+  enqueueDownloads(req: EnsureAssetsRequest): Promise<{ taskIds: string[] }>;
+  controlDownloadTask(taskId: string, action: DownloadTaskAction): Promise<boolean>;
+  listArtifacts(filter?: ArtifactFilter): Promise<ArtifactEntry[]>;
+  readArtifactManifest(artifactId: string): Promise<Record<string, unknown> | null>;
+  deleteArtifact(artifactId: string): Promise<boolean>;
+  getCacheMode(): CacheMode;
+}
+
+export interface StorageCloudProvider extends Partial<StorageCloudV3Extensions> {
   readonly id: string;
   readonly displayName: string;
   ensureAssetsOnSession(req: EnsureAssetsRequest): Promise<EnsureAssetsResult>;

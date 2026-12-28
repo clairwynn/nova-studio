@@ -1,13 +1,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { ComputeOverview, ComputeProvider, StorageCloudProvider, WorkflowAutomationPort } from '@nova/plugin-sdk';
+import type { ComputeOverview, ComputeProvider, StorageCloudProvider, WorkflowAutomationPort } from '@stelaxis/plugin-sdk';
 import { expect, it, vi } from 'vitest';
-import { createNovaServer } from '../src/app.js';
+import { createStelaxisServer } from '../src/app.js';
 
 it('P17 dashboard reports business totals, bounds a stalled provider, and rejects incomplete or stale CU', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-p17-dashboard-'));
-  const ctx = await createNovaServer({ rootDir: root, dataDir: path.join(root, 'data') });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-p17-dashboard-'));
+  const ctx = await createStelaxisServer({ rootDir: root, dataDir: path.join(root, 'data') });
   const read = async () => {
     const result = await ctx.app.inject({ url: '/api/core/dashboard', headers: { host: '127.0.0.1:8675' } });
     expect(result.statusCode).toBe(200);

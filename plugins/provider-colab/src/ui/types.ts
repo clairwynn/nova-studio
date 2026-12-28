@@ -1,4 +1,4 @@
-import type { ComputeOverview, ComputeSession, GpuTier, PortForwardInfo } from '@nova/plugin-sdk';
+import type { ComputeOverview, ComputeSession, GpuTier, PortForwardInfo } from '@stelaxis/plugin-sdk';
 
 export interface EnvironmentReport {
   wslOk: boolean;
@@ -70,7 +70,7 @@ export interface StoppedSessionView {
   gpuName?: string;
   startedAtMs: number;
   stoppedAtMs: number;
-  reason: 'user' | 'cli' | 'cost_guard' | 'vanished';
+  reason: 'user' | 'cli' | 'cost_guard' | 'automatic' | 'vanished';
   estimatedSpendCu: number;
 }
 

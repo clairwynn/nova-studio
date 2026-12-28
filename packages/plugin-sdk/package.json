@@ -1,6 +1,6 @@
 {
-  "name": "@nova/plugin-sdk",
-  "version": "2.0.0",
+  "name": "@stelaxis/plugin-sdk",
+  "version": "3.0.0",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

@@ -5,7 +5,7 @@ import {
   TrainingRecipeSchema,
   type ModelProfile,
   type TrainingRecipe,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import {
   BUILTIN_PROFILES,
   BUILTIN_RECIPES,

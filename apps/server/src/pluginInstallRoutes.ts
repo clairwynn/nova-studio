@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import { PluginInUseError, PluginUpgradeConflictError, PluginUpgradeRollbackError, type PluginManager } from '@nova/core';
+import { PluginInUseError, PluginUpgradeConflictError, PluginUpgradeRollbackError, type PluginManager } from '@stelaxis/core';
 
 function installationError(reply: FastifyReply, err: unknown) {
   if (err instanceof PluginUpgradeRollbackError) {

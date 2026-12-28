@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Disposable } from '@nova/plugin-sdk';
+import type { Disposable } from '@stelaxis/plugin-sdk';
 
 export function snapshotExternalServerRoot(sourcePath: string, userPluginsDir: string, pluginId: string): Disposable & { root: string } {
   const parent = fs.realpathSync(userPluginsDir);

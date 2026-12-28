@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
-import type { AcquireGpuRequest, ComputeProvider, ComputeSession, PluginContext, RunRecord } from '@nova/plugin-sdk';
+import type { AcquireGpuRequest, ComputeProvider, ComputeSession, PluginContext, RunRecord } from '@stelaxis/plugin-sdk';
 import {
   ACTIVE_DEPLOY_STATUSES, clearedRunMetrics, evaluateConfirmDriveTarget, evaluateRestartTarget,
   evaluateStopTarget, executeRestartService, executeStopRun, getRunLocalPort, handleDeployFailure,
@@ -146,7 +146,7 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
         id: runId, pluginId: ctx.pluginId, kind: 'comfyui', title: `ComfyUI (${req.hardware} · :${req.localPort})`,
         status: 'grabbing', providerId: provider.id, session: null,
         config: { ...req, providerId: req.providerId ?? provider.id, idempotencyKey: effectiveIdempotencyKey,
-          ...(storageProviderId ? { __novaStorageProviderId: storageProviderId } : {}) },
+          ...(storageProviderId ? { __stelaxisStorageProviderId: storageProviderId } : {}) },
         metrics: { localPort: req.localPort, message: '正在申请云端 GPU...' }, autoStop: false,
       });
       clearActive(); ctrl = { runId, epoch: startEpoch, abort: new AbortController(), deploying: true }; activeCtrl = ctrl; handedOff = true;
@@ -181,7 +181,7 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
           if (req.reuseSession && req.requireVisibleSession) throw new Error('已选复用会话不可用，请重新选择');
           const acquireReq: AcquireReqWithIdem = {
             hardware: req.hardware, reuseSession: req.reuseSession || undefined,
-            autoRetry: true, retryIntervalSec: 15, maxAttempts: 20, labelPrefix: 'nova-comfy',
+            autoRetry: true, retryIntervalSec: 15, maxAttempts: 20, labelPrefix: 'stelaxis-comfy',
             maxRuntimeSec: req.autoStopMin ? req.autoStopMin * 60 : undefined, idempotencyKey: effectiveIdempotencyKey,
           };
           session = await provider.acquire(acquireReq, (ev) => {

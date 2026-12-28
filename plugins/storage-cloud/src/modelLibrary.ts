@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ModelAssetSource } from '@nova/plugin-sdk';
+import type { ModelAssetSource } from '@stelaxis/plugin-sdk';
 import { SourceValidationError, resolveModelAssetSource } from './sources.js';
 import { assertPublicFavoriteSource } from './favoriteIdentity.js';
 import {

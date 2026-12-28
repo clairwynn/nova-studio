@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState, type RefObject } from 'react';
-import type { PluginClientHost } from '@nova/plugin-sdk';
+import type { PluginClientHost } from '@stelaxis/plugin-sdk';
 import type { DatasetWithImages } from './DatasetImportModal.js';
 
 export type DatasetListEntry = DatasetWithImages & { deleteTag?: string };

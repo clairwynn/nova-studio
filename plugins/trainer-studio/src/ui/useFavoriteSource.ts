@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { PluginClientHost } from '@nova/plugin-sdk';
+import type { PluginClientHost } from '@stelaxis/plugin-sdk';
 
 export interface FavoriteSummary {
   id: string;

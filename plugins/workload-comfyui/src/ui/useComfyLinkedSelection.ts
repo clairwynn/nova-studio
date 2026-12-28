@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { PluginClientHost } from '@nova/plugin-sdk';
+import type { PluginClientHost } from '@stelaxis/plugin-sdk';
 import { parseDeliverySelection, type ComfyLinkedSelection, type ComfySelectionPreview } from '../comfySelectionTypes.js';
 
 const FAVORITE_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -11,8 +11,8 @@ export function isComfyPluginAvailable(host: PluginClientHost, pluginId: string)
 }
 
 export function canUseComfyLinks(host: PluginClientHost, links: ComfyLinkedSelection): boolean {
-  return (!links.deliverySelection || isComfyPluginAvailable(host, 'nova.trainer-studio'))
-    && (!links.storageFavorite || isComfyPluginAvailable(host, 'nova.storage-cloud'));
+  return (!links.deliverySelection || isComfyPluginAvailable(host, 'stelaxis.trainer-studio'))
+    && (!links.storageFavorite || isComfyPluginAvailable(host, 'stelaxis.storage-cloud'));
 }
 
 export function readComfySelection(search: string): ComfyLinkedSelection | null {

@@ -1,6 +1,6 @@
 {
-  "name": "@nova/core",
-  "version": "2.0.0",
+  "name": "@stelaxis/core",
+  "version": "3.0.0",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -15,7 +15,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@nova/plugin-sdk": "workspace:*",
+    "@stelaxis/plugin-sdk": "workspace:*",
     "adm-zip": "^0.5.16"
   },
   "devDependencies": {

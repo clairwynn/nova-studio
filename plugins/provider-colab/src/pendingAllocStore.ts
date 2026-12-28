@@ -1,4 +1,4 @@
-import type { GpuTier } from '@nova/plugin-sdk';
+import type { GpuTier } from '@stelaxis/plugin-sdk';
 import type { ManagedSessionRecord } from './ledger.js';
 
 export const PENDING_SENTINEL_PREFIX = 'pending:';

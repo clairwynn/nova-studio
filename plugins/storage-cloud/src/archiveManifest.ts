@@ -7,7 +7,7 @@ export const ARCHIVE_WEIGHT_EXTENSIONS: readonly string[] = [
   '.sft', '.msgpack', '.h5', '.hdf5', '.pkl', '.pickle', '.pb', '.model', '.ot', '.npz', '.npy',
 ];
 export const ARCHIVE_MANIFEST_FILENAME = '.archive-manifest.json';
-export const STAGE_PREFIX = '.nova-archive-stage-';
+export const STAGE_PREFIX = '.stelaxis-archive-stage-';
 export const MAX_SCAN_DEPTH = 32;
 export const CTRL_RE = /[\x00-\x1f\x7f]/;
 

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { ComputeProvider, ComputeSession, ModelAssetSource, PluginContext } from '@nova/plugin-sdk';
+import type { ComputeProvider, ComputeSession, ModelAssetSource, PluginContext } from '@stelaxis/plugin-sdk';
 import type { ComfyCustomNodeSpec } from './comfyPresets.js';
 import { buildRemoteLoraPath, shQuote } from './helpers.js';
 import { resolveLocalLoraFile, resolveWorkflowFiles } from './localDesktopReader.js';
@@ -41,7 +41,7 @@ export function buildInstallScript(
     `git fetch --depth 1 -- origin ${shQuote(comfyRef)}`,
     'git checkout FETCH_HEAD',
     'pip install -q -r requirements.txt',
-    `mkdir -p /content/ComfyUI/user/default/workflows /content/ComfyUI/models/loras/nova /content/ComfyUI/models /content/ComfyUI/custom_nodes${driveOutDir ? ` ${shQuote(driveOutDir)}` : ''}`,
+    `mkdir -p /content/ComfyUI/user/default/workflows /content/ComfyUI/models/loras/stelaxis /content/ComfyUI/models /content/ComfyUI/custom_nodes${driveOutDir ? ` ${shQuote(driveOutDir)}` : ''}`,
   ];
   for (const node of nodes) {
     const dir = shQuote(`/content/ComfyUI/custom_nodes/${node.name}`);
@@ -94,7 +94,7 @@ export async function uploadComfySecrets(
   signal?: AbortSignal,
 ): Promise<boolean> {
   if (!hfToken) return false;
-  const tmpSec = path.join(os.tmpdir(), `nova-comfy-sec-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.env`);
+  const tmpSec = path.join(os.tmpdir(), `stelaxis-comfy-sec-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.env`);
   fs.writeFileSync(tmpSec, `export HF_TOKEN=${shQuote(hfToken)}\n`, 'utf8');
   let uploaded = false;
   try {
@@ -228,7 +228,7 @@ export async function syncAssetsToSession(
   if (opts.syncWorkflows && opts.workflowsDir && opts.provider.packAndUploadDir) {
     const files = resolveWorkflowFiles(opts.workflowsDir, opts.syncWorkflows);
     if (files.length > 0) {
-      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-wf-'));
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-wf-'));
       try {
         for (const f of files) {
           const dest = path.join(tmpDir, f.relPath);

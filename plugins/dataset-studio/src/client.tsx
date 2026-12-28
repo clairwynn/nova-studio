@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Copy, Flame, FolderOpen, Layers, Link2, RefreshCw, Sparkles, Trash2 } from 'lucide-react';
-import type { PluginClientHost } from '@nova/plugin-sdk';
-import { Badge, Button, Card, CardContent, EmptyState, ErrorState, Skeleton } from '@nova/ui';
+import type { PluginClientHost } from '@stelaxis/plugin-sdk';
+import { Badge, Button, Card, CardContent, EmptyState, ErrorState, Skeleton } from '@stelaxis/ui';
 import { CaptionBatchModal } from './CaptionBatchModal.js';
 import { DatasetGallery, type GalleryItem } from './DatasetGallery.js';
 import { DatasetHealthBar, type DatasetHealthReport } from './DatasetHealthBar.js';
@@ -25,7 +25,7 @@ interface DedupeResult {
   reclaimableBytes?: number;
 }
 
-const TRAINER_PLUGIN_ID = 'nova.trainer-studio';
+const TRAINER_PLUGIN_ID = 'stelaxis.trainer-studio';
 type CaptionBatchTarget = { dataset: DatasetListEntry; generation: number };
 const sameCaptionDataset = (a: DatasetListEntry, b: DatasetListEntry) =>
   !a.broken && a.id === b.id && a.name === b.name && a.localPath === b.localPath && a.deleteTag === b.deleteTag;
@@ -244,14 +244,14 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
           {datasets.map((ds) => (
-            <Card key={ds.id} elevated style={selectedDataset?.id === ds.id ? { borderColor: 'var(--nova-accent)' } : undefined} className="min-w-0">
+            <Card key={ds.id} elevated style={selectedDataset?.id === ds.id ? { borderColor: 'var(--stelaxis-accent)' } : undefined} className="min-w-0">
               <CardContent className="space-y-2.5 p-4">
                 <div className="flex items-start justify-between gap-2">
                   <button type="button" data-testid="dataset-open" data-dataset-id={ds.id}
                     aria-label={`打开数据集 ${ds.name}`} aria-pressed={selectedDataset?.id === ds.id}
                     className="min-w-0 flex-1 cursor-pointer rounded-md text-left" onClick={() => void loadDatasetDetail(ds.name)}>
                     <span className="block text-sm font-semibold [overflow-wrap:anywhere]">{ds.name}</span>
-                    <span className="block text-xs mt-0.5 tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}>
+                    <span className="block text-xs mt-0.5 tabular-nums" style={{ color: 'var(--stelaxis-text-secondary)' }}>
                       {ds.imageCount} 张 · {(ds.totalBytes / (1024 * 1024)).toFixed(1)} MB
                     </span>
                   </button>
@@ -270,7 +270,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                   </div>
                   {trainerAvailable && !ds.broken ? (
                     <Button type="button" variant="secondary" size="sm" onClick={() => void handleUseForTraining(ds)}>
-                      <Flame className="w-3.5 h-3.5" />用于炼丹
+                      <Flame className="w-3.5 h-3.5" />用于训练
                     </Button>
                   ) : null}
                 </div>
@@ -289,14 +289,14 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                 onClick={beginCaptionBatch}><Sparkles className="w-3.5 h-3.5" />批量标注</Button>
               <Button variant="secondary" size="sm" disabled={busy || !items.length} onClick={() => void handleRunDedupe()}><Layers className="w-3.5 h-3.5" />去重检测</Button>
               {trainerAvailable && selectedDataset && !selectedDataset.broken ? (
-                <Button variant="primary" size="sm" onClick={() => void handleUseForTraining(selectedDataset)}><Flame className="w-3.5 h-3.5" />用于炼丹</Button>
+                <Button variant="primary" size="sm" onClick={() => void handleUseForTraining(selectedDataset)}><Flame className="w-3.5 h-3.5" />用于训练</Button>
               ) : null}
             </div>
           </div>
 
           {selectedDirectory && (
             <div className="flex min-w-0 items-start gap-2 text-xs" data-testid="dataset-selected-directory">
-              <div className="flex min-w-0 flex-1 flex-col gap-1 sm:flex-row sm:gap-2" style={{ color: 'var(--nova-text-secondary)' }}>
+              <div className="flex min-w-0 flex-1 flex-col gap-1 sm:flex-row sm:gap-2" style={{ color: 'var(--stelaxis-text-secondary)' }}>
                 <span className="shrink-0 font-medium">本机目录</span>
                 <span className="min-w-0 select-text whitespace-pre-wrap font-mono [overflow-wrap:anywhere]">{selectedDirectory}</span>
               </div>
@@ -311,7 +311,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                 检测到 {dedupeGroups.length || legacyGroups.length} 组重复/近似图片
                 {dedupeResult?.reclaimableBytes ? `（可省 ${(dedupeResult.reclaimableBytes / 1024).toFixed(1)} KB）` : ''}
               </div>
-              <div className="font-mono text-[11px] space-y-1 max-h-24 overflow-y-auto" style={{ color: 'var(--nova-text-secondary)' }}>
+              <div className="font-mono text-[11px] space-y-1 max-h-24 overflow-y-auto" style={{ color: 'var(--stelaxis-text-secondary)' }}>
                 {dedupeGroups.map((g) => (
                   <div key={g.id} className="flex flex-wrap items-center gap-1.5">
                     <Badge tone={g.kind === 'exact' ? 'danger' : 'warning'}>{g.kind === 'exact' ? '精确' : '近似'}</Badge>

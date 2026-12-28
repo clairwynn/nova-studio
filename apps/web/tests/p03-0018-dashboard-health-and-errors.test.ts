@@ -12,7 +12,7 @@ import {
 } from '@tanstack/react-query';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
-import type { PluginDescriptor, RunRecord } from '@nova/plugin-sdk';
+import type { PluginDescriptor, RunRecord } from '@stelaxis/plugin-sdk';
 import * as hostDiscovery from '../src/lib/hostDiscovery.js';
 import type { DashboardPageProps } from '../src/pages/DashboardPage.js';
 import { PluginsPage, type PluginsPageProps } from '../src/pages/PluginsPage.js';
@@ -118,7 +118,7 @@ function makeCompletedRuns(count: number): RunRecord[] {
 function makeHealthResponse(runsActive: number) {
   return {
     ok: true,
-    name: 'Nova Studio',
+    name: 'Stelaxis',
     version: '2.0.0',
     uptimeSec: 120,
     pluginsTotal: 0,
@@ -350,7 +350,8 @@ function createDashboardHarness(opts: DashboardHarnessOpts) {
       useQueryClient: () => qc,
     },
     'lucide-react': iconProxy,
-    '@nova/ui': uiStub,
+    '@stelaxis/ui': uiStub,
+    '../components/LegacyHistory.js': { LegacyHistory: () => null },
     '../lib/api.js': {
       apiFetch: (url: string) => opts.apiFetch(url),
     },
@@ -419,13 +420,13 @@ function createDashboardHarness(opts: DashboardHarnessOpts) {
       return found!;
     };
 
-    const getTrackCardText = (title: '云端炼丹' | '云端 ComfyUI'): string => {
+    const getTrackCardText = (title: '训练' | 'ComfyUI'): string => {
       const found = cards.find((c) => c.text.includes(title));
       expect(found, `missing main track card "${title}"`).toBeDefined();
       return found!.text;
     };
 
-    const getCapPillText = (label: '算力' | '存储' | '自动化'): string => {
+    const getCapPillText = (label: '算力' | '缓存' | '队列'): string => {
       const sectionBtns: { label: string }[] = [];
       const collectBtns = (n: unknown): void => {
         if (Array.isArray(n)) {
@@ -746,7 +747,7 @@ describe('DashboardPage and PluginsPage loading/error states never masquerade as
       expect(metricText(pluginCard)).not.toContain('未启用');
       expect(String(pluginCard.value)).not.toBe('0 / 0');
 
-      for (const title of ['云端炼丹', '云端 ComfyUI'] as const) {
+      for (const title of ['训练', 'ComfyUI'] as const) {
         const text = view.getTrackCardText(title);
         expect(text, title).toContain('加载中');
         expect(text, title).not.toContain('未安装');
@@ -783,7 +784,7 @@ describe('DashboardPage and PluginsPage loading/error states never masquerade as
       expect(metricText(pluginCard)).not.toContain('未启用');
       expect(String(pluginCard.value)).not.toBe('0 / 0');
 
-      for (const title of ['云端炼丹', '云端 ComfyUI'] as const) {
+      for (const title of ['训练', 'ComfyUI'] as const) {
         const text = view.getTrackCardText(title);
         expect(text, title).toContain('加载失败');
         expect(text, title).toContain('重试');
@@ -820,7 +821,7 @@ describe('DashboardPage and PluginsPage loading/error states never masquerade as
         expect(metricText(card), label).not.toContain('未启用');
         expect(String(card.value), label).not.toBe('0');
       }
-      for (const pill of ['算力', '存储', '自动化'] as const) {
+      for (const pill of ['算力', '缓存', '队列'] as const) {
         const text = view.getCapPillText(pill);
         expect(text, pill).toContain('加载中');
         expect(text, pill).not.toContain('未启用');
@@ -849,7 +850,7 @@ describe('DashboardPage and PluginsPage loading/error states never masquerade as
         expect(metricText(card), label).not.toContain('未启用');
         expect(String(card.value), label).not.toBe('0');
       }
-      for (const pill of ['算力', '存储', '自动化'] as const) {
+      for (const pill of ['算力', '缓存', '队列'] as const) {
         const text = view.getCapPillText(pill);
         expect(text, pill).toContain('加载失败');
         expect(text, pill).not.toContain('未启用');
@@ -977,7 +978,7 @@ describe('DashboardPage refresh fan-out and EventStreamProvider SSE invalidation
       expect(healthCalls).toBe(1);
 
       healthCount = 3;
-      es1.emit('nova', JSON.stringify({ type: 'run.updated', run: makeRun('live-1', 'running') }));
+      es1.emit('stelaxis', JSON.stringify({ type: 'run.updated', run: makeRun('live-1', 'running') }));
       await flush();
       expect(healthCalls).toBe(2);
       expect(String(dash.render().getMetric('活跃任务').value)).toBe('3');

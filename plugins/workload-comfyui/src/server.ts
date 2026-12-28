@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   defineServerPlugin, type CachedModelEntry, type PluginContext, type PluginServerModule, type RunRecord,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { ComfyPresetStore } from './comfyPresets.js';
 import { buildLatestRetryableRunSummary, readProviderPendingAllocations } from './comfyProviderInspect.js';
 import { createComfyRunner, type ComfyRunnerDeps } from './comfyRunner.js';

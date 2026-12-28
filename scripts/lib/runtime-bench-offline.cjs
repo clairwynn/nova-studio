@@ -1,5 +1,5 @@
-if (process.env.NOVA_RUNTIME_BENCH_TRACE === '1') {
-  process.stdout.write('NOVA_BENCH_PHASE ' + JSON.stringify({ phase: 'preload', uptimeMs: process.uptime() * 1000 }) + '\n');
+if (process.env.STELAXIS_RUNTIME_BENCH_TRACE === '1') {
+  process.stdout.write('STELAXIS_BENCH_PHASE ' + JSON.stringify({ phase: 'preload', uptimeMs: process.uptime() * 1000 }) + '\n');
 }
 
 const childProcess = require('node:child_process');
@@ -12,7 +12,7 @@ const path = require('node:path');
 const { syncBuiltinESMExports } = require('node:module');
 
 const loopbacks = new Set(['127.0.0.1', '::1']);
-const blocked = path.join(process.env.NOVA_DATA_DIR, 'bench-offline-attempts.log');
+const blocked = path.join(process.env.STELAXIS_DATA_DIR, 'bench-offline-attempts.log');
 function deny(kind) {
   fs.appendFileSync(blocked, kind + '\n', 'utf8');
   throw new Error('Isolated runtime benchmark forbids external connections and subprocesses');

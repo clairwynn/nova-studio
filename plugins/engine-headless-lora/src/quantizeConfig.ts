@@ -1,4 +1,4 @@
-import type { ModelProfile, TrainingRecipe } from '@nova/plugin-sdk';
+import type { ModelProfile, TrainingRecipe } from '@stelaxis/plugin-sdk';
 
 export interface ResolvedQuantizeConfig {
   quantize: boolean;

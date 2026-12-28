@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, FileCode, Upload } from 'lucide-react';
-import type { ModelProfile, PluginClientHost } from '@nova/plugin-sdk';
-import { Badge, Button, Modal, Select, Textarea } from '@nova/ui';
+import type { ModelProfile, PluginClientHost } from '@stelaxis/plugin-sdk';
+import { Badge, Button, Modal, Select, Textarea } from '@stelaxis/ui';
 import type { EngineCatalogItem } from './wizardTypes.js';
 
 export interface ProfileImportModalProps {
@@ -176,7 +176,7 @@ export const ProfileImportModal: React.FC<ProfileImportModalProps> = ({
               </Select>
             </div>
           ) : (
-            <div className="flex items-center gap-1.5 text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
+            <div className="flex items-center gap-1.5 text-xs" style={{ color: 'var(--stelaxis-text-secondary)' }}>
               <FileCode className="w-3.5 h-3.5" />
               <span>支持 JSON 或 YAML 格式</span>
             </div>
@@ -206,13 +206,13 @@ export const ProfileImportModal: React.FC<ProfileImportModalProps> = ({
               className="rounded-xl border px-3.5 py-2.5 text-xs space-y-1.5"
             >
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 font-medium" style={{ color: 'var(--nova-green)' }}>
+                <div className="flex items-center gap-1.5 font-medium" style={{ color: 'var(--stelaxis-green)' }}>
                   <CheckCircle2 className="w-3.5 h-3.5" />
                   <span>语法预检通过</span>
                 </div>
                 <Badge tone="neutral">{preview.format}</Badge>
               </div>
-              <div className="flex flex-wrap gap-2 tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}>
+              <div className="flex flex-wrap gap-2 tabular-nums" style={{ color: 'var(--stelaxis-text-secondary)' }}>
                 <span>ID：{preview.id}</span>
                 <span>名称：{preview.name}</span>
                 <span>家族：{preview.family}</span>
@@ -224,7 +224,7 @@ export const ProfileImportModal: React.FC<ProfileImportModalProps> = ({
               style={{
                 background: 'rgba(255,59,48,0.09)',
                 borderColor: 'rgba(255,59,48,0.28)',
-                color: 'var(--nova-red)',
+                color: 'var(--stelaxis-red)',
               }}
               className="rounded-xl border px-3.5 py-2.5 text-xs flex items-center gap-2"
             >
@@ -239,7 +239,7 @@ export const ProfileImportModal: React.FC<ProfileImportModalProps> = ({
             style={{
               background: 'rgba(255,59,48,0.09)',
               borderColor: 'rgba(255,59,48,0.28)',
-              color: 'var(--nova-red)',
+              color: 'var(--stelaxis-red)',
             }}
             className="rounded-xl border px-3.5 py-2.5 text-xs flex items-center gap-2"
           >

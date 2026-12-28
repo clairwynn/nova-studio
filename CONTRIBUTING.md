@@ -1,6 +1,6 @@
 # 贡献与协作指南（CONTRIBUTING）
 
-感谢你关注并参与 **星枢（Nova Studio）** 开源项目！无论是提交 Bug 反馈、改进文档、修复问题，还是开发社区插件，都非常欢迎。
+感谢你关注并参与 **Stelaxis** 开源项目！无论是提交 Bug 反馈、改进文档、修复问题，还是开发社区插件，都非常欢迎。
 
 ## 1. 协作工作流（Fork + Pull Request）
 
@@ -10,7 +10,7 @@
    cd nova-studio
    pnpm install
    ```
-   复现 3.0.0 候选时，使用交付快照、匹配提交或已同步的 `nova-p20-0042` 分支。离线检出使用已备齐依赖的 pnpm store，执行 `pnpm install --offline --frozen-lockfile`。
+   复现 3.0.0 候选时，使用交付快照、匹配提交或已同步的 `stelaxis-p20-0042` 分支。离线检出使用已备齐依赖的 pnpm store，执行 `pnpm install --offline --frozen-lockfile`。
 2. 从 `main` 创建功能分支：
    ```powershell
    git checkout -b feat/my-improvement
@@ -34,7 +34,7 @@
 
 ## 2. 开发与插件协作约定
 
-- **插件隔离**：插件仅依赖 `@nova/plugin-sdk` 与 `@nova/ui`，禁止跨插件直接 `import` 内部代码或引用 `packages/core` 内部模块；第三方插件请使用反向域名 ID（如 `acme.my-plugin`），不要占用 `nova.*` 官方前缀。
+- **插件隔离**：插件仅依赖 `@stelaxis/plugin-sdk` 与 `@stelaxis/ui`，禁止跨插件直接 `import` 内部代码或引用 `packages/core` 内部模块；第三方插件请使用反向域名 ID（如 `acme.my-plugin`），不要占用 `stelaxis.*` 官方前缀。
 - **小文件与强类型**：建议单个业务文件保持精炼（≤ 300 行），外部输入使用 Zod 或显式校验函数做运行时校验。
 - **单条 SSE 原则**：前端禁止使用 `setInterval` 轮询后端接口，状态变更通过事件总线推送。
 - **外部插件无需改主仓**：如果你只想为社区制作新插件，推荐在独立仓库开发并通过 `.zip` 发布，详情参考 [`docs/PLUGIN_DEVELOPMENT.md`](./docs/PLUGIN_DEVELOPMENT.md)。

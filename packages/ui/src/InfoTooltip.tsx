@@ -117,8 +117,8 @@ export const InfoTooltip: FC<InfoTooltipProps> = ({ content, label, side = 'top'
           event.stopPropagation();
           if (withinTopOverlay(root.current)) setOpen(Boolean((flags.current ^= 2) & 2));
         }}
-        style={{ color: isOpen ? 'var(--nova-accent)' : 'var(--nova-text-muted)' }}
-        className="inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full border border-current hover:bg-[color:var(--nova-surface-hover)]"
+        style={{ color: isOpen ? 'var(--stelaxis-accent)' : 'var(--stelaxis-text-muted)' }}
+        className="inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-full border border-current hover:bg-[color:var(--stelaxis-surface-hover)]"
       >
         <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
           <path d="M3.1 3.7a1.9 1.9 0 113.1 1.5Q5 6 5 6.8m0 1.5h.01" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
@@ -132,10 +132,10 @@ export const InfoTooltip: FC<InfoTooltipProps> = ({ content, label, side = 'top'
           style={{
             visibility: 'hidden',
             maxWidth: 'min(260px, calc(100vw - 16px))',
-            background: 'var(--nova-surface-elevated)',
-            borderColor: 'var(--nova-border-strong)',
-            boxShadow: 'var(--nova-shadow-md)',
-            color: 'var(--nova-text)',
+            background: 'var(--stelaxis-surface-elevated)',
+            borderColor: 'var(--stelaxis-border-strong)',
+            boxShadow: 'var(--stelaxis-shadow-md)',
+            color: 'var(--stelaxis-text)',
           }}
           className="fixed z-[160] block w-max whitespace-normal rounded-lg border px-2.5 py-1.5 text-left text-xs font-normal leading-relaxed [overflow-wrap:anywhere]"
         >

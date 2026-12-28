@@ -8,7 +8,7 @@ import {
   type StorageCloudProvider,
   type StorageFavorite,
   type TrainingEngine,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { resolveEngineProfile } from './datasetHealth.js';
 import { redactSecretText } from './preflightAuth.js';
 
@@ -47,7 +47,7 @@ export async function resolveTrainingModelSource(
   if (!parsed.success || parsed.data.sourceType === 'local_path') return { ok: false, error: UNAVAILABLE_TRAINING_FAVORITE };
   const asset = parsed.data;
   if (favorite.category !== 'base_model' || !PRIMARY_ROLES.includes(asset.role)) {
-    return { ok: false, error: '炼丹仅支持可作为训练主底模的收藏' };
+    return { ok: false, error: '训练仅支持可作为训练主底模的收藏' };
   }
 
   const previousPrimary = PRIMARY_ROLES.map((role) => profile.assets.find((entry) => entry.role === role)).find(Boolean);

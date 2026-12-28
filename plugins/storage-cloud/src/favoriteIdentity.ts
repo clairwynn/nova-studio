@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { ModelAssetSource, StorageFavorite } from '@nova/plugin-sdk';
+import type { ModelAssetSource, StorageFavorite } from '@stelaxis/plugin-sdk';
 import { normalizeModelCacheKeyInput } from './cacheTypes.js';
 import { resolveModelAssetSource } from './sources.js';
 import type { ModelSourceEntry } from './types.js';

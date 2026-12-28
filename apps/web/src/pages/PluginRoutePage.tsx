@@ -1,9 +1,9 @@
-import React, { useMemo } from 'react';
+import React, { useCallback } from 'react';
 import { useLocation, useParams } from 'react-router-dom';
-import type { PluginClientHandoff, PluginClientHost, PluginDescriptor } from '@nova/plugin-sdk';
-import { Button, EmptyState } from '@nova/ui';
-import { PluginErrorBoundary, usePluginClientModule } from '../lib/pluginHost.js';
-import { activePluginVersion, scopePluginHost } from '../lib/pluginRequests.js';
+import type { PluginClientHandoff, PluginClientHost, PluginDescriptor } from '@stelaxis/plugin-sdk';
+import { Button, EmptyState } from '@stelaxis/ui';
+import { PluginErrorBoundary, PluginOwner, usePluginClientModule, useScopedPluginHost } from '../lib/pluginHost.js';
+import { activePluginVersion } from '../lib/pluginRequests.js';
 
 export const PluginRoutePage: React.FC<{
   plugins: PluginDescriptor[];
@@ -21,19 +21,20 @@ export const PluginRoutePage: React.FC<{
   const subPath = params['*'] || '';
   const desc = plugins.find((p) => p.manifest.id === pluginId);
   const loadedAt = desc?.loadedAt ?? null;
-  const scopedHost = useMemo(() => pluginId
-    ? scopePluginHost(host, readPluginVersion ?? ((id) => activePluginVersion(plugins, id)), pluginId, loadedAt, handoff)
-    : host, [host, pluginId, loadedAt, handoff, readPluginVersion, readPluginVersion ? null : plugins]);
+  const localVersion = useCallback((id: string) => activePluginVersion(plugins, id), [plugins]);
+  const readVersion = readPluginVersion ?? localVersion;
+  const scopedHost = useScopedPluginHost(host, readVersion, pluginId ?? '', loadedAt, handoff);
+  const active = Boolean(desc?.enabled && desc.status === 'active' && readVersion(desc.manifest.id) === loadedAt);
 
   const { mod, loading, error } = usePluginClientModule(
     desc?.manifest.id ?? null,
     desc?.loadedAt ?? null,
-    Boolean(desc && desc.status === 'active' && desc.manifest.entry.client),
+    Boolean(active && desc?.manifest.entry.client),
   );
 
   if (pluginsLoading && !desc) {
     return (
-      <div className="p-10 text-center text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
+      <div className="p-10 text-center text-xs" style={{ color: 'var(--stelaxis-text-secondary)' }}>
         正在加载插件清单...
       </div>
     );
@@ -84,11 +85,11 @@ export const PluginRoutePage: React.FC<{
     );
   }
 
-  if (desc.status !== 'active') {
+  if (!active) {
     return (
       <EmptyState
         title={`插件「${desc.manifest.name}」当前未启用`}
-        description={desc.lastError || '你可以在插件中心重新启用该插件。'}
+        description={desc.lastError || '可在插件中心重新启用。'}
         action={<Button onClick={() => host.navigate('/plugins')}>前往插件中心</Button>}
       />
     );
@@ -96,7 +97,7 @@ export const PluginRoutePage: React.FC<{
 
   if (loading) {
     return (
-      <div className="p-10 text-center text-xs" style={{ color: 'var(--nova-text-secondary)' }}>
+      <div className="p-10 text-center text-xs" style={{ color: 'var(--stelaxis-text-secondary)' }}>
         正在动态加载插件界面...
       </div>
     );
@@ -120,7 +121,9 @@ export const PluginRoutePage: React.FC<{
       onReload={() => onReloadPlugin(desc.manifest.id)}
     >
       <div data-plugin-page={desc.manifest.id} style={{ display: 'contents' }}>
-        <PageComp key={`${desc.manifest.id}@${desc.loadedAt}`} host={scopedHost} pluginId={desc.manifest.id} subPath={subPath} />
+        <PluginOwner id={desc.manifest.id}>
+          <PageComp key={`${desc.manifest.id}@${desc.loadedAt}`} host={scopedHost} pluginId={desc.manifest.id} subPath={subPath} />
+        </PluginOwner>
       </div>
     </PluginErrorBoundary>
   );

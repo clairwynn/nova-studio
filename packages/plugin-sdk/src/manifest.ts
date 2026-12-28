@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+export const PluginActionOptionsSchema = z.object({ force: z.boolean().optional() }).strict();
+
 export const SettingsFieldSchema = z.object({
   key: z.string().min(1),
   label: z.string().min(1),
@@ -13,7 +15,7 @@ export const SettingsFieldSchema = z.object({
 
 export type SettingsField = z.infer<typeof SettingsFieldSchema>;
 
-export const PluginApiVersionSchema = z.enum(['1', '2']);
+export const PluginApiVersionSchema = z.enum(['1', '2', '3']);
 export type PluginApiVersion = z.infer<typeof PluginApiVersionSchema>;
 
 export const PluginCategorySchema = z.enum([

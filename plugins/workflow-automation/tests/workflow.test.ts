@@ -8,7 +8,7 @@ import type {
   ComputeProvider,
   DatasetProvider,
   Disposable,
-  NovaEvent,
+  StelaxisEvent,
   PluginContext,
   PluginDiagnosticItem,
   PluginHttpRequest,
@@ -22,7 +22,7 @@ import type {
   TrainingEngine,
   TrainingWorkloadPort,
   WorkflowAutomationPort,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import trainerPlugin from '../../trainer-studio/src/server.js';
 import headlessPlugin from '../../engine-headless-lora/src/server.js';
@@ -56,7 +56,7 @@ const REPO_ROOT = path.resolve(PLUGIN_ROOT, '..', '..');
 const tmpDirs: string[] = [];
 
 function makeTmpDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nova-wf-test-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-wf-test-'));
   tmpDirs.push(dir);
   return dir;
 }
@@ -81,7 +81,7 @@ function makeSettings(overrides: Partial<WorkflowSettings> = {}): WorkflowSettin
   };
 }
 
-function makeEngine(id = 'nova.engine-mock'): TrainingEngine {
+function makeEngine(id = 'stelaxis.engine-mock'): TrainingEngine {
   return {
     id,
     displayName: 'Mock Engine',
@@ -126,7 +126,7 @@ function makeComputeProvider(
   switchFn?: (accountId: string) => Promise<{ ok: boolean; message: string }>,
 ): ComputeProvider {
   return {
-    id: 'nova.compute-mock',
+    id: 'stelaxis.compute-mock',
     displayName: 'Mock Compute',
     supportsAccountBoundAcquire: true,
     getOverview: overviewFn,
@@ -148,7 +148,7 @@ function makeComputeProvider(
 
 function makeHealthyOverview(balanceCu: number | null = 20, extra: Partial<ComputeOverview> = {}): ComputeOverview {
   return {
-    providerId: 'nova.compute-mock',
+    providerId: 'stelaxis.compute-mock',
     connected: true,
     canMutate: true,
     activeAccountId: 'acct-a',
@@ -162,7 +162,7 @@ function makeHealthyOverview(balanceCu: number | null = 20, extra: Partial<Compu
 
 interface FakeHarness {
   ctx: PluginContext;
-  events: NovaEvent[];
+  events: StelaxisEvent[];
   routes: Map<string, PluginRouteDefinition>;
   diagnostics: Array<() => Promise<PluginDiagnosticItem[]> | PluginDiagnosticItem[]>;
   intervals: Array<{ fn: () => void | Promise<void>; ms: number }>;
@@ -174,18 +174,18 @@ interface FakeHarness {
   setTrainingWorkloads(list: TrainingWorkloadPort[]): void;
   getWorkflowPort(): WorkflowAutomationPort | null;
   getTrainingWorkload(): TrainingWorkloadPort | null;
-  emit(event: NovaEvent): void;
+  emit(event: StelaxisEvent): void;
   activateWorkflow(plugin: PluginServerModule): Promise<void>;
   invoke(method: string, routePath: string, body?: unknown, params?: Record<string, string>): Promise<PluginHttpResponse>;
   disposeAll(): Promise<void>;
 }
 
 function createFakeHarness(dataDir: string, initialSettings: Partial<WorkflowSettings> = {}, nowFn: () => number = () => Date.now()): FakeHarness {
-  const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'nova.plugin.json'), 'utf8')) as PluginManifest;
+  const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'stelaxis.plugin.json'), 'utf8')) as PluginManifest;
   const settingsMap = new Map<string, unknown>(Object.entries(makeSettings(initialSettings)));
-  const events: NovaEvent[] = [];
-  const listeners = new Map<string, Set<(ev: NovaEvent) => void | Promise<void>>>();
-  const deliver = (event: NovaEvent) => Array.from(listeners.get(event.type) ?? [], (handle) => handle(event));
+  const events: StelaxisEvent[] = [];
+  const listeners = new Map<string, Set<(ev: StelaxisEvent) => void | Promise<void>>>();
+  const deliver = (event: StelaxisEvent) => Array.from(listeners.get(event.type) ?? [], (handle) => handle(event));
   const routes = new Map<string, PluginRouteDefinition>();
   const diagnostics: Array<() => Promise<PluginDiagnosticItem[]> | PluginDiagnosticItem[]> = [];
   const intervals: Array<{ fn: () => void | Promise<void>; ms: number }> = [];
@@ -222,7 +222,7 @@ function createFakeHarness(dataDir: string, initialSettings: Partial<WorkflowSet
           set = new Set();
           listeners.set(type, set);
         }
-        const wrapped = handler as (ev: NovaEvent) => void;
+        const wrapped = handler as (ev: StelaxisEvent) => void;
         set.add(wrapped);
         return track({ dispose: () => { set?.delete(wrapped); } });
       },
@@ -358,7 +358,7 @@ function makeRun(id: string, status: RunRecord['status'], extra: Partial<RunReco
     kind: 'train',
     title: id,
     status,
-    providerId: 'nova.compute-mock',
+    providerId: 'stelaxis.compute-mock',
     session: null,
     logOffset: 0,
     config: {},
@@ -414,7 +414,7 @@ function createSchedulerRig(initialSettings: Partial<WorkflowSettings> = {}, sta
       const runId = `run-${dispatched.length}`;
       harness.ctx.runs.createRun({
         id: runId, pluginId: WORKFLOW_PLUGIN_ID, kind: 'train', title: dctx.item.title,
-        status: 'running', providerId: 'nova.compute-mock', session: null, config: {}, metrics: {}, autoStop: true,
+        status: 'running', providerId: 'stelaxis.compute-mock', session: null, config: {}, metrics: {}, autoStop: true,
       });
       activeDispatches -= 1;
       return { runId, estimatedCu: dctx.item.estimatedCu };
@@ -539,7 +539,7 @@ describe('notifier: HTTPS enforcement, SSRF blocking, secret redaction & zero li
       expect(cleaned).not.toContain(leaked);
     }
 
-    const emitted: NovaEvent[] = [];
+    const emitted: StelaxisEvent[] = [];
     const offline = createWorkflowNotifier({
       emitEvent: (ev) => emitted.push(ev),
       getSettings: () => ({ webhookUrl: 'https://hooks.example.com/notify', webhookSecret: secret, webhookFormat: 'auto' }),
@@ -567,7 +567,7 @@ describe('notifier: HTTPS enforcement, SSRF blocking, secret redaction & zero li
     expect(failRes.error).not.toContain(secret);
     expect(failRes.error).not.toContain('topsecret');
     expect(captured[0]!.body).not.toContain(secret);
-    expect(captured[0]!.headers['X-Nova-Signature-256']).toMatch(/^sha256=[0-9a-f]{64}$/);
+    expect(captured[0]!.headers['X-Stelaxis-Signature-256']).toMatch(/^sha256=[0-9a-f]{64}$/);
     const genericMeta = formatWebhookPayload('generic', { level: 'info', title: 'T', body: 'B', metadata: { apiKey: 'plain-api-key-777', count: 2 } }) as { metadata: Record<string, unknown> };
     expect(genericMeta.metadata.apiKey).toBe('[REDACTED]');
     expect(genericMeta.metadata.count).toBe(2);
@@ -593,7 +593,7 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
     expect(rig.dispatched).toHaveLength(1);
 
     await rig.scheduler.handleRunUpdated(makeRun('run-1', 'completed', {
-      session: { id: 's-1', name: 's-1', providerId: 'nova.compute-mock', hardware: 'L4', status: 'stopped', estimatedSpendCu: 10 },
+      session: { id: 's-1', name: 's-1', providerId: 'stelaxis.compute-mock', hardware: 'L4', status: 'stopped', estimatedSpendCu: 10 },
       metrics: { loss: 0.21 },
     }, rig.now()));
     const snap = rig.scheduler.getSnapshot();
@@ -631,7 +631,7 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
 
     const failed = makeRun('run-1', 'failed', {
       session: {
-        id: 'mock-grid', name: 'mock-grid', hardware: 'L4', providerId: 'nova.compute-mock',
+        id: 'mock-grid', name: 'mock-grid', hardware: 'L4', providerId: 'stelaxis.compute-mock',
         status: 'stopped', estimatedSpendCu: exhausted ? 6 : 2,
       },
       metrics: { message: '训练损失异常', trainingDiagnostic: exhausted ? diagnosis : null },
@@ -753,7 +753,7 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
 
     // Duplicate terminal run.updated & late non-terminal update must be ignored once terminal
     const done1 = makeRun('run-1', 'completed', {
-      session: { id: 's-1', name: 's-1', providerId: 'nova.compute-mock', hardware: 'L4', status: 'stopped', estimatedSpendCu: 4 },
+      session: { id: 's-1', name: 's-1', providerId: 'stelaxis.compute-mock', hardware: 'L4', status: 'stopped', estimatedSpendCu: 4 },
       metrics: { loss: 0.3 },
     }, rig.now());
     await Promise.all([rig.scheduler.handleRunUpdated(done1), rig.scheduler.handleRunUpdated(done1)]);
@@ -772,7 +772,7 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
     rig.advance(1);
     await rig.scheduler.enqueue({ kind: 'train_single', title: 'j3', payload: {}, estimatedCu: 4 });
     await rig.scheduler.handleRunUpdated(makeRun('run-2', 'completed', {
-      session: { id: 's-2', name: 's-2', providerId: 'nova.compute-mock', hardware: 'L4', status: 'stopped', estimatedSpendCu: 4 },
+      session: { id: 's-2', name: 's-2', providerId: 'stelaxis.compute-mock', hardware: 'L4', status: 'stopped', estimatedSpendCu: 4 },
     }, rig.now()));
     expect(rig.dispatched).toHaveLength(2);
     expect(rig.store.getCounts().paused).toBe(1);
@@ -831,10 +831,10 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
     rig.harness.setComputeProviders([]);
     expect(rig.scheduler.getCapabilities().computeAvailable).toBe(false);
     // Absent trainer/training capability retains queue and stays blocked even after training returns while compute is absent
-    rig.setTrainingReady({ available: false, reason: '等待炼丹插件启用' });
+    rig.setTrainingReady({ available: false, reason: '等待训练插件启用' });
     await rig.scheduler.tick();
     expect(rig.dispatched).toHaveLength(0);
-    expect(rig.store.getItem(item.id)!.blockedReason).toBe('等待炼丹插件启用');
+    expect(rig.store.getItem(item.id)!.blockedReason).toBe('等待训练插件启用');
     expect(rig.store.listItems()).toHaveLength(1);
 
     rig.setTrainingReady({ available: true });
@@ -853,7 +853,7 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
     const rig = createSchedulerRig({ maxTotalCuBudget: 50, minBalanceCu: 10 });
     rig.harness.setComputeProviders([makeComputeProvider(
       async () => ({
-        providerId: 'nova.compute-mock', connected: true, canMutate: true, activeAccountId,
+        providerId: 'stelaxis.compute-mock', connected: true, canMutate: true, activeAccountId,
         accounts: [
           { id: 'acct-low', label: 'Low', active: true, balanceCu: 2 },
           { id: 'acct-rich', label: 'Rich', active: false, balanceCu: 40 },
@@ -1086,7 +1086,7 @@ describe('Plugin server integration, REST routes, WorkflowAutomationPort, hot re
     const dsDir3 = makeTmpDir();
     fs.writeFileSync(path.join(dsDir3, 'img.txt'), 'trigger', 'utf8');
     const dsRec3 = { id: 'ds-1', name: 'ds1', localPath: dsDir3, importMode: 'folder' as const, fileCount: 1, totalBytes: 7, createdAt: 1_000 };
-    harness3.setDatasetProviders([{ id: 'nova.dataset-mock', listDatasets: async () => [dsRec3], getDataset: async (id) => (id === 'ds-1' ? dsRec3 : null) }]);
+    harness3.setDatasetProviders([{ id: 'stelaxis.dataset-mock', listDatasets: async () => [dsRec3], getDataset: async (id) => (id === 'ds-1' ? dsRec3 : null) }]);
     harness3.setComputeProviders([makeComputeProvider(async () => makeHealthyOverview(50))]);
     harness3.setTrainingWorkloads([{
       id: 'ext.trainer-mock',
@@ -1094,7 +1094,7 @@ describe('Plugin server integration, REST routes, WorkflowAutomationPort, hot re
         const id = 'run-recovered';
         harness3.ctx.runs.createRun({
           id, pluginId: 'ext.trainer-mock', kind: 'train', title: 'wait-trainer',
-          status: 'running', providerId: 'nova.compute-mock', session: null,
+          status: 'running', providerId: 'stelaxis.compute-mock', session: null,
           config: { _idempotencyKey: opts?.idempotencyKey }, metrics: {}, autoStop: true,
         });
         return { accepted: true, runId: id };
@@ -1116,7 +1116,7 @@ describe('Plugin server integration, REST routes, WorkflowAutomationPort, hot re
     const blockedState = (await harness3.invoke('GET', '/state')).body as WorkflowStateSnapshot;
     const blockedItem = blockedState.items.find((i) => i.id === blockedJob.queueId)!;
     expect(blockedItem.status).toBe('queued');
-    expect(blockedItem.blockedReason).toContain('炼丹');
+    expect(blockedItem.blockedReason).toContain('训练');
     harness3.emit({ type: 'plugin.changed', plugins: [mkTrainerDesc('active')] });
     await flushMicrotasks();
     const recoveredState = (await harness3.invoke('GET', '/state')).body as WorkflowStateSnapshot;
@@ -1129,7 +1129,7 @@ describe('Plugin server integration, REST routes, WorkflowAutomationPort, hot re
     expect(clientSrc).not.toMatch(/from\s+['"]zod['"]/);
     expect(clientSrc).toContain('host.subscribe');
     const buildScript = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'build-plugins.mjs'), 'utf8');
-    for (const pkg of ['@nova/ui', 'lucide-react'] as const) {
+    for (const pkg of ['@stelaxis/ui', 'lucide-react'] as const) {
       const escaped = pkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const allowed = new Set(
         buildScript.match(new RegExp(`args\\.path === '${escaped}'[\\s\\S]*?export const \\{([^}]+)\\} = mod;`))![1]!
@@ -1162,7 +1162,7 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
         return {
           id: `s-${sessionSeq}`,
           name: `gpu-${sessionSeq}`,
-          providerId: 'nova.compute-mock',
+          providerId: 'stelaxis.compute-mock',
           accountId: 'acct-a',
           hardware: req.hardware || 'L4',
           status: 'running',
@@ -1175,12 +1175,12 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
       downloadAndExtractDir: async () => ({ downloadedBytes: 0, fileCount: 0 }),
       exec: async (session, cmd, execOpts) => {
         execCalls.push({ session: session.name, cmd, ignoreCancel: Boolean(execOpts?.ignoreCancel) });
-        if (cmd.includes('NOVA_POLL:')) {
+        if (cmd.includes('STELAXIS_POLL:')) {
           await new Promise<void>((resolve) => {
             const timer = setTimeout(resolve, 200);
             execOpts?.signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
           });
-          return { ok: true, exitCode: 0, stdout: `NOVA_POLL:${JSON.stringify({ offset: 0, size: 0, alive: true, rc: null, chunk: '', partial: false })}\n`, stderr: '' };
+          return { ok: true, exitCode: 0, stdout: `STELAXIS_POLL:${JSON.stringify({ offset: 0, size: 0, alive: true, rc: null, chunk: '', partial: false })}\n`, stderr: '' };
         }
         return { ok: true, exitCode: 0, stdout: '', stderr: '' };
       },
@@ -1195,7 +1195,7 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
       createdAt: 1_000,
     };
     const datasetProvider: DatasetProvider = {
-      id: 'nova.dataset-mock',
+      id: 'stelaxis.dataset-mock',
       listDatasets: async () => [datasetRecord],
       getDataset: async (id) => (id === 'ds-1' ? datasetRecord : null),
     };
@@ -1205,7 +1205,7 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
     const origUpdateRun = harness.ctx.runs.updateRun.bind(harness.ctx.runs);
     const syncedCtx: PluginContext = {
       ...harness.ctx,
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       runs: {
         ...harness.ctx.runs,
         updateRun: (id, patch) => {
@@ -1216,21 +1216,21 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
       },
     };
     await trainerPlugin.activate(syncedCtx);
-    expect(harness.getTrainingWorkload()?.id).toBe('nova.trainer-studio');
+    expect(harness.getTrainingWorkload()?.id).toBe('stelaxis.trainer-studio');
 
     await harness.activateWorkflow(createWorkflowPlugin({ disableInterval: true }));
-    const aRes = await harness.invoke('POST', '/queue', { title: 'job-A', kind: 'train_single', payload: { engineId: 'nova.engine-mock', datasetId: 'ds-1' } });
-    const bRes = await harness.invoke('POST', '/queue', { title: 'job-B', kind: 'train_single', payload: { engineId: 'nova.engine-mock', datasetId: 'ds-1' } });
+    const aRes = await harness.invoke('POST', '/queue', { title: 'job-A', kind: 'train_single', payload: { engineId: 'stelaxis.engine-mock', datasetId: 'ds-1' } });
+    const bRes = await harness.invoke('POST', '/queue', { title: 'job-B', kind: 'train_single', payload: { engineId: 'stelaxis.engine-mock', datasetId: 'ds-1' } });
     const aItem = (aRes.body as { item: WorkflowQueueItem }).item;
     const bItem = (bRes.body as { item: WorkflowQueueItem }).item;
     expect(aItem.status).toBe('running');
     expect(bItem.status).toBe('queued');
     const runA = harness.runs.get(aItem.activeRunId!)!;
-    expect(runA.pluginId).toBe('nova.trainer-studio');
+    expect(runA.pluginId).toBe('stelaxis.trainer-studio');
     expect(runA.config._idempotencyKey).toBe(`${aItem.id}:r0`);
 
     await vi.waitFor(() => {
-      expect(execCalls.some((c) => c.session === 'gpu-1' && c.cmd.includes('NOVA_POLL:'))).toBe(true);
+      expect(execCalls.some((c) => c.session === 'gpu-1' && c.cmd.includes('STELAXIS_POLL:'))).toBe(true);
     }, { timeout: 3000 });
 
     // Cancel A with stopSession: false -> waits for terminal, ignoreCancel: true, no release
@@ -1252,7 +1252,7 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
 
     // Cancel B with stopSession: true, then duplicate cancel with stopSession: false -> must NOT downgrade stopSession!
     await vi.waitFor(() => {
-      expect(execCalls.some((c) => c.session === 'gpu-2' && c.cmd.includes('NOVA_POLL:'))).toBe(true);
+      expect(execCalls.some((c) => c.session === 'gpu-2' && c.cmd.includes('STELAXIS_POLL:'))).toBe(true);
     }, { timeout: 3000 });
     await harness.invoke('POST', '/queue/:id/cancel', { stopSession: true }, { id: bItem.id });
     await harness.invoke('POST', '/queue/:id/cancel', { stopSession: false }, { id: bItem.id });
@@ -1311,9 +1311,9 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
         const runId = `train-${jobs.length}`;
         jobs.push({ queueId: item.id, runId, key: idempotencyKey });
         harness.ctx.runs.createRun({
-          id: runId, pluginId: 'nova.trainer-studio', kind: 'train', title: item.title,
-          status: 'running', providerId: 'nova.compute-mock',
-          session: { id: `s-${runId}`, name: `s-${runId}`, providerId: 'nova.compute-mock', hardware: 'L4', status: 'running', estimatedSpendCu: 0 },
+          id: runId, pluginId: 'stelaxis.trainer-studio', kind: 'train', title: item.title,
+          status: 'running', providerId: 'stelaxis.compute-mock',
+          session: { id: `s-${runId}`, name: `s-${runId}`, providerId: 'stelaxis.compute-mock', hardware: 'L4', status: 'running', estimatedSpendCu: 0 },
           config: { _idempotencyKey: idempotencyKey }, metrics: {}, autoStop: true,
         });
         return { accepted: true, runId };
@@ -1358,8 +1358,8 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
         const runId = `crash-${jobs.length}`;
         jobs.push({ runId, key: idempotencyKey });
         harness.ctx.runs.createRun({
-          id: runId, pluginId: 'nova.trainer-studio', kind: 'train', title: item.title,
-          status: 'running', providerId: 'nova.compute-mock', session: null,
+          id: runId, pluginId: 'stelaxis.trainer-studio', kind: 'train', title: item.title,
+          status: 'running', providerId: 'stelaxis.compute-mock', session: null,
           config: { _idempotencyKey: idempotencyKey }, metrics: {}, autoStop: true,
         });
         fs.copyFileSync(path.join(incidentDir, 'workflow-queue.json'), path.join(reopenFoundDir, 'workflow-queue.json'));
@@ -1409,9 +1409,9 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
       checkTrainingReady: () => ({ available: true }),
       dispatchJob: async ({ item, idempotencyKey }) => {
         hSpend.ctx.runs.createRun({
-          id: 'run-m-0', pluginId: 'nova.trainer-studio', kind: 'train', title: item.title,
-          status: 'running', providerId: 'nova.compute-mock',
-          session: { id: 's-m', name: 's-m', providerId: 'nova.compute-mock', hardware: 'L4', status: 'running', estimatedSpendCu: 0 },
+          id: 'run-m-0', pluginId: 'stelaxis.trainer-studio', kind: 'train', title: item.title,
+          status: 'running', providerId: 'stelaxis.compute-mock',
+          session: { id: 's-m', name: 's-m', providerId: 'stelaxis.compute-mock', hardware: 'L4', status: 'running', estimatedSpendCu: 0 },
           config: { _idempotencyKey: idempotencyKey }, metrics: {}, autoStop: true,
         });
         return { accepted: true, runId: 'run-m-0' };
@@ -1463,8 +1463,8 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
         rejTitles.push(item.title);
         if (item.title === 'X-rejected') return { accepted: false, runId: '', error: 'dataset rejected' };
         hRej.ctx.runs.createRun({
-          id: 'run-y-ok', pluginId: 'nova.trainer-studio', kind: 'train', title: item.title,
-          status: 'running', providerId: 'nova.compute-mock', session: null, config: {}, metrics: {}, autoStop: true,
+          id: 'run-y-ok', pluginId: 'stelaxis.trainer-studio', kind: 'train', title: item.title,
+          status: 'running', providerId: 'stelaxis.compute-mock', session: null, config: {}, metrics: {}, autoStop: true,
         });
         return { accepted: true, runId: 'run-y-ok' };
       },
@@ -1515,7 +1515,7 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
         const session = {
           id: `s-${sessionSeq}`,
           name: `gpu-${sessionSeq}`,
-          providerId: 'nova.compute-mock',
+          providerId: 'stelaxis.compute-mock',
           ...(opts.omitAccountId ? {} : { accountId: opts.sessionAccountId ?? 'acct-a' }),
           hardware: req.hardware || 'L4',
           status: 'running' as const,
@@ -1530,12 +1530,12 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
       downloadAndExtractDir: async () => ({ downloadedBytes: 0, fileCount: 0 }),
       exec: async (session, cmd, execOpts) => {
         execCalls.push({ session: session.name, cmd, ignoreCancel: Boolean(execOpts?.ignoreCancel) });
-        if (cmd.includes('NOVA_POLL:')) {
+        if (cmd.includes('STELAXIS_POLL:')) {
           await new Promise<void>((resolve) => {
             const timer = setTimeout(resolve, 150);
             execOpts?.signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
           });
-          return { ok: true, exitCode: 0, stdout: `NOVA_POLL:${JSON.stringify({ offset: 0, size: 0, alive: true, rc: null, chunk: '', partial: false })}\n`, stderr: '' };
+          return { ok: true, exitCode: 0, stdout: `STELAXIS_POLL:${JSON.stringify({ offset: 0, size: 0, alive: true, rc: null, chunk: '', partial: false })}\n`, stderr: '' };
         }
         return { ok: true, exitCode: 0, stdout: '', stderr: '' };
       },
@@ -1553,7 +1553,7 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
     harness.setDatasetProviders(
       records.length > 0
         ? [{
-            id: 'nova.dataset-mock',
+            id: 'stelaxis.dataset-mock',
             listDatasets: async () => records,
             getDataset: async (id) => records.find((r) => r.id === id) ?? null,
           }]
@@ -1563,7 +1563,7 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
     const origUpdateRun = harness.ctx.runs.updateRun.bind(harness.ctx.runs);
     const trainerCtx: PluginContext = {
       ...harness.ctx,
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       registry: opts.storageProvider ? { ...harness.ctx.registry, getStorageProvider: (id) => !id || id === opts.storageProvider?.id ? opts.storageProvider ?? null : null } : harness.ctx.registry,
       runs: {
         ...harness.ctx.runs,
@@ -1607,7 +1607,7 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
     const dsBody = dsRes.body as { ok: boolean; datasets: Array<{ id: string; providerId?: string }> };
     expect(dsBody.ok).toBe(true);
     expect(dsBody.datasets.map((d) => d.id)).toEqual(['ds-1']);
-    expect(dsBody.datasets[0]?.providerId).toBe('nova.dataset-mock');
+    expect(dsBody.datasets[0]?.providerId).toBe('stelaxis.dataset-mock');
 
     const badCases = [
       { title: 'single-missing', kind: 'train_single', payload: { engineId: 'engine', learningRate: 1e-4, loraRank: 16, steps: 100 } },
@@ -1651,14 +1651,14 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
     await rig.activate();
 
     const draft = {
-      jobName: 'pinned_draft', datasetId: 'ds-1', datasetProviderId: 'nova.dataset-mock', engineId: 'engine',
-      profileId: 'default-recipe', recipeId: 'default-recipe', providerId: 'nova.compute-mock',
+      jobName: 'pinned_draft', datasetId: 'ds-1', datasetProviderId: 'stelaxis.dataset-mock', engineId: 'engine',
+      profileId: 'default-recipe', recipeId: 'default-recipe', providerId: 'stelaxis.compute-mock',
       learningRate: 0.00013, loraRank: 24, steps: 100, saveEvery: 50, hardware: 'A100', dtype: 'fp16',
       autoRetry: false, autoStopOnFinish: false, minVramMib: 15013, seed: 0, extraConfig: { optimizerWarmup: 11 },
     };
     const source = readTrainerDraft({ id: 1, kind: 'trainer.workflow-draft', payload: { mode: 'queue', draft, autoRelayOnDisconnect: true } });
     expect(source?.draft).toEqual(draft);
-    const payload = makeTrainingPayload(source, { id: 'ds-1', name: 'offline', providerId: 'nova.dataset-mock' }, 'engine', {});
+    const payload = makeTrainingPayload(source, { id: 'ds-1', name: 'offline', providerId: 'stelaxis.dataset-mock' }, 'engine', {});
     const singleRes = await harness.invoke('POST', '/queue', {
       title: 'single-ok',
       kind: 'train_single',
@@ -1681,13 +1681,13 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
     expect(gridItems[0]?.payload).toMatchObject({ ...draft, learningRate: 5e-5, loraRank: 16 });
 
     await vi.waitFor(() => {
-      expect(rig.execCalls.some((c) => c.session === 'gpu-1' && c.cmd.includes('NOVA_POLL:'))).toBe(true);
+      expect(rig.execCalls.some((c) => c.session === 'gpu-1' && c.cmd.includes('STELAXIS_POLL:'))).toBe(true);
     }, { timeout: 3000 });
     expect(rig.launchCalls[0]?.datasetId).toBe('ds-1');
 
     await harness.invoke('POST', '/queue/:id/cancel', { stopSession: false }, { id: singleItem.id });
     await vi.waitFor(() => {
-      expect(rig.execCalls.some((c) => c.session === 'gpu-2' && c.cmd.includes('NOVA_POLL:'))).toBe(true);
+      expect(rig.execCalls.some((c) => c.session === 'gpu-2' && c.cmd.includes('STELAXIS_POLL:'))).toBe(true);
     }, { timeout: 3000 });
     expect(rig.launchCalls).toHaveLength(2);
     expect(rig.launchCalls[1]?.datasetId).toBe('ds-1');
@@ -1708,7 +1708,7 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
       asset: { role: 'transformer', sourceType: 'huggingface', repoOrUrl: 'local-fixture/base', targetSubdir: 'models', requiresAuth: false, revision: identity === identityA ? 'v1' : 'v2', filename: 'weight.safetensors' },
     }));
     const storageProvider: StorageCloudProvider = {
-      id: 'nova.storage-cloud', displayName: 'Offline favorite store',
+      id: 'stelaxis.storage-cloud', displayName: 'Offline favorite store',
       resolveStorageFavorite: resolve,
       ensureAssetsOnSession: vi.fn(async () => { throw new Error('stale favorite reached preparation'); }),
       listCachedModels: async () => [], evictCacheEntry: async () => false,
@@ -1791,9 +1791,9 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
         const runId = `rec-${dispatched.length}`;
         dispatched.push({ title: item.title, runId, key: idempotencyKey });
         h.ctx.runs.createRun({
-          id: runId, pluginId: 'nova.trainer-studio', kind: 'train', title: item.title,
-          status: 'running', providerId: 'nova.compute-mock',
-          session: { id: `s-${runId}`, name: `s-${runId}`, providerId: 'nova.compute-mock', hardware: 'L4', status: 'running', estimatedSpendCu: 0 },
+          id: runId, pluginId: 'stelaxis.trainer-studio', kind: 'train', title: item.title,
+          status: 'running', providerId: 'stelaxis.compute-mock',
+          session: { id: `s-${runId}`, name: `s-${runId}`, providerId: 'stelaxis.compute-mock', hardware: 'L4', status: 'running', estimatedSpendCu: 0 },
           config: { _idempotencyKey: idempotencyKey }, metrics: {}, autoStop: true,
         });
         if (h === incidentHarness) {
@@ -1839,9 +1839,9 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
 
     // Late terminal event with matching _idempotencyKey settles CU once and unlocks new-job
     const lateBase = makeRun('rec-0', 'stopped', {
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       config: { _idempotencyKey: `${first.id}:r0` },
-      session: { id: 's-rec-0', name: 's-rec-0', providerId: 'nova.compute-mock', hardware: 'L4', status: 'stopped', estimatedSpendCu: 0 },
+      session: { id: 's-rec-0', name: 's-rec-0', providerId: 'stelaxis.compute-mock', hardware: 'L4', status: 'stopped', estimatedSpendCu: 0 },
     });
     missHarness.emit({ type: 'run.updated', run: lateBase });
     await flushMicrotasks();
@@ -1893,7 +1893,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
 
     const engine: TrainingEngine = {
       ...makeEngine('engine'),
-      buildInstallScript: () => 'echo NOVA_INSTALL_STEP',
+      buildInstallScript: () => 'echo STELAXIS_INSTALL_STEP',
       parseTelemetryLine: opts.parseTelemetryLine,
       analyzeTrainingDiagnostic: opts.analyzeTrainingDiagnostic,
       buildLaunchScript: (spec) => {
@@ -1911,7 +1911,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
         const session = {
           id: `s-${sessionSeq}`,
           name: `gpu-${sessionSeq}`,
-          providerId: 'nova.compute-mock',
+          providerId: 'stelaxis.compute-mock',
           ...(opts.omitAccountId ? {} : { accountId: active ?? opts.sessionAccountId ?? 'acct-a' }),
           hardware: req.hardware || 'L4',
           status: 'running' as const,
@@ -1930,19 +1930,19 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
         execCalls.push({ session: session.name, cmd, ignoreCancel: Boolean(execOpts?.ignoreCancel) });
         const override = opts.execOverride?.(session.name, cmd);
         if (override) return override;
-        if (cmd.includes('NOVA_INSTALL_STEP') && opts.installResult) {
+        if (cmd.includes('STELAXIS_INSTALL_STEP') && opts.installResult) {
           return opts.installResult;
         }
         if (cmd.includes('setsid bash') && opts.launchResult) {
           return opts.launchResult;
         }
-        if (cmd.includes('NOVA_POLL:')) {
+        if (cmd.includes('STELAXIS_POLL:')) {
           if (opts.pollResponder) {
             const state = await opts.pollResponder(session.name, execOpts);
             return {
               ok: true,
               exitCode: 0,
-              stdout: `NOVA_POLL:${JSON.stringify({ offset: 0, size: 0, alive: state.alive, rc: state.rc, chunk: '', partial: false })}\n`,
+              stdout: `STELAXIS_POLL:${JSON.stringify({ offset: 0, size: 0, alive: state.alive, rc: state.rc, chunk: '', partial: false })}\n`,
               stderr: '',
             };
           }
@@ -1953,7 +1953,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
           return {
             ok: true,
             exitCode: 0,
-            stdout: `NOVA_POLL:${JSON.stringify({ offset: 0, size: 0, alive: true, rc: null, chunk: '', partial: false })}\n`,
+            stdout: `STELAXIS_POLL:${JSON.stringify({ offset: 0, size: 0, alive: true, rc: null, chunk: '', partial: false })}\n`,
             stderr: '',
           };
         }
@@ -1973,7 +1973,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
     harness.setDatasetProviders(
       records.length > 0
         ? [{
-            id: 'nova.dataset-mock',
+            id: 'stelaxis.dataset-mock',
             listDatasets: async () => records,
             getDataset: async (id) => records.find((r) => r.id === id) ?? null,
           }]
@@ -1983,7 +1983,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
     const origUpdateRun = harness.ctx.runs.updateRun.bind(harness.ctx.runs);
     const trainerCtx: PluginContext = {
       ...harness.ctx,
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       runs: {
         ...harness.ctx.runs,
         updateRun: (id, patch) => {
@@ -2006,7 +2006,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
           type: 'plugin.changed',
           plugins: [{
             manifest: {
-              id: 'nova.trainer-studio',
+              id: 'stelaxis.trainer-studio',
               name: 'Trainer Studio',
               version: '1.0.0',
               apiVersion: '2',
@@ -2043,12 +2043,12 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
         jobs.push({ queueId: item.id, runId, idempotencyKey });
         h1.ctx.runs.createRun({
           id: runId,
-          pluginId: 'nova.trainer-studio',
+          pluginId: 'stelaxis.trainer-studio',
           kind: 'train',
           title: item.title,
           status: 'running',
-          providerId: 'nova.compute-mock',
-          session: { id: `s-${runId}`, name: `s-${runId}`, providerId: 'nova.compute-mock', hardware: 'L4', status: 'running', estimatedSpendCu: 0 },
+          providerId: 'stelaxis.compute-mock',
+          session: { id: `s-${runId}`, name: `s-${runId}`, providerId: 'stelaxis.compute-mock', hardware: 'L4', status: 'running', estimatedSpendCu: 0 },
           config: { _idempotencyKey: idempotencyKey },
           metrics: {},
           autoStop: true,
@@ -2162,12 +2162,12 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
           jobs.push({ runId, idempotencyKey });
           targetHarness.ctx.runs.createRun({
             id: runId,
-            pluginId: 'nova.trainer-studio',
+            pluginId: 'stelaxis.trainer-studio',
             kind: 'train',
             title: item.title,
             status: 'running',
-            providerId: 'nova.compute-mock',
-            session: { id: `s-${runId}`, name: `s-${runId}`, providerId: 'nova.compute-mock', hardware: 'L4', status: 'running', estimatedSpendCu: 0 },
+            providerId: 'stelaxis.compute-mock',
+            session: { id: `s-${runId}`, name: `s-${runId}`, providerId: 'stelaxis.compute-mock', hardware: 'L4', status: 'running', estimatedSpendCu: 0 },
             config: { _idempotencyKey: idempotencyKey },
             metrics: {},
             autoStop: true,
@@ -2214,9 +2214,9 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
 
       // Explicit terminal confirmation settles CU exactly once and advances Y
       const terminalRun = makeRun('u-0', tc.initialCancel ? 'stopped' : 'completed', {
-        pluginId: 'nova.trainer-studio',
+        pluginId: 'stelaxis.trainer-studio',
         config: { _idempotencyKey: `${x.id}:r0` },
-        session: { id: 's-u-0', name: 's-u-0', providerId: 'nova.compute-mock', hardware: 'L4', status: 'stopped', estimatedSpendCu: 6 },
+        session: { id: 's-u-0', name: 's-u-0', providerId: 'stelaxis.compute-mock', hardware: 'L4', status: 'stopped', estimatedSpendCu: 6 },
       });
       h2.emit({ type: 'run.updated', run: terminalRun });
       h2.emit({ type: 'run.updated', run: terminalRun });
@@ -2244,12 +2244,12 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
         termJobs.push({ runId, idempotencyKey });
         hInit.ctx.runs.createRun({
           id: runId,
-          pluginId: 'nova.trainer-studio',
+          pluginId: 'stelaxis.trainer-studio',
           kind: 'train',
           title: item.title,
           status: 'running',
-          providerId: 'nova.compute-mock',
-          session: { id: `s-${runId}`, name: `s-${runId}`, providerId: 'nova.compute-mock', hardware: 'L4', status: 'running', estimatedSpendCu: 0 },
+          providerId: 'stelaxis.compute-mock',
+          session: { id: `s-${runId}`, name: `s-${runId}`, providerId: 'stelaxis.compute-mock', hardware: 'L4', status: 'running', estimatedSpendCu: 0 },
           config: { _idempotencyKey: idempotencyKey },
           metrics: {},
           autoStop: true,
@@ -2268,7 +2268,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
 
     const completedRun = hInit.ctx.runs.updateRun('term-0', {
       status: 'completed',
-      session: { id: 's-term-0', name: 's-term-0', providerId: 'nova.compute-mock', hardware: 'L4', status: 'stopped', estimatedSpendCu: 7 },
+      session: { id: 's-term-0', name: 's-term-0', providerId: 'stelaxis.compute-mock', hardware: 'L4', status: 'stopped', estimatedSpendCu: 7 },
     })!;
     const hRecover = createFakeHarness(termDir, { maxTotalCuBudget: 100 });
     hRecover.setComputeProviders([provider]);
@@ -2352,7 +2352,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
       expect(runAfter.status, tc.name).toBe('failed');
       expect(runAfter.metrics.autoStopped, tc.name).toBe(false);
       expect(rig.releaseCalls, tc.name).toEqual([]);
-      expect(rig.execCalls.some((c) => c.cmd.includes('NOVA_POLL:')), tc.name).toBe(false);
+      expect(rig.execCalls.some((c) => c.cmd.includes('STELAXIS_POLL:')), tc.name).toBe(false);
       if (tc.failAt === 'pack') {
         expect(rig.launchCalls, tc.name).toEqual([]);
       }
@@ -2409,7 +2409,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
     const dsDir = makeTmpDir();
     fs.writeFileSync(path.join(dsDir, 'sample.txt'), 'trigger', 'utf8');
     const harness = createFakeHarness(makeTmpDir(), { maxTotalCuBudget: 50 });
-    const headlessId = 'nova.engine-headless-lora';
+    const headlessId = 'stelaxis.engine-headless-lora';
     const chunk = 'step 1/100 loss=NaN\nstep 2/100 loss=+Inf\nstep 3/100 loss=NaN\n';
     try {
       await headlessPlugin.activate({ ...harness.ctx, pluginId: headlessId, dataDir: makeTmpDir() });
@@ -2421,10 +2421,10 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
         parseTelemetryLine: engine.parseTelemetryLine,
         analyzeTrainingDiagnostic: engine.analyzeTrainingDiagnostic,
         execOverride(session, cmd) {
-          if (session !== 'gpu-1' || !cmd.includes('NOVA_POLL:')) return undefined;
+          if (session !== 'gpu-1' || !cmd.includes('STELAXIS_POLL:')) return undefined;
           return {
             ok: true, exitCode: 0, stderr: '',
-            stdout: 'NOVA_POLL:' + JSON.stringify({ offset: chunk.length, size: chunk.length, alive: false, rc: 1, chunk }),
+            stdout: 'STELAXIS_POLL:' + JSON.stringify({ offset: chunk.length, size: chunk.length, alive: false, rc: 1, chunk }),
           };
         },
       });
@@ -2464,20 +2464,20 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
       datasets: [{ id: 'ds-1', name: 'ds1', localPath: dsDir }],
       parseTelemetryLine: (line) => line.startsWith('CKPT ') ? { step: 200, checkpointPath: line.slice(5) } : null,
       execOverride: (session, cmd) => {
-        if (cmd.includes('NOVA_CKPT_META:')) {
+        if (cmd.includes('STELAXIS_CKPT_META:')) {
           return {
             ok: true, exitCode: 0, stderr: '',
-            stdout: 'NOVA_CKPT_META:' + JSON.stringify({ exists: true, size: bytes.length, mtimeNs: 1000, sha256: digest }),
+            stdout: 'STELAXIS_CKPT_META:' + JSON.stringify({ exists: true, size: bytes.length, mtimeNs: 1000, sha256: digest }),
           };
         }
         if (cmd.startsWith('sha256sum -- ')) return { ok: true, exitCode: 0, stdout: digest, stderr: '' };
-        if (session !== 'gpu-1' || !cmd.includes('NOVA_POLL:')) return undefined;
+        if (session !== 'gpu-1' || !cmd.includes('STELAXIS_POLL:')) return undefined;
         if (sourcePolls++ > 0) throw new Error('runtime disconnected');
         const source = Array.from(harness.runs.values()).find((run) => run.session?.name === session)!;
         const chunk = `CKPT ${source.remoteRunDir}/output/step-200.safetensors\n`;
         return {
           ok: true, exitCode: 0, stderr: '',
-          stdout: 'NOVA_POLL:' + JSON.stringify({ offset: chunk.length, size: chunk.length, alive: true, rc: null, chunk, partial: false }),
+          stdout: 'STELAXIS_POLL:' + JSON.stringify({ offset: chunk.length, size: chunk.length, alive: true, rc: null, chunk, partial: false }),
         };
       },
       downloadFile: async (_session, _remote, local) => { fs.writeFileSync(local, bytes); },
@@ -2515,11 +2515,11 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
     }
   });
 
-  it('preserves non-G4 cost protection, normal completion, zero-data-loss guard, early stop ignoreCancel and G4 foreign-account zero-release', async () => {
+  it('retains sessions on upload failure, allows verified completion, zero-data-loss guard, early stop ignoreCancel and G4 foreign-account zero-release', async () => {
     const dsDir = makeTmpDir();
     fs.writeFileSync(path.join(dsDir, 'img.txt'), 'trigger', 'utf8');
 
-    // 1. Non-G4 (L4) upload failure with autoStop: true still releases GPU for cost protection
+    // 1. Non-G4 (L4) upload failure has no delivery receipt, even with autoStop: true
     const l4FailHarness = createFakeHarness(makeTmpDir(), { maxTotalCuBudget: 100 });
     const l4FailRig = attachRealTrainer0023(l4FailHarness, {
       datasets: [{ id: 'ds-1', name: 'ds1', localPath: dsDir }],
@@ -2539,8 +2539,9 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
     const l4FailRun = l4FailHarness.runs.get(
       ((await l4FailHarness.invoke('GET', '/state')).body as WorkflowStateSnapshot).items[0]!.runHistoryIds[0]!,
     )!;
-    expect(l4FailRig.releaseCalls).toEqual(['gpu-1']);
-    expect(l4FailRun.metrics.autoStopped).toBe(true);
+    expect(l4FailRig.releaseCalls).toEqual([]);
+    expect(l4FailRun.metrics.autoStopped).toBe(false);
+    expect(l4FailRun.metrics.message).toContain('会话已保留');
     await l4FailHarness.disposeAll();
 
     // 2. Complete verified delivery on L4 can release; a missing inventory keeps the session.
@@ -2551,7 +2552,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
       datasets: [{ id: 'ds-1', name: 'ds1', localPath: dsDir }],
       pollResponder: async () => ({ alive: false, rc: 0 }),
       execOverride: (session, cmd) => {
-        if (!cmd.includes('NOVA_DELIVERY_INVENTORY:BEGIN')) return undefined;
+        if (!cmd.includes('STELAXIS_DELIVERY_INVENTORY:BEGIN')) return undefined;
         const remoteRunDir = cmd.match(/\bR='([^']+)'/)?.[1];
         if (session !== 'gpu-1' || !remoteRunDir) return { ok: false, exitCode: 1, stdout: '', stderr: 'inventory unavailable' };
         const inventory = [
@@ -2559,7 +2560,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
           `FILE:weight:${weight.length}:${sha256(weight)}:model.safetensors`,
           `LOG:${log.length}:${sha256(log)}:${remoteRunDir}/train.log`,
           'END',
-        ].map((line) => `NOVA_DELIVERY_INVENTORY:${line}`).join('\n');
+        ].map((line) => `STELAXIS_DELIVERY_INVENTORY:${line}`).join('\n');
         return { ok: true, exitCode: 0, stdout: inventory, stderr: '' };
       },
       downloadFile: async (_session, remoteFile, localFile) => {
@@ -2604,7 +2605,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
       payload: { engineId: 'engine', datasetId: 'ds-1', hardware: 'L4' },
     })).body as { item: WorkflowQueueItem }).item;
     await vi.waitFor(() => {
-      expect(stopRig.execCalls.some((c) => c.session === 'gpu-1' && c.cmd.includes('NOVA_POLL:'))).toBe(true);
+      expect(stopRig.execCalls.some((c) => c.session === 'gpu-1' && c.cmd.includes('STELAXIS_POLL:'))).toBe(true);
     }, { timeout: 3000 });
     await stopHarness.invoke('POST', '/queue/:id/cancel', { stopSession: false }, { id: s1.id });
     await vi.waitFor(async () => {

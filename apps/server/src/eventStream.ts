@@ -1,5 +1,5 @@
 import type { OutgoingMessage } from 'node:http';
-import type { EventBus } from '@nova/core';
+import type { EventBus } from '@stelaxis/core';
 import type { FastifyInstance } from 'fastify';
 import { isTrustedOrigin } from './loopbackAccess.js';
 
@@ -43,7 +43,7 @@ export function registerEventStream(app: FastifyInstance, events: EventBus) {
         cleanup();
       }
     };
-    const subscription = events.subscribeAll((event) => write(`event: nova\ndata: ${JSON.stringify(event)}\n\n`));
+    const subscription = events.subscribeAll((event) => write(`event: stelaxis\ndata: ${JSON.stringify(event)}\n\n`));
     const ping = setInterval(() => write(`: heartbeat ${Date.now()}\n\n`), 20_000);
     let closed = false;
     const cleanup = () => {

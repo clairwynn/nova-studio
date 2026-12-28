@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import {
   ACTIVE_RUN_STATUSES, TERMINAL_RUN_STATUSES,
   type PluginCategory, type PluginDescriptor, type PluginGroup, type PluginGroupSummary, type SidebarNavItem,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import {
   SIDEBAR_GROUP_ORDER, isActiveRunStatus, resolveMainTracks, resolvePluginGroupsWithFallback,
   resolveSidebarGroups, summarizeDescription,
@@ -101,11 +101,11 @@ describe('hostDiscovery dual main tracks and degradation matrix', () => {
     });
     expect(tracks.map((t) => t.id)).toEqual(['training', 'comfyui']);
     expect(tracks[0]).toMatchObject({
-      title: '云端炼丹', available: true, status: 'active', navPath: '/p/acme.alpha-train',
+      title: '训练', available: true, status: 'active', navPath: '/p/acme.alpha-train',
       fallbackPath: '/plugins?group=training', subtitle: '1 引擎 · 1 算力就绪', lastError: null,
     });
     expect(tracks[1]).toMatchObject({
-      title: '云端 ComfyUI', available: true, status: 'active', navPath: '/p/acme.beta-nodes',
+      title: 'ComfyUI', available: true, status: 'active', navPath: '/p/acme.beta-nodes',
       fallbackPath: '/plugins?group=comfyui', subtitle: '算力与存储就绪', lastError: null,
     });
   });
@@ -226,10 +226,11 @@ describe('resolveSidebarGroups, summarizeDescription, and group fallbacks', () =
     expect(fb.find((g) => g.id === 'automation')?.dependencies.find((d) => d.group === 'training')?.satisfied).toBe(true);
   });
 
-  it('matches @nova/plugin-sdk ACTIVE_RUN_STATUSES, TERMINAL_RUN_STATUSES, and idle exactly', () => {
+  it('matches @stelaxis/plugin-sdk ACTIVE_RUN_STATUSES, TERMINAL_RUN_STATUSES, including paused and idle exactly', () => {
     for (const s of ACTIVE_RUN_STATUSES) expect(isActiveRunStatus(s), s).toBe(true);
     for (const s of TERMINAL_RUN_STATUSES) expect(isActiveRunStatus(s), s).toBe(false);
     expect(isActiveRunStatus('idle')).toBe(false);
+    expect(isActiveRunStatus('paused')).toBe(false);
   });
 });
 
@@ -240,8 +241,8 @@ describe('host pages SSR smoke checks', () => {
     qc.setQueryData(['capabilities'], { computeProviders: [], trainingEngines: [], hasDatasetProvider: false });
     const html = renderWithHost(React.createElement(DashboardPage, { plugins: [] }), '/', qc);
     expect(html).toContain('总控台');
-    expect(html).toContain('云端炼丹');
-    expect(html).toContain('云端 ComfyUI');
+    expect(html).toContain('训练');
+    expect(html).toContain('ComfyUI');
     expect(html).toContain('tabular-nums');
     expect(html).not.toContain('纯云端算力编排与动态热插拔插件工作台');
   });
@@ -256,7 +257,7 @@ describe('host pages SSR smoke checks', () => {
       React.createElement(PluginsPage, { plugins, onRefresh: () => {} }),
       '/plugins?group=training',
     );
-    for (const label of ['全部', '炼丹', 'ComfyUI', '算力', '存储', '自动化', '系统']) {
+    for (const label of ['全部', '训练', 'ComfyUI', '算力', '存储', '自动化', '系统']) {
       expect(html).toContain(label);
     }
     expect(html).toContain('炼丹工坊');

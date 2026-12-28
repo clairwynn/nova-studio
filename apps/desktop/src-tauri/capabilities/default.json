@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default desktop capabilities for Nova Studio",
+  "description": "Default desktop capabilities for Stelaxis",
   "windows": ["main"],
   "permissions": [
     "core:default",

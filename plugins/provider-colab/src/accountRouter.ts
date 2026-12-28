@@ -1,4 +1,4 @@
-import { VALID_GPU_TIERS, type GpuTier } from '@nova/plugin-sdk';
+import { VALID_GPU_TIERS, type GpuTier } from '@stelaxis/plugin-sdk';
 import { hardwareRateKey } from './ledger.js';
 import { PUBLISHED_RATES_CU_PER_HOUR } from './usageTracker.js';
 import { isValidAccountId } from './validators.js';
@@ -91,8 +91,8 @@ export function parseAccountRoutingInput(raw: unknown): AccountRoutingInput {
     }
     const c = item as Record<string, unknown>;
     if (!isValidAccountId(c.id)) throw new Error(`accounts[${idx}].id 无效`);
-    const balanceCu = c.balanceCu === null ? null : Number(c.balanceCu);
-    if (balanceCu !== null && (!Number.isFinite(balanceCu) || balanceCu < 0)) {
+    const balanceCu = c.balanceCu;
+    if (balanceCu !== null && (typeof balanceCu !== 'number' || !isKnownFiniteBalance(balanceCu))) {
       throw new Error(`accounts[${idx}].balanceCu 必须是非负有限数字或 null`);
     }
     const activeSessions = Number(c.activeSessions);
@@ -169,7 +169,6 @@ export function selectBestAccount(input: AccountRoutingInput): AccountRoutingRes
       ? input.preferredAccountId.trim()
       : undefined;
   const excludeSet = new Set(input.excludeAccountIds ?? []);
-  const allowUnknownBalance = input.allowUnknownBalance === true;
   const stickyPreferred = input.stickyPreferred !== false;
 
   const eligible: AccountRoutingCandidate[] = [];
@@ -195,7 +194,7 @@ export function selectBestAccount(input: AccountRoutingInput): AccountRoutingRes
     }
     const balance = acc.balanceCu;
     const balanceUnknown = !isKnownFiniteBalance(balance) || acc.usageStale === true;
-    if (balanceUnknown && !allowUnknownBalance) {
+    if (balanceUnknown) {
       rejected.push({ id: acc.id, code: 'balance_unknown' });
       continue;
     }

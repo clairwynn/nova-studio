@@ -3,7 +3,7 @@ import type {
   ParamConflictSeverity,
   TrainJobSpec,
   VramEstimateBreakdown,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 
 export const MAX_TRAIN_SEED = 2_147_483_647;
 export const GC_DISABLED_ACTIVATION_MULTIPLIER = 2.0;

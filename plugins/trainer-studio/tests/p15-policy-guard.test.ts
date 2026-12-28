@@ -19,7 +19,7 @@ import type {
   RunRecord,
   ScopedEventBus,
   TrainingEngine,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import { monitorRemoteAndFinish, type ActiveRunControl } from '../src/monitor.js';
 import { finishCancelledRun } from '../src/monitorFinish.js';
 import {
@@ -79,7 +79,7 @@ function createMockRuntimeHarness(opts: {
     extend: async () => ({ ok: true }),
     exec: async (session, script, execOpts): Promise<ExecResult> => {
       execCalls.push({ session, script, opts: execOpts });
-      if (script.includes('NOVA_POLL:')) {
+      if (script.includes('STELAXIS_POLL:')) {
         pollStartedResolve?.();
         pollStartedResolve = null;
         if (opts.holdPollUntilAbort) {
@@ -95,7 +95,7 @@ function createMockRuntimeHarness(opts: {
         return {
           ok: true,
           exitCode: 0,
-          stdout: `NOVA_POLL:${JSON.stringify({ offset: 0, size: 0, alive: false, rc: 0, chunk: '', partial: false })}`,
+          stdout: `STELAXIS_POLL:${JSON.stringify({ offset: 0, size: 0, alive: false, rc: 0, chunk: '', partial: false })}`,
           stderr: '',
         };
       }
@@ -105,11 +105,11 @@ function createMockRuntimeHarness(opts: {
         }
         return { ok: true, exitCode: 0, stdout: '', stderr: '' };
       }
-      if (script.includes('NOVA_GRACEFUL_STOP')) {
+      if (script.includes('STELAXIS_GRACEFUL_STOP')) {
         if (execOpts?.ignoreCancel !== true || execOpts?.signal?.aborted) {
           return { ok: false, exitCode: 1, stdout: '', stderr: 'cancel gate rejected graceful stop', error: 'cancelled' };
         }
-        return opts.gracefulStopResult ?? { ok: true, exitCode: 0, stdout: 'NOVA_GRACEFUL_STOP_STATUS=exited_gracefully', stderr: '' };
+        return opts.gracefulStopResult ?? { ok: true, exitCode: 0, stdout: 'STELAXIS_GRACEFUL_STOP_STATUS=exited_gracefully', stderr: '' };
       }
       return { ok: true, exitCode: 0, stdout: '', stderr: '' };
     },
@@ -133,7 +133,7 @@ function createMockRuntimeHarness(opts: {
     buildLaunchScript: () => 'echo start',
     parseLogLine: () => null,
     parseTelemetryLine: () => null,
-    buildGracefulStopScript: () => 'echo NOVA_GRACEFUL_STOP && kill -USR1 123',
+    buildGracefulStopScript: () => 'echo STELAXIS_GRACEFUL_STOP && kill -USR1 123',
   };
 
   const registry: CapabilityRegistry = {
@@ -211,7 +211,7 @@ function createMockRuntimeHarness(opts: {
   };
 
   const manifest: PluginManifest = {
-    id: 'nova.trainer-studio',
+    id: 'stelaxis.trainer-studio',
     name: 'Trainer Studio',
     version: '2.0.0',
     description: 'test',
@@ -274,7 +274,7 @@ function makeSession(overrides: Partial<ComputeSession> = {}): ComputeSession {
 function makeRunRecord(ctx: PluginContext, session: ComputeSession, autoStop = true): RunRecord {
   return ctx.runs.createRun({
     id: `run-${session.name}`,
-    pluginId: 'nova.trainer-studio',
+    pluginId: 'stelaxis.trainer-studio',
     providerId: 'mock.compute',
     engineId: 'mock.engine',
     kind: 'train',
@@ -313,6 +313,23 @@ describe('P15 policy guard: shouldAutoStopAfterFinish truth table, fail-closed g
           }
         }
       }
+    }
+  });
+
+  it('retains managed sessions on failed preflight and separates manual stop from delivery', () => {
+    const base = { autoStop:true, reused:false, cancelledByUser:false, stopSessionOnCancel:false, hardware:'L4' };
+    const receipts = { ...base, deliveryVerified:true, archivedAllRequiredTargets:true };
+    expect(shouldAutoStopAfterFinish({ ...receipts, cancelledByUser:true, stopSessionOnCancel:true })).toBe(false);
+    for (const hardware of [undefined, '', 'UNKNOWN', 'G4']) {
+      expect(shouldAutoStopAfterFinish({ ...receipts, hardware })).toBe(false);
+    }
+    for (const reused of [false, true]) {
+      const request = { ...base, trainingLaunched:false, reused };
+      expect(shouldReleaseOnPrelaunchFailure(request)).toBe(false);
+      expect(shouldReleaseOnPrelaunchFailure({ ...request, cancelledByUser:true, stopSessionOnCancel:true })).toBe(!reused);
+      expect(evaluateCatchSessionRelease({
+        ...request, session:makeSession({ hardware:'L4', reused }), foreignOrUnverifiedSession:false,
+      }).shouldRelease).toBe(false);
     }
   });
 
@@ -357,7 +374,7 @@ describe('P15 policy guard: shouldAutoStopAfterFinish truth table, fail-closed g
     ).toBe(true);
   });
 
-  it('preserves legacy backward compatibility when neither P15 gate field is present', () => {
+  it('blocks legacy transfer flags without both verified delivery receipts', () => {
     const legacyBase: AutoStopDecisionInput = {
       autoStop: true,
       reused: false,
@@ -369,12 +386,12 @@ describe('P15 policy guard: shouldAutoStopAfterFinish truth table, fail-closed g
     };
 
     expect(shouldAutoStopAfterFinish(legacyBase)).toBe(false);
-    expect(shouldAutoStopAfterFinish({ ...legacyBase, downloadedLocal: true })).toBe(true);
-    expect(shouldAutoStopAfterFinish({ ...legacyBase, syncedDrive: true })).toBe(true);
+    expect(shouldAutoStopAfterFinish({ ...legacyBase, downloadedLocal: true })).toBe(false);
+    expect(shouldAutoStopAfterFinish({ ...legacyBase, syncedDrive: true })).toBe(false);
     expect(shouldAutoStopAfterFinish({ ...legacyBase, downloadedLocal: true, autoStop: false })).toBe(false);
     expect(shouldAutoStopAfterFinish({ ...legacyBase, downloadedLocal: true, reused: true })).toBe(false);
     expect(shouldAutoStopAfterFinish({ ...legacyBase, cancelledByUser: true, stopSessionOnCancel: false })).toBe(false);
-    expect(shouldAutoStopAfterFinish({ ...legacyBase, reused: true, cancelledByUser: true, stopSessionOnCancel: true })).toBe(true);
+    expect(shouldAutoStopAfterFinish({ ...legacyBase, reused: true, cancelledByUser: true, stopSessionOnCancel: true })).toBe(false);
   });
 
   it('never authorizes auto-stop or pre-launch release for G4 / RTX PRO 6000 under every flag combination', () => {
@@ -527,8 +544,8 @@ describe('P15 runtime guard: G4 / RTX PRO 6000 / reused zero-release & ignoreCan
       const h = createMockRuntimeHarness({
         gracefulStopResult:
           mode === 'ok'
-            ? { ok: true, exitCode: 0, stdout: 'NOVA_GRACEFUL_STOP_STATUS=exited_gracefully', stderr: '' }
-            : { ok: false, exitCode: 124, stdout: 'NOVA_GRACEFUL_STOP_STATUS=forced_kill', stderr: 'timeout' },
+            ? { ok: true, exitCode: 0, stdout: 'STELAXIS_GRACEFUL_STOP_STATUS=exited_gracefully', stderr: '' }
+            : { ok: false, exitCode: 124, stdout: 'STELAXIS_GRACEFUL_STOP_STATUS=forced_kill', stderr: 'timeout' },
       });
       const session = makeSession({ name: `gs-${mode}`, hardware: 'L4' });
       const run = makeRunRecord(h.ctx, session, true);
@@ -559,7 +576,7 @@ describe('P15 runtime guard: G4 / RTX PRO 6000 / reused zero-release & ignoreCan
       };
       const res: PluginHttpResponse = await route!.handler(req);
 
-      const gsCall = h.execCalls.find((c) => c.script.includes('NOVA_GRACEFUL_STOP'));
+      const gsCall = h.execCalls.find((c) => c.script.includes('STELAXIS_GRACEFUL_STOP'));
       expect(gsCall, mode).toBeDefined();
       expect(gsCall?.opts?.ignoreCancel, `graceful-stop ignoreCancel: ${mode}`).toBe(true);
       expect(gsCall?.opts?.signal, `graceful-stop must not pass signal: ${mode}`).toBeUndefined();

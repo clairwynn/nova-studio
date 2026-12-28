@@ -1,6 +1,6 @@
 import React, { useMemo } from 'react';
-import type { ModelProfile, ModelProfileDtype, PluginClientHost, TrainingRecipe } from '@nova/plugin-sdk';
-import { InfoTooltip, Input, InspectorDrawer, PathPickerInput, SchemaForm, Select, Switch, Textarea } from '@nova/ui';
+import type { ModelProfile, ModelProfileDtype, PluginClientHost, TrainingRecipe } from '@stelaxis/plugin-sdk';
+import { InfoTooltip, Input, InspectorDrawer, PathPickerInput, SchemaForm, Select, Switch, Textarea } from '@stelaxis/ui';
 import { MANAGED_ADVANCED_FIELD_KEYS, type WizardFormState } from './wizardTypes.js';
 
 export interface AdvancedParamsDrawerProps {
@@ -34,7 +34,7 @@ const DTYPE_OPTIONS: { value: ModelProfileDtype; label: string }[] = [
   { value: 'fp32', label: 'fp32' },
 ];
 
-const DIVIDER = { borderTop: '1px solid var(--nova-border)' };
+const DIVIDER = { borderTop: '1px solid var(--stelaxis-border)' };
 
 const FieldHead: React.FC<{ id?: string; label: string; tip: string }> = ({ id, label, tip }) => (
   <div className="flex items-center gap-1">
@@ -128,7 +128,7 @@ export const AdvancedParamsDrawer: React.FC<AdvancedParamsDrawerProps> = ({
               }}
             />
             {seedInvalid && (
-              <div data-testid="adv-seed-error" className="text-[11px]" style={{ color: 'var(--nova-red)' }}>
+              <div data-testid="adv-seed-error" className="text-[11px]" style={{ color: 'var(--stelaxis-red)' }}>
                 随机种子需为 0–2147483647 之间的整数
               </div>
             )}
@@ -147,7 +147,7 @@ export const AdvancedParamsDrawer: React.FC<AdvancedParamsDrawerProps> = ({
             {quantizeOptions.map((m) => <option key={m} value={m}>{m === 'none' ? '关闭量化 (none)' : m}</option>)}
           </Select>
           {!supportsQuantize && (
-            <div data-testid="adv-quantize-unsupported" className="text-[11px]" style={{ color: 'var(--nova-text-secondary)' }}>
+            <div data-testid="adv-quantize-unsupported" className="text-[11px]" style={{ color: 'var(--stelaxis-text-secondary)' }}>
               该模型不支持主干量化
             </div>
           )}
@@ -158,7 +158,7 @@ export const AdvancedParamsDrawer: React.FC<AdvancedParamsDrawerProps> = ({
             <Switch checked={supportsTeCache && state.cacheTextEmbeddings} disabled={!supportsTeCache} onChange={(v) => onUpdateField('cacheTextEmbeddings', v, true)} />
           </div>
           {!supportsTeCache && (
-            <div data-testid="adv-te-cache-unsupported" className="text-[11px]" style={{ color: 'var(--nova-text-secondary)' }}>
+            <div data-testid="adv-te-cache-unsupported" className="text-[11px]" style={{ color: 'var(--stelaxis-text-secondary)' }}>
               该模型不支持文本编码器缓存
             </div>
           )}
@@ -169,7 +169,7 @@ export const AdvancedParamsDrawer: React.FC<AdvancedParamsDrawerProps> = ({
             <Switch checked={supportsGc && state.gradientCheckpointing} disabled={!supportsGc} onChange={(v) => onUpdateField('gradientCheckpointing', v, true)} />
           </div>
           {!supportsGc && (
-            <div data-testid="adv-gc-unsupported" className="text-[11px]" style={{ color: 'var(--nova-text-secondary)' }}>
+            <div data-testid="adv-gc-unsupported" className="text-[11px]" style={{ color: 'var(--stelaxis-text-secondary)' }}>
               该模型不支持梯度检查点
             </div>
           )}
@@ -201,7 +201,7 @@ export const AdvancedParamsDrawer: React.FC<AdvancedParamsDrawerProps> = ({
             <Switch checked={!supportsMidSample || state.disableSampling} disabled={!supportsMidSample} onChange={(v) => onUpdateField('disableSampling', v, true)} />
           </div>
           {!supportsMidSample && (
-            <div data-testid="adv-sampling-unsupported" className="text-[11px]" style={{ color: 'var(--nova-text-secondary)' }}>
+            <div data-testid="adv-sampling-unsupported" className="text-[11px]" style={{ color: 'var(--stelaxis-text-secondary)' }}>
               该模型不支持中途采样
             </div>
           )}
@@ -230,7 +230,7 @@ export const AdvancedParamsDrawer: React.FC<AdvancedParamsDrawerProps> = ({
             onPick={supportsResume ? () => host.pickFile({ title: '选择续训检查点', extensions: ['safetensors', 'pt'] }) : undefined}
           />
           {!supportsResume && (
-            <div data-testid="adv-resume-unsupported" className="text-[11px]" style={{ color: 'var(--nova-text-secondary)' }}>
+            <div data-testid="adv-resume-unsupported" className="text-[11px]" style={{ color: 'var(--stelaxis-text-secondary)' }}>
               该模型不支持断点续训
             </div>
           )}

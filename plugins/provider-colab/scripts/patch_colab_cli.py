@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Nova Studio 2.0: atomic idempotent hot-fix for google-colab-cli / jupyter-kernel-client in WSL."""
+"""Stelaxis: atomic idempotent hot-fix for google-colab-cli / jupyter-kernel-client in WSL."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import sys
 import sysconfig
 import tempfile
 
-MARKER = "NOVA-PATCH"
+MARKER = "STELAXIS-PATCH"
 
 WS_OLD = """        self.connection_thread = Thread(target=self._run_websocket)
         self.connection_thread.start()
@@ -19,20 +19,20 @@ WS_OLD = """        self.connection_thread = Thread(target=self._run_websocket)
         self.connection_ready.wait(timeout=self.timeout)
 """
 
-WS_NEW = """        # NOVA-PATCH-V3: isolated per-attempt websocket + 120s handshake + 4x retry on transient SSL EOF
-        _nova_wait = max(float(self.timeout or 0), float(os.getenv("JKC_WS_CONNECT_TIMEOUT") or "120"))
-        _nova_max_attempts = 4
-        _nova_last_err = None
-        for _nova_attempt in range(1, _nova_max_attempts + 1):
+WS_NEW = """        # STELAXIS-PATCH-V3: isolated per-attempt websocket + 120s handshake + 4x retry on transient SSL EOF
+        _stelaxis_wait = max(float(self.timeout or 0), float(os.getenv("JKC_WS_CONNECT_TIMEOUT") or "120"))
+        _stelaxis_max_attempts = 4
+        _stelaxis_last_err = None
+        for _stelaxis_attempt in range(1, _stelaxis_max_attempts + 1):
             self.connection_ready.clear()
-            if _nova_attempt > 1:
+            if _stelaxis_attempt > 1:
                 _prev_sock = self.kernel_socket
                 if _prev_sock is not None:
                     try:
                         _prev_sock.close()
                     except Exception:
                         pass
-                _nova_sock = websocket.WebSocketApp(
+                _stelaxis_sock = websocket.WebSocketApp(
                     url,
                     header=self._headers,
                     subprotocols=subprotocols,
@@ -40,37 +40,37 @@ WS_NEW = """        # NOVA-PATCH-V3: isolated per-attempt websocket + 120s hands
                     on_open=lambda ws, *a, **kw: self._on_open(ws, *a, **kw) if ws is self.kernel_socket else None,
                     on_message=self._on_message,
                 )
-                self.kernel_socket = _nova_sock
+                self.kernel_socket = _stelaxis_sock
             else:
-                _nova_sock = self.kernel_socket
+                _stelaxis_sock = self.kernel_socket
             self.connection_thread = Thread(
-                target=lambda _s=_nova_sock: _s.run_forever() if _s is not None else self._run_websocket(),
+                target=lambda _s=_stelaxis_sock: _s.run_forever() if _s is not None else self._run_websocket(),
                 daemon=True,
             )
             self.connection_thread.start()
-            _nova_deadline = time.monotonic() + _nova_wait
-            _nova_connected = False
+            _stelaxis_deadline = time.monotonic() + _stelaxis_wait
+            _stelaxis_connected = False
             while True:
                 if self.connection_ready.wait(timeout=0.5):
-                    _nova_connected = True
+                    _stelaxis_connected = True
                     break
-                _nova_thread = self.connection_thread
-                _nova_dead = _nova_thread is None or not _nova_thread.is_alive()
-                if _nova_dead or time.monotonic() >= _nova_deadline:
+                _stelaxis_thread = self.connection_thread
+                _stelaxis_dead = _stelaxis_thread is None or not _stelaxis_thread.is_alive()
+                if _stelaxis_dead or time.monotonic() >= _stelaxis_deadline:
                     try:
-                        if _nova_sock is not None:
-                            _nova_sock.close()
+                        if _stelaxis_sock is not None:
+                            _stelaxis_sock.close()
                     except Exception:
                         pass
-                    _nova_why = "websocket thread exited" if _nova_dead else f"no handshake within {_nova_wait:g}s"
-                    _nova_last_err = f"Kernel websocket did not connect ({_nova_why}, attempt {_nova_attempt}/{_nova_max_attempts}): {self.kernel_ws_endpoint}"
+                    _stelaxis_why = "websocket thread exited" if _stelaxis_dead else f"no handshake within {_stelaxis_wait:g}s"
+                    _stelaxis_last_err = f"Kernel websocket did not connect ({_stelaxis_why}, attempt {_stelaxis_attempt}/{_stelaxis_max_attempts}): {self.kernel_ws_endpoint}"
                     break
-            if _nova_connected:
+            if _stelaxis_connected:
                 break
-            if _nova_attempt < _nova_max_attempts:
-                time.sleep(min(4.0, float(2 ** (_nova_attempt - 1))))
+            if _stelaxis_attempt < _stelaxis_max_attempts:
+                time.sleep(min(4.0, float(2 ** (_stelaxis_attempt - 1))))
         else:
-            raise TimeoutError(_nova_last_err or f"Kernel websocket did not connect: {self.kernel_ws_endpoint}")
+            raise TimeoutError(_stelaxis_last_err or f"Kernel websocket did not connect: {self.kernel_ws_endpoint}")
 """
 
 EXEC_OLD = """    try:
@@ -87,10 +87,10 @@ EXEC_NEW = """    try:
             "import os, warnings; "
             "warnings.filterwarnings('ignore', message='To exit: use'); "
             "os.makedirs('/content', exist_ok=True); os.chdir('/content')",
-            timeout=timeout,  # NOVA-PATCH: honour --timeout for bootstrap
+            timeout=timeout,  # STELAXIS-PATCH: honour --timeout for bootstrap
         )
     except Exception as e:
-        try:  # NOVA-PATCH: release kernel websocket before failing
+        try:  # STELAXIS-PATCH: release kernel websocket before failing
             runtime.stop()
         except Exception:
             pass
@@ -109,13 +109,13 @@ DRIVE_OLD = """            typer.echo("[colab] Authorizing VM...")
 
 DRIVE_NEW = """            typer.echo("[colab] Authorizing VM...")
             params["dryrun"] = "false"
-            # NOVA-PATCH: fetch fresh XSRF token before dryrun=false
+            # STELAXIS-PATCH: fetch fresh XSRF token before dryrun=false
             try:
-                _nova_tok_resp = creds.request("GET", url, params=params)
-                _nova_tok_data = _parse_propagation_response(_nova_tok_resp)
-                _nova_fresh = _nova_tok_data.get("token") if get_status_code(_nova_tok_resp) == 200 else None
-                if _nova_fresh:
-                    headers = {"x-goog-colab-token": _nova_fresh}
+                _stelaxis_tok_resp = creds.request("GET", url, params=params)
+                _stelaxis_tok_data = _parse_propagation_response(_stelaxis_tok_resp)
+                _stelaxis_fresh = _stelaxis_tok_data.get("token") if get_status_code(_stelaxis_tok_resp) == 200 else None
+                if _stelaxis_fresh:
+                    headers = {"x-goog-colab-token": _stelaxis_fresh}
             except Exception:
                 pass
             resp = creds.request(
@@ -163,7 +163,7 @@ def apply(rel: str, name: str, old: str, new: str) -> dict:
     on_disk_has_marker = MARKER in src
     if on_disk_has_marker and new in src:
         return {"name": name, "status": "already", "file": path}
-    backup = path + ".nova-orig"
+    backup = path + ".stelaxis-orig"
     if old not in src:
         if on_disk_has_marker and os.path.isfile(backup):
             with open(backup, "r", encoding="utf-8") as bf:
@@ -175,13 +175,13 @@ def apply(rel: str, name: str, old: str, new: str) -> dict:
         else:
             return {"name": name, "status": "unrecognized", "file": path}
 
-    # Only save .nova-orig when the file currently on disk is unpatched (never overwrite backup with patched file)
+    # Only save .stelaxis-orig when the file currently on disk is unpatched (never overwrite backup with patched file)
     if not on_disk_has_marker:
         shutil.copy2(path, backup)
 
     patched = src.replace(old, new, 1)
     target_dir = os.path.dirname(os.path.abspath(path))
-    fd, tmp_path = tempfile.mkstemp(prefix=".nova-patch-", suffix=".py", dir=target_dir)
+    fd, tmp_path = tempfile.mkstemp(prefix=".stelaxis-patch-", suffix=".py", dir=target_dir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(patched)

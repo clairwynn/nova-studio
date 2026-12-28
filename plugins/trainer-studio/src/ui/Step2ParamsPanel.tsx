@@ -1,9 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import { AlertTriangle, ArrowLeft, ArrowRight, Save, Sliders, XCircle, Zap } from 'lucide-react';
-import type { ModelProfile } from '@nova/plugin-sdk';
+import type { ModelProfile } from '@stelaxis/plugin-sdk';
 import {
   Badge, Button, Card, CardContent, CardHeader, CardTitle, InfoTooltip, Input, Modal, SegmentedControl, VramBudgetBar,
-} from '@nova/ui';
+} from '@stelaxis/ui';
 import type { EstimateResponse, WizardFormState } from './wizardTypes.js';
 
 export interface Step2ParamsPanelProps {
@@ -80,7 +80,7 @@ export const Step2ParamsPanel: React.FC<Step2ParamsPanelProps> = ({
           <div data-testid="core-params-grid" className="grid grid-cols-1 sm:grid-cols-2 gap-4 min-w-0">
             <div className="space-y-1.5 min-w-0">
               <ParamLabel htmlFor="param-job-name" text="任务名称" tip="输出权重文件名与训练记录标识" />
-              <Input id="param-job-name" value={state.jobName} placeholder="nova_lora_v1" onChange={(e) => onUpdateField('jobName', e.target.value, true)} />
+              <Input id="param-job-name" value={state.jobName} placeholder="stelaxis_lora_v1" onChange={(e) => onUpdateField('jobName', e.target.value, true)} />
             </div>
 
             <div className="space-y-1.5 min-w-0">
@@ -145,7 +145,7 @@ export const Step2ParamsPanel: React.FC<Step2ParamsPanelProps> = ({
         <CardContent className="space-y-3.5">
           {estimateError ? (
             <div
-              style={{ background: 'rgba(255,59,48,0.10)', borderColor: 'rgba(255,59,48,0.28)', color: 'var(--nova-red)' }}
+              style={{ background: 'rgba(255,59,48,0.10)', borderColor: 'rgba(255,59,48,0.28)', color: 'var(--stelaxis-red)' }}
               className="rounded-xl border px-3.5 py-2.5 text-xs flex items-center gap-2"
             >
               <XCircle className="w-4 h-4 shrink-0" />
@@ -154,7 +154,7 @@ export const Step2ParamsPanel: React.FC<Step2ParamsPanelProps> = ({
           ) : estimate ? (
             <VramBudgetBar estimatedGb={estimate.estimatedVramGb} capacityGb={estimate.gpuVramGb} segments={estimate.vramSegments} />
           ) : (
-            <div className="text-xs" style={{ color: 'var(--nova-text-secondary)' }}>等待显存估算...</div>
+            <div className="text-xs" style={{ color: 'var(--stelaxis-text-secondary)' }}>等待显存估算...</div>
           )}
 
           {conflicts.length > 0 && (
@@ -175,14 +175,14 @@ export const Step2ParamsPanel: React.FC<Step2ParamsPanelProps> = ({
                   >
                     <div className="flex items-start gap-2 min-w-0 flex-1">
                       {isErr ? (
-                        <XCircle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--nova-red)' }} />
+                        <XCircle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--stelaxis-red)' }} />
                       ) : (
-                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--nova-amber)' }} />
+                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--stelaxis-amber)' }} />
                       )}
                       <div className="min-w-0 space-y-0.5">
                         <div className="font-medium break-words">{conflict.message}</div>
                         {isErr && !hasFix && (
-                          <div className="text-[11px]" style={{ color: 'var(--nova-text-secondary)' }}>
+                          <div className="text-[11px]" style={{ color: 'var(--stelaxis-text-secondary)' }}>
                             {isVramErr ? '当前显卡显存不足，请前往第 3 步更换更高显存规格' : '请检查并修正对应参数后重试'}
                           </div>
                         )}

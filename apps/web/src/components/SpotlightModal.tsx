@@ -1,7 +1,7 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Search, ArrowRight, Sun, Moon, Puzzle, Settings, LayoutGrid } from 'lucide-react';
-import type { PluginClientHost, PluginDescriptor, SidebarNavItem } from '@nova/plugin-sdk';
-import { renderOverlayPortal, useOverlayLayer } from '@nova/ui';
+import type { PluginClientHost, PluginDescriptor, SidebarNavItem } from '@stelaxis/plugin-sdk';
+import { renderOverlayPortal, useOverlayLayer } from '@stelaxis/ui';
 import { resolveSidebarGroups, summarizeDescription } from '../lib/hostDiscovery.js';
 import { matchesSpotlight, spotlightDestinations, useSpotlightSearch } from '../lib/spotlightSearch.js';
 import { useTheme } from '../lib/theme.js';
@@ -124,13 +124,13 @@ export const SpotlightModal: React.FC<{
 
   if (!open) return null;
   return renderOverlayPortal(
-    <div data-nova-overlay className="fixed inset-0 z-[80] flex items-start justify-center pt-[12vh] px-3 bg-[var(--nova-overlay-scrim)] backdrop-blur-sm"
+    <div data-stelaxis-overlay className="fixed inset-0 z-[80] flex items-start justify-center pt-[12vh] px-3 bg-[var(--stelaxis-overlay-scrim)] backdrop-blur-sm"
       onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div ref={dialogRef} tabIndex={-1} role="dialog" aria-modal aria-label="命令面板"
-        style={{ background: 'var(--nova-surface-elevated)', border: '1px solid var(--nova-border)', boxShadow: 'var(--nova-shadow-md)' }}
+        style={{ background: 'var(--stelaxis-surface-elevated)', border: '1px solid var(--stelaxis-border)', boxShadow: 'var(--stelaxis-shadow-md)' }}
         className="w-full max-w-[596px] min-w-0 max-h-[76dvh] flex flex-col rounded-2xl overflow-hidden outline-none">
-        <div style={{ borderBottom: '1px solid var(--nova-border)' }} className="px-3 h-12 flex items-center gap-3 shrink-0">
-          <Search aria-hidden className="size-4 shrink-0 text-[var(--nova-text-muted)]" />
+        <div style={{ borderBottom: '1px solid var(--stelaxis-border)' }} className="px-3 h-12 flex items-center gap-3 shrink-0">
+          <Search aria-hidden className="size-4 shrink-0 text-[var(--stelaxis-text-muted)]" />
           <input ref={inputRef} role="combobox" aria-expanded aria-controls={listId}
             aria-activedescendant={items.some((item) => item.id === selected) ? `${listId}-${encodeURIComponent(selected!)}` : undefined}
             aria-label="搜索页面、插件或命令" value={query}
@@ -142,8 +142,8 @@ export const SpotlightModal: React.FC<{
               select(items.find(isAvailable)?.id);
             }}
             placeholder="搜索数据集、画像、历史或命令"
-            className="min-w-0 h-8 flex-1 bg-transparent text-sm rounded-md px-1.5 placeholder:text-[color:var(--nova-text-muted)]" />
-          <kbd aria-hidden className="shrink-0 text-xs px-1.5 py-0.5 rounded font-mono bg-[var(--nova-surface-hover)] text-[var(--nova-text-muted)]">Esc</kbd>
+            className="min-w-0 h-8 flex-1 bg-transparent text-sm rounded-md px-1.5 placeholder:text-[color:var(--stelaxis-text-muted)]" />
+          <kbd aria-hidden className="shrink-0 text-xs px-1.5 py-0.5 rounded font-mono bg-[var(--stelaxis-surface-hover)] text-[var(--stelaxis-text-muted)]">Esc</kbd>
         </div>
         <div id={listId} role="listbox" className="flex-1 min-h-0 max-h-[60dvh] overflow-y-auto p-1.5">
           {items.map(({ id, label, detail, icon: I }, index) => {
@@ -152,23 +152,23 @@ export const SpotlightModal: React.FC<{
               <button key={id} id={`${listId}-${encodeURIComponent(id)}`} data-spot-id={id} data-spot-idx={index}
                 type="button" role="option" aria-selected={highlighted}
                 onPointerMove={() => select(id)} onFocus={() => select(id)} onClick={() => execute(id)}
-                style={highlighted ? { background: 'var(--nova-surface-hover)' } : undefined}
+                style={highlighted ? { background: 'var(--stelaxis-surface-hover)' } : undefined}
                 className="w-full min-w-0 text-left px-3 py-2.5 rounded-xl flex items-center gap-3 cursor-pointer transition-colors">
-                <span aria-hidden className="shrink-0" style={{ color: highlighted ? 'var(--nova-accent)' : 'var(--nova-text-secondary)' }}><I className="size-4" /></span>
+                <span aria-hidden className="shrink-0" style={{ color: highlighted ? 'var(--stelaxis-accent)' : 'var(--stelaxis-text-secondary)' }}><I className="size-4" /></span>
                 <span className="min-w-0 flex-1">
                   <span className="block text-sm font-medium break-words">{label}</span>
-                  <span className="block text-xs text-[var(--nova-text-secondary)] [overflow-wrap:anywhere]">{detail}</span>
+                  <span className="block text-xs text-[var(--stelaxis-text-secondary)] [overflow-wrap:anywhere]">{detail}</span>
                 </span>
                 {highlighted && <ArrowRight aria-hidden className="size-3.5 shrink-0 opacity-60" />}
               </button>
             );
           })}
-          {!items.length && <p role="status" className="py-8 text-center text-sm text-[var(--nova-text-muted)]">
+          {!items.length && <p role="status" className="py-8 text-center text-sm text-[var(--stelaxis-text-muted)]">
             {search.loading ? '正在搜索…' : search.failed ? '部分搜索暂不可用' : '没有匹配的命令或插件'}
           </p>}
         </div>
-        {search.failed && <div className="flex items-center justify-end border-t border-[var(--nova-border)] px-3 py-2">
-          <button type="button" onClick={search.retry} className="rounded-md px-2 py-1 text-xs text-[var(--nova-accent)]">重试搜索</button>
+        {search.failed && <div className="flex items-center justify-end border-t border-[var(--stelaxis-border)] px-3 py-2">
+          <button type="button" onClick={search.retry} className="rounded-md px-2 py-1 text-xs text-[var(--stelaxis-accent)]">重试搜索</button>
         </div>}
       </div>
     </div>,

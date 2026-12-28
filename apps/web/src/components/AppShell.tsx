@@ -3,8 +3,8 @@ import { version as appVersion } from '../../package.json';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { LayoutGrid, Minus, Moon, PanelLeft, PanelLeftClose, Puzzle, Search, Settings, Square, Sun, X } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
-import type { PluginClientHost, PluginDescriptor, PluginGroupSummary, SidebarNavItem } from '@nova/plugin-sdk';
-import { StatusDot, cn, hasActiveOverlay, hasLockedOverlay } from '@nova/ui';
+import type { PluginClientHost, PluginDescriptor, PluginGroupSummary, SidebarNavItem } from '@stelaxis/plugin-sdk';
+import { StatusDot, cn, hasActiveOverlay, hasLockedOverlay } from '@stelaxis/ui';
 import { apiFetch } from '../lib/api.js';
 import { closeOrHideWindow, isTauriDesktop, minimizeWindow, toggleMaximizeWindow } from '../lib/desktopBridge.js';
 import { useEventStream } from '../lib/eventStream.js';
@@ -25,7 +25,7 @@ function hasVisitorSpace(nav: HTMLElement | null): boolean {
   return nav.getBoundingClientRect().bottom - nav.lastElementChild.getBoundingClientRect().bottom >= 60;
 }
 
-const BDR = '1px solid var(--nova-border)', SIDE = 'var(--nova-sidebar)', MUTED: React.CSSProperties = { color: 'var(--nova-text-muted)' }, DRAG = <div data-tauri-drag-region className="flex-1 h-full min-w-1" />, I35 = 'w-3.5 h-3.5';
+const BDR = '1px solid var(--stelaxis-border)', SIDE = 'var(--stelaxis-sidebar)', MUTED: React.CSSProperties = { color: 'var(--stelaxis-text-muted)' }, DRAG = <div data-tauri-drag-region className="flex-1 h-full min-w-1" />, I35 = 'w-3.5 h-3.5';
 
 export interface AppShellProps {
   plugins: PluginDescriptor[];
@@ -159,27 +159,36 @@ export const AppShell: React.FC<AppShellProps> = ({
 
   const groups = useMemo(() => resolveSidebarGroups(plugins, navigation), [plugins, navigation]);
   const hit = (b: string) => pathname === b || pathname.startsWith(b + '/');
-  let activeNav: string | null = null;
-  let sys: SidebarNavItem[] = [];
-  const secs: { id: string; label: string; items: SidebarNavItem[] }[] = [];
-  for (const g of groups) {
-    if (g.id === 'system') sys = g.items; else secs.push(g);
-    for (const n of g.items) if (hit(n.path) && (!activeNav || n.path.length > activeNav.length)) activeNav = n.path;
-  }
-  secs.push({ id: 'system', label: '系统', items: sys });
+  const visible = groups.flatMap(g => g.items);
+  const activeNav = visible.filter(n => hit(n.path)).sort((a, b) => b.path.length - a.path.length)[0];
+  const own = new Set(plugins.filter(p => p.sourceType === 'builtin').map(p => p.manifest.id));
+  const official = visible.filter(n => own.has(n.pluginId));
+  const extensions = visible.filter(n => !own.has(n.pluginId));
+  const train = official.find(n => n.category === 'workload' && n.group === 'training');
+  const dataset = official.find(n => n.category === 'dataset');
+  const comfy = official.find(n => n.category === 'workload' && n.group === 'comfyui');
+  const storage = official.find(n => n.category === 'storage');
+  const compute = official.find(n => n.category === 'compute-provider');
+  const queue = official.find(n => n.category === 'automation');
+  const inCompute = !!activeNav && (activeNav === compute || activeNav === queue);
+  const mainLinks: [SidebarNavItem | undefined, string, string, string][] = [
+    [train, '训练', 'Flame', 'training'], [dataset, '数据集', 'Images', 'training'],
+    [comfy, 'ComfyUI', 'Sparkles', 'comfyui'], [storage, '模型与存储', 'HardDrive', 'storage'],
+    [compute ?? queue, '算力与任务', 'Cpu', 'compute'],
+  ];
 
   const act = plugins.filter((p) => p.status === 'active');
   const top = act.filter((p) => p.manifest.contributes.topbarWidget && p.manifest.entry.client);
   const lt = resolved === 'light';
   const icb = (l: string, f: () => void, I: IconCmp, c: string, ex?: boolean) => (
-    <button type="button" onClick={f} className="p-1.5 rounded-lg hover:bg-[var(--nova-surface-hover)] transition-colors cursor-pointer shrink-0" title={l} aria-label={l} aria-expanded={ex}><I className={c} /></button>
+    <button type="button" onClick={f} className="p-1.5 rounded-lg hover:bg-[var(--stelaxis-surface-hover)] transition-colors cursor-pointer shrink-0" title={l} aria-label={l} aria-expanded={ex}><I className={c} /></button>
   );
   const ni = (to: string, l: string, I: IconCmp, on: boolean, k?: string) => (
     <li key={k || to}>
       <Link to={to} title={collapsed ? l : undefined} aria-label={l} aria-current={on ? 'page' : undefined}
-        style={{ background: on ? 'var(--nova-surface-active)' : undefined, color: on ? 'var(--nova-text)' : 'var(--nova-text-secondary)' }}
-        className={cn('flex items-center gap-2.5 rounded-[10px] transition-colors min-w-0 [scroll-margin-block:6px]', collapsed ? 'justify-center h-9 w-full max-w-[36px] mx-auto' : 'px-2.5 py-1.5 min-h-8', !on && 'hover:bg-[var(--nova-surface-hover)] hover:text-[var(--nova-text)]')}>
-        <I className={cn('w-4 h-4 shrink-0', on && 'text-[var(--nova-accent)]')} />
+        style={{ background: on ? 'var(--stelaxis-surface-active)' : undefined, color: on ? 'var(--stelaxis-text)' : 'var(--stelaxis-text-secondary)' }}
+        className={cn('flex items-center gap-2.5 rounded-[10px] transition-colors min-w-0 [scroll-margin-block:6px]', collapsed ? 'justify-center h-9 w-full max-w-[36px] mx-auto' : 'px-2.5 py-1.5 min-h-8', !on && 'hover:bg-[var(--stelaxis-surface-hover)] hover:text-[var(--stelaxis-text)]')}>
+        <I className={cn('w-4 h-4 shrink-0', on && 'text-[var(--stelaxis-accent)]')} />
         {!collapsed && <span className={cn('text-[13px] min-w-0 [overflow-wrap:anywhere]', on ? 'font-semibold' : 'font-medium')}>{l}</span>}
       </Link>
     </li>
@@ -193,15 +202,14 @@ export const AppShell: React.FC<AppShellProps> = ({
         <div className="flex items-center gap-2 min-w-0 shrink-0">
           {icb(collapsed ? '展开侧边栏' : '收起侧边栏', () => setCollapsed((c) => !c), collapsed ? PanelLeft : PanelLeftClose, 'w-4 h-4', !collapsed)}
           <div data-tauri-drag-region className="flex items-center gap-2 min-w-0 pointer-events-none">
-            <span style={{ background: 'var(--nova-ink)', color: 'var(--nova-ink-fg)' }} className="w-5 h-5 rounded-[6px] text-[11px] font-bold inline-flex items-center justify-center shrink-0">星</span>
-            <span className="text-[13px] font-semibold tracking-tight whitespace-nowrap">星枢</span>
-            <span className="hidden lg:inline text-[11px] whitespace-nowrap" style={MUTED}>Nova Studio</span>
+            <img src="/stelaxis.svg" width={23} height={23} className="shrink-0" alt="" draggable={false} />
+            <span className="text-[13px] font-semibold tracking-tight whitespace-nowrap">Stelaxis</span>
           </div>
         </div>
         {DRAG}
         <button type="button" data-open-spotlight disabled={quit} onClick={() => canOpen() && setSpot(true)} title="搜索" aria-label="搜索"
-          style={{ background: 'var(--nova-surface-elevated)', border: BDR, color: 'var(--nova-text-secondary)' }}
-          className="flex items-center justify-center sm:justify-start gap-2 h-7 w-7 sm:w-40 md:w-48 lg:w-60 sm:px-2.5 rounded-lg text-xs min-w-0 shrink hover:border-[var(--nova-border-strong)] transition-colors cursor-pointer disabled:opacity-40 disabled:pointer-events-none">
+          style={{ background: 'var(--stelaxis-surface-elevated)', border: BDR, color: 'var(--stelaxis-text-secondary)' }}
+          className="flex items-center justify-center sm:justify-start gap-2 h-7 w-7 sm:w-40 md:w-48 lg:w-60 sm:px-2.5 rounded-lg text-xs min-w-0 shrink hover:border-[var(--stelaxis-border-strong)] transition-colors cursor-pointer disabled:opacity-40 disabled:pointer-events-none">
           <Search className={`${I35} opacity-60 shrink-0`} />
           <span className="hidden sm:inline flex-1 text-left truncate">搜索...</span>
           <kbd className="hidden md:inline text-xs font-mono shrink-0">Ctrl K</kbd>
@@ -217,7 +225,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             <div style={{ borderLeft: BDR }} className="flex items-center pl-1.5 ml-0.5 gap-0.5 shrink-0">
               {([['最小化', minimizeWindow, Minus, I35, 0], ['最大化 / 还原', toggleMaximizeWindow, Square, 'w-3 h-3', 0], [closeToTray ? '最小化到托盘' : '退出', closeOrHideWindow, X, I35, 1]] as const).map(([l, fn, I, c, d]) => (
                 <button key={l} type="button" onClick={() => void fn().catch(() => {})}
-                  className={cn('w-7 h-7 rounded-md inline-flex items-center justify-center cursor-pointer', d ? 'hover:bg-[var(--nova-danger-bg)] hover:text-[var(--nova-danger-fg)]' : 'hover:bg-[var(--nova-surface-hover)]')}
+                  className={cn('w-7 h-7 rounded-md inline-flex items-center justify-center cursor-pointer', d ? 'hover:bg-[var(--stelaxis-danger-bg)] hover:text-[var(--stelaxis-danger-fg)]' : 'hover:bg-[var(--stelaxis-surface-hover)]')}
                   title={l} aria-label={l}><I className={c} /></button>
               ))}
             </div>
@@ -227,16 +235,24 @@ export const AppShell: React.FC<AppShellProps> = ({
       <div className="flex-1 flex min-h-0 min-w-0">
         <aside aria-label="主导航" style={{ background: SIDE, borderRight: BDR }} className={cn('flex flex-col py-3 transition-all shrink-0 overflow-hidden', collapsed ? 'w-[56px] px-1' : 'w-[196px] lg:w-[216px] px-2.5')}>
           <nav ref={sidebarNav} className="min-h-0 flex-1 space-y-4 overflow-y-auto px-1.5 py-1.5 [scroll-padding-block:6px]">
-            <ul className="space-y-0.5">{ni('/', '总控台', LayoutGrid, pathname === '/')}</ul>
-            {secs.map((g) => (
-              <div key={g.id}>
-                {collapsed ? <div aria-hidden="true" style={{ borderTop: BDR }} className="mx-2 my-2" /> : <div className="px-1 mb-1.5 text-xs font-medium [overflow-wrap:anywhere]" style={MUTED}>{g.label}</div>}
-                <ul className="space-y-0.5">
-                  {g.items.map((n) => ni(n.path, n.label, (HOST_ICONS as Record<string, IconCmp>)[n.icon] ?? Puzzle, activeNav === n.path, n.pluginId + '-' + n.id))}
-                  {g.id === 'system' && [ni('/plugins', '插件', Puzzle, hit('/plugins')), ni('/settings', '设置', Settings, hit('/settings'))]}
-                </ul>
-              </div>
-            ))}
+            <ul className="space-y-1">
+              {ni('/', '总控台', LayoutGrid, pathname === '/')}
+              {mainLinks.map(([item, label, icon, group], i) => ni(
+                item?.path ?? '/plugins?group=' + group, label, (HOST_ICONS as Record<string, IconCmp>)[icon] ?? Puzzle,
+                i === 4 ? inCompute : !!item && activeNav === item, 'primary-' + group + '-' + i,
+              ))}
+            </ul>
+            {extensions.length > 0 && <div>
+              {!collapsed && <div className="px-2.5 mb-1.5 text-xs font-medium" style={MUTED}>扩展</div>}
+              <ul className="space-y-0.5">
+                {extensions.map(n => ni(n.path, n.label, (HOST_ICONS as Record<string, IconCmp>)[n.icon] ?? Puzzle,
+                  activeNav === n, n.pluginId + '-' + n.id))}
+              </ul>
+            </div>}
+            <ul className="mt-auto space-y-0.5 pt-3" style={{ borderTop: BDR }}>
+              {ni('/plugins', '插件', Puzzle, hit('/plugins'))}
+              {ni('/settings', '设置', Settings, hit('/settings'))}
+            </ul>
           </nav>
           {!collapsed && (
             <div style={{ borderTop: BDR, ...MUTED }} className="relative pt-2.5 px-2.5 flex items-center justify-between gap-2 text-[11px]">
@@ -249,7 +265,17 @@ export const AppShell: React.FC<AppShellProps> = ({
             </div>
           )}
         </aside>
-        <main style={{ background: 'var(--nova-bg)' }} className="flex-1 min-w-0 overflow-y-auto select-text">{children}</main>
+        <main style={{ background: 'var(--stelaxis-bg)' }} className="flex-1 min-w-0 overflow-y-auto select-text">
+          {inCompute && compute && queue && <nav aria-label="算力与任务" className="flex gap-1 px-4 pt-2" style={{ borderBottom: BDR }}>
+            {([compute, queue] as const).map((item, index) =>
+              <Link key={item.id} to={item.path} aria-current={item === activeNav ? 'page' : undefined}
+                className="px-3 py-2 text-[13px] font-medium border-b-2 hover:bg-[var(--stelaxis-surface-hover)]"
+                style={{ borderColor: item === activeNav ? 'var(--stelaxis-accent)' : 'transparent' }}>
+                {index ? '任务队列' : '云端算力'}
+              </Link>)}
+          </nav>}
+          {children}
+        </main>
       </div>
       <SpotlightModal open={spot} onClose={() => setSpot(false)} plugins={plugins} navigation={navigation}
         host={host} readPluginVersion={readPluginVersion} onNavigate={host.navigate} onScanPlugins={onScanPlugins} />

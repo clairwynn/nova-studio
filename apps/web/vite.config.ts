@@ -1,8 +1,12 @@
 import { defineConfig } from 'vite';
+import { brandMarkup } from './brand';
 import react from '@vitejs/plugin-react';
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), {
+    name: 'stelaxis-brand',
+    transformIndexHtml: html => html.replace('<!-- stelaxis-brand -->', () => brandMarkup()),
+  }],
   server: {
     port: 5173,
     strictPort: true,

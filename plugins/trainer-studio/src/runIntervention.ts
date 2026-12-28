@@ -1,4 +1,4 @@
-import type { PluginContext, PluginHttpRequest, PluginHttpResponse, RemoteTrainContext, RunRecord } from '@nova/plugin-sdk';
+import type { PluginContext, PluginHttpRequest, PluginHttpResponse, RemoteTrainContext, RunRecord } from '@stelaxis/plugin-sdk';
 import { resolveEngineProfile } from './datasetHealth.js';
 import { CONTROL_CHAR_RE } from './fieldGuards.js';
 import { readTrainingSecrets, redactManifestText } from './manifestRedaction.js';
@@ -10,8 +10,8 @@ const GRACEFUL_STOP_TIMEOUT_MS = 120_000;
 const ON_DEMAND_SAMPLE_TIMEOUT_MS = 60_000;
 const MAX_SAMPLE_PROMPT_LEN = 1000;
 const TIMEOUT_MSG_RE = /timeout|timed\s*out|ETIMEDOUT|超时/i;
-const FORCED_KILL_STATUS_RE = /\bNOVA_GRACEFUL_STOP_STATUS=forced_kill\b/;
-const NOT_RUNNING_STATUS_RE = /\bNOVA_GRACEFUL_STOP_STATUS=not_running\b/;
+const FORCED_KILL_STATUS_RE = /\bSTELAXIS_GRACEFUL_STOP_STATUS=forced_kill\b/;
+const NOT_RUNNING_STATUS_RE = /\bSTELAXIS_GRACEFUL_STOP_STATUS=not_running\b/;
 const GRACEFUL_TIMEOUT_MSG = '优雅早停等待超时被迫终止，无法确认当前步权重已保存，已保留云卡';
 const GRACEFUL_SENT_MSG = '已发送优雅早停指令，正在等待训练进程落盘当前步权重...';
 const GRACEFUL_EXITED_MSG = '已发送优雅早停指令且远端进程已退出，正在回传并核验当前步权重...';

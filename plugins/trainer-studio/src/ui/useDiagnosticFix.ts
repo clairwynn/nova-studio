@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState, type RefObject } from 'react';
-import type { PluginClientHost, RunRecord } from '@nova/plugin-sdk';
+import type { PluginClientHost, RunRecord } from '@stelaxis/plugin-sdk';
 import { getTrainingDiagnostic, isDiagnosticRecord, readDiagnosticPatch } from './diagnosticUi.js';
 import type { ApplyRunConfigOptions } from './monitorTypes.js';
 

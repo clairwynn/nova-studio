@@ -1,0 +1,60 @@
+{
+  "id": "stelaxis.workload-comfyui",
+  "name": "ComfyUI",
+  "version": "2.0.0",
+  "apiVersion": "3",
+  "category": "workload",
+  "description": "云端 ComfyUI 一键启动、端口转发、环境预设与本地只读工作流/LoRA 热同步",
+  "author": "Stelaxis",
+  "entry": {
+    "server": "./dist/server.mjs",
+    "client": "./dist/client.mjs"
+  },
+  "contributes": {
+    "group": "comfyui",
+    "spotlight": { "launch": true },
+    "navItems": [
+      {
+        "id": "comfyui",
+        "label": "ComfyUI",
+        "description": "云端一键启动、预设与 LoRA 热同步",
+        "path": "/p/stelaxis.workload-comfyui",
+        "icon": "Sparkles",
+        "order": 40,
+        "section": "workspace"
+      }
+    ],
+    "topbarWidget": false,
+    "settings": [
+      {
+        "key": "comfyDesktopExe",
+        "label": "本机 Comfy Desktop 主程序路径（选填）",
+        "description": "仅用于一键拉起客户端，绝不读取或修改 Comfy Desktop installations.json",
+        "type": "path",
+        "placeholder": "选填，例如：C:\\Users\\<用户名>\\AppData\\Local\\Programs\\ComfyUI\\ComfyUI.exe"
+      },
+      {
+        "key": "comfyWorkflowsDir",
+        "label": "本机 ComfyUI 工作流目录（选填，只读扫描）",
+        "description": "仅只读扫描 .json 工作流用于同步至云端 ComfyUI",
+        "type": "folder",
+        "placeholder": "选填，例如：D:\\ComfyUI\\user\\default\\workflows"
+      },
+      {
+        "key": "comfyLocalLorasDir",
+        "label": "本机 ComfyUI LoRA 目录（选填，只读扫描）",
+        "description": "除训练输出目录外，可额外只读扫描本机 .safetensors LoRA 用于一键热同步",
+        "type": "folder",
+        "placeholder": "选填，例如：D:\\ComfyUI\\models\\loras"
+      },
+      {
+        "key": "comfyPinnedRef",
+        "label": "云端 ComfyUI 锁定分支 / Commit",
+        "description": "默认 master，可填写指定 Tag 或 Commit 锁定稳定版本",
+        "type": "text",
+        "defaultValue": "master"
+      }
+    ]
+  },
+  "permissions": ["process.exec", "network.local", "network.remote", "fs.output", "fs.external"]
+}

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { ComputeProvider, ComputeSession, ExecResult, GpuTier, ModelProfile, RemoteTrainContext, TrainingEngine, TrainJobSpec } from '@nova/plugin-sdk';
+import type { ComputeProvider, ComputeSession, ExecResult, GpuTier, ModelProfile, RemoteTrainContext, TrainingEngine, TrainJobSpec } from '@stelaxis/plugin-sdk';
 import { INTERNAL_SMOKE_PROBE_ID_KEY, type PreflightActionHint, type SmokeCompletionRecord, type SmokeTestResult, type TrainerPreflightCheckItem } from './preflightTypes.js';
 import { cleanSafeRecord, resolveGpuVramGb, toFiniteNum } from './requestSchemas.js';
 import { parseAndVerifySmokeCompletion } from './smokeRecordParser.js';

@@ -1,29 +1,29 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createNovaServer, type NovaServerContext } from './app.js';
+import { createStelaxisServer, type StelaxisServerContext } from './app.js';
 import { attachRuntimeBenchIpc, trackRuntimeBenchTimers } from './runtimeBenchIpc.js';
 import { serverVersion } from './serverVersion.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const rootDir = process.env.NOVA_ROOT_DIR
-  ? path.resolve(process.env.NOVA_ROOT_DIR)
+const rootDir = process.env.STELAXIS_ROOT_DIR
+  ? path.resolve(process.env.STELAXIS_ROOT_DIR)
   : path.resolve(__dirname, '..', '..', '..');
-const dataDir = process.env.NOVA_DATA_DIR
-  ? path.resolve(process.env.NOVA_DATA_DIR)
+const dataDir = process.env.STELAXIS_DATA_DIR
+  ? path.resolve(process.env.STELAXIS_DATA_DIR)
   : path.join(rootDir, 'data');
-const port = Number(process.env.NOVA_PORT || process.env.PORT || 8675);
-const host = process.env.NOVA_HOST || '127.0.0.1';
+const port = Number(process.env.STELAXIS_PORT || process.env.PORT || 8675);
+const host = process.env.STELAXIS_HOST || '127.0.0.1';
 // Fault bound. Successful EOF waits only for actual cleanup.
 const shutdownDeadlineMs = 60_000;
 
-const traceStartup = process.env.NOVA_RUNTIME_BENCH_TRACE === '1'
+const traceStartup = process.env.STELAXIS_RUNTIME_BENCH_TRACE === '1'
   ? (phase: string) => {
-      process.stdout.write('NOVA_BENCH_PHASE ' + JSON.stringify({ phase, uptimeMs: process.uptime() * 1000 }) + '\n');
+      process.stdout.write('STELAXIS_BENCH_PHASE ' + JSON.stringify({ phase, uptimeMs: process.uptime() * 1000 }) + '\n');
     }
   : undefined;
 traceStartup?.('entry');
 const benchTimers = trackRuntimeBenchTimers();
-let context: NovaServerContext | undefined;
+let context: StelaxisServerContext | undefined;
 let stopping = false;
 
 async function shutdown(): Promise<void> {
@@ -36,7 +36,7 @@ async function shutdown(): Promise<void> {
     await context.close();
     process.exit(0);
   } catch (err) {
-    console.error('[nova-server] shutdown failed:', err instanceof Error ? err.message : 'unknown');
+    console.error('[stelaxis-server] shutdown failed:', err instanceof Error ? err.message : 'unknown');
     process.exit(1);
   }
 }
@@ -47,14 +47,14 @@ async function main(): Promise<void> {
   }
   process.once('SIGINT', () => void shutdown());
   process.once('SIGTERM', () => void shutdown());
-  if (process.env.NOVA_SHUTDOWN_ON_STDIN_EOF === '1') {
+  if (process.env.STELAXIS_SHUTDOWN_ON_STDIN_EOF === '1') {
     process.stdin.once('end', () => void shutdown());
     process.stdin.once('close', () => void shutdown());
     process.stdin.once('error', () => void shutdown());
     process.stdin.resume();
   }
 
-  const ctx = await createNovaServer({ rootDir, dataDir, deferReady: true });
+  const ctx = await createStelaxisServer({ rootDir, dataDir, legacyDbPath: process.env.STELAXIS_LEGACY_DB_PATH, deferReady: true });
   context = ctx;
   traceStartup?.('server.configured');
   if (stopping) {
@@ -75,23 +75,23 @@ async function main(): Promise<void> {
   ctx.publishControlToken(boundAddr.port);
   attachRuntimeBenchIpc(ctx, benchTimers);
   traceStartup?.('control.published');
-  console.log('NOVA_KERNEL_READY ' + JSON.stringify({ ...ctx.instance, port: boundAddr.port }));
-  console.log(`[nova-server] Nova Studio ${serverVersion} listening on http://${host.includes(':') ? '[' + host + ']' : host}:${boundAddr.port}`);
+  console.log('STELAXIS_KERNEL_READY ' + JSON.stringify({ ...ctx.instance, port: boundAddr.port }));
+  console.log(`[stelaxis-server] Stelaxis ${serverVersion} listening on http://${host.includes(':') ? '[' + host + ']' : host}:${boundAddr.port}`);
 
   void ctx.runs.reconcileActiveRuns({ isPluginDisabled: (id) => ctx.plugins.isPluginDisabled(id) })
     .then(({ reattached, orphaned, deferred }) => {
       if (reattached || orphaned || deferred) {
-        console.log(`[nova-server] reconciled active runs: reattached=${reattached}, deferred=${deferred}, orphaned=${orphaned}`);
+        console.log(`[stelaxis-server] reconciled active runs: reattached=${reattached}, deferred=${deferred}, orphaned=${orphaned}`);
       }
     })
     .catch((err) => {
-      console.warn('[nova-server] reconcileActiveRuns failed:', err instanceof Error ? err.message : err);
+      console.warn('[stelaxis-server] reconcileActiveRuns failed:', err instanceof Error ? err.message : err);
     });
 }
 
 main().catch(async (err: unknown) => {
   if (stopping) return;
-  console.error('[nova-server] startup failed:', err instanceof Error ? err.message : 'unknown');
+  console.error('[stelaxis-server] startup failed:', err instanceof Error ? err.message : 'unknown');
   try {
     await context?.close();
   } catch {

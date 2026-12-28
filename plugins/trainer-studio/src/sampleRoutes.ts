@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import type { PluginContext } from '@nova/plugin-sdk';
+import type { PluginContext } from '@stelaxis/plugin-sdk';
 import {
   isSafeRunId,
   isSafeSampleFileName,

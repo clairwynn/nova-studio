@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, ShieldCheck, Shield } from 'lucide-react';
-import type { ComputeSession } from '@nova/plugin-sdk';
-import { Badge, Button, Modal } from '@nova/ui';
+import { AlertTriangle } from 'lucide-react';
+import type { ComputeSession } from '@stelaxis/plugin-sdk';
+import { Button, Modal } from '@stelaxis/ui';
 import { apiFetch } from '../lib/api.js';
 import {
   cancelDesktopQuit, confirmDesktopQuit, getDesktopQuitRequest, onDesktopQuitRequested,
@@ -11,6 +11,7 @@ import { useEventStream } from '../lib/eventStream.js';
 import { useToast } from '../lib/toast.js';
 import { createQuitGuardController, type QuitGuardState } from './quitGuardCheck.js';
 import { getQuitSessionProtection, recheckQuitStopTargets } from './quitGuardSessions.js';
+import { renderQuitSessions } from './QuitSessionList.js';
 
 export const QuitGuardModal: React.FC<{ onActiveChange?: (active: boolean) => void }> = ({ onActiveChange } = {}) => {
   const { toast } = useToast();
@@ -198,7 +199,6 @@ export const QuitGuardModal: React.FC<{ onActiveChange?: (active: boolean) => vo
   const hasActiveRuns = activeRunsCount !== null && activeRunsCount > 0;
   const hasQueryFailure = sessionsIncomplete || Boolean(checkError) || activeRunsCount === null || providerErrors.length > 0;
   const actionDisabled = stopping || checking || confirming;
-  const distinctProviders = new Set(billingSessions.map((s) => s.providerId));
   const modalTitle = checking
     ? '正在核查运行与云端状态...'
     : hasBillingSessions
@@ -218,20 +218,20 @@ export const QuitGuardModal: React.FC<{ onActiveChange?: (active: boolean) => vo
     >
       <div className="space-y-3.5 min-w-0">
         {checking ? (
-          <div style={{ background: 'var(--nova-surface)', border: '1px solid var(--nova-border)', color: 'var(--nova-text-secondary)' }} className="rounded-xl p-3 text-xs leading-relaxed">
+          <div style={{ background: 'var(--stelaxis-surface)', border: '1px solid var(--stelaxis-border)', color: 'var(--stelaxis-text-secondary)' }} className="rounded-xl p-3 text-xs leading-relaxed">
             正在重新核查活跃任务与云端会话，完成后可执行操作。
           </div>
         ) : (
           <>
             {checkError ? (
-              <div style={{ background: 'color-mix(in srgb, var(--nova-red) 9%, var(--nova-surface))', color: 'var(--nova-red)' }} className="rounded-xl p-3 text-xs flex items-start gap-2.5 min-w-0">
+              <div style={{ background: 'color-mix(in srgb, var(--stelaxis-red) 9%, var(--stelaxis-surface))', color: 'var(--stelaxis-red)' }} className="rounded-xl p-3 text-xs flex items-start gap-2.5 min-w-0">
                 <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
                 <span className="min-w-0 break-words leading-relaxed">{checkError}{requestExpired ? null : "。请重试核查，或确认风险后再退出。"}</span>
               </div>
             ) : null}
 
             {providerErrors.length > 0 ? (
-              <div style={{ background: 'color-mix(in srgb, var(--nova-red) 9%, var(--nova-surface))', color: 'var(--nova-red)' }} className="rounded-xl p-3 text-xs space-y-1 min-w-0">
+              <div style={{ background: 'color-mix(in srgb, var(--stelaxis-red) 9%, var(--stelaxis-surface))', color: 'var(--stelaxis-red)' }} className="rounded-xl p-3 text-xs space-y-1 min-w-0">
                 <div className="font-semibold flex items-center gap-1.5">
                   <AlertTriangle className="w-4 h-4 flex-shrink-0" />部分算力插件核查失败
                 </div>
@@ -242,11 +242,11 @@ export const QuitGuardModal: React.FC<{ onActiveChange?: (active: boolean) => vo
             ) : null}
 
             {sessionsIncomplete ? (
-              <p className="text-xs leading-relaxed" style={{ color: 'var(--nova-text-secondary)' }}>退出会保留云端会话，部分会话可能继续计费。</p>
+              <p className="text-xs leading-relaxed" style={{ color: 'var(--stelaxis-text-secondary)' }}>退出会保留云端会话，部分会话可能继续计费。</p>
             ) : null}
 
             {hasActiveRuns ? (
-              <div style={{ background: 'color-mix(in srgb, var(--nova-amber) 9%, var(--nova-surface))', color: 'var(--nova-amber)' }} className="rounded-xl p-3 text-xs flex items-start gap-2.5 min-w-0">
+              <div style={{ background: 'color-mix(in srgb, var(--stelaxis-amber) 9%, var(--stelaxis-surface))', color: 'var(--stelaxis-amber)' }} className="rounded-xl p-3 text-xs flex items-start gap-2.5 min-w-0">
                 <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
                 <span className="min-w-0 leading-relaxed">仍有 <strong className="tabular-nums">{activeRunsCount}</strong> 个活跃任务（含预检、下载或运行），退出可能中断流程。</span>
               </div>
@@ -254,44 +254,18 @@ export const QuitGuardModal: React.FC<{ onActiveChange?: (active: boolean) => vo
 
             {hasBillingSessions ? (
               <>
-                <div style={{ background: 'color-mix(in srgb, var(--nova-amber) 9%, var(--nova-surface))', color: 'var(--nova-amber)' }} className="rounded-xl p-3 text-xs flex items-start gap-2.5 min-w-0">
+                <div style={{ background: 'color-mix(in srgb, var(--stelaxis-amber) 9%, var(--stelaxis-surface))', color: 'var(--stelaxis-amber)' }} className="rounded-xl p-3 text-xs flex items-start gap-2.5 min-w-0">
                   <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
                   <span className="min-w-0 leading-relaxed">仍有 <strong className="tabular-nums">{billingSessions.length}</strong> 个会话计费中。已武装看门狗的实例会按策略自停，其余继续计费。</span>
                 </div>
-                <div className="space-y-2 max-h-52 overflow-y-auto min-w-0">
-                  {billingSessions.map((s) => {
-                    const protection = getQuitSessionProtection(s);
-                    return (
-                      <div
-                        key={`${s.providerId}-${s.accountId || ''}-${s.endpoint || s.name}`}
-                        style={{ background: 'var(--nova-surface)', border: '1px solid var(--nova-border)' }}
-                        className="rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs min-w-0"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            <span className="font-mono font-semibold min-w-0 [overflow-wrap:anywhere]">{s.name}</span>
-                            {distinctProviders.size > 1 ? <Badge tone="neutral" className="flex-shrink-0">{s.providerId}</Badge> : null}
-                          </div>
-                          <div className="text-xs [overflow-wrap:anywhere] tabular-nums" style={{ color: 'var(--nova-text-secondary)' }}>
-                            {s.gpuName || s.hardware}{s.accountEmail || s.accountId ? ` · ${s.accountEmail || s.accountId}` : ''}
-                          </div>
-                        </div>
-                        {protection
-                          ? <Badge tone="warning" className="flex-shrink-0 whitespace-nowrap">{protection}</Badge>
-                          : s.watchdogArmed
-                          ? <Badge tone="success" className="flex-shrink-0 whitespace-nowrap"><ShieldCheck className="w-3 h-3" />看门狗已武装</Badge>
-                          : <Badge tone="danger" className="flex-shrink-0 whitespace-nowrap"><Shield className="w-3 h-3" />无看门狗</Badge>}
-                      </div>
-                    );
-                  })}
-                </div>
+                {renderQuitSessions(billingSessions)}
               </>
             ) : null}
           </>
         )}
 
         <div className="flex flex-wrap justify-end gap-2 pt-1">
-          <Button data-nova-cancel variant="secondary" disabled={stopping || confirming} onClick={() => controller.cancelQuit()}>取消退出</Button>
+          <Button data-stelaxis-cancel variant="secondary" disabled={stopping || confirming} onClick={() => controller.cancelQuit()}>取消退出</Button>
           {checking || confirming || requestExpired ? null : hasBillingSessions ? (
             <>
               {hasQueryFailure ? <Button variant="secondary" disabled={actionDisabled} onClick={handleRetryCheck}>重试核查</Button> : null}

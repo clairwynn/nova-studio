@@ -138,7 +138,7 @@ export function validateHttpsRepoUrl(rawUrl: string, opts?: { allowQuery?: boole
 }
 
 /**
- * Preserves relative subfolder hierarchy under `/content/ComfyUI/models/loras/nova/`
+ * Preserves relative subfolder hierarchy under `/content/ComfyUI/models/loras/stelaxis/`
  * so LoRAs from different training jobs with identical filenames never overwrite each other.
  * Rejects path traversal (`..`), absolute paths, NUL bytes, shell metachars, and leading `-` segments.
  */
@@ -165,7 +165,7 @@ export function buildRemoteLoraPath(relPath: string): string {
     }
     safeParts.push(clean);
   }
-  return path.posix.join('/content/ComfyUI/models/loras/nova', ...safeParts);
+  return path.posix.join('/content/ComfyUI/models/loras/stelaxis', ...safeParts);
 }
 
 export function decodeStrictUtf8NoBom(raw: Uint8Array): string {

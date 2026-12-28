@@ -17,7 +17,7 @@ import type {
   ExecOptions,
   ExecResult,
   ModelProfile,
-  NovaEvent,
+  StelaxisEvent,
   PluginContext,
   PluginClientHost,
   PluginManifest,
@@ -30,7 +30,7 @@ import type {
   StorageCloudProvider,
   TrainingEngine,
   WorkflowAutomationPort,
-} from '@nova/plugin-sdk';
+} from '@stelaxis/plugin-sdk';
 import {
   estimateTrainingCost,
   isDownloadNonEmpty,
@@ -85,7 +85,7 @@ import {
 } from '../src/ui/monitorTypes.js';
 import { parseYamlOrJson } from '../src/yamlParser.js';
 
-const TMP_PREFIX = 'nova-p08-test-';
+const TMP_PREFIX = 'stelaxis-p08-test-';
 const TRAINER_PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WORKSPACE_PLUGINS_ROOT = path.resolve(TRAINER_PLUGIN_ROOT, '..');
 
@@ -228,7 +228,7 @@ async function loadRealSiblingPlugin(dirName: string): Promise<{
 }> {
   const rootDir = path.join(WORKSPACE_PLUGINS_ROOT, dirName);
   const manifest = JSON.parse(
-    fs.readFileSync(path.join(rootDir, 'nova.plugin.json'), 'utf8'),
+    fs.readFileSync(path.join(rootDir, 'stelaxis.plugin.json'), 'utf8'),
   ) as PluginManifest;
   const entryPath = path.join(rootDir, 'src', 'server.ts');
   const loaded = (await import(pathToFileURL(entryPath).href)) as { default: PluginServerModule };
@@ -271,36 +271,36 @@ function extractShellAssignment(script: string, varName: string): string {
 
 function isMockControlledSmokeScript(script: string): boolean {
   if (
-    script.includes("NOVA_SMOKE_CAPABILITY='unsupported'") ||
-    (script.includes('"status": "unsupported"') && !script.includes('NOVA_SMOKE_TEST_OK'))
+    script.includes("STELAXIS_SMOKE_CAPABILITY='unsupported'") ||
+    (script.includes('"status": "unsupported"') && !script.includes('STELAXIS_SMOKE_TEST_OK'))
   ) {
     return false;
   }
   return (
-    script.includes('__NOVA_SMOKE_RESULT__') &&
-    script.includes('NOVA_SMOKE_ID=') &&
-    (script.includes('NOVA_SMOKE_MODE=1') || script.includes("NOVA_SMOKE_MODE='1'"))
+    script.includes('__STELAXIS_SMOKE_RESULT__') &&
+    script.includes('STELAXIS_SMOKE_ID=') &&
+    (script.includes('STELAXIS_SMOKE_MODE=1') || script.includes("STELAXIS_SMOKE_MODE='1'"))
   );
 }
 
 function buildMockSmokeOkStdout(script: string): string {
   const probeId =
-    extractShellAssignment(script, 'NOVA_SMOKE_ID') ||
-    script.match(/\.nova_smoke_([A-Za-z0-9._-]+)/)?.[1] ||
+    extractShellAssignment(script, 'STELAXIS_SMOKE_ID') ||
+    script.match(/\.stelaxis_smoke_([A-Za-z0-9._-]+)/)?.[1] ||
     'smoke-mock-probe';
   const runId =
-    extractShellAssignment(script, 'NOVA_RUN_ID') ||
+    extractShellAssignment(script, 'STELAXIS_RUN_ID') ||
     script.match(/\/content\/runs\/([A-Za-z0-9._-]+)\//)?.[1] ||
     'mock-run';
   const engine =
-    extractShellAssignment(script, 'NOVA_ENGINE_ID') ||
-    (script.includes('nova.engine-custom-script') ? 'nova.engine-custom-script' : 'nova.engine-headless-lora');
-  const rawStep = extractShellAssignment(script, 'NOVA_SMOKE_RESUME_STEP');
+    extractShellAssignment(script, 'STELAXIS_ENGINE_ID') ||
+    (script.includes('stelaxis.engine-custom-script') ? 'stelaxis.engine-custom-script' : 'stelaxis.engine-headless-lora');
+  const rawStep = extractShellAssignment(script, 'STELAXIS_SMOKE_RESUME_STEP');
   const startStep = rawStep && /^\d+$/.test(rawStep) ? Number.parseInt(rawStep, 10) : 0;
-  const smokeDir = extractShellAssignment(script, 'SMOKE_DIR') || extractShellAssignment(script, 'NOVA_SMOKE_DIR');
+  const smokeDir = extractShellAssignment(script, 'SMOKE_DIR') || extractShellAssignment(script, 'STELAXIS_SMOKE_DIR');
   const isolatedOutputDir = smokeDir
     ? `${smokeDir.replace(/\/+$/, '')}/output`
-    : `/content/runs/${runId}/.nova_smoke_${probeId}/output`;
+    : `/content/runs/${runId}/.stelaxis_smoke_${probeId}/output`;
   const record = {
     version: 1,
     kind: 'one_step_train',
@@ -312,7 +312,7 @@ function buildMockSmokeOkStdout(script: string): string {
     executedSteps: 1,
     startStep,
     endStep: startStep + 1,
-    ...(engine === 'nova.engine-headless-lora'
+    ...(engine === 'stelaxis.engine-headless-lora'
       ? {
           totalSteps: startStep + 1,
           forwardSteps: 1,
@@ -327,7 +327,7 @@ function buildMockSmokeOkStdout(script: string): string {
     isolatedOutputDir,
     savedCheckpoints: 0,
   };
-  return `[smoke] mock 1-step ok\n__NOVA_SMOKE_RESULT__ ${JSON.stringify(record)}\n[+] NOVA_SMOKE_TEST_OK\n`;
+  return `[smoke] mock 1-step ok\n__STELAXIS_SMOKE_RESULT__ ${JSON.stringify(record)}\n[+] STELAXIS_SMOKE_TEST_OK\n`;
 }
 
 function createMockComputeProvider(initial: MockComputeBehavior = {}): MockComputeHarness {
@@ -385,7 +385,7 @@ function createMockComputeProvider(initial: MockComputeBehavior = {}): MockCompu
     extend: async () => ({ ok: true }),
     exec: async (session, script, opts): Promise<ExecResult> => {
       execCalls.push({ script, opts });
-      if (script.includes('NOVA_POLL:')) {
+      if (script.includes('STELAXIS_POLL:')) {
         pollStartedResolve?.();
         pollStartedResolve = null;
       }
@@ -399,7 +399,7 @@ function createMockComputeProvider(initial: MockComputeBehavior = {}): MockCompu
       if (script.includes('kill -TERM')) {
         return { ok: true, exitCode: 0, stdout: '', stderr: '' };
       }
-      if (script.includes('NOVA_POLL:')) {
+      if (script.includes('STELAXIS_POLL:')) {
         if (behavior.holdPollUntilAbort) {
           await new Promise<void>((resolve) => {
             if (opts?.signal?.aborted) {
@@ -419,7 +419,7 @@ function createMockComputeProvider(initial: MockComputeBehavior = {}): MockCompu
           chunk,
           partial: false,
         };
-        return { ok: true, exitCode: 0, stdout: `NOVA_POLL:${JSON.stringify(payload)}`, stderr: '' };
+        return { ok: true, exitCode: 0, stdout: `STELAXIS_POLL:${JSON.stringify(payload)}`, stderr: '' };
       }
       if (
         behavior.failInstall &&
@@ -525,7 +525,7 @@ interface RealPluginWorld {
   registry: CapabilityRegistry;
   runs: RunOrchestratorPort;
   events: ScopedEventBus;
-  emittedEvents: NovaEvent[];
+  emittedEvents: StelaxisEvent[];
   clearEmittedEvents: () => void;
   triggerReattach: (run: RunRecord) => Promise<void>;
   compute: MockComputeHarness;
@@ -578,8 +578,8 @@ async function createRealPluginWorld(opts: RealPluginWorldOptions = {}): Promise
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
   const appDataRoot = path.join(rootDir, 'app-data');
   const datasetsRoot = path.join(appDataRoot, 'datasets');
-  const trainerDataDir = path.join(appDataRoot, 'plugins', 'nova.trainer-studio');
-  const headlessDataDir = path.join(appDataRoot, 'plugins', 'nova.engine-headless-lora');
+  const trainerDataDir = path.join(appDataRoot, 'plugins', 'stelaxis.trainer-studio');
+  const headlessDataDir = path.join(appDataRoot, 'plugins', 'stelaxis.engine-headless-lora');
   fs.mkdirSync(datasetsRoot, { recursive: true });
   fs.mkdirSync(trainerDataDir, { recursive: true });
   fs.mkdirSync(headlessDataDir, { recursive: true });
@@ -627,18 +627,18 @@ async function createRealPluginWorld(opts: RealPluginWorldOptions = {}): Promise
     listWorkflowPorts: () => Array.from(workflowPorts.values()),
   };
 
-  const listeners = new Map<NovaEvent['type'], Set<(ev: NovaEvent) => void>>();
-  const emittedEvents: NovaEvent[] = [];
+  const listeners = new Map<StelaxisEvent['type'], Set<(ev: StelaxisEvent) => void>>();
+  const emittedEvents: StelaxisEvent[] = [];
   const events: ScopedEventBus = {
     emit(ev) {
       emittedEvents.push(structuredClone(ev));
       for (const fn of listeners.get(ev.type) ?? []) fn(ev);
     },
     on(type, handler) {
-      const wrapped = (ev: NovaEvent) => {
-        if (ev.type === type) handler(ev as Extract<NovaEvent, { type: typeof type }>);
+      const wrapped = (ev: StelaxisEvent) => {
+        if (ev.type === type) handler(ev as Extract<StelaxisEvent, { type: typeof type }>);
       };
-      const set = listeners.get(type) ?? new Set<(ev: NovaEvent) => void>();
+      const set = listeners.get(type) ?? new Set<(ev: StelaxisEvent) => void>();
       set.add(wrapped);
       listeners.set(type, set);
       return { dispose: () => { set.delete(wrapped); } };
@@ -782,7 +782,7 @@ async function createRealPluginWorld(opts: RealPluginWorldOptions = {}): Promise
 
   const registerStorageMock = (): Disposable =>
     registry.registerStorageProvider({
-      id: 'nova.storage-cloud',
+      id: 'stelaxis.storage-cloud',
       displayName: 'Mock Storage Cloud',
       ensureAssetsOnSession: async () => ({
         ok: true,
@@ -799,7 +799,7 @@ async function createRealPluginWorld(opts: RealPluginWorldOptions = {}): Promise
 
   const registerWorkflowMock = (): Disposable =>
     registry.registerWorkflowPort({
-      id: 'nova.workflow-automation',
+      id: 'stelaxis.workflow-automation',
       enqueue: async () => ({ queueId: 'q-mock-1' }),
       listQueue: async () => [],
     });
@@ -827,7 +827,7 @@ async function createRealPluginWorld(opts: RealPluginWorldOptions = {}): Promise
   }
 
   const trainerManifest = JSON.parse(
-    fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'nova.plugin.json'), 'utf8'),
+    fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'stelaxis.plugin.json'), 'utf8'),
   ) as PluginManifest;
   await trainerPlugin.activate(
     makePluginCtx(trainerManifest, TRAINER_PLUGIN_ROOT, trainerDataDir, true),
@@ -984,11 +984,13 @@ describe('trainer-studio policy, G4 & zero-data-loss invariants', () => {
       }),
     ).toBe(false);
 
-    // Normal finish on L4: safe to stop if local download succeeded
+    // Normal finish on L4: only after both delivery checks
     expect(
       shouldAutoStopAfterFinish({
         autoStop: true,
         reused: false,
+        deliveryVerified: true,
+        archivedAllRequiredTargets: true,
         downloadedLocal: true,
         syncedDrive: false,
         cancelledByUser: false,
@@ -1030,7 +1032,7 @@ describe('trainer-studio policy, G4 & zero-data-loss invariants', () => {
         stopSessionOnCancel: false,
         hardware: 'L4',
       }),
-    ).toBe(true);
+    ).toBe(false);
 
     // Reused session: never auto-stop on normal finish
     expect(
@@ -1058,7 +1060,7 @@ describe('trainer-studio policy, G4 & zero-data-loss invariants', () => {
       }),
     ).toBe(false);
 
-    // User cancel with stopSession=true: honor explicit release
+    // Even explicit cancellation must retain a reused session
     expect(
       shouldAutoStopAfterFinish({
         autoStop: true,
@@ -1069,7 +1071,7 @@ describe('trainer-studio policy, G4 & zero-data-loss invariants', () => {
         stopSessionOnCancel: true,
         hardware: 'L4',
       }),
-    ).toBe(true);
+    ).toBe(false);
   });
 
   it('sanitizes jobName against traversal/shell injection and estimates CU accurately', () => {
@@ -1106,10 +1108,10 @@ describe('P08 real multi-plugin integration: catalog, degradation & pre-flight b
     expect(catOff.body.hasStorageCloud).toBe(false);
     expect(catOff.body.hasWorkflowAutomation).toBe(false);
     expect(catOff.body.engines.map((e) => e.id).sort()).toEqual([
-      'nova.engine-custom-script',
-      'nova.engine-headless-lora',
+      'stelaxis.engine-custom-script',
+      'stelaxis.engine-headless-lora',
     ]);
-    expect(catOff.body.profiles.filter((p) => p.engineId === 'nova.engine-headless-lora').length).toBe(5);
+    expect(catOff.body.profiles.filter((p) => p.engineId === 'stelaxis.engine-headless-lora').length).toBe(5);
 
     // Without dataset-studio, POST /start must 400 before grabbing GPU
     const anima = catOff.body.profiles.find((p) => p.id === 'anima')!;
@@ -1185,12 +1187,12 @@ describe('P08 real multi-plugin integration: catalog, degradation & pre-flight b
     ]);
 
     expect(extractDatasetIdFromUrl('?dataset=healthy_ds')).toBe('healthy_ds');
-    expect(extractDatasetIdFromUrl('', '#/p/nova.trainer-studio?dataset=healthy_ds')).toBe('healthy_ds');
+    expect(extractDatasetIdFromUrl('', '#/p/stelaxis.trainer-studio?dataset=healthy_ds')).toBe('healthy_ds');
 
     const cat = await world.invokeTrainer<CatalogResponse>('GET', '/catalog');
     expect(cat.status).toBe(200);
     expect(cat.body.hasDatasetProvider).toBe(true);
-    expect(cat.body.datasetManagePath).toBe('/p/nova.dataset-studio');
+    expect(cat.body.datasetManagePath).toBe('/p/stelaxis.dataset-studio');
 
     const healthy = cat.body.datasets.find((d) => d.id === 'healthy_ds');
     expect(healthy?.health).toMatchObject({
@@ -1206,7 +1208,7 @@ describe('P08 real multi-plugin integration: catalog, degradation & pre-flight b
 
     const anima = cat.body.profiles.find((p) => p.id === 'anima')!;
     const emptyState = applyProfileDefaultsRespectingDirty(
-      createDefaultWizardState({ datasetId: 'empty_ds', datasetProviderId: 'nova.dataset-studio' }),
+      createDefaultWizardState({ datasetId: 'empty_ds', datasetProviderId: 'stelaxis.dataset-studio' }),
       anima,
     );
     const startEmpty = await world.invokeTrainer('POST', '/start', {
@@ -1219,7 +1221,7 @@ describe('P08 real multi-plugin integration: catalog, degradation & pre-flight b
     const badResumeState = applyProfileDefaultsRespectingDirty(
       createDefaultWizardState({
         datasetId: 'healthy_ds',
-        datasetProviderId: 'nova.dataset-studio',
+        datasetProviderId: 'stelaxis.dataset-studio',
         resumeCheckpointPath: path.join(world.rootDir, 'does-not-exist.safetensors'),
       }),
       anima,
@@ -1243,12 +1245,12 @@ describe('P08 real multi-plugin integration: catalog, degradation & pre-flight b
 
     // Disabled headless engine
     const estDisabled = await world.invokeTrainer('POST', '/estimate', {
-      body: { engineId: 'nova.engine-headless-lora', profileId: 'anima', hardware: 'L4', config: {} },
+      body: { engineId: 'stelaxis.engine-headless-lora', profileId: 'anima', hardware: 'L4', config: {} },
     });
     expect(estDisabled.status).toBe(404);
 
     const disabledState = createDefaultWizardState({
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       profileId: 'anima',
       recipeId: 'anima',
       datasetId: 'demo_ds',
@@ -1261,19 +1263,19 @@ describe('P08 real multi-plugin integration: catalog, degradation & pre-flight b
 
     // Unknown engine & unknown profile on enabled engine
     const estUnknownEng = await world.invokeTrainer('POST', '/estimate', {
-      body: { engineId: 'nova.engine-ghost', profileId: 'anima', hardware: 'L4', config: {} },
+      body: { engineId: 'stelaxis.engine-ghost', profileId: 'anima', hardware: 'L4', config: {} },
     });
     expect(estUnknownEng.status).toBe(404);
 
     const estUnknownProfile = await world.invokeTrainer('POST', '/estimate', {
-      body: { engineId: 'nova.engine-custom-script', profileId: 'nonexistent-profile', hardware: 'L4', config: {} },
+      body: { engineId: 'stelaxis.engine-custom-script', profileId: 'nonexistent-profile', hardware: 'L4', config: {} },
     });
     expect(estUnknownProfile.status).toBe(404);
 
     const startUnknownProfile = await world.invokeTrainer('POST', '/start', {
       body: buildStartTrainRequest(
         createDefaultWizardState({
-          engineId: 'nova.engine-custom-script',
+          engineId: 'stelaxis.engine-custom-script',
           profileId: 'nonexistent-profile',
           recipeId: 'nonexistent-profile',
           datasetId: 'demo_ds',
@@ -1288,7 +1290,7 @@ describe('P08 real multi-plugin integration: catalog, degradation & pre-flight b
     const startNoDir = await world.invokeTrainer('POST', '/start', {
       body: buildStartTrainRequest(
         createDefaultWizardState({
-          engineId: 'nova.engine-custom-script',
+          engineId: 'stelaxis.engine-custom-script',
           profileId: 'custom-script-default',
           recipeId: 'custom-script-default',
           datasetId: 'demo_ds',
@@ -1380,7 +1382,7 @@ describe('P08 real multi-plugin integration: custom ModelProfile import, bad pro
 
     for (const [label, raw] of badImportPayloads) {
       const res = await world.invokeTrainer('POST', '/profiles/import', {
-        body: { engineId: 'nova.engine-headless-lora', raw },
+        body: { engineId: 'stelaxis.engine-headless-lora', raw },
       });
       expect(res.status, `expected 400 for [${label}]`).toBe(400);
     }
@@ -1390,14 +1392,14 @@ describe('P08 real multi-plugin integration: custom ModelProfile import, bad pro
     for (const builtinId of ['anima', 'moss_image', 'flux1_dev']) {
       const delBuiltin = await world.invokeTrainer('DELETE', '/profiles/:id', {
         params: { id: builtinId },
-        query: { engineId: 'nova.engine-headless-lora' },
+        query: { engineId: 'stelaxis.engine-headless-lora' },
       });
       expect(delBuiltin.status, `builtin delete blocked: ${builtinId}`).toBe(400);
     }
 
     // Recovery: valid YAML import succeeds, appears in /catalog, estimates & runs via buildStartTrainRequest
     const okYaml = await world.invokeTrainer<{ ok: boolean; profile: ModelProfile }>('POST', '/profiles/import', {
-      body: { engineId: 'nova.engine-headless-lora', raw: validYamlProfile },
+      body: { engineId: 'stelaxis.engine-headless-lora', raw: validYamlProfile },
     });
     expect(okYaml.status).toBe(200);
     expect(okYaml.body.profile.id).toBe('custom-yaml-dit');
@@ -1418,7 +1420,7 @@ describe('P08 real multi-plugin integration: custom ModelProfile import, bad pro
       defaults: { ...okYaml.body.profile.defaults, steps: 800 },
     };
     const okRecover = await world.invokeTrainer<{ ok: boolean; profile: ModelProfile }>('POST', '/profiles/import', {
-      body: { engineId: 'nova.engine-headless-lora', profile: recoveredJson },
+      body: { engineId: 'stelaxis.engine-headless-lora', profile: recoveredJson },
     });
     expect(okRecover.status).toBe(200);
     expect(okRecover.body.profile.name).toBe('Recovered Custom DiT');
@@ -1426,11 +1428,11 @@ describe('P08 real multi-plugin integration: custom ModelProfile import, bad pro
     const customState = applyProfileDefaultsRespectingDirty(
       createDefaultWizardState({
         datasetId: 'demo_ds',
-        datasetProviderId: 'nova.dataset-studio',
+        datasetProviderId: 'stelaxis.dataset-studio',
         jobName: 'custom_yaml_job',
         triggerWord: 'sks_yaml',
       }),
-      { ...okRecover.body.profile, engineId: 'nova.engine-headless-lora' },
+      { ...okRecover.body.profile, engineId: 'stelaxis.engine-headless-lora' },
       ['jobName', 'triggerWord'],
     );
     const estCustom = await world.invokeTrainer<EstimateResponse>('POST', '/estimate', {
@@ -1455,12 +1457,12 @@ describe('P08 real multi-plugin integration: custom ModelProfile import, bad pro
     // Delete custom profile -> 200, second delete -> 404
     const delCustom = await world.invokeTrainer('DELETE', '/profiles/:id', {
       params: { id: 'custom-yaml-dit' },
-      query: { engineId: 'nova.engine-headless-lora' },
+      query: { engineId: 'stelaxis.engine-headless-lora' },
     });
     expect(delCustom.status).toBe(200);
     const delAgain = await world.invokeTrainer('DELETE', '/profiles/:id', {
       params: { id: 'custom-yaml-dit' },
-      query: { engineId: 'nova.engine-headless-lora' },
+      query: { engineId: 'stelaxis.engine-headless-lora' },
     });
     expect(delAgain.status).toBe(404);
   });
@@ -1481,7 +1483,7 @@ describe('P08 real multi-plugin integration: quantization, low-VRAM hard error &
     const baseA100 = applyProfileDefaultsRespectingDirty(
       createDefaultWizardState({
         datasetId: 'quant_ds',
-        datasetProviderId: 'nova.dataset-studio',
+        datasetProviderId: 'stelaxis.dataset-studio',
         jobName: 'quant_parity',
         triggerWord: 'sks_q',
         hardware: 'A100',
@@ -1618,7 +1620,7 @@ describe('P08 real multi-plugin integration: quantization, low-VRAM hard error &
       extraConfig: { batchSize: -5, loraRank: 0, learningRate: -1, gradAccum: 0 },
     };
     const estSmuggled = await world.invokeTrainer<EstimateResponse>('POST', '/estimate', {
-      body: { engineId: 'nova.engine-headless-lora', profileId: 'anima', hardware: 'L4', config: smuggledExtra.extraConfig },
+      body: { engineId: 'stelaxis.engine-headless-lora', profileId: 'anima', hardware: 'L4', config: smuggledExtra.extraConfig },
     });
     expect(estSmuggled.status).toBe(200);
     expect(estSmuggled.body.conflicts.filter((c) => c.severity === 'error').length).toBeGreaterThanOrEqual(4);
@@ -1643,13 +1645,13 @@ describe('P08 real multi-plugin integration: quantization, low-VRAM hard error &
       },
     };
     const imp = await world.invokeTrainer<{ ok: boolean; profile: ModelProfile }>('POST', '/profiles/import', {
-      body: { engineId: 'nova.engine-headless-lora', profile: heavyProfile },
+      body: { engineId: 'stelaxis.engine-headless-lora', profile: heavyProfile },
     });
     expect(imp.status).toBe(200);
 
     const heavyT4 = applyProfileDefaultsRespectingDirty(
       createDefaultWizardState({ datasetId: 't4_ds', hardware: 'T4' }),
-      { ...imp.body.profile, engineId: 'nova.engine-headless-lora' },
+      { ...imp.body.profile, engineId: 'stelaxis.engine-headless-lora' },
     );
     const estHeavy = await world.invokeTrainer<EstimateResponse>('POST', '/estimate', {
       body: buildEstimateRequest(heavyT4),
@@ -1684,7 +1686,7 @@ describe('P08 real multi-plugin integration: quantization, low-VRAM hard error &
       ...applyProfileDefaultsRespectingDirty(
         createDefaultWizardState({
           datasetId: 'hero_ds',
-          datasetProviderId: 'nova.dataset-studio',
+          datasetProviderId: 'stelaxis.dataset-studio',
           jobName: 'my_hero_lora',
           triggerWord: 'sks_hero',
           hardware: 'L4',
@@ -1827,13 +1829,13 @@ describe('P08 real multi-plugin integration: quantization, low-VRAM hard error &
       { name: 'c.txt', content: 'sks_custom' },
     ]);
     const cat = await world.invokeTrainer<CatalogResponse>('GET', '/catalog');
-    const customEngine = cat.body.engines.find((e) => e.id === 'nova.engine-custom-script')!;
+    const customEngine = cat.body.engines.find((e) => e.id === 'stelaxis.engine-custom-script')!;
     const recipe = customEngine.recipes[0]!;
 
     const baseCustom = applyRecipeDefaultsRespectingDirty(
       createDefaultWizardState({
         datasetId: 'custom_ds',
-        datasetProviderId: 'nova.dataset-studio',
+        datasetProviderId: 'stelaxis.dataset-studio',
         jobName: 'custom_script_run',
         triggerWord: 'sks_custom',
         hardware: 'L4',
@@ -2006,7 +2008,7 @@ describe('P08 real multi-plugin integration: G4 protection, cancel ignoreCancel,
     const saved = await world.invokeTrainer<{ ok: boolean; preset: UserTrainingPreset }>('POST', '/presets', {
       body: {
         name: 'L4 Anima Fast FP8',
-        engineId: 'nova.engine-headless-lora',
+        engineId: 'stelaxis.engine-headless-lora',
         profileId: 'anima',
         hardware: 'L4',
         config: extractPresetConfig(state),
@@ -2044,7 +2046,7 @@ describe('P08 real multi-plugin integration: G4 protection, cancel ignoreCancel,
     const blockedSave = await world.invokeTrainer('POST', '/presets', {
       body: {
         name: 'Should Not Clobber',
-        engineId: 'nova.engine-headless-lora',
+        engineId: 'stelaxis.engine-headless-lora',
         profileId: 'anima',
         config: { steps: 500 },
       },
@@ -2058,7 +2060,7 @@ describe('P08 real multi-plugin integration: G4 protection, cancel ignoreCancel,
       body: {
         id: 'recovered-preset',
         name: 'Recovered Preset',
-        engineId: 'nova.engine-headless-lora',
+        engineId: 'stelaxis.engine-headless-lora',
         profileId: 'anima',
         config: { steps: 1000 },
       },
@@ -2091,7 +2093,7 @@ describe('P08-0027 regression: real compiled YAML & _run_train.sh parity for gra
     const base = applyProfileDefaultsRespectingDirty(
       createDefaultWizardState({
         datasetId: 'gc_ds',
-        datasetProviderId: 'nova.dataset-studio',
+        datasetProviderId: 'stelaxis.dataset-studio',
         jobName: 'gc_parity',
         triggerWord: 'sks_gc',
         hardware: 'L4',
@@ -2150,7 +2152,7 @@ describe('P08-0027 regression: real compiled YAML & _run_train.sh parity for gra
     world.compute.resetCounters();
     const estOmitted = await world.invokeTrainer<EstimateResponse>('POST', '/estimate', {
       body: {
-        engineId: 'nova.engine-headless-lora',
+        engineId: 'stelaxis.engine-headless-lora',
         profileId: 'anima',
         hardware: 'L4',
         config: { quantizeMode: 'qfloat8' },
@@ -2214,7 +2216,7 @@ describe('P08-0027 regression: real compiled YAML & _run_train.sh parity for gra
     const base = applyProfileDefaultsRespectingDirty(
       createDefaultWizardState({
         datasetId: 'seed_ds',
-        datasetProviderId: 'nova.dataset-studio',
+        datasetProviderId: 'stelaxis.dataset-studio',
         jobName: 'seed_test',
         triggerWord: 'sks_seed',
         hardware: 'L4',
@@ -2320,7 +2322,7 @@ describe('P08-0027 regression: real compiled YAML & _run_train.sh parity for gra
     for (const badSeed of [-1, 1.5, 2_147_483_648, 'abc', '   ']) {
       const estBad = await world.invokeTrainer<EstimateResponse>('POST', '/estimate', {
         body: {
-          engineId: 'nova.engine-headless-lora',
+          engineId: 'stelaxis.engine-headless-lora',
           profileId: 'anima',
           hardware: 'L4',
           config: { seed: badSeed },
@@ -2437,15 +2439,15 @@ describe('P08-0027 regression: real compiled YAML & _run_train.sh parity for gra
     };
 
     const imp = await world.invokeTrainer<{ ok: boolean; profile: ModelProfile }>('POST', '/profiles/import', {
-      body: { engineId: 'nova.engine-headless-lora', profile: restrictedProfile },
+      body: { engineId: 'stelaxis.engine-headless-lora', profile: restrictedProfile },
     });
     expect(imp.status).toBe(200);
-    const imported = { ...imp.body.profile, engineId: 'nova.engine-headless-lora' };
+    const imported = { ...imp.body.profile, engineId: 'stelaxis.engine-headless-lora' };
 
     const validRestricted = applyProfileDefaultsRespectingDirty(
       createDefaultWizardState({
         datasetId: 'cap_ds',
-        datasetProviderId: 'nova.dataset-studio',
+        datasetProviderId: 'stelaxis.dataset-studio',
         jobName: 'restricted_ok',
         hardware: 'L4',
       }),
@@ -2599,10 +2601,10 @@ describe('P08-0027 regression: real compiled YAML & _run_train.sh parity for gra
       conflictRules: [],
     };
     const imp = await world.invokeTrainer<{ ok: boolean; profile: ModelProfile }>('POST', '/profiles/import', {
-      body: { engineId: 'nova.engine-headless-lora', profile: restrictedProfile },
+      body: { engineId: 'stelaxis.engine-headless-lora', profile: restrictedProfile },
     });
     expect(imp.status).toBe(200);
-    const targetProfile = { ...imp.body.profile, engineId: 'nova.engine-headless-lora' };
+    const targetProfile = { ...imp.body.profile, engineId: 'stelaxis.engine-headless-lora' };
 
     // 1. Switch profile from Anima to restricted target: keep non-conflicting dirty fields (incl. seed: 0), reset unsupported caps
     const dirtySet = new Set([
@@ -2613,7 +2615,7 @@ describe('P08-0027 regression: real compiled YAML & _run_train.sh parity for gra
       ...applyProfileDefaultsRespectingDirty(
         createDefaultWizardState({
           datasetId: 'reuse_ds',
-          datasetProviderId: 'nova.dataset-studio',
+          datasetProviderId: 'stelaxis.dataset-studio',
           jobName: 'keep_dirty_job',
           triggerWord: 'sks_dirty',
           hardware: 'L4',
@@ -2662,7 +2664,7 @@ describe('P08-0027 regression: real compiled YAML & _run_train.sh parity for gra
     const animaReuseT4 = applyProfileDefaultsRespectingDirty(
       createDefaultWizardState({
         datasetId: 'reuse_ds',
-        datasetProviderId: 'nova.dataset-studio',
+        datasetProviderId: 'stelaxis.dataset-studio',
         jobName: 'reuse_t4_blocked',
         hardware: 'A100',
         reuseSession: 'live-t4-sess',
@@ -2681,7 +2683,7 @@ describe('P08-0027 regression: real compiled YAML & _run_train.sh parity for gra
       ...applyProfileDefaultsRespectingDirty(
         createDefaultWizardState({
           datasetId: 'reuse_ds',
-          datasetProviderId: 'nova.dataset-studio',
+          datasetProviderId: 'stelaxis.dataset-studio',
           jobName: 'reuse_l4_ok',
           hardware: 'L4',
           reuseSession: 'live-l4-sess',
@@ -2776,16 +2778,16 @@ describe('P08-0027 regression: real compiled YAML & _run_train.sh parity for gra
       conflictRules: [],
     };
     const imp = await world.invokeTrainer<{ ok: boolean; profile: ModelProfile }>('POST', '/profiles/import', {
-      body: { engineId: 'nova.engine-headless-lora', profile: noCapProfile },
+      body: { engineId: 'stelaxis.engine-headless-lora', profile: noCapProfile },
     });
     expect(imp.status).toBe(200);
-    const restricted = { ...imp.body.profile, engineId: 'nova.engine-headless-lora' };
+    const restricted = { ...imp.body.profile, engineId: 'stelaxis.engine-headless-lora' };
 
     const validRestrictedReq = buildStartTrainRequest(
       applyProfileDefaultsRespectingDirty(
         createDefaultWizardState({
           datasetId: 'bypass_ds',
-          datasetProviderId: 'nova.dataset-studio',
+          datasetProviderId: 'stelaxis.dataset-studio',
           jobName: 'bypass_probe',
           hardware: 'L4',
         }),
@@ -2797,7 +2799,7 @@ describe('P08-0027 regression: real compiled YAML & _run_train.sh parity for gra
       applyProfileDefaultsRespectingDirty(
         createDefaultWizardState({
           datasetId: 'bypass_ds',
-          datasetProviderId: 'nova.dataset-studio',
+          datasetProviderId: 'stelaxis.dataset-studio',
           jobName: 'bypass_anima',
           hardware: 'L4',
         }),
@@ -2825,7 +2827,7 @@ describe('P08-0027 regression: real compiled YAML & _run_train.sh parity for gra
       ['qtype number', { qtype: 456 }],
     ] as Array<[string, Record<string, unknown>]>) {
       const est = await world.invokeTrainer<EstimateResponse>('POST', '/estimate', {
-        body: { engineId: 'nova.engine-headless-lora', profileId: 'anima', hardware: 'L4', config: cfg },
+        body: { engineId: 'stelaxis.engine-headless-lora', profileId: 'anima', hardware: 'L4', config: cfg },
       });
       expect(est.status, label).toBe(200);
       expect(
@@ -2852,7 +2854,7 @@ describe('P08-0027 regression: real compiled YAML & _run_train.sh parity for gra
       ['modelNameOrPath non-string', { modelNameOrPath: 999 }, 'invalid-model-path'],
     ] as Array<[string, Record<string, unknown>, string]>) {
       const est = await world.invokeTrainer<EstimateResponse>('POST', '/estimate', {
-        body: { engineId: 'nova.engine-headless-lora', profileId: 'anima', hardware: 'L4', config: cfg },
+        body: { engineId: 'stelaxis.engine-headless-lora', profileId: 'anima', hardware: 'L4', config: cfg },
       });
       expect(est.status, label).toBe(200);
       expect(
@@ -2911,7 +2913,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     return {
       ok: true,
       exitCode: 0,
-      stdout: `NOVA_POLL:${JSON.stringify({ partial: false, ...opts })}`,
+      stdout: `STELAXIS_POLL:${JSON.stringify({ partial: false, ...opts })}`,
       stderr: '',
     };
   }
@@ -2959,7 +2961,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     ]);
     const cat = await world.invokeTrainer<CatalogResponse>('GET', '/catalog');
     const anima = cat.body.profiles.find((p) => p.id === 'anima')!;
-    const customEngine = cat.body.engines.find((e) => e.id === 'nova.engine-custom-script')!;
+    const customEngine = cat.body.engines.find((e) => e.id === 'stelaxis.engine-custom-script')!;
     const customRecipe = customEngine.recipes[0]!;
 
     // 1. Real engine-headless-lora: 260 steps -> capped at 200 (61..260), vramUsedGb pass-through,
@@ -2982,7 +2984,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     const sampleDownloads: string[] = [];
     world.compute.setBehavior({
       onExec: (_session, script) => {
-        if (!script.includes('NOVA_POLL:')) return null;
+        if (!script.includes('STELAXIS_POLL:')) return null;
         if (!headlessPolled) {
           headlessPolled = true;
           const bytes = Buffer.byteLength(headlessLines, 'utf8');
@@ -3010,7 +3012,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     const headlessState = applyProfileDefaultsRespectingDirty(
       createDefaultWizardState({
         datasetId: 'p09_tel_ds',
-        datasetProviderId: 'nova.dataset-studio',
+        datasetProviderId: 'stelaxis.dataset-studio',
         jobName: 'p09_headless_tel',
         triggerWord: 'sks_tel',
         hardware: 'L4',
@@ -3038,7 +3040,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     expect(hMetrics.speedText).toBe('6.2s/it');
 
     const ckptEvents = world.emittedEvents.filter(
-      (e): e is Extract<NovaEvent, { type: 'train.checkpoint.saved' }> =>
+      (e): e is Extract<StelaxisEvent, { type: 'train.checkpoint.saved' }> =>
         e.type === 'train.checkpoint.saved' && e.runId === doneHeadless.id,
     );
     expect(ckptEvents).toHaveLength(1);
@@ -3047,7 +3049,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     expect(fs.existsSync(ckptEvents[0]!.syncedLocalPath!)).toBe(true);
 
     const sampleEvents = world.emittedEvents.filter(
-      (e): e is Extract<NovaEvent, { type: 'train.sample.ready' }> =>
+      (e): e is Extract<StelaxisEvent, { type: 'train.sample.ready' }> =>
         e.type === 'train.sample.ready' && e.runId === doneHeadless.id,
     );
     expect(sampleEvents).toHaveLength(1);
@@ -3063,23 +3065,23 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     expect(storedPreviewFiles[0]).not.toContain('.tmp-');
 
     const deliveredEvents = world.emittedEvents.filter(
-      (e): e is Extract<NovaEvent, { type: 'train.artifact.delivered' }> =>
+      (e): e is Extract<StelaxisEvent, { type: 'train.artifact.delivered' }> =>
         e.type === 'train.artifact.delivered' && e.runId === doneHeadless.id,
     );
     expect(deliveredEvents).toHaveLength(0);
 
-    // 2. Real engine-custom-script: __NOVA_TELEMETRY__ JSONL + regex fallback + event dedupe
+    // 2. Real engine-custom-script: __STELAXIS_TELEMETRY__ JSONL + regex fallback + event dedupe
     world.compute.resetCounters();
     world.clearEmittedEvents();
     const customChunk = [
-      `__NOVA_TELEMETRY__ ${JSON.stringify({ step: 10, totalSteps: 20, loss: 0.25, lr: 0.0002, vramUsedGb: 15.2, speedText: '3.1s/it', checkpointPath: '/content/custom/ckpt_10.safetensors', samplePath: '/content/custom/sample_10.png' })}`,
-      `__NOVA_TELEMETRY__ ${JSON.stringify({ step: 10, totalSteps: 20, loss: 0.25, checkpointPath: '/content/custom/ckpt_10.safetensors', samplePath: '/content/custom/sample_10.png' })}`,
+      `__STELAXIS_TELEMETRY__ ${JSON.stringify({ step: 10, totalSteps: 20, loss: 0.25, lr: 0.0002, vramUsedGb: 15.2, speedText: '3.1s/it', checkpointPath: '/content/custom/ckpt_10.safetensors', samplePath: '/content/custom/sample_10.png' })}`,
+      `__STELAXIS_TELEMETRY__ ${JSON.stringify({ step: 10, totalSteps: 20, loss: 0.25, checkpointPath: '/content/custom/ckpt_10.safetensors', samplePath: '/content/custom/sample_10.png' })}`,
       'step 12/20 loss=0.19',
     ].join('\n') + '\n';
     let customPolled = false;
     world.compute.setBehavior({
       onExec: (_session, script) => {
-        if (!script.includes('NOVA_POLL:')) return null;
+        if (!script.includes('STELAXIS_POLL:')) return null;
         if (!customPolled) {
           customPolled = true;
           const runLog = JSON.parse(script.match(/^log_p = (".+")$/m)?.[1] ?? '""') as string;
@@ -3105,7 +3107,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     const customState = applyRecipeDefaultsRespectingDirty(
       createDefaultWizardState({
         datasetId: 'p09_tel_ds',
-        datasetProviderId: 'nova.dataset-studio',
+        datasetProviderId: 'stelaxis.dataset-studio',
         jobName: 'p09_custom_tel',
         triggerWord: 'sks_tel',
         hardware: 'L4',
@@ -3146,12 +3148,12 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     const priorHistory = Array.from({ length: 50 }, (_, i) => ({ step: i + 1, loss: 0.4 - i * 0.002, ts: 1000 + i }));
     const interruptedRun = world.runs.createRun({
       id: 'run-reattach-zero-byte',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'reattach_zero_byte',
       status: 'running',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: reattachSession,
       remoteRunDir: '/content/runs/run-reattach-zero-byte',
       config: { jobName: 'reattach_zero_byte', profileId: 'anima', hardware: 'L4' },
@@ -3164,7 +3166,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
       liveSessions: [reattachSession],
       onExec: (_session, script) => {
         if (script.includes('test -f')) return { ok: true, exitCode: 0, stdout: '', stderr: '' };
-        if (script.includes('NOVA_POLL:') && !reattachPolled) {
+        if (script.includes('STELAXIS_POLL:') && !reattachPolled) {
           reattachPolled = true;
           const bytes = Buffer.byteLength(tailChunk, 'utf8');
           return makePollOutput({ offset: bytes, size: bytes, alive: false, rc: 0, chunk: tailChunk });
@@ -3198,7 +3200,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     ]);
     const cat = await world.invokeTrainer<CatalogResponse>('GET', '/catalog');
     const anima = cat.body.profiles.find((p) => p.id === 'anima')!;
-    const customEngine = cat.body.engines.find((e) => e.id === 'nova.engine-custom-script')!;
+    const customEngine = cat.body.engines.find((e) => e.id === 'stelaxis.engine-custom-script')!;
     const customRecipe = customEngine.recipes[0]!;
 
     // 1. Active running headless-lora (supportsMidSampling: true)
@@ -3208,7 +3210,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     world.compute.setBehavior({
       holdPollUntilAbort: true,
       onExec: async (_session, script) => {
-        if (script.includes('NOVA_SAMPLE_REQUESTED')) {
+        if (script.includes('STELAXIS_SAMPLE_REQUESTED')) {
           if (blockNextSampleExec) {
             blockNextSampleExec = false;
             await new Promise<void>((resolve) => { sampleGate.release = resolve; });
@@ -3216,7 +3218,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
           return {
             ok: true,
             exitCode: 0,
-            stdout: '[+] NOVA_SAMPLE_REQUESTED\nSaved sample /content/runs/live/ondemand_001.png\n',
+            stdout: '[+] STELAXIS_SAMPLE_REQUESTED\nSaved sample /content/runs/live/ondemand_001.png\n',
             stderr: '',
           };
         }
@@ -3232,7 +3234,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
         applyProfileDefaultsRespectingDirty(
           createDefaultWizardState({
             datasetId: 'p09_sample_ds',
-            datasetProviderId: 'nova.dataset-studio',
+            datasetProviderId: 'stelaxis.dataset-studio',
             jobName: 'sample_now_ok',
             hardware: 'L4',
           }),
@@ -3297,7 +3299,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
         applyRecipeDefaultsRespectingDirty(
           createDefaultWizardState({
             datasetId: 'p09_sample_ds',
-            datasetProviderId: 'nova.dataset-studio',
+            datasetProviderId: 'stelaxis.dataset-studio',
             jobName: 'sample_now_custom',
             hardware: 'L4',
           }),
@@ -3320,7 +3322,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     // 3. Profile with supportsMidSampling: false on engine-headless-lora -> 400
     const restricted = createRestrictedNoMidNoResumeProfile(anima, 'p09-no-midsample');
     const imp = await world.invokeTrainer<{ ok: boolean; profile: ModelProfile }>('POST', '/profiles/import', {
-      body: { engineId: 'nova.engine-headless-lora', profile: restricted },
+      body: { engineId: 'stelaxis.engine-headless-lora', profile: restricted },
     });
     expect(imp.status).toBe(200);
     world.compute.resetCounters();
@@ -3330,11 +3332,11 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
         applyProfileDefaultsRespectingDirty(
           createDefaultWizardState({
             datasetId: 'p09_sample_ds',
-            datasetProviderId: 'nova.dataset-studio',
+            datasetProviderId: 'stelaxis.dataset-studio',
             jobName: 'sample_now_disabled_cap',
             hardware: 'L4',
           }),
-          { ...imp.body.profile, engineId: 'nova.engine-headless-lora' },
+          { ...imp.body.profile, engineId: 'stelaxis.engine-headless-lora' },
           ['jobName'],
         ),
       ),
@@ -3354,12 +3356,12 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     const world = await createRealPluginWorld();
     const runA = world.runs.createRun({
       id: 'run-sample-a',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'sample_a',
       status: 'running',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: null,
       config: {},
       metrics: {},
@@ -3367,12 +3369,12 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     });
     const runB = world.runs.createRun({
       id: 'run-sample-b',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'sample_b',
       status: 'running',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: null,
       config: {},
       metrics: {},
@@ -3380,12 +3382,12 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     });
     const runJunction = world.runs.createRun({
       id: 'run-sample-junction',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'sample_junction',
       status: 'running',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: null,
       config: {},
       metrics: {},
@@ -3393,7 +3395,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     });
     const foreignRun = world.runs.createRun({
       id: 'run-comfy-foreign',
-      pluginId: 'nova.workload-comfyui',
+      pluginId: 'stelaxis.workload-comfyui',
       kind: 'comfyui',
       title: 'foreign',
       status: 'running',
@@ -3541,14 +3543,14 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
 
       world.compute.setBehavior({
         onExec: async (_session, script, execOpts) => {
-          if (script.includes('.nova_graceful_stop')) {
+          if (script.includes('.stelaxis_graceful_stop')) {
             expect(execOpts?.ignoreCancel).toBe(true);
             expect(execOpts?.timeoutMs).toBe(120_000);
             gracefulTriggered = true;
             releasePollWait?.();
             return { ok: true, exitCode: 0, stdout: 'saved ckpt', stderr: '' };
           }
-          if (script.includes('NOVA_POLL:')) {
+          if (script.includes('STELAXIS_POLL:')) {
             if (!gracefulTriggered) {
               const line = 'step 40/200 [00:10<00:40, 2.0s/it, loss: 0.123, VRAM: 17.5GB]\n';
               const bytes = Buffer.byteLength(line, 'utf8');
@@ -3575,7 +3577,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
       const state = applyProfileDefaultsRespectingDirty(
         createDefaultWizardState({
           datasetId: 'p09_gstop_ds',
-          datasetProviderId: 'nova.dataset-studio',
+          datasetProviderId: 'stelaxis.dataset-studio',
           jobName: opts.jobName,
           hardware: opts.hardware,
           reuseSession: opts.reuseSession ?? '',
@@ -3602,7 +3604,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
       expect(done.metrics.autoStopped, opts.jobName).toBe(opts.expectedAutoStopped);
       expect(world.compute.releaseCalls, opts.jobName).toBe(opts.expectedReleaseCalls);
       const delivered = world.emittedEvents.filter(
-        (e): e is Extract<NovaEvent, { type: 'train.artifact.delivered' }> =>
+        (e): e is Extract<StelaxisEvent, { type: 'train.artifact.delivered' }> =>
           e.type === 'train.artifact.delivered' && e.runId === done.id,
       );
       expect(delivered, opts.jobName).toHaveLength(1);
@@ -3666,7 +3668,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
           applyProfileDefaultsRespectingDirty(
             createDefaultWizardState({
               datasetId: 'p09_gs_fail_ds',
-              datasetProviderId: 'nova.dataset-studio',
+              datasetProviderId: 'stelaxis.dataset-studio',
               jobName,
               hardware: 'L4',
               autoStopOnFinish: true,
@@ -3719,7 +3721,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
           recipeId: 'no-gs-recipe',
           profileId: 'no-gs-recipe',
           datasetId: 'p09_gs_fail_ds',
-          datasetProviderId: 'nova.dataset-studio',
+          datasetProviderId: 'stelaxis.dataset-studio',
           jobName: 'gs_unsupported_engine',
           hardware: 'L4',
           quantizeMode: 'none',
@@ -3744,7 +3746,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     world.compute.setBehavior({
       holdPollUntilAbort: true,
       onExec: async (_session, script) => {
-        if (script.includes('.nova_graceful_stop')) {
+        if (script.includes('.stelaxis_graceful_stop')) {
           const err = new Error('graceful stop timed out');
           err.name = 'TimeoutError';
           throw err;
@@ -3767,7 +3769,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     world.compute.setBehavior({
       holdPollUntilAbort: true,
       onExec: async (_session, script) => {
-        if (script.includes('.nova_graceful_stop')) {
+        if (script.includes('.stelaxis_graceful_stop')) {
           return { ok: false, exitCode: 1, stdout: '', stderr: 'disk full', error: 'disk full' };
         }
         return null;
@@ -3789,11 +3791,11 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
       holdPollUntilAbort: false,
       downloadError: 'network reset during recovery',
       onExec: async (_session, script) => {
-        if (script.includes('.nova_graceful_stop')) {
+        if (script.includes('.stelaxis_graceful_stop')) {
           gs3Done = true;
           return { ok: true, exitCode: 0, stdout: '', stderr: '' };
         }
-        if (script.includes('NOVA_POLL:')) {
+        if (script.includes('STELAXIS_POLL:')) {
           return gs3Done
             ? makePollOutput({ offset: 32, size: 32, alive: false, rc: 0, chunk: 'step 10/100 loss=0.2\n' })
             : makePollOutput({ offset: 0, size: 0, alive: true, rc: null, chunk: '' });
@@ -3817,11 +3819,11 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     world.compute.setBehavior({
       downloadError: undefined,
       onExec: async (_session, script) => {
-        if (script.includes('.nova_graceful_stop')) {
+        if (script.includes('.stelaxis_graceful_stop')) {
           gs4Done = true;
           return { ok: true, exitCode: 0, stdout: '', stderr: '' };
         }
-        if (script.includes('NOVA_POLL:')) {
+        if (script.includes('STELAXIS_POLL:')) {
           return gs4Done
             ? makePollOutput({ offset: 32, size: 32, alive: false, rc: 0, chunk: 'step 10/100 loss=0.2\n' })
             : makePollOutput({ offset: 0, size: 0, alive: true, rc: null, chunk: '' });
@@ -3854,12 +3856,12 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
         return { downloadedBytes: 96, fileCount: 1 };
       },
       onExec: async (_session, script) => {
-        if (script.includes('.nova_graceful_stop')) {
+        if (script.includes('.stelaxis_graceful_stop')) {
           await new Promise<void>((resolve) => { gsGate.release = resolve; });
           gs5Done = true;
           return { ok: true, exitCode: 0, stdout: '', stderr: '' };
         }
-        if (script.includes('NOVA_POLL:')) {
+        if (script.includes('STELAXIS_POLL:')) {
           return gs5Done
             ? makePollOutput({ offset: 32, size: 32, alive: false, rc: 0, chunk: 'step 15/100 loss=0.18\n' })
             : makePollOutput({ offset: 0, size: 0, alive: true, rc: null, chunk: '' });
@@ -3892,7 +3894,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
           applyProfileDefaultsRespectingDirty(
             createDefaultWizardState({
               datasetId: 'p09_gs_fail_ds',
-              datasetProviderId: 'nova.dataset-studio',
+              datasetProviderId: 'stelaxis.dataset-studio',
               jobName,
               hardware,
               reuseSession,
@@ -3936,7 +3938,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
       ...applyProfileDefaultsRespectingDirty(
         createDefaultWizardState({
           datasetId: 'p09_hist_ds',
-          datasetProviderId: 'nova.dataset-studio',
+          datasetProviderId: 'stelaxis.dataset-studio',
           jobName: 'hist_fidelity_job',
           triggerWord: 'sks_hist',
           hardware: 'L4',
@@ -4047,7 +4049,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     // Profile with supportsResume: false -> POST /runs/:id/resume returns 400 even with valid non-empty checkpoint
     const noResumeProfile = createRestrictedNoMidNoResumeProfile(anima, 'p09-no-resume');
     const impNoRes = await world.invokeTrainer<{ ok: boolean; profile: ModelProfile }>('POST', '/profiles/import', {
-      body: { engineId: 'nova.engine-headless-lora', profile: noResumeProfile },
+      body: { engineId: 'stelaxis.engine-headless-lora', profile: noResumeProfile },
     });
     expect(impNoRes.status).toBe(200);
     const noResStart = await world.invokeTrainer<{ ok: boolean; run: RunRecord }>('POST', '/start', {
@@ -4055,11 +4057,11 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
         applyProfileDefaultsRespectingDirty(
           createDefaultWizardState({
             datasetId: 'p09_hist_ds',
-            datasetProviderId: 'nova.dataset-studio',
+            datasetProviderId: 'stelaxis.dataset-studio',
             jobName: 'no_resume_job',
             hardware: 'L4',
           }),
-          { ...impNoRes.body.profile, engineId: 'nova.engine-headless-lora' },
+          { ...impNoRes.body.profile, engineId: 'stelaxis.engine-headless-lora' },
           ['jobName'],
         ),
       ),
@@ -4095,12 +4097,12 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
     const now = Date.now();
     return {
       id: 'run-ui-1',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'cyber_lora_ui',
       status: 'running',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: {
         id: 'sess-ui-1',
         name: 'gpu-l4-ui',
@@ -4168,23 +4170,23 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
       id: 'run-iso-a',
       metrics: {
         samples: [
-          { step: 500, promptIndex: 0, remotePath: '/r/s500_0.png', localPreviewPath: '/api/plugins/nova.trainer-studio/runs/run-iso-a/samples/s500_0.png', createdAt: 20 },
-          { step: 250, promptIndex: 1, remotePath: '/r/s250_1.png', localPreviewPath: '/api/plugins/nova.trainer-studio/runs/run-iso-a/samples/s250_1.png', createdAt: 11 },
-          { step: 250, promptIndex: 0, remotePath: '/r/s250_0.png', localPreviewPath: '/api/plugins/nova.trainer-studio/runs/run-iso-a/samples/s250_0.png', createdAt: 10 },
-          { step: 250, promptIndex: 0, remotePath: '/r/s250_0.png', localPreviewPath: '/api/plugins/nova.trainer-studio/runs/run-iso-a/samples/s250_0.png', createdAt: 10 },
+          { step: 500, promptIndex: 0, remotePath: '/r/s500_0.png', localPreviewPath: '/api/plugins/stelaxis.trainer-studio/runs/run-iso-a/samples/s500_0.png', createdAt: 20 },
+          { step: 250, promptIndex: 1, remotePath: '/r/s250_1.png', localPreviewPath: '/api/plugins/stelaxis.trainer-studio/runs/run-iso-a/samples/s250_1.png', createdAt: 11 },
+          { step: 250, promptIndex: 0, remotePath: '/r/s250_0.png', localPreviewPath: '/api/plugins/stelaxis.trainer-studio/runs/run-iso-a/samples/s250_0.png', createdAt: 10 },
+          { step: 250, promptIndex: 0, remotePath: '/r/s250_0.png', localPreviewPath: '/api/plugins/stelaxis.trainer-studio/runs/run-iso-a/samples/s250_0.png', createdAt: 10 },
         ],
       },
     });
     const runB = makeSampleRun({ id: 'run-iso-b', metrics: { samples: [] } });
-    const samplesA = extractRunSamples(runA, '', 'nova.trainer-studio');
-    const samplesB = extractRunSamples(runB, '', 'nova.trainer-studio');
+    const samplesA = extractRunSamples(runA, '', 'stelaxis.trainer-studio');
+    const samplesB = extractRunSamples(runB, '', 'stelaxis.trainer-studio');
     expect(samplesA).toHaveLength(3);
     expect(samplesB).toHaveLength(0);
     const dedupedA = appendSampleFromEvent(
       samplesA,
-      { runId: 'run-iso-a', step: 250, previewUrl: '/api/plugins/nova.trainer-studio/runs/run-iso-a/samples/s250_0.png' },
+      { runId: 'run-iso-a', step: 250, previewUrl: '/api/plugins/stelaxis.trainer-studio/runs/run-iso-a/samples/s250_0.png' },
       '',
-      'nova.trainer-studio',
+      'stelaxis.trainer-studio',
     );
     expect(dedupedA).toHaveLength(3);
     const groupsA = groupSamplesByStep(dedupedA);
@@ -4193,7 +4195,7 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
     // applyRunConfigToWizardState preserves seed: 0 and all explicit false toggles verbatim
     const rawConfig: Record<string, unknown> = {
       datasetId: 'ds-fidelity',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       profileId: 'anima',
       jobName: 'fidelity_repro',
       triggerWord: 'sks_fid',
@@ -4251,7 +4253,7 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
         step: 250,
         promptIndex: 0,
         file: 's250_0.png',
-        url: `/api/plugins/nova.trainer-studio/runs/${run.id}/samples/s250_0.png`,
+        url: `/api/plugins/stelaxis.trainer-studio/runs/${run.id}/samples/s250_0.png`,
         remotePath: '/r/s250_0.png',
         createdAt: 10,
       },
@@ -4261,7 +4263,7 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
         step: 500,
         promptIndex: 0,
         file: 's500_0.png',
-        url: `/api/plugins/nova.trainer-studio/runs/${run.id}/samples/s500_0.png`,
+        url: `/api/plugins/stelaxis.trainer-studio/runs/${run.id}/samples/s500_0.png`,
         remotePath: '/r/s500_0.png',
         createdAt: 20,
       },
@@ -4362,7 +4364,7 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
     );
     expect(galleryHtml).toContain('Step 250');
     expect(galleryHtml).toContain('Step 500');
-    expect(galleryHtml).toContain(`/api/plugins/nova.trainer-studio/runs/${run.id}/samples/s250_0.png`);
+    expect(galleryHtml).toContain(`/api/plugins/stelaxis.trainer-studio/runs/${run.id}/samples/s250_0.png`);
     expect(galleryHtml).toContain('当前引擎或模型不支持中途采样');
 
     // 4. RunHistoryDrawer shows selected run switch state, reproduce button, and enabled vs blocked resume buttons
@@ -4440,7 +4442,7 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
     const validPng = createValidPngBuffer(128, 128);
     world.compute.setBehavior({
       onExec: (_session, script) => {
-        if (script.includes('NOVA_POLL:') && !polledRace) {
+        if (script.includes('STELAXIS_POLL:') && !polledRace) {
           polledRace = true;
           const runLog = JSON.parse(script.match(/^log_p = (".+")$/m)?.[1] ?? '""') as string;
           const chunk = 'step 20/20 [00:05<00:00, 1.0s/it, loss: 0.08]\nSaved sample ' + path.posix.dirname(runLog) + '/output/s20.png\n';
@@ -4448,7 +4450,7 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
           return {
             ok: true,
             exitCode: 0,
-            stdout: `NOVA_POLL:${JSON.stringify({ offset: bytes, size: bytes, alive: false, rc: 0, chunk, partial: false })}`,
+            stdout: `STELAXIS_POLL:${JSON.stringify({ offset: bytes, size: bytes, alive: false, rc: 0, chunk, partial: false })}`,
             stderr: '',
           };
         }
@@ -4470,7 +4472,7 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
         applyProfileDefaultsRespectingDirty(
           createDefaultWizardState({
             datasetId: 'p09_audit_ds',
-            datasetProviderId: 'nova.dataset-studio',
+            datasetProviderId: 'stelaxis.dataset-studio',
             jobName: 'audit_pending_sample_race',
             hardware: 'L4',
             autoStopOnFinish: true,
@@ -4490,7 +4492,7 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
     });
     expect(lateGs.status).toBe(409);
     expect(lateSample.status).toBe(409);
-    expect(world.compute.execCalls.some((c) => c.script.includes('.nova_graceful_stop'))).toBe(false);
+    expect(world.compute.execCalls.some((c) => c.script.includes('.stelaxis_graceful_stop'))).toBe(false);
     sampleDlGate.release?.();
     const raceDone = await world.waitForRunTerminal(raceStart.body.run.id);
     expect(raceDone.status).toBe('completed');
@@ -4501,10 +4503,10 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
     world.compute.setBehavior({
       onDownloadFile: undefined,
       onExec: async (_session, script, execOpts) => {
-        if (script.includes('.nova_graceful_stop')) {
+        if (script.includes('.stelaxis_graceful_stop')) {
           return { ok: false, exitCode: 1, stdout: '', stderr: 'save_ckpt_failed', error: 'save_ckpt_failed' };
         }
-        if (script.includes('NOVA_POLL:')) {
+        if (script.includes('STELAXIS_POLL:')) {
           return await new Promise<ExecResult>((_resolve, reject) => {
             const failAbort = () => {
               const err = new Error('The operation was aborted');
@@ -4523,7 +4525,7 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
         applyProfileDefaultsRespectingDirty(
           createDefaultWizardState({
             datasetId: 'p09_audit_ds',
-            datasetProviderId: 'nova.dataset-studio',
+            datasetProviderId: 'stelaxis.dataset-studio',
             jobName: 'audit_abort_msg_keep',
             hardware: 'L4',
             autoStopOnFinish: true,
@@ -4572,7 +4574,7 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
           applyProfileDefaultsRespectingDirty(
             createDefaultWizardState({
               datasetId: 'p09_audit_ds',
-              datasetProviderId: 'nova.dataset-studio',
+              datasetProviderId: 'stelaxis.dataset-studio',
               jobName: 'audit_bad_resume',
               hardware: 'L4',
               resumeCheckpointPath: badPath,
@@ -4592,7 +4594,7 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
         applyProfileDefaultsRespectingDirty(
           createDefaultWizardState({
             datasetId: 'p09_audit_ds',
-            datasetProviderId: 'nova.dataset-studio',
+            datasetProviderId: 'stelaxis.dataset-studio',
             jobName: 'audit_good_resume',
             hardware: 'L4',
             resumeCheckpointPath: validCkpt,
@@ -4671,12 +4673,12 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
 
     try {
       const { useTrainerMonitor } = await import('../src/ui/useTrainerMonitor.js');
-      const subscribers = new Set<(ev: NovaEvent) => void>();
+      const subscribers = new Set<(ev: StelaxisEvent) => void>();
       let historyCalls = 0;
       let serverCanResume = false;
       const customRunRunning = makeSampleRun({
         id: 'run-sse-batch-1',
-        engineId: 'nova.engine-custom-script',
+        engineId: 'stelaxis.engine-custom-script',
         status: 'running',
       });
       const customRunFailed: RunRecord = {
@@ -4730,7 +4732,7 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
         effectCursor = 0;
         return useTrainerMonitor({
           host: mockHost,
-          pluginId: 'nova.trainer-studio',
+          pluginId: 'stelaxis.trainer-studio',
           catalog: cat.body,
           hasUrlDataset: false,
           onSwitchToRunView,
@@ -4770,7 +4772,7 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
           type: 'train.sample.ready',
           runId: 'run-other-isolated',
           step: 100,
-          previewUrl: '/api/plugins/nova.trainer-studio/runs/run-other-isolated/samples/other.png',
+          previewUrl: '/api/plugins/stelaxis.trainer-studio/runs/run-other-isolated/samples/other.png',
         });
       }
       hook = renderHook();
@@ -4795,7 +4797,7 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
   }): ExecResult => ({
     ok: true,
     exitCode: 0,
-    stdout: `NOVA_POLL:${JSON.stringify(payload)}`,
+    stdout: `STELAXIS_POLL:${JSON.stringify(payload)}`,
     stderr: '',
   });
 
@@ -4829,12 +4831,12 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
 
         const run: RunRecord = {
           id: `run-0029-${name}`,
-          pluginId: 'nova.trainer-studio',
+          pluginId: 'stelaxis.trainer-studio',
           kind: 'train',
           title: name,
           status: 'running',
           providerId: 'mock.compute',
-          engineId: 'nova.engine-headless-lora',
+          engineId: 'stelaxis.engine-headless-lora',
           session: null,
           remoteRunDir: `/mock/runs/${name}`,
           logOffset: 0,
@@ -4891,7 +4893,7 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
             releases += 1;
           },
           extend: async () => ({ ok: true }),
-          exec: async () => opts.driveExecResult ?? { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_EMPTY', stderr: '' },
+          exec: async () => opts.driveExecResult ?? { ok: true, exitCode: 0, stdout: 'STELAXIS_DRIVE_EMPTY', stderr: '' },
           uploadFile: async () => undefined,
           downloadFile: async () => undefined,
           openPortForward: async () => {
@@ -4917,7 +4919,7 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
         };
 
         const ctx = {
-          pluginId: 'nova.trainer-studio',
+          pluginId: 'stelaxis.trainer-studio',
           runs: {
             getRun: () => run,
             appendLog: () => ({
@@ -4942,7 +4944,7 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
             },
           },
           events: {
-            emit: (ev: NovaEvent) => {
+            emit: (ev: StelaxisEvent) => {
               if (ev.type === 'train.artifact.delivered') delivered.push([...ev.loraFiles]);
             },
           },
@@ -5012,27 +5014,27 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
       const driveBadCases = [
         await runFinishProbe('drive-empty', good, {
           useDrive: true,
-          driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_EMPTY\n', stderr: '' },
+          driveExecResult: { ok: true, exitCode: 0, stdout: 'STELAXIS_DRIVE_EMPTY\n', stderr: '' },
         }),
         await runFinishProbe('drive-target-missing', good, {
           useDrive: true,
-          driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_TARGET_EMPTY\n', stderr: '' },
+          driveExecResult: { ok: true, exitCode: 0, stdout: 'STELAXIS_DRIVE_TARGET_EMPTY\n', stderr: '' },
         }),
         await runFinishProbe('drive-log-only', good, {
           useDrive: true,
-          driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_WEIGHTS:metrics.json\nNOVA_DRIVE_SYNCED\n', stderr: '' },
+          driveExecResult: { ok: true, exitCode: 0, stdout: 'STELAXIS_DRIVE_WEIGHTS:metrics.json\nSTELAXIS_DRIVE_SYNCED\n', stderr: '' },
         }),
         await runFinishProbe('drive-silent-zero-no-weights', good, {
           useDrive: true,
-          driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_SYNCED\n', stderr: '' },
+          driveExecResult: { ok: true, exitCode: 0, stdout: 'STELAXIS_DRIVE_SYNCED\n', stderr: '' },
         }),
         await runFinishProbe('drive-graceful-old-step', good, {
           useDrive: true,
-          driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_WEIGHTS:model_100.safetensors\nNOVA_DRIVE_SYNCED\n', stderr: '' },
+          driveExecResult: { ok: true, exitCode: 0, stdout: 'STELAXIS_DRIVE_WEIGHTS:model_100.safetensors\nSTELAXIS_DRIVE_SYNCED\n', stderr: '' },
         }),
         await runFinishProbe('drive-ok-but-local-failed', null, {
           useDrive: true,
-          driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_WEIGHTS:model_300.safetensors\nNOVA_DRIVE_SYNCED\n', stderr: '' },
+          driveExecResult: { ok: true, exitCode: 0, stdout: 'STELAXIS_DRIVE_WEIGHTS:model_300.safetensors\nSTELAXIS_DRIVE_SYNCED\n', stderr: '' },
         }),
       ];
       for (const row of driveBadCases) {
@@ -5045,7 +5047,7 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
       // 2) Both local + Drive current-step weight valid -> succeeds & respects L4 auto-stop vs G4 protection
       const driveOkL4 = await runFinishProbe('drive-ok-l4', good, {
         useDrive: true,
-        driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_WEIGHTS:model_300.safetensors\nNOVA_DRIVE_SYNCED\n', stderr: '' },
+        driveExecResult: { ok: true, exitCode: 0, stdout: 'STELAXIS_DRIVE_WEIGHTS:model_300.safetensors\nSTELAXIS_DRIVE_SYNCED\n', stderr: '' },
       });
       expect(driveOkL4).toMatchObject({ status: 'completed', autoStopped: true, releases: 1 });
       expect(driveOkL4.delivered).toEqual([['model_300.safetensors']]);
@@ -5053,7 +5055,7 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
       const driveOkG4 = await runFinishProbe('drive-ok-g4', good, {
         useDrive: true,
         g4: true,
-        driveExecResult: { ok: true, exitCode: 0, stdout: 'NOVA_DRIVE_WEIGHTS:model_300.safetensors\nNOVA_DRIVE_SYNCED\n', stderr: '' },
+        driveExecResult: { ok: true, exitCode: 0, stdout: 'STELAXIS_DRIVE_WEIGHTS:model_300.safetensors\nSTELAXIS_DRIVE_SYNCED\n', stderr: '' },
       });
       expect(driveOkG4).toMatchObject({ status: 'completed', autoStopped: false, releases: 0 });
       expect(driveOkG4.delivered).toEqual([['model_300.safetensors']]);
@@ -5077,7 +5079,7 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
             applyProfileDefaultsRespectingDirty(
               createDefaultWizardState({
                 datasetId: 'p09_0029_gs_ds',
-                datasetProviderId: 'nova.dataset-studio',
+                datasetProviderId: 'stelaxis.dataset-studio',
                 jobName,
                 hardware: 'L4',
                 autoStopOnFinish: true,
@@ -5088,11 +5090,11 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
           )
         : buildStartTrainRequest(
             createDefaultWizardState({
-              engineId: 'nova.engine-custom-script',
+              engineId: 'stelaxis.engine-custom-script',
               profileId: 'custom-script-default',
               recipeId: 'custom-script-default',
               datasetId: 'p09_0029_gs_ds',
-              datasetProviderId: 'nova.dataset-studio',
+              datasetProviderId: 'stelaxis.dataset-studio',
               jobName,
               hardware: 'L4',
               quantizeMode: 'none',
@@ -5111,13 +5113,13 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
       for (const [label, execRes, expectedHttp, expectedOutcome] of [
         [
           'forced-kill-124',
-          { ok: false, exitCode: 124, stdout: 'NOVA_GRACEFUL_STOP_STATUS=forced_kill\n', stderr: '' },
+          { ok: false, exitCode: 124, stdout: 'STELAXIS_GRACEFUL_STOP_STATUS=forced_kill\n', stderr: '' },
           504,
           'forced_kill',
         ],
         [
           'not-running-2',
-          { ok: false, exitCode: 2, stdout: 'NOVA_GRACEFUL_STOP_STATUS=not_running\n', stderr: '' },
+          { ok: false, exitCode: 2, stdout: 'STELAXIS_GRACEFUL_STOP_STATUS=not_running\n', stderr: '' },
           502,
           'not_running',
         ],
@@ -5127,7 +5129,7 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
         world.compute.setBehavior({
           holdPollUntilAbort: true,
           onExec: async (_session, script) => {
-            if (script.includes('.nova_graceful_stop')) {
+            if (script.includes('.stelaxis_graceful_stop')) {
               return { ...execRes };
             }
             return null;
@@ -5160,11 +5162,11 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
       world.compute.setBehavior({
         holdPollUntilAbort: false,
         onExec: async (_session, script) => {
-          if (script.includes('.nova_graceful_stop')) {
+          if (script.includes('.stelaxis_graceful_stop')) {
             gsCalled = true;
-            return { ok: true, exitCode: 0, stdout: 'NOVA_GRACEFUL_STOP_STATUS=exited_gracefully\n', stderr: '' };
+            return { ok: true, exitCode: 0, stdout: 'STELAXIS_GRACEFUL_STOP_STATUS=exited_gracefully\n', stderr: '' };
           }
-          if (script.includes('NOVA_POLL:')) {
+          if (script.includes('STELAXIS_POLL:')) {
             if (!gsCalled) {
               const line = 'step 120/300 [00:10<00:20, 1.0s/it, loss: 0.14]\n';
               return makePollStdout({ offset: Buffer.byteLength(line, 'utf8'), size: Buffer.byteLength(line, 'utf8'), alive: true, rc: null, chunk: line });
@@ -5202,12 +5204,12 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
       const nullRunDir = path.join(world.rootDir, 'monitor-null-rc-out');
       const nullRun = world.runs.createRun({
         id: 'run-0029-null-rc',
-        pluginId: 'nova.trainer-studio',
+        pluginId: 'stelaxis.trainer-studio',
         kind: 'train',
         title: 'null_rc_graceful',
         status: 'running',
         providerId: 'mock.compute',
-        engineId: 'nova.engine-headless-lora',
+        engineId: 'stelaxis.engine-headless-lora',
         session: { id: 'sess-null-rc', name: 'gpu-null-rc', providerId: 'mock.compute', hardware: 'L4', status: 'running', reused: false },
         remoteRunDir: '/content/runs/run-0029-null-rc',
         config: { jobName: 'null_rc_graceful' },
@@ -5227,7 +5229,7 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
       };
       world.compute.setBehavior({
         onExec: async (_session, script) =>
-          script.includes('NOVA_POLL:')
+          script.includes('STELAXIS_POLL:')
             ? makePollStdout({ offset: 0, size: 0, alive: false, rc: null, chunk: '' })
             : null,
         onDownloadDir: async (_session, _remoteDir, localDir) => {
@@ -5238,14 +5240,14 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
       });
       await monitorRemoteAndFinish({
         ctx: {
-          pluginId: 'nova.trainer-studio',
+          pluginId: 'stelaxis.trainer-studio',
           runs: world.runs,
           events: world.events,
         } as unknown as PluginContext,
         run: nullRun,
         ctrl,
         provider: world.compute.provider,
-        engine: world.registry.getTrainingEngine('nova.engine-headless-lora')!,
+        engine: world.registry.getTrainingEngine('stelaxis.engine-headless-lora')!,
         session: nullRun.session!,
         remoteRunDir: nullRun.remoteRunDir!,
         remoteOutputDir: `${nullRun.remoteRunDir!}/output`,
@@ -5270,11 +5272,11 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
       world.compute.setBehavior({
         holdPollUntilAbort: false,
         onExec: async (_session, script) => {
-          if (script.includes('.nova_graceful_stop')) {
+          if (script.includes('.stelaxis_graceful_stop')) {
             gsSent = true;
-            return { ok: true, exitCode: 0, stdout: 'NOVA_GRACEFUL_STOP_STATUS=exited_gracefully\n', stderr: '' };
+            return { ok: true, exitCode: 0, stdout: 'STELAXIS_GRACEFUL_STOP_STATUS=exited_gracefully\n', stderr: '' };
           }
-          if (script.includes('NOVA_POLL:')) {
+          if (script.includes('STELAXIS_POLL:')) {
             if (!gsSent) {
               const line = 'step 150/300 [00:10<00:10, 1.0s/it, loss: 0.09]\nSaved checkpoint /content/out/model_100.safetensors\n';
               return makePollStdout({ offset: Buffer.byteLength(line, 'utf8'), size: Buffer.byteLength(line, 'utf8'), alive: true, rc: null, chunk: line });
@@ -5315,7 +5317,7 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
       expect(done.metrics.autoStopped).toBe(true);
       expect(world.compute.releaseCalls).toBe(1);
       const delivered = world.emittedEvents.filter(
-        (e): e is Extract<NovaEvent, { type: 'train.artifact.delivered' }> =>
+        (e): e is Extract<StelaxisEvent, { type: 'train.artifact.delivered' }> =>
           e.type === 'train.artifact.delivered' && e.runId === runId,
       );
       expect(delivered).toHaveLength(1);
@@ -5351,10 +5353,10 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
     const startSameName = async (weightTag: string) => {
       world.compute.setBehavior({
         onExec: (_session, script) => {
-          if (!script.includes('NOVA_POLL:')) return null;
+          if (!script.includes('STELAXIS_POLL:')) return null;
           const step = weightTag === 'A' ? 100 : 50;
           const chunk = 'step ' + step + '/' + step + ' loss=0.042\n';
-          return { ok: true, exitCode: 0, stdout: 'NOVA_POLL:' + JSON.stringify({
+          return { ok: true, exitCode: 0, stdout: 'STELAXIS_POLL:' + JSON.stringify({
             offset: Buffer.byteLength(chunk), size: Buffer.byteLength(chunk), alive: false, rc: 0, chunk, partial: false,
           }), stderr: '' };
         },
@@ -5372,7 +5374,7 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
           applyProfileDefaultsRespectingDirty(
             createDefaultWizardState({
               datasetId: 'p09_iso_ds',
-              datasetProviderId: 'nova.dataset-studio',
+              datasetProviderId: 'stelaxis.dataset-studio',
               jobName: 'same_iso_job',
               hardware: 'L4',
             }),
@@ -5423,7 +5425,7 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
 
     const fidelityConfig: Record<string, unknown> = {
       datasetId: 'p09_iso_ds',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       profileId: 'anima',
       jobName: 'same',
       steps: 100,
@@ -5438,12 +5440,12 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
     };
     const runPastA = world.runs.createRun({
       id: 'run-same-past-a',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'same',
       status: 'completed',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: null,
       config: fidelityConfig,
       metrics: { localOutputPath: pastSameDir },
@@ -5451,12 +5453,12 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
     });
     const runCurB = world.runs.createRun({
       id: 'run-same-cur-b',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'same',
       status: 'completed',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: null,
       config: { ...fidelityConfig, seed: 42 },
       metrics: { localOutputPath: currentSameDir },
@@ -5464,12 +5466,12 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
     });
     const runFailC = world.runs.createRun({
       id: 'run-same-fail-c',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'same',
       status: 'failed',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: null,
       config: fidelityConfig,
       metrics: {},
@@ -5521,12 +5523,12 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
     fs.writeFileSync(sharedWeight, sharedWeightBuf);
     const legacy1 = world.runs.createRun({
       id: 'run-legacy-shared-1',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'shared_same',
       status: 'completed',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: null,
       config: { ...fidelityConfig, jobName: 'shared_same' },
       metrics: { localOutputPath: sharedLegacyDir },
@@ -5534,12 +5536,12 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
     });
     const legacy2 = world.runs.createRun({
       id: 'run-legacy-shared-2',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'shared_same',
       status: 'completed',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: null,
       config: { ...fidelityConfig, jobName: 'shared_same' },
       metrics: { localOutputPath: `${sharedLegacyDir.replace(/\\/g, '/')}/` },
@@ -5579,12 +5581,12 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
 
     const runInverted = world.runs.createRun({
       id: 'run-inverted-mtime',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'inverted_mtime_job',
       status: 'completed',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: null,
       config: { ...fidelityConfig, jobName: 'inverted_mtime_job' },
       metrics: { localOutputPath: invertedDir },
@@ -5619,12 +5621,12 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
       fs.utimesSync(fNewer, 1_700_009_999, 1_700_009_999);
       world.runs.createRun({
         id: `run-d1-${id}`,
-        pluginId: 'nova.trainer-studio',
+        pluginId: 'stelaxis.trainer-studio',
         kind: 'train',
         title: `d1_${id}`,
         status: 'completed',
         providerId: 'mock.compute',
-        engineId: 'nova.engine-headless-lora',
+        engineId: 'stelaxis.engine-headless-lora',
         session: null,
         config: { ...fidelityConfig, jobName: `d1_${id}` },
         metrics: { localOutputPath: variantDir },
@@ -5689,12 +5691,12 @@ describe('0029 P09 regressions: strict artifact verification, engine graceful-st
     };
     const activeRun: RunRecord = {
       id: 'run-ui-0029-gs',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'honest_gs_ui',
       status: 'running',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: { id: 's1', name: 'gpu-l4-1', providerId: 'mock.compute', hardware: 'L4', status: 'running', reused: false },
       remoteRunDir: '/content/runs/run-ui-0029-gs',
       logOffset: 0,
@@ -5858,12 +5860,12 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
 
         const run: RunRecord = {
           id,
-          pluginId: 'nova.trainer-studio',
+          pluginId: 'stelaxis.trainer-studio',
           kind: 'train',
           title: id,
           status: 'running',
           providerId: 'mock.compute',
-          engineId: 'nova.engine-headless-lora',
+          engineId: 'stelaxis.engine-headless-lora',
           session: null,
           logOffset: 0,
           config: {
@@ -5919,7 +5921,7 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
           },
         } as unknown as ComputeProvider;
         const ctx = {
-          pluginId: 'nova.trainer-studio',
+          pluginId: 'stelaxis.trainer-studio',
           runs: {
             getRun: () => run,
             appendLog: () => undefined,
@@ -5930,7 +5932,7 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
             },
           },
           events: {
-            emit: (ev: NovaEvent) => {
+            emit: (ev: StelaxisEvent) => {
               if (ev.type === 'train.artifact.delivered') delivered.push(ev.loraFiles);
             },
           },
@@ -6094,12 +6096,12 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
 
           const run: RunRecord = {
             id,
-            pluginId: 'nova.trainer-studio',
+            pluginId: 'stelaxis.trainer-studio',
             kind: 'train',
             title: id,
             status: 'running',
             providerId: 'mock.compute',
-            engineId: 'nova.engine-headless-lora',
+            engineId: 'stelaxis.engine-headless-lora',
             session: null,
             logOffset: 0,
             config: {
@@ -6163,7 +6165,7 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
             },
           } as unknown as ComputeProvider;
           const ctx = {
-            pluginId: 'nova.trainer-studio',
+            pluginId: 'stelaxis.trainer-studio',
             runs: {
               getRun: () => run,
               appendLog: () => undefined,
@@ -6174,7 +6176,7 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
               },
             },
             events: {
-              emit: (ev: NovaEvent) => {
+              emit: (ev: StelaxisEvent) => {
                 if (ev.type === 'train.artifact.delivered') delivered.push(ev.loraFiles);
               },
             },
@@ -6261,7 +6263,7 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
       expect(staleRes).toMatchObject({ status: 'completed', releases: 1, autoStopped: true });
       expect(staleRes.delivered).toEqual([['sub dir/case_300.safetensors']]);
       expect(fs.readFileSync(path.join(staleRes.driveDir, 'sub dir', 'case_300.safetensors')).equals(newDriveWeight)).toBe(true);
-      expect(fs.readdirSync(path.join(staleRes.driveDir, 'sub dir')).some((n) => n.includes('.nova.tmp.'))).toBe(false);
+      expect(fs.readdirSync(path.join(staleRes.driveDir, 'sub dir')).some((n) => n.includes('.stelaxis.tmp.'))).toBe(false);
     }), 30_000);
 
     it("blocks changed Drive content on independent readback", () => withRealDriveCase(async ({ runRealDriveCase }) => {
@@ -6272,7 +6274,7 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
         mutateBeforeReadbackBash: 'printf "TAMPERED" > "$D/case_300.safetensors"',
       });
       expect(mismatchRes).toMatchObject({ status: 'failed', releases: 0, autoStopped: false, delivered: [] });
-      expect(mismatchRes.stdout).toContain('NOVA_DRIVE_CONTENT_MISMATCH:case_300.safetensors');
+      expect(mismatchRes.stdout).toContain('STELAXIS_DRIVE_CONTENT_MISMATCH:case_300.safetensors');
       expect(mismatchRes.message).toContain('不一致');
     }), 30_000);
 
@@ -6286,8 +6288,8 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
         },
       });
       expect(copyFailRes).toMatchObject({ status: 'failed', releases: 0, autoStopped: false, delivered: [] });
-      expect(copyFailRes.stdout).toContain('NOVA_DRIVE_COPY_FAILED:case_300.safetensors');
-      expect(fs.readdirSync(copyFailRes.driveDir).some((n) => n.includes('.nova.tmp.'))).toBe(false);
+      expect(copyFailRes.stdout).toContain('STELAXIS_DRIVE_COPY_FAILED:case_300.safetensors');
+      expect(fs.readdirSync(copyFailRes.driveDir).some((n) => n.includes('.stelaxis.tmp.'))).toBe(false);
     }), 30_000);
 
     it("blocks optimizer-only and disguised optimizer archive files", () => withRealDriveCase(async ({ runRealDriveCase }) => {
@@ -6332,10 +6334,10 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
 
     it('fails closed on a malformed Drive marker mixed with a valid receipt', async () => {
       const driveSync = await import('../src/driveSync.js');
-      // Malformed NOVA_DRIVE_VERIFIED line mixed with a valid line fails closed (syncedDrive=false)
+      // Malformed STELAXIS_DRIVE_VERIFIED line mixed with a valid line fails closed (syncedDrive=false)
       const malformedDriveRes = await driveSync.syncOutputsToDrive({
         ctx: {
-          pluginId: 'nova.trainer-studio',
+          pluginId: 'stelaxis.trainer-studio',
           runs: { appendLog: () => undefined },
         } as unknown as PluginContext,
         run: { id: 'drive-malformed-line', config: {}, metrics: {} } as unknown as RunRecord,
@@ -6344,7 +6346,7 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
           exec: async (): Promise<ExecResult> => ({
             ok: true,
             exitCode: 0,
-            stdout: `NOVA_DRIVE_VERIFIED:${'a'.repeat(64)}:128:case_300.safetensors\nNOVA_DRIVE_VERIFIED:badhash:0:../escape.safetensors\nNOVA_DRIVE_SYNCED\n`,
+            stdout: `STELAXIS_DRIVE_VERIFIED:${'a'.repeat(64)}:128:case_300.safetensors\nSTELAXIS_DRIVE_VERIFIED:badhash:0:../escape.safetensors\nSTELAXIS_DRIVE_SYNCED\n`,
             stderr: '',
           }),
         } as unknown as ComputeProvider,
@@ -6368,7 +6370,7 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
       let directResumeStdout = '';
       const directBashDiagnostics: BashFixtureDiagnostics[] = [];
       const directResumeSync = await driveSync.syncOutputsToDrive({
-        ctx: { pluginId: 'nova.trainer-studio', runs: { appendLog: () => undefined } } as unknown as PluginContext,
+        ctx: { pluginId: 'stelaxis.trainer-studio', runs: { appendLog: () => undefined } } as unknown as PluginContext,
         run: { id: 'drive-resume-direct', config: {}, metrics: {} } as unknown as RunRecord,
         ctrl: { runId: 'drive-resume-direct', abort: new AbortController(), cancelled: false, stopSessionRequested: false },
         provider: {
@@ -6389,7 +6391,7 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
       expect(directBashDiagnostics).toHaveLength(1);
       expectBashFixtureExited(directBashDiagnostics[0]!);
       expect(directResumeSync.syncedDrive).toBe(false);
-      expect(directResumeStdout).toContain('NOVA_DRIVE_SKIPPED_RESUME:case/case_300.safetensors');
+      expect(directResumeStdout).toContain('STELAXIS_DRIVE_SKIPPED_RESUME:case/case_300.safetensors');
     }), 45_000);
 
     it("does not deliver an old step on graceful stop", () => withRealDriveCase(async ({ runRealDriveCase }) => {
@@ -6451,7 +6453,7 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
 
     const baseCfg: Record<string, unknown> = {
       datasetId: 'p09_0030_hist_ds',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       profileId: 'anima',
       jobName: 'same_0030_job',
       steps: 300,
@@ -6473,12 +6475,12 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
     fs.writeFileSync(path.join(optOnlyDir, 'disguised_300.pt'), pureOptZip);
     world.runs.createRun({
       id: 'run-0030-opt-only',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'same_0030_job',
       status: 'completed',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: null,
       config: baseCfg,
       metrics: { localOutputPath: optOnlyDir },
@@ -6494,12 +6496,12 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
     fs.copyFileSync(resumeSrc, path.join(resumeOnlyDir, 'case_300.safetensors'));
     world.runs.createRun({
       id: 'run-0030-resume-only',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'same_0030_job',
       status: 'completed',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: null,
       config: { ...baseCfg, resumeCheckpointPath: resumeSrc, [policy.INTERNAL_RESUME_FINGERPRINT_KEY]: resumeFp },
       metrics: { localOutputPath: resumeOnlyDir },
@@ -6517,12 +6519,12 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
     fs.utimesSync(newerOpt, 1_700_009_999, 1_700_009_999);
     world.runs.createRun({
       id: 'run-0030-valid-pt',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'same_0030_job',
       status: 'completed',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: null,
       config: { ...baseCfg, [policy.INTERNAL_RESUME_FINGERPRINT_KEY]: resumeFp },
       metrics: { localOutputPath: validPtDir },
@@ -6574,7 +6576,7 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
           applyProfileDefaultsRespectingDirty(
             createDefaultWizardState({
               datasetId: 'p09_0030_hist_ds',
-              datasetProviderId: 'nova.dataset-studio',
+              datasetProviderId: 'stelaxis.dataset-studio',
               jobName: 'start_resume_guard',
               hardware: 'L4',
               resumeCheckpointPath,
@@ -6636,12 +6638,12 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
     };
     const failedRun: RunRecord = {
       id: 'run-ui-0030-fail',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'verify_failed_case',
       status: 'failed',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: { id: 's-fail', name: 'gpu-l4-keep', providerId: 'mock.compute', hardware: 'L4', status: 'running', reused: false },
       remoteRunDir: '/content/runs/run-ui-0030-fail',
       logOffset: 0,
@@ -6837,7 +6839,7 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
       ['trailing_extra_16b.safetensors', Buffer.concat([complete96, Buffer.alloc(16, 0xff)]), 'trailing_mismatch'],
     ];
 
-    const allDtypeHeader: Record<string, unknown> = { __metadata__: { format: 'pt', author: 'nova-0031' } };
+    const allDtypeHeader: Record<string, unknown> = { __metadata__: { format: 'pt', author: 'stelaxis-0031' } };
     let cursor = 0;
     for (const [dtype, width] of Object.entries(stCheck.SAFETENSORS_DTYPE_BYTES)) {
       const end = cursor + width * 2;
@@ -6955,7 +6957,7 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
         const [name] = bashPairs[i];
         const file = path.join(tmpRoot, name);
         fs.writeFileSync(file, fixtures.get(name)!);
-        bashDriver.push(`nova_check_safetensors "${toPosix0031(file)}" && echo "R${i}=OK" || echo "R${i}=FAIL"`);
+        bashDriver.push(`stelaxis_check_safetensors "${toPosix0031(file)}" && echo "R${i}=OK" || echo "R${i}=FAIL"`);
       }
       const { result: bashRun, diagnostics } = runGitBashFixture('safetensors parity: ' + label, resolveBashExe0031(), ['-c', bashDriver.join('\n')], { cwd: tmpRoot });
       expectBashFixtureExited(diagnostics);
@@ -7018,12 +7020,12 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
 
           const run: RunRecord = {
             id: `run-0031-${id}`,
-            pluginId: 'nova.trainer-studio',
+            pluginId: 'stelaxis.trainer-studio',
             kind: 'train',
             title: id,
             status: 'running',
             providerId: 'mock.compute',
-            engineId: 'nova.engine-headless-lora',
+            engineId: 'stelaxis.engine-headless-lora',
             session: null,
             logOffset: 0,
             config: {
@@ -7098,7 +7100,7 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
             },
           } as unknown as ComputeProvider;
           const ctx = {
-            pluginId: 'nova.trainer-studio',
+            pluginId: 'stelaxis.trainer-studio',
             runs: {
               getRun: () => run,
               appendLog: (_rid: string, _lvl: string, msg: string) => { logs.push(msg); },
@@ -7113,7 +7115,7 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
               },
             },
             events: {
-              emit: (ev: NovaEvent) => {
+              emit: (ev: StelaxisEvent) => {
                 if (ev.type === 'train.artifact.delivered') delivered.push([...ev.loraFiles]);
               },
             },
@@ -7181,7 +7183,7 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
       const driveSync = await import('../src/driveSync.js');
       // Static script-size budget check: < 7900B after PY-strip even with long path + 64B sha256, and zero cp -u
       const longScript = driveSync.buildDriveSyncScript({
-        remoteOutputDir: '/content/nova_workspace/runs/run-long-0031-abcdef123456/output',
+        remoteOutputDir: '/content/stelaxis_workspace/runs/run-long-0031-abcdef123456/output',
         driveOutputDir: '/content/drive/MyDrive/ai-toolkit/output/character_style_job__run-long-0031-abcdef123456',
         reusedSession: false,
         resumeInputSha256: 'a'.repeat(64),
@@ -7243,9 +7245,9 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
           driveOutputPath: undefined,
         });
         expect(recDriveFail.localOutputPath).toBeTruthy();
-        expect(recDriveFail.stdout).not.toContain('NOVA_DRIVE_SYNCED');
-        expect(recDriveFail.stdout).toContain('NOVA_DRIVE_FLUSH_FAILED:');
-        expect(recDriveFail.stdout).toContain('NOVA_DRIVE_FLUSH_ABORTED');
+        expect(recDriveFail.stdout).not.toContain('STELAXIS_DRIVE_SYNCED');
+        expect(recDriveFail.stdout).toContain('STELAXIS_DRIVE_FLUSH_FAILED:');
+        expect(recDriveFail.stdout).toContain('STELAXIS_DRIVE_FLUSH_ABORTED');
         expect(recDriveFail.message).toContain('刷新失败');
       });
     }, 30_000);
@@ -7280,7 +7282,7 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
         expect(mixedDrive).toMatchObject({ status: 'completed', releases: 1, autoStopped: true, driveOutputPath: 'drive' });
         expect(mixedDrive.localOutputPath).toBeTruthy();
         expect(mixedDrive.delivered).toEqual([['good_300.safetensors']]);
-        expect(mixedDrive.stdout).toMatch(/NOVA_DRIVE_VERIFIED:[^\n]+:good_300\.safetensors/);
+        expect(mixedDrive.stdout).toMatch(/STELAXIS_DRIVE_VERIFIED:[^\n]+:good_300\.safetensors/);
         expect(fs.existsSync(path.join(mixedDrive.driveDir, 'good_300.safetensors'))).toBe(true);
         expect(fs.existsSync(path.join(mixedDrive.driveDir, 'trunc_200.safetensors'))).toBe(false);
       });
@@ -7320,8 +7322,8 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
         const reuseDriveOk = await runRecoverCase('reuse-drive-ok', { localFail: false, useDrive: true, reused: true });
         expect(reuseDriveOk).toMatchObject({ status: 'completed', releases: 0, autoStopped: false, driveOutputPath: 'drive' });
         expect(reuseDriveOk.localOutputPath).toBeTruthy();
-        expect(reuseDriveOk.stdout).toContain('NOVA_DRIVE_FLUSH_SKIPPED_REUSED');
-        expect(reuseDriveOk.stdout).toContain('NOVA_DRIVE_SYNCED');
+        expect(reuseDriveOk.stdout).toContain('STELAXIS_DRIVE_FLUSH_SKIPPED_REUSED');
+        expect(reuseDriveOk.stdout).toContain('STELAXIS_DRIVE_SYNCED');
       });
     }, 30_000);
 
@@ -7349,7 +7351,7 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
 
     const fidelityCfg: Record<string, unknown> = {
       datasetId: 'p09_0031_hist_ds',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       profileId: 'anima',
       jobName: 'same_0031_job',
       steps: 300,
@@ -7373,12 +7375,12 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
     fs.utimesSync(step300Trunc, 1_700_009_999, 1_700_009_999);
     world.runs.createRun({
       id: 'run-0031-mixed',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'same_0031_job',
       status: 'completed',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: null,
       config: fidelityCfg,
       metrics: { localOutputPath: mixedDir },
@@ -7392,12 +7394,12 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
     fs.writeFileSync(path.join(corruptOnlyDir, 'case_step_0250.pt'), truncZipPtBuf);
     world.runs.createRun({
       id: 'run-0031-corrupt-only',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'same_0031_job',
       status: 'completed',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: null,
       config: fidelityCfg,
       metrics: { localOutputPath: corruptOnlyDir },
@@ -7410,12 +7412,12 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
     fs.writeFileSync(path.join(failedTruncDir, 'case_step_0300.safetensors'), truncated84);
     world.runs.createRun({
       id: 'run-0031-fail-trunc',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'same_0031_job',
       status: 'failed',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: null,
       config: { ...fidelityCfg, localOutputDir: failedTruncDir },
       metrics: {},
@@ -7474,7 +7476,7 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
           applyProfileDefaultsRespectingDirty(
             createDefaultWizardState({
               datasetId: 'p09_0031_hist_ds',
-              datasetProviderId: 'nova.dataset-studio',
+              datasetProviderId: 'stelaxis.dataset-studio',
               jobName: 'start_0031_guard',
               hardware: 'L4',
               resumeCheckpointPath,
@@ -7521,12 +7523,12 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
     };
     const baseRun: RunRecord = {
       id: 'run-ui-0031',
-      pluginId: 'nova.trainer-studio',
+      pluginId: 'stelaxis.trainer-studio',
       kind: 'train',
       title: 'copy_verify_0031',
       status: 'completed',
       providerId: 'mock.compute',
-      engineId: 'nova.engine-headless-lora',
+      engineId: 'stelaxis.engine-headless-lora',
       session: { id: 's-0031', name: 'gpu-l4-0031', providerId: 'mock.compute', hardware: 'L4', status: 'running', reused: false },
       remoteRunDir: '/content/runs/run-ui-0031',
       logOffset: 0,
