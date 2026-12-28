@@ -1,7 +1,7 @@
 import React,{useCallback,useEffect,useRef,useState} from 'react';
 import { Pause,Play,Plus,RefreshCw,Settings } from 'lucide-react';
 import type {PluginClientHost} from '@stelaxis/plugin-sdk';
-import { Badge,Button,Card,EmptyState,ErrorState,Input,Modal,ProgressBar,Select,Skeleton,Tabs } from '@stelaxis/ui';
+import { useDraftGuard,Badge,Button,Card,EmptyState,ErrorState,Input,Modal,ProgressBar,Select,Skeleton,Tabs } from '@stelaxis/ui';
 import type {WorkflowQueueItem} from './types.js';
 import {configFor,object} from './queuePolicy.js';
 import {QueueCards,ExperimentResults} from './QueueCards.js';
@@ -29,6 +29,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const draftEstimate = useTrainerDraftEstimate(host);
   const discardJobDraft = () => { setManualCu('');pickChoice('');setJobDraft(null); setAutoSwitch(false); if (jobDraft) { draftEstimate.cancel(); setJob(EMPTY_JOB); } };
   const closeAdd = () => { discardJobDraft(); setAddOpen(false);pickTime(''); };
+  const guard=useDraftGuard(addOpen,[job,autoSwitch,manualCu,time,maxRelays,choiceId],closeAdd,busy);
 
   useEffect(() => {
     loadAll();
@@ -189,11 +190,12 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     {state&&panel==='options'&&<QueueSettings state={state} act={act} busy={busy} close={()=>show('')}/>}
     {props&&panel==='pipeline'&&<PipelineEditor {...props} datasets={datasets}/>}
     {props&&panel==='grid'&&<ExperimentEditor {...props}/>}
-      <Modal open={addOpen} title="新增排队任务" onClose={closeAdd}>
+      <Modal open={addOpen} title="新增排队任务" onClose={guard.requestClose} closeDisabled={busy}>
+        {guard.prompt}
         {configure?<div className="space-y-4">
           <ConfigChoice choices={options} host={host} id={first?.id??''} select={pickChoice}/>
           <div className="flex justify-end gap-2">
-            <Button variant="ghost" data-stelaxis-cancel onClick={closeAdd}>取消</Button>
+            <Button variant="ghost" data-stelaxis-cancel disabled={busy} onClick={guard.requestClose}>取消</Button>
             {first&&<Button variant="primary" onClick={useChoice}>使用此配置</Button>}
           </div>
         </div>:<div className="space-y-3">
@@ -217,7 +219,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
               placeholder="暂无实测速率，请填写预计消耗" onChange={e=>setManualCu(e.target.value)}/>
             <span className="text-[var(--stelaxis-text-secondary)]">仅用于核对队列预算，实际消耗以算力账单为准。</span>
           </label>:quoteStatus(jobDraft, jobInputs, jobCu, Boolean(jobDs && !draftBlocked(jobDraft)))}
-          <div className="flex justify-end gap-2"><Button variant="secondary" onClick={closeAdd}>取消</Button><Button variant="primary" disabled={busy || !job.title.trim() || !jobDs || draftBlocked(jobDraft) || Boolean(jobDraft && jobCu === null)} onClick={() => void handleAddSingle()}>确认入队</Button></div>
+          <div className="flex justify-end gap-2"><Button variant="secondary" disabled={busy} onClick={guard.requestClose}>取消</Button><Button variant="primary" disabled={busy || !job.title.trim() || !jobDs || draftBlocked(jobDraft) || Boolean(jobDraft && jobCu === null)} onClick={() => void handleAddSingle()}>确认入队</Button></div>
         </div>}
       </Modal>
     </div>

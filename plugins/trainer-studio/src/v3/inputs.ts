@@ -93,7 +93,7 @@ export async function datasetsFor(ctx: PluginContext, plan: TrainingPlanV3, prov
   return sources;
 }
 
-export function checkOverrides(plan: TrainingPlanV3, model: VerifiedModelInventory) {
+export function checkOverrides(plan: Pick<TrainingPlanV3, 'config'>, model: VerifiedModelInventory) {
   const config = plan.config;
   const primary = ['repo', 'transformer', 'unet'].find(key => model.roots[key]);
   if (!primary) throw new Error('缺少已核实的主干文件');
@@ -101,8 +101,11 @@ export function checkOverrides(plan: TrainingPlanV3, model: VerifiedModelInvento
     const base = model.roots[role];
     const paths = model.files.filter(f => f.relative === base || f.relative.startsWith(base + '/'));
     if (!file || !base || !paths.length || !path.isAbsolute(file) || !paths.every(f => {
-      const p = path.relative(path.resolve(file), path.resolve(f.localPath));
-      return !p || !p.startsWith('..') && !path.isAbsolute(p);
+      // An ancestor folder may contain several models. The relative file layout must
+      // agree with the exact selection bound to the proof, including a standalone index.
+      const suffix = f.relative === base ? [] : f.relative.slice(base.length + 1).split('/');
+      if (suffix.some(part => !part || part.startsWith('.') || /[\\:]/.test(part))) return false;
+      return path.relative(path.resolve(file, ...suffix), path.resolve(f.localPath)) === '';
     }) || digest && !paths.some(f => f.sha256 === digest.toLowerCase())) {
       throw new Error('覆盖来源与已复验的模型不匹配，请重新选择并核实配套文件');
     }

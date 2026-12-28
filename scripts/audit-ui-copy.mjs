@@ -6,7 +6,7 @@ import { scanUiSource } from './audit-ui-source.mjs';
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const SOURCE_EXT = /\.(?:[cm]?[jt]s|[jt]sx|css)$/i;
 const BUILT_INS = [
-  'dataset-studio', 'engine-custom-script', 'engine-headless-lora', 'provider-colab',
+  'dataset-studio', 'dataset-collector', 'dataset-tagger', 'training-engine', 'provider-colab',
   'storage-cloud', 'trainer-studio', 'workflow-automation', 'workload-comfyui',
 ];
 

@@ -1,3 +1,4 @@
+import { compatibilityPath, manifestName } from './compatibilityPaths.js';
 import { provideMockDeliveryInventory } from './deliveryFixture.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -140,9 +141,9 @@ async function loadRealSiblingPlugin(dirName: string): Promise<{
   manifest: PluginManifest;
   plugin: PluginServerModule;
 }> {
-  const rootDir = path.join(WORKSPACE_PLUGINS_ROOT, dirName);
+  const rootDir = compatibilityPath(WORKSPACE_PLUGINS_ROOT, dirName);
   const manifest = JSON.parse(
-    fs.readFileSync(path.join(rootDir, 'stelaxis.plugin.json'), 'utf8'),
+    fs.readFileSync(path.join(rootDir, manifestName(dirName)), 'utf8'),
   ) as PluginManifest;
   const entryPath = path.join(rootDir, 'src', 'server.ts');
   const loaded = (await import(pathToFileURL(entryPath).href)) as { default: PluginServerModule };

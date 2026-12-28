@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use std::fs::{self, File, OpenOptions};
+use crate::kernel_log::KernelLog;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -141,7 +141,7 @@ fn matches_own_health(ready: &Ready) -> io::Result<bool> {
     }
 }
 
-fn drain_stdout(stdout: ChildStdout, mut log: File, pid: u32, tx: mpsc::SyncSender<Option<Ready>>) {
+fn drain_stdout(stdout: ChildStdout, log: KernelLog, pid: u32, tx: mpsc::SyncSender<Option<Ready>>) {
     let mut reader = BufReader::new(stdout);
     let mut part = Vec::with_capacity(4096);
     let mut first_part = true;
@@ -158,8 +158,8 @@ fn drain_stdout(stdout: ChildStdout, mut log: File, pid: u32, tx: mpsc::SyncSend
                 let _ = tx.try_send(ready);
                 reported = true;
             }
-        } else {
-            let _ = log.write_all(&part);
+        } else if first_part {
+            log.output(&part, false);
         }
         first_part = complete;
     }
@@ -194,18 +194,13 @@ impl OwnedKernel {
         }
 
         let Runtime { root, data, node } = resources(app)?;
-        let log_dir = data.parent().unwrap_or(&data).join("logs");
-        fs::create_dir_all(&log_dir)?;
-        let log_path = log_dir.join("kernel.log");
-        File::create(&log_path)?;
-        let log = OpenOptions::new().append(true).open(log_path)?;
-
+        let log = KernelLog::open(data.parent().unwrap_or(&data).join("logs/kernel.log"))?;
         let mut cmd = Command::new(node);
         cmd.arg(server_entry(&root))
             .current_dir(&root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::piped())
             .env("STELAXIS_ROOT_DIR", &root)
             .env("STELAXIS_DATA_DIR", &data)
             .env("STELAXIS_HOST", "127.0.0.1")
@@ -225,6 +220,10 @@ impl OwnedKernel {
 
         let mut kernel = Self(cmd.spawn()?);
         let stdout = kernel.0.stdout.take().ok_or_else(|| io::Error::other("后端未提供启动状态"))?;
+        let stderr = kernel.0.stderr.take().ok_or_else(|| io::Error::other("后端未提供错误输出"))?;
+        let errors = log.clone();
+        thread::Builder::new().name("stelaxis-kernel-stderr".into())
+            .spawn(move || errors.drain_errors(stderr))?;
         let pid = kernel.0.id();
         let (tx, rx) = mpsc::sync_channel(1);
         thread::Builder::new().name("stelaxis-kernel-stdout".into())

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Download, FolderPlus, Images, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import type { PluginClientHost } from '@stelaxis/plugin-sdk';
-import { Badge,Button,Card,EmptyState,ErrorState,Input,Modal,Skeleton } from '@stelaxis/ui';
+import { useDraftGuard,Badge,Button,Card,EmptyState,ErrorState,Input,Modal,Skeleton } from '@stelaxis/ui';
 import { DatasetDeleteModal, DatasetImportModal } from './DatasetImportModal.js';
 import { useDatasetDeletion } from './useDatasetDeletion.js';
 import { labels, errorText, humanSize, type Tools, type Album } from './albumTypes.js';
@@ -33,6 +33,7 @@ function Page({host,pluginId}:{host:PluginClientHost;pluginId:string}){
   const [rows,setRows]=useState<Album[]|null>(null),[current,setCurrent]=useState<string|null>(null);
   const [busy,setBusy]=useState(false),[dialog,setDialog]=useState<'import'|'collect'|'create'|null>(null);
   const [error,setError]=useState(''),[title,setTitle]=useState('');
+  const nameGuard=useDraftGuard(dialog==='create',[title],()=>{setTitle('');setDialog(null);},busy);
   const loading=useRef(false),seq=useRef(0);
   const deletion=useDatasetDeletion(host,pluginId,loading);
   const refresh=useCallback(async()=>{
@@ -123,7 +124,8 @@ function Page({host,pluginId}:{host:PluginClientHost;pluginId:string}){
       onClose={()=>setDialog(null)} onImported={async name=>setCurrent(name)}/>
     <DatasetDeleteModal target={deletion.target} onClose={deletion.close} busy={busy}
       onConfirm={()=>deletion.confirm(setBusy,()=>{},refresh)}/>
-    <Modal open={dialog==='create'} title="新建相册" onClose={()=>setDialog(null)} closeDisabled={busy}>
+    <Modal open={dialog==='create'} title="新建相册" onClose={nameGuard.requestClose} closeDisabled={busy}>
+      {nameGuard.prompt}
       <label className="block mb-3 text-sm">相册名称<Input value={title} maxLength={80} onChange={e=>setTitle(e.target.value)}/></label>
       <Button variant="primary" disabled={busy||!title.trim()} onClick={()=>void create()}>创建</Button>
     </Modal>

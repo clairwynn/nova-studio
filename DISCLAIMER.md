@@ -1,6 +1,6 @@
 # 免责声明 / Disclaimer
 
-**最后更新：2026-12-25**  
+**最后更新：2026-12-28**
 本声明适用于 **Stelaxis** 开源软件及其全部官方内置插件（仓库 `clairwynn/nova-studio`）。下载、安装、运行或基于本项目进行二次开发与分发，即表示你已阅读并理解以下条款。
 
 **简体中文** · [English](#english-disclaimer)
@@ -10,7 +10,7 @@
 ## 一、中文免责声明
 
 ### 1. 软件“按现状”提供，不作担保
-Stelaxis基于 [MIT License](./LICENSE) 开源发布，**按“现状（AS IS）”提供**，不附带任何明示或暗示的担保（包括但不限于适销性、特定用途适用性、连续可用性及无缺陷保证）。对于因使用或无法使用本软件而导致的任何直接、间接、附带或后果性损失，项目作者与贡献者均不承担赔偿责任。
+Stelaxis 项目代码基于 [MIT License](./LICENSE) 开源发布。两张侧栏贴纸限非商业使用，字体另有许可，详见[第三方素材说明](./THIRD-PARTY-NOTICES.md)。软件**按“现状（AS IS）”提供**，不附带任何明示或暗示的担保（包括但不限于适销性、特定用途适用性、连续可用性及无缺陷保证）。对于因使用或无法使用本软件而导致的任何直接、间接、附带或后果性损失，项目作者与贡献者均不承担赔偿责任。
 
 ### 2. 云端算力计费与账号风险
 - 本软件仅作为本地辅助工具，**不对 Google Colab 或任何第三方算力平台的计费结果承担责任，也不承诺平台级费用硬封顶**。
@@ -44,11 +44,11 @@ Stelaxis基于 [MIT License](./LICENSE) 开源发布，**按“现状（AS IS）
 
 ## 二、English Disclaimer
 
-**Last Updated: December 25, 2026**  
+**Last Updated: December 28, 2026**
 This disclaimer applies to **Stelaxis** and its official built-in plugins (`clairwynn/nova-studio`). By downloading, installing, running, modifying, or redistributing this software, you acknowledge and agree to the following terms.
 
 ### 1. Provided "As Is" Without Warranty
-Stelaxis is released under the [MIT License](./LICENSE) and is provided **"AS IS"**, without warranty of any kind, express or implied, including but not limited to merchantability, fitness for a particular purpose, uninterrupted availability, or freedom from defects. In no event shall the authors or contributors be liable for any direct, indirect, incidental, special, or consequential damages arising from the use of or inability to use this software.
+The code is available under the [MIT License](./LICENSE). The two sidebar stickers are limited to noncommercial use and the font has its own license. See the [third-party notices](./THIRD-PARTY-NOTICES.md). The software is provided **"AS IS"**, without warranty of any kind, express or implied, including but not limited to merchantability, fitness for a particular purpose, uninterrupted availability, or freedom from defects. In no event shall the authors or contributors be liable for any direct, indirect, incidental, special, or consequential damages arising from the use of or inability to use this software.
 
 ### 2. Cloud Compute Billing & Account Risks
 - Stelaxis is a local helper tool and is **not responsible for billing or charges on Google Colab or any third-party compute provider**, and does **not** guarantee platform-level hard spending caps.

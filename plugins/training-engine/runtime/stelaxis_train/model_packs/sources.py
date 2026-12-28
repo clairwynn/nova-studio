@@ -41,36 +41,49 @@ class Source:
     root: Path
     slots: dict[str, Path]
 
+    def nested(self, name):
+        if not self.root.is_dir():
+            return None
+        names = [name, *(alias for alias, role in ALIASES.items() if role == name)]
+        matches = [self.root / key for key in names if (self.root / key).is_dir()]
+        if len(matches) > 1:
+            raise ValueError("ambiguous model component directory")
+        return absolute(matches[0]) if matches else None
+
     def location(self, name):
         if name in self.slots:
             return self.slots[name]
-        if name == "transformer" and self.root.is_file():
+        folder = self.nested(name)
+        if folder:
+            return folder
+        if name == "transformer":
             return self.root
-        folder = self.root / name
-        if name == "transformer" and not folder.exists():
-            return self.root
-        return absolute(folder)
+        raise ValueError("missing component location")
 
     def parts(self):
-        if self.root.is_dir() and (self.root / "transformer").is_dir():
+        # Bind exactly the same component roots that the inspector and loader use.
+        main = self.nested("transformer")
+        if main:
             for name in ("model_index.json", "modular_model_index.json"):
                 if (self.root / name).exists():
                     yield name, self.root / name
-            for slot in sorted(SLOTS):
-                if slot in self.slots or (self.root / slot).exists():
-                    yield slot, self.location(slot)
         else:
             yield "transformer", self.root
-            yield from sorted(self.slots.items())
+        for role in sorted(SLOTS if main else SLOTS - {"transformer"}):
+            folder = self.slots.get(role) or self.nested(role)
+            if folder:
+                yield role, folder
 
     def inventory(self):
         for label, path in self.parts():
             if path.is_dir():
-                for item in sorted(path.rglob("*")):
+                # The local loaders and weight-map scanner read immediate children only.
+                # An unrelated backup subfolder must not join the digest or the upload.
+                for item in sorted(path.iterdir()):
                     if is_link(item):
                         raise ValueError("linked files cannot be used in a training pack")
-                    if item.is_file() and deployable(item) and not any(p.startswith('.') for p in item.relative_to(path).parts):
-                        yield label + "/" + item.relative_to(path).as_posix(), item
+                    if item.is_file() and deployable(item):
+                        yield label + "/" + item.name, item
             else:
                 yield label, path
                 # A standalone shard/index binds all referenced files, not just the selected name.
@@ -137,10 +150,41 @@ def resolve_source(family: str, choices: dict[str, str]) -> Source:
     return Source(family, primary or repo, paths)
 
 
+def required_directories(source: Source, layout: str):
+    """Mirror the directories consumed by from_pretrained, before hashing and allocation."""
+    slots = {"vae": "config.json", "text_encoder": "config.json", "tokenizer": None}
+    if source.family == "anima":
+        slots["t5_tokenizer"] = None
+        if layout != "comfy_embedded_llm_adapter":
+            slots.update(transformer="config.json", text_conditioner="config.json")
+    gaps = []
+    for role, config in slots.items():
+        try:
+            folder = source.location(role)
+            if not folder.is_dir() or (config and not (folder / config).is_file()):
+                gaps.append(role)
+        except (OSError, ValueError):
+            gaps.append(role)
+    return gaps
+
+
 def inspect(source: Source, decision: dict | None = None, *, verified_files=None):
     unverified = classify_artifact(source.root, asset_slots=source.slots, expected_family=source.family)
     if unverified["train_gate"].startswith("block_") or unverified["completeness"] != "complete":
         return unverified
+    missing = required_directories(source, unverified.get("evidence", {}).get("layout_variant", ""))
+    if missing:
+        return {**unverified, "can_train": False, "completeness": "missing_required_components",
+                "train_gate": "block_missing_components", "missing_components": missing,
+                "reason_codes": ["NEEDS_DIRECTORY_" + role.upper() for role in missing]}
+    # The classifier also recognizes renamed or opaque checkpoints. Never authorize a
+    # directory when a parsed weight is absent from the portable SafeTensors inventory.
+    counted = unverified.get("evidence", {}).get("weight_files")
+    if counted is not None:
+        selected = {item for _, item in source.inventory() if item.name.endswith(".safetensors") and deployable(item)}
+        if len(selected) != counted:
+            return {**unverified, "can_train": False, "train_gate": "block_incompatible",
+                    "reason_codes": ["WEIGHTS_NOT_IN_TRANSFER"]}
     key = source.fingerprint(verified_files)
     if decision is None:
         return {**unverified, "artifactSha256": key}
@@ -151,7 +195,7 @@ def inspect(source: Source, decision: dict | None = None, *, verified_files=None
             or not isinstance(decision.get("source"), str) or not decision["source"].strip()):
         raise ValueError("variant decision is missing or no longer matches the artifact")
     check = classify_artifact(source.root, asset_slots=source.slots, expected_family=source.family,
-                              verified_variant=decision["variant"])
+                              verified_variant=decision["variant"], verified_origin=decision.get("derivative"))
     return {**check, "artifactSha256": key, "confirmed": True}
 
 

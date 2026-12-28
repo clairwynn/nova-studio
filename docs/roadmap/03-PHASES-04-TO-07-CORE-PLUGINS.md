@@ -1,5 +1,7 @@
 # 卷 3：战役 II-上 — 四大基础插件独立深度重构（Phase 04–07）
 
+> **历史基线参考** · 本文保留早期阶段的设计与验收口径。当前实现见[项目入口](../../README.md)和[3.x 设计参考](../stelaxis-3x/README.md)。
+
 本卷逐一独立深度重构 4 个基础插件：`nova.provider-colab`、`nova.dataset-studio`、`nova.engine-headless-lora` 与 `nova.engine-custom-script`。每个阶段均只改动目标插件自身目录（严格遵守 `AGENTS.md` 插件边界），可独立编译、独立测试、独立上线。
 
 ---

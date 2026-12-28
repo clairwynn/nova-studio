@@ -1,3 +1,4 @@
+import { compatibilityPath, manifestName } from './compatibilityPaths.js';
 import { provideMockDeliveryInventory } from './deliveryFixture.js';
 import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'node:child_process';
 import fs from 'node:fs';
@@ -226,9 +227,9 @@ async function loadRealSiblingPlugin(dirName: string): Promise<{
   manifest: PluginManifest;
   plugin: PluginServerModule;
 }> {
-  const rootDir = path.join(WORKSPACE_PLUGINS_ROOT, dirName);
+  const rootDir = compatibilityPath(WORKSPACE_PLUGINS_ROOT, dirName);
   const manifest = JSON.parse(
-    fs.readFileSync(path.join(rootDir, 'stelaxis.plugin.json'), 'utf8'),
+    fs.readFileSync(path.join(rootDir, manifestName(dirName)), 'utf8'),
   ) as PluginManifest;
   const entryPath = path.join(rootDir, 'src', 'server.ts');
   const loaded = (await import(pathToFileURL(entryPath).href)) as { default: PluginServerModule };
@@ -1370,6 +1371,8 @@ describe('P08 real multi-plugin integration: custom ModelProfile import, bad pro
       ['bad-id-traversal', validYamlProfile.replace('id: custom-yaml-dit', 'id: bad..id')],
       ['bad-id-leading-dash', validYamlProfile.replace('id: custom-yaml-dit', 'id: -leading-dash')],
       ['builtin-collision-anima', validYamlProfile.replace('id: custom-yaml-dit', 'id: anima')],
+      ['builtin-collision-krea2', validYamlProfile.replace('id: custom-yaml-dit', 'id: krea2')],
+      ['builtin-collision-moss', validYamlProfile.replace('id: custom-yaml-dit', 'id: moss_image')],
       ['builtin-collision-legacy', validYamlProfile.replace('id: custom-yaml-dit', 'id: anima-l4-24g')],
       ['ssrf-http-loopback', validYamlProfile.replace('sourceType: huggingface\n    repoOrUrl: example-org/custom-yaml-dit', 'sourceType: direct_url\n    repoOrUrl: http://127.0.0.1/model.safetensors')],
       ['ssrf-https-loopback', validYamlProfile.replace('sourceType: huggingface\n    repoOrUrl: example-org/custom-yaml-dit', 'sourceType: direct_url\n    repoOrUrl: https://127.0.0.1/model.safetensors')],

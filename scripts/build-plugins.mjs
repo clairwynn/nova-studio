@@ -57,7 +57,7 @@ export const hostExternalsPlugin = {
       }
       if (args.path === '@stelaxis/ui') {
         return {
-          contents: `const mod = globalThis.__STELAXIS_HOST__.${prop}; export default mod; export const { Button, Card, CardHeader, CardTitle, CardContent, Badge, StatusDot, Input, PathPickerInput, Textarea, Select, Switch, SegmentedControl, Tabs, InspectorDrawer, Modal, EmptyState, Skeleton, ErrorState, useOverlayLayer, hasActiveOverlay, hasLockedOverlay, isTopOverlay, renderOverlayPortal, TerminalLog, MetricCard, SchemaForm, ProgressBar, cn, MetricSparkline, VramBudgetBar, StepWizard, InfoTooltip } = mod;`,
+          contents: `const mod = globalThis.__STELAXIS_HOST__.${prop}; export default mod; export const { Button, Card, CardHeader, CardTitle, CardContent, Badge, StatusDot, Input, PathPickerInput, Textarea, Select, Switch, SegmentedControl, Tabs, InspectorDrawer, Modal, EmptyState, Skeleton, ErrorState, useDraftGuard, useOverlayLayer, hasActiveOverlay, hasLockedOverlay, isTopOverlay, renderOverlayPortal, TerminalLog, MetricCard, SchemaForm, ProgressBar, cn, MetricSparkline, VramBudgetBar, StepWizard, InfoTooltip } = mod;`,
           loader: 'js',
         };
       }

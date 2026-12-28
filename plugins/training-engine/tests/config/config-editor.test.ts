@@ -25,6 +25,18 @@ describe('raw editor', () => {
     expect(parseTrainConfig(data)).toEqual(before);
   });
 
+  it.each(formats)('keeps companion paths in %s and when restoring a model preset', (format) => {
+    const roles = ['transformer', 'text_encoder', 'vae', 'tokenizer', 't5_tokenizer', 'llm_adapter', 'scheduler'];
+    const assets = roles.map(role => ({ role, sourceType: 'local_path', path: 'D:/模型/' + role }));
+    const current = parseTrainConfig({ modelPackId: 'anima', assets, datasets });
+    const raw = parseRawConfig(serializeConfig(current, format), format);
+    expect(parseTrainConfig(raw)).toMatchObject({ mode: 'engine', assets });
+    const target = parseTrainConfig({ modelPackId: 'krea2', datasets: [{ id: 'new' }] });
+    expect(applyFullTrainPreset(target, createFullTrainPreset(current, header))).toMatchObject({ assets });
+    const group = createParamGroupPreset(current, 'basic', header);
+    expect(applyParamGroupPreset(target, group)).toMatchObject({ assets });
+  });
+
   it('rejects null values that TOML would silently drop and leave a different sampling seed', () => {
     const cfg = applyFormPatch(initial(), { sampling: { seed: null } });
     expect(() => serializeConfig(cfg, 'toml')).toThrow(/TOML/);

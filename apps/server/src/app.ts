@@ -21,9 +21,11 @@ import { registerCapabilities } from './capabilities.js';
 import { registerCoreDiscoveryRoutes } from './coreDiscoveryRoutes.js';
 import { pluginCompatibilityMap, registerPluginDiagnosticsExport } from './pluginDiagnosticsExport.js';
 import { getDashboardBusiness } from './coreDashboard.js';
+import { registerSystemRoutes } from './systemRoutes.js';
 import { registerCoreSettingsRoutes } from './settingsRoutes.js';
 import { registerRunSearchRoute } from './spotlightRunRoute.js';
 import { registerPluginInstallRoutes } from './pluginInstallRoutes.js';
+import { registerErrorResponses } from './errorResponses.js';
 import { registerLoopbackAccess } from './loopbackAccess.js';
 import { registerEventStream } from './eventStream.js';
 import { serverVersion } from './serverVersion.js';
@@ -87,6 +89,7 @@ export async function createStelaxisServer(opts: StelaxisServerOptions): Promise
   const instance: Readonly<KernelInstance> = Object.freeze({
     protocol: 1, pid: process.pid, launchId: randomBytes(16).toString('hex'),
   });
+  registerErrorResponses(app);
   await registerLoopbackAccess(app, () => ready);
 
   // Accept raw octet-stream & zip MIME variants for plugin installs & archive streaming
@@ -121,6 +124,7 @@ export async function createStelaxisServer(opts: StelaxisServerOptions): Promise
   registerCapabilities(app, registry);
   registerCoreDiscoveryRoutes({ app, plugins, registry, serverVersion, getCompatibility: () => pluginCompatibilityMap(plugins, db) });
   registerPluginDiagnosticsExport(app, plugins, db);
+  registerSystemRoutes(app, { dataDir, plugins, db, registry });
   app.get('/api/core/dashboard', async () => getDashboardBusiness(registry));
 
   // --- Plugin Management API ---

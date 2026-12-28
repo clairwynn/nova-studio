@@ -1,3 +1,4 @@
+import { compatibilityPath, manifestName } from './compatibilityPaths.js';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -207,8 +208,8 @@ async function loadRealSiblingPlugin(dirName: string): Promise<{
   manifest: PluginManifest;
   plugin: PluginServerModule;
 }> {
-  const rootDir = path.join(WORKSPACE_PLUGINS_ROOT, dirName);
-  const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'stelaxis.plugin.json'), 'utf8')) as PluginManifest;
+  const rootDir = compatibilityPath(WORKSPACE_PLUGINS_ROOT, dirName);
+  const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, manifestName(dirName)), 'utf8')) as PluginManifest;
   const entryPath = path.join(rootDir, 'src', 'server.ts');
   const loaded = (await import(pathToFileURL(entryPath).href)) as { default: PluginServerModule };
   return { rootDir, manifest, plugin: loaded.default };
@@ -2816,9 +2817,12 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
     120_000,
   );
 
-  it(
-    '9) defense-in-depth: even if a .stelaxis_smoke_<id> directory exists beside formal outputs, Drive sync, runHistory, and P09 monitorFinish strictly ignore smoke files',
-    async () => {
+  it.each([
+    { ownership: 'new', flags: { reused: false }, expectedReleases: 1 },
+    { ownership: 'unknown', flags: {}, expectedReleases: 0 },
+  ])(
+    '9) defense-in-depth: Drive sync, runHistory and monitorFinish ignore .stelaxis_smoke_<id> beside formal outputs ($ownership L4)',
+    async ({ flags, expectedReleases }) => {
       const sandbox = createOfflineSmokeSandbox('defense-depth');
       const runId = 'run-defense-smoke-ignore';
       const remoteOutputDir = `/content/runs/${runId}/output`;
@@ -2842,7 +2846,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
         status: 'running',
         providerId: 'mock.compute',
         engineId: 'stelaxis.engine-headless-lora',
-        session: { id: 's-def', name: 'gpu-def', providerId: 'mock.compute', hardware: 'L4', status: 'running' },
+        session: { id: 's-def', name: 'gpu-def', providerId: 'mock.compute', hardware: 'L4', status: 'running', ...flags },
         remoteRunDir: `/content/runs/${runId}`,
         logOffset: 0,
         config: { jobName: 'def_job', localOutputDir },
@@ -2917,7 +2921,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
         requireVerifiedRecovery: true,
       });
       expect(finalStatus, runRec.metrics.message).toBe('completed');
-      expect(releaseCount).toBe(1);
+      expect(releaseCount).toBe(expectedReleases);
       expect(deliveredEvents.length).toBe(1);
       expect(deliveredEvents[0]!.loraFiles).toEqual(['formal_step_0200.safetensors']);
 

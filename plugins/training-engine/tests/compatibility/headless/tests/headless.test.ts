@@ -45,7 +45,7 @@ import plugin, {
   validateRepoUrl,
 } from '../src/server.js';
 
-const MANIFEST_PATH = path.resolve(import.meta.dirname, '..', 'stelaxis.plugin.json');
+const MANIFEST_PATH = path.resolve(import.meta.dirname, '..', 'fixture.json');
 const MANIFEST = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8')) as PluginManifest;
 const TMP_PREFIX = 'stelaxis-p06-test-';
 
@@ -4039,4 +4039,3 @@ describe('P16 diagnostic evidence priority across log lines', () => {
     }
   });
 });
-

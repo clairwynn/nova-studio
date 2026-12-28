@@ -50,12 +50,12 @@ export function Delivered({host,run,replay}:{host:Host;run:RunRecord;replay:()=>
   const legacy=readOnly(run);
   const canSend=verified&&!legacy&&!!enabled&&!!list.length;
   const location=run.metrics.localOutputPath||value(run.config.localOutputDir);
-  return <Group title={legacy?'已落盘位置':verified?'已核验的权重':'交付状态'} sub={location||'未记录本地位置'}>
-    {!!run.metrics.driveOutputPath&&<p style={quiet} className="text-xs break-all">{run.metrics.driveOutputPath}</p>}
+  return <Group title={legacy?'已落盘位置':verified?'已核验的权重':'交付状态'} sub={location?<span data-stelaxis-copy={location} role="button" tabIndex={0} aria-label="复制本机目录" title={location} className="block truncate">{location}</span>:'未记录本地位置'}>
+    {!!run.metrics.driveOutputPath&&<p data-stelaxis-copy={run.metrics.driveOutputPath} role="button" tabIndex={0} aria-label="复制云盘目录" style={quiet} className="text-xs break-all">{run.metrics.driveOutputPath}</p>}
     {verified&&list.map((weight,i)=><div key={i} className="flex items-center gap-4 text-xs flex-wrap border-b pb-3" style={border}>
       <span className="flex-1 min-w-40 break-all">{value(weight.file)}</span>
       <span><Size bytes={weight.bytes}/></span>
-      <code title={value(weight.sha256)}>{value(weight.sha256).slice(0,8)}</code>
+      <code data-stelaxis-copy={value(weight.sha256)} role="button" tabIndex={0} aria-label="复制文件摘要" title={value(weight.sha256)}>{value(weight.sha256).slice(0,8)}</code>
     </div>)}
     {!legacy&&<div className="flex gap-2 flex-wrap">
       {verified&&location&&<Button disabled={busy} onClick={()=>void task(openFolder)}><FolderOpen size={15}/>打开目录</Button>}

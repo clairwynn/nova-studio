@@ -1,13 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod kernel_log;
+mod placement;
 mod quit_authorization;
 mod sidecar;
 mod tray;
 
 use quit_authorization::QuitAuthorization;
 use sidecar::OwnedKernel;
-use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -33,6 +34,7 @@ impl MicrokernelProcess {
 }
 
 fn focus_main_window(app: &AppHandle) {
+    if !interactive() { return; }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         let _ = win.unminimize();
@@ -41,6 +43,7 @@ fn focus_main_window(app: &AppHandle) {
 }
 
 fn destroy_main_window(app: &AppHandle) {
+    if interactive() { placement::persist(app); }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
         let _ = win.destroy();
@@ -91,10 +94,8 @@ fn report_failure(app: &AppHandle, reason: &'static str) {
     let log_dir = std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("Stelaxis/logs"))
         .or_else(|| app.path().app_local_data_dir().ok().map(|dir| dir.join("logs")));
     if let Some(dir) = log_dir {
-        if fs::create_dir_all(&dir).is_ok() {
-            if let Ok(mut log) = fs::OpenOptions::new().create(true).append(true).open(dir.join("shell-error.log")) {
-                let _ = writeln!(log, "{reason}");
-            }
+        if let Ok(log) = kernel_log::KernelLog::open(dir.join("shell-error.log")) {
+            log.record("error", reason);
         }
     }
     let handle = app.clone();
@@ -115,7 +116,11 @@ fn open_desktop(app: &AppHandle) -> tauri::Result<()> {
         return Err(io::Error::other("缺少主窗口配置").into());
     };
     let window = WebviewWindowBuilder::from_config(app, config)?.build()?;
-    if interactive() { window.show()?; }
+    if interactive() {
+        placement::restore(&window);
+        window.show()?;
+        placement::observe(app);
+    }
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_tooltip(Some("Stelaxis"));
     }
@@ -223,6 +228,7 @@ async fn confirm_quit(
 fn main() {
     let app = tauri::Builder::default()
         .manage(MicrokernelProcess(Mutex::new(None)))
+        .manage(placement::Cache::default())
         .manage(CloseToTray(AtomicBool::new(true)))
         .manage(QuitAuthorization::default())
         .invoke_handler(tauri::generate_handler![set_close_to_tray, confirm_quit, cancel_quit, validate_quit_request])
@@ -246,6 +252,15 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if interactive() && window.label() == "main" {
+                match event {
+                    WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                        placement::observe(window.app_handle());
+                    }
+                    WindowEvent::CloseRequested { .. } => placement::persist(window.app_handle()),
+                    _ => {}
+                }
+            }
             if let WindowEvent::ThemeChanged(theme) = event { tray::refresh(window.app_handle(), *theme); }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();

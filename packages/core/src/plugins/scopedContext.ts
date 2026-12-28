@@ -177,7 +177,7 @@ export function createScopedContext(
     appDataRoot: opts.appDataRoot,
     logger: {
       info: (msg, meta) => console.log(`[plugin:${manifest.id}] ${msg}`, meta ?? ''),
-      warn: (msg, meta) => console.warn(`[plugin:${manifest.id}] ${msg}`, meta ?? ''),
+      warn: (msg, meta) => console.warn(`[warn] [plugin:${manifest.id}] ${msg}`, meta ?? ''),
       error: (msg, meta) => console.error(`[plugin:${manifest.id}] ${msg}`, meta ?? ''),
     },
     events: scopedEvents,

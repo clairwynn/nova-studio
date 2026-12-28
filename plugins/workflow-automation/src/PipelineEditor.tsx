@@ -1,5 +1,5 @@
 import React,{useState} from 'react';
-import {Button,Input,Modal,Select,Switch} from '@stelaxis/ui';
+import {useDraftGuard,Button,Input,Modal,Select,Switch} from '@stelaxis/ui';
 import {configFor,object} from './queuePolicy.js';
 import {ConfigChoice,type ComposerProps} from './ConfigChoice.js';
 
@@ -13,6 +13,7 @@ export function PipelineEditor({host,state,busy,act,choices,close,datasets}:Comp
   const [notify,toggle]=useState(true),[push,publish]=useState(false),[relay,auto]=useState(state.defaultAutoRelay);
   const [target,append]=useState('');
   const [error,report]=useState('');
+  const guard=useDraftGuard(true,[name,steps,notify,push,relay,target],close,busy);
   const existing=state.items.filter(i=>!!i.pipeline&&!['failed','completed','cancelled','cancelling'].includes(i.status));
   const patch=(n:number,entry:Partial<Step>)=>setSteps(all=>all.map((s,i)=>n===i?{...s,...entry}:s));
   const setup=(step:Step,i:number)=>{
@@ -65,7 +66,7 @@ export function PipelineEditor({host,state,busy,act,choices,close,datasets}:Comp
       if(saved)close();
     }catch(e){report(e instanceof Error?e.message:'请检查参数');}
   };
-  return <Modal title={target?'追加阶段':'新建流水线'} open maxWidthClass="max-w-xl" onClose={close} closeDisabled={busy}>
+  return <Modal title={target?'追加阶段':'新建流水线'} open maxWidthClass="max-w-xl" onClose={guard.requestClose} closeDisabled={busy}>
     <div className="space-y-4 text-sm">
       {existing.length>0&&<Select aria-label="选择流水线" value={target} onChange={e=>{
         append(e.target.value);if(e.target.value)setSteps([steps[0]!]);
@@ -111,10 +112,11 @@ export function PipelineEditor({host,state,busy,act,choices,close,datasets}:Comp
       </>}
       {error&&<p role="alert" className="text-xs text-[var(--stelaxis-amber)]">{error}</p>}
       <div className="flex justify-end gap-2">
-        <Button variant="ghost" disabled={busy} onClick={close}>取消</Button>
+        <Button variant="ghost" disabled={busy} onClick={guard.requestClose}>取消</Button>
         <Button variant="primary" disabled={busy||!choices.length||!target&&!name.trim()} onClick={()=>void submit()}>
           {target?'追加到末尾':'创建并排队'}</Button>
       </div>
     </div>
+    {guard.prompt}
   </Modal>;
 }

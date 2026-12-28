@@ -1,5 +1,6 @@
 import type { CachedModelEntry, GpuTier, ModelAssetSource, RunRecord, RunStatus } from '@stelaxis/plugin-sdk';
 
+import { BUILTIN_CLOUD_MODELS } from './curatedAssets.js';
 import type { ComfyLinkedSelection } from '../comfySelectionTypes.js';
 
 export interface ComfyCustomNodeSpec {
@@ -204,36 +205,7 @@ export const STAGE_LABELS: Record<string, string> = {
   finishing: '正在收尾', cancelling: '正在停止', failed: '部署失败', stopped: '已停止',
 };
 
-export const BUILTIN_CLOUD_MODELS: readonly CloudModelOption[] = [
-  {
-    id: 'hf:flux1-schnell',
-    label: 'FLUX.1-schnell',
-    hint: 'diffusion_models',
-    asset: {
-      role: 'transformer',
-      sourceType: 'huggingface',
-      repoOrUrl: 'black-forest-labs/FLUX.1-schnell',
-      revision: 'main',
-      filename: 'flux1-schnell.safetensors',
-      targetSubdir: 'diffusion_models',
-      requiresAuth: false,
-    },
-  },
-  {
-    id: 'hf:sdxl-base-1.0',
-    label: 'SDXL Base 1.0',
-    hint: 'checkpoints',
-    asset: {
-      role: 'unet',
-      sourceType: 'huggingface',
-      repoOrUrl: 'stabilityai/stable-diffusion-xl-base-1.0',
-      revision: 'main',
-      filename: 'sd_xl_base_1.0.safetensors',
-      targetSubdir: 'checkpoints',
-      requiresAuth: false,
-    },
-  },
-];
+export { BUILTIN_CLOUD_MODELS };
 
 export function validateLocalPortInput(raw: string): { ok: boolean; port: number | null; error?: string } {
   const trimmed = raw.trim();

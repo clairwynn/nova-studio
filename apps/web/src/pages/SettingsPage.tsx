@@ -48,7 +48,7 @@ const patchRec = <T,>(p: Record<string, T>, k: string, v?: T) => {
   return c;
 };
 
-export const SettingsPage: React.FC = () => {
+export const SettingsPage: React.FC<{ children?:React.ReactNode }> = ({ children }) => {
   const qc = useQueryClient();
   const { toast } = useToast();
   const { setMode } = useTheme();
@@ -110,7 +110,7 @@ export const SettingsPage: React.FC = () => {
 
   const qErr = q.isError;
   return (
-    <div className="max-w-4xl mx-auto p-4 sm:p-7 space-y-5 min-w-0">
+    <div className="max-w-4xl mx-auto p-4 sm:p-7 space-y-5 min-w-0" data-stelaxis-unsaved={Object.keys(dirtyKeys).length > 0}>
       <div className="flex items-center justify-between gap-3">
         <h1 className="text-[22px] font-semibold tracking-tight truncate">系统设置</h1>
         <Button disabled={checking} onClick={async () => {
@@ -125,6 +125,7 @@ export const SettingsPage: React.FC = () => {
           <RefreshCw className={`size-3.5 ${checking ? 'animate-spin' : ''}`} />环境自检
         </Button>
       </div>
+      {children}
       {checks && (
         <Card elevated>
           <CardHeader><CardTitle>环境自检结果</CardTitle></CardHeader>

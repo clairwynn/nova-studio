@@ -119,7 +119,8 @@ class FamilyDecisions(unittest.TestCase):
                 self.assertFalse(_classify(c, family, name)["can_train"])
 
     def test_derivative_warnings_and_unknowns(self):
-        for family, name in (("moss_image", "sft"), ("moss_image", "fp16_healed"), ("anima", "aesthetic")):
+        for family, name in (("moss_image", "sft"), ("moss_image", "fp16_healed"), ("anima", "aesthetic"),
+                             ("anima", "preview")):
             with self.subTest(family=family, variant=name):
                 c = symbolic(family, fused=True)
                 result = _classify(c, family, name)
@@ -128,6 +129,19 @@ class FamilyDecisions(unittest.TestCase):
                 self.assertFalse(result["can_train"])
                 c.metadata.append({"variant": "custom-merge"})
                 self.assertEqual(_classify(c, family, None)["train_gate"], "require_manual_confirmation")
+
+    def test_parentage_tags_are_not_base_variant_claims(self):
+        for family, version in (("krea2", "raw"), ("anima", "aesthetic"), ("moss_image", "sft")):
+            for tag, origin in (("custom-merge", "merge"), ("fine-tune", "finetune")):
+                c = symbolic(family)
+                c.metadata.extend([{"variant": tag}, {"model_variant": version}])
+                self.assertEqual(_classify(c, family, None)["train_gate"], "require_manual_confirmation")
+                self.assertTrue(_classify(c, family, version, origin)["train_gate"].startswith("allow_"))
+                with self.assertRaisesRegex(Rejected, "CONFLICTING_VARIANT_CLAIMS"):
+                    _classify(c, family, version, "original")
+                c.metadata.append({"variant": "turbo"})
+                with self.assertRaisesRegex(Rejected, "CONFLICTING_VARIANT_CLAIMS"):
+                    _classify(c, family, version, origin)
 
     def test_conflicting_or_untrusted_labels(self):
         c = symbolic("krea2")

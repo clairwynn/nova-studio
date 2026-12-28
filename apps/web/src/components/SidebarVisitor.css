@@ -1,158 +1,121 @@
-.sidebar-visitor {
-  --stelaxis-visitor-fur: #fdfcff;
-  --stelaxis-visitor-outline: #756984;
-  --stelaxis-visitor-fur-shadow: #f4eef8;
-  --stelaxis-visitor-inner-ear: #f1ccdb;
-  --stelaxis-visitor-blush: #f4bdce;
-  --stelaxis-visitor-eye: #393142;
-  --stelaxis-visitor-highlight: #fff;
-  --stelaxis-visitor-wink: #44394d;
-  --stelaxis-visitor-nose: #b17491;
-  --stelaxis-visitor-mouth: #5d4b63;
-  --stelaxis-visitor-paw-line: #aa91aa;
+@font-face {
+  font-family: "Orbit Pop";
+  src: url("./visitors/orbit-pop.woff") format("woff");
+  font-weight: 400;
+  font-display: swap;
+}
 
+.sidebar-visitor {
+  --stelaxis-voice-text: #654990;
+  --stelaxis-voice-outline: #dfd4f0;
+  --stelaxis-voice-start: #fffdfd;
+  --stelaxis-voice-end: #f2ebff;
+  --stelaxis-voice-star: #b796e9;
+  --stelaxis-voice-gold: #e5b366;
   display: grid;
-  grid-template-columns: 63px max-content;
+  grid-template-columns: minmax(0, 88px) 100px;
   align-items: center;
-  gap: 7px;
-  width: min(100%, 172px);
-  height: 54px;
-  pointer-events: none;
+  gap: 4px;
+  width: min(100%, 194px);
+  height: 72px;
   user-select: none;
+  pointer-events: none;
 }
 
 .sidebar-visitor__window {
   position: relative;
   align-self: end;
-  height: 51px;
+  aspect-ratio: 88 / 70;
   overflow: hidden;
 }
 
 .sidebar-visitor__window::after {
   position: absolute;
-  inset: auto 2px 1px 2px;
+  inset: auto 0 0;
   height: 1px;
-  background: linear-gradient(90deg, transparent, var(--stelaxis-border-strong) 27% 74%, transparent);
+  background: linear-gradient(90deg, transparent, var(--stelaxis-border-strong) 18% 82%, transparent);
   content: "";
-  animation: stelaxis-sidebar-visitor-ledge 4s both;
 }
 
-.sidebar-visitor__cat {
+.sidebar-visitor__window img {
   display: block;
-  width: 63px;
-  height: 51px;
-  animation: stelaxis-sidebar-visitor-peek 4s both;
+  position: absolute;
+  max-width: none;
+  height: auto;
+  top: -7%;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 144%;
 }
 
-.sidebar-visitor__fur {
-  fill: var(--stelaxis-visitor-fur);
-  stroke: var(--stelaxis-visitor-outline);
-  stroke-width: 1.15;
-  stroke-linecap: round;
-  stroke-linejoin: round;
+[data-sidebar-visitor="dragon"] .sidebar-visitor__window img {
+  width: 118%;
+  top: -5%;
 }
 
-.sidebar-visitor__star {
-  fill: var(--stelaxis-accent);
-  opacity: .76;
-}
-
-.sidebar-visitor__eye-open {
-  opacity: 0;
-  animation: stelaxis-sidebar-visitor-open-eye 4s step-end both;
-}
-
-.sidebar-visitor__eye-wink {
-  animation: stelaxis-sidebar-visitor-wink 4s step-end both;
-}
 
 .sidebar-visitor__copy {
   position: relative;
-  margin-top: 4px;
-  padding: 6px;
-  border: 1px solid var(--stelaxis-border);
-  border-radius: 9px;
-  background: var(--stelaxis-surface-elevated);
+  margin-top: 6px;
+  width: 100px;
+  display: grid;
+  place-items: center;
+  padding: 6px 0;
+  border: 1px solid var(--stelaxis-voice-outline);
+  border-radius: 15px;
+  background: linear-gradient(135deg, var(--stelaxis-voice-start), var(--stelaxis-voice-end));
   box-shadow: var(--stelaxis-shadow-sm);
-  color: var(--stelaxis-text-secondary);
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1.3;
+  color: var(--stelaxis-voice-text);
+  font: 400 15px/19px "Orbit Pop", "Microsoft YaHei", sans-serif;
   white-space: nowrap;
-  animation: stelaxis-sidebar-visitor-speech 4s both;
 }
 
 .sidebar-visitor__copy::before {
   position: absolute;
   top: calc(50% - 3px);
   left: -4px;
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   transform: rotate(45deg);
-  border-bottom: 1px solid var(--stelaxis-border);
-  border-left: 1px solid var(--stelaxis-border);
-  background: inherit;
+  border-left: 1px solid var(--stelaxis-voice-outline);
+  border-bottom: 1px solid var(--stelaxis-voice-outline);
+  background: var(--stelaxis-voice-start);
   content: "";
 }
 
-@keyframes stelaxis-sidebar-visitor-peek {
-  0% {
-    opacity: 0;
-    transform: translateY(48px);
-    animation-timing-function: cubic-bezier(.22, 1, .36, 1);
-  }
-
-  13%, 85% {
-    opacity: 1;
-    transform: translateY(0);
-  }
-
-  85% {
-    animation-timing-function: cubic-bezier(.48, 0, .75, .48);
-  }
-
-  100% {
-    opacity: 0;
-    transform: translateY(48px);
-  }
+.sidebar-visitor__copy i,
+.sidebar-visitor__copy::after {
+  position: absolute;
+  content: "";
+  width: 9px;
+  height: 11px;
+  clip-path: polygon(50% 0, 64% 35%, 100% 50%, 64% 65%, 50% 100%, 35% 65%, 0 50%, 35% 35%);
+  background: var(--stelaxis-voice-gold);
 }
 
-@keyframes stelaxis-sidebar-visitor-speech {
-  0%, 9% { opacity: 0; transform: translateY(3px); }
-  17%, 81% { opacity: 1; transform: translateY(0); }
-  94%, 100% { opacity: 0; transform: translateY(3px); }
+.sidebar-visitor__copy i {
+  right: 0;
+  top: -7px;
+  width: 13px;
+  height: 15px;
+  background: var(--stelaxis-voice-star);
 }
 
-@keyframes stelaxis-sidebar-visitor-ledge {
-  0%, 100% { opacity: 0; }
-  11%, 85% { opacity: 1; }
-}
-
-@keyframes stelaxis-sidebar-visitor-open-eye {
-  0%, 38%, 100% { opacity: 1; }
-  29% { opacity: 0; }
-}
-
-@keyframes stelaxis-sidebar-visitor-wink {
-  0%, 38%, 100% { opacity: 0; }
-  29% { opacity: 1; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .sidebar-visitor__window::after,
-  .sidebar-visitor__cat,
-  .sidebar-visitor__eye-open,
-  .sidebar-visitor__eye-wink,
-  .sidebar-visitor__copy {
-    animation: none;
-  }
-}
+.sidebar-visitor__copy::after { left: 3px; bottom: -4px; }
 
 .dark .sidebar-visitor {
-  --stelaxis-visitor-fur: #e5e3f4;
-  --stelaxis-visitor-outline: #918aa8;
-  --stelaxis-visitor-fur-shadow: #c7c3e0;
-  --stelaxis-visitor-inner-ear: #ecb3cc;
-  --stelaxis-visitor-blush: #f1a9c5;
-  --stelaxis-visitor-paw-line: #9086ac;
+  --stelaxis-voice-text: #ede8ff;
+  --stelaxis-voice-outline: #696383;
+  --stelaxis-voice-start: #393852;
+  --stelaxis-voice-end: #403554;
+  --stelaxis-voice-star: #cab4ff;
+  --stelaxis-voice-gold: #dabc85;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sidebar-visitor__copy { animation: stelaxis-visitor-speech 4s both; }
+  @keyframes stelaxis-visitor-speech {
+    0%, 4%, 100% { opacity: 0; }
+    9%, 96% { opacity: 1; }
+  }
 }

@@ -223,7 +223,7 @@ export const ComfyCustomNodesEditor: React.FC<ComfyCustomNodesEditorProps> = ({
 
       {saveOpen ? (
         <div style={{ borderColor: 'var(--stelaxis-border)' }} className="pt-2.5 border-t grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
-          <Input value={presetId} onChange={(e) => setPresetId(e.target.value)} placeholder="预设 ID（如 my-flux）" className="sm:col-span-4 h-8 text-xs font-mono" />
+          <Input value={presetId} onChange={(e) => setPresetId(e.target.value)} placeholder="预设 ID（如 my-anima）" className="sm:col-span-4 h-8 text-xs font-mono" />
           <Input value={presetName} onChange={(e) => setPresetName(e.target.value)} placeholder="显示名称" className="sm:col-span-5 h-8 text-xs" />
           <Button type="button" variant="primary" size="sm" disabled={savingPreset || !presetId.trim() || !presetName.trim()} onClick={() => void handleSave()} className="sm:col-span-3 h-8">
             {savingPreset ? '保存中...' : '保存预设'}

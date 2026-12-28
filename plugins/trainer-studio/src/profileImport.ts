@@ -13,7 +13,7 @@ import { assertNoForbiddenKeys, decodeStrictUtf8, parseYamlOrJson } from './yaml
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;
 const GPU_TIER_SET: ReadonlySet<string> = new Set(VALID_GPU_TIERS);
 const KNOWN_BUILTIN_PROFILE_IDS: ReadonlySet<string> = new Set([
-  'anima', 'moss_image', 'flux1_dev', 'sdxl_illustrious', 'dit_generic',
+  'krea2', 'anima', 'moss_image', 'flux1_dev', 'sdxl_illustrious', 'dit_generic',
   'anima-l4-24g', 'moss-image-l4-24g', 'flux1-dev-l4-24g', 'custom-script-default',
 ]);
 

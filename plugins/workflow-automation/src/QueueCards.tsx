@@ -51,7 +51,7 @@ export function QueueCards({state,act,busy,pipelines=false}:{state:WorkflowState
             <div className="flex gap-3 flex-wrap text-xs tabular-nums text-[var(--stelaxis-text-secondary)]">
               <span>预计 {amount(i.estimatedCu||null)} CU</span><span>实际 {amount(cost)} CU</span>
               {i.scheduleAt&&<span>{new Date(i.scheduleAt).toLocaleString()}</span>}
-              {i.latestCheckpointPath&&<span title={i.latestCheckpointPath}>已回传断点 {i.lastCheckpointStep||''}</span>}
+              {i.latestCheckpointPath&&<span data-stelaxis-copy={i.latestCheckpointPath} role="button" tabIndex={0} aria-label="复制断点路径" title={i.latestCheckpointPath}>已回传断点 {i.lastCheckpointStep||''}</span>}
             </div>
           </div>
           <div className="flex gap-1.5 flex-wrap items-center">

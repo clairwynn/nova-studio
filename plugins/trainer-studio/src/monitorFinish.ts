@@ -95,9 +95,9 @@ function getGracefulFailureReason(ctrl: ActiveRunControl): string | null {
 export async function finishCancelledRun(opts: FinishMonitorOptions, duringRecovery = false): Promise<void> {
   const { ctx, run, ctrl, provider, session } = opts;
   const secrets = readTrainingSecrets(ctx);
-  const protectedSession = isProtectedGpu(session.hardware, session.gpuName) || Boolean(session.reused);
+  const protectedSession = isProtectedGpu(session.hardware, session.gpuName) || session.reused !== false;
   const rawStopCard = shouldReleaseOnExplicitStop({
-    reused: Boolean(session.reused),
+    reused: session.reused !== false,
     cancelledByUser: true, stopSessionOnCancel: ctrl.stopSessionRequested, hardware: session.hardware, gpuName: session.gpuName,
   });
   const stopCard = rawStopCard && !protectedSession && !session.unmanaged;
@@ -198,7 +198,7 @@ export async function finishCompletedOrGracefulRun(opts: FinishMonitorOptions): 
   if (postFail) { failGraceful(postFail); return; }
 
   const canAutoStop = !session.unmanaged && !ctrl.abort.signal.aborted && !ctrl.gracefulStopInFlight && !getGracefulFailureReason(ctrl) && shouldAutoStopAfterFinish({
-    autoStop: run.autoStop, reused: Boolean(session.reused),
+    autoStop: run.autoStop, reused: session.reused !== false,
     downloadedLocal: tx.downloadedLocal, syncedDrive: tx.syncedDrive,
     deliveryVerified: tx.deliveryState.deliveryVerified,
     archivedAllRequiredTargets: tx.deliveryState.archivedAllRequiredTargets,

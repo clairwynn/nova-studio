@@ -1,88 +1,76 @@
-# 系统架构说明（ARCHITECTURE）
+# Stelaxis 3 的架构与构建
 
-## 1. 总体分层架构
+本分支面向 Windows x64 的离线候选。使用场景和验证范围见[中文说明](./README.md)。当前契约以 [SDK 顶层导出](./packages/plugin-sdk/src/index.ts)、插件清单和测试为准。[3.x 设计参考](./docs/stelaxis-3x/README.md)保留原规划，包含本分支范围之外的模型与预留功能。
 
-Stelaxis 3.0.0 离线候选由微内核、热插拔插件和 Tauri 原生桌面壳组成。训练与 ComfyUI 两条主线各自发现所需能力，共享宿主和算力能力。
+## 请求与事件
 
 ```mermaid
-flowchart TD
-    DESKTOP["apps/desktop (Tauri 2 Rust 壳)<br/>无边框窗口 · 系统托盘 · 原生对话框 · Node Sidecar 守护"]
-    WEB["apps/web (React 19 + Vite + @stelaxis/ui)<br/>Apple 浅色极简 HIG · 单条 SSE · 动态 ESM 插件宿主"]
-    SERVER["apps/server + packages/core (Node 24 + Fastify)<br/>PluginManager · EventBus · RunOrchestrator · node:sqlite"]
-    SDK["packages/plugin-sdk<br/>Zod Manifest · ComputeProvider · TrainingEngine · DatasetProvider"]
-    PLUGINS["plugins/ & data/user-plugins/<br/>运行时扫描 · 本地目录/.zip 热装 · 启停/重载 · 崩溃隔离"]
-
-    DESKTOP --> WEB
-    DESKTOP --> SERVER
-    WEB <-->|"HTTP REST + 单条 /api/core/events SSE"| SERVER
-    SDK -.-> SERVER
-    SDK -.-> PLUGINS
-    SERVER <-->|"动态 import() + Disposable 回收"| PLUGINS
+flowchart LR
+    Desktop["Tauri 2"] --> UI["React 工作台"]
+    Desktop --> Node["Node 24 本机进程"]
+    UI <-->|"HTTP 与单条 SSE"| Node
+    Node --> Core["Fastify 与微内核"]
+    Core --> DB[("SQLite")]
+    Core <-->|"能力注册与事件"| Plugins["九个插件"]
+    SDK["SDK v3"] -.-> Core
+    SDK -.-> Plugins
 ```
 
-## 2. 目录职责边界
+- `apps/desktop` 使用 Tauri 2 管理窗口、托盘、原生文件选择、通知和自有后端。正常窗口位置与最大化状态分开保存，工作区发生改变时按当前显示器可见范围恢复。
+- `apps/server` 仅监听环回地址。桌面端固定 `127.0.0.1:8675`，开发服务可以另选端口。桌面壳核对进程管道中的启动标识、PID 和健康响应。端口已占用时中止启动，不连接该监听程序。
+- `packages/core` 管理插件发现、设置、能力表、事件、任务、会话独占锁和资源引用。`packages/plugin-sdk` 公开跨插件契约，`packages/ui` 提供共享控件。插件通过顶层导出与宿主协作，禁止读取另一插件内部实现。
+- `apps/web` 承载导航、插件管理、设置和动态页面。页面共享 `GET /api/core/events`，按 `plugin.changed` 等事件刷新能力。离开编辑页时处理未保存改动。只记住正常页面位置，避免重复执行跳转参数。
+- 浏览器资源、服务与插件产物都来自本次构建。客户端模块使用宿主提供的 React 和 UI，重载时按版本更新。桌面运行时无需源码树和工作区 `node_modules`。
 
-| 目录 | 职责 | 约束 |
-| :--- | :--- | :--- |
-| `packages/plugin-sdk` | 所有跨边界接口与 Zod Schema 的单一真相源 | 零业务实现，仅依赖 `zod` |
-| `packages/ui` | Apple 浅色优先双主题原子组件库与 `SchemaForm` | 零业务逻辑，供主壳与插件共享 |
-| `packages/core` | `StelaxisDatabase` (`node:sqlite` WAL)、`EventBus`、`CapabilityRegistry`、`RunOrchestrator`、`PluginManager` | 不直接依赖任何具体插件 |
-| `apps/server` | Fastify 单端口本地网关（默认 `127.0.0.1:8675`）、SSE 推流、插件路由转发、静态前端托管 | 极薄适配层 |
-| `apps/web` | 桌面主壳、`Ctrl+K` Spotlight、插件管理中心、系统设置、动态 ESM 宿主 | 绝不硬编码特定插件业务 |
-| `apps/desktop` | Tauri 2 Rust 原生壳 | 只做原生窗口、托盘、对话框、通知与 Sidecar 拉起 |
-| `plugins/*` | 8 个官方插件（均按第三方插件同等规范动态加载） | 禁止插件间互相 `import` 源码，一律经 `CapabilityRegistry` 通信 |
+## 九个内置插件
 
-## 3. 八个官方插件
+清单使用 `apiVersion: "3"`。下表省略 ID 前缀 `stelaxis.`。训练引擎、打标和采集作为附属能力，可单独启停。
 
-1. `stelaxis.provider-colab`（`plugins/provider-colab`）：Colab Playground IPC（2s 合并缓存）+ WSL2 纯 ASCII Base64 / stdin 传输 + 12 MiB 分片传收与 SHA-256 + `setsid -w` Drive 挂载 + 3 项原子热补丁。
-2. `stelaxis.dataset-studio`（`plugins/dataset-studio`）：NTFS Junction 零拷贝联接与安全解绑、纯 Node GB18030 `.zip` 安全解压（防 Zip-Slip / Windows 保留名 / zip-bomb）、图文标注工作台。
-3. `stelaxis.engine-headless-lora`（`plugins/engine-headless-lora`）：云端无头 LoRA 训练器适配器，内置 Anima / MOSS-Image / FLUX 配方，支持 Git Commit 锁版、一键检查上游更新与外部 JSON 配方热导入。
-4. `stelaxis.engine-custom-script`（`plugins/engine-custom-script`）：零代码万能脚本训练器引擎，通过安装脚本、启动命令模板与正则即可接入任意新训练器。
-5. `stelaxis.trainer-studio`（`plugins/trainer-studio`）：通用炼丹编排插件，独立 `/content/runs/<runId>` 隔离、CU/时长预估、断点续训、服务重启自动重附着、零丢数据自动停卡守卫。
-6. `stelaxis.workload-comfyui`（`plugins/workload-comfyui`）：轻量 ComfyUI 云显卡隧道（外部浏览器或拉起本机 Comfy Desktop、不改 `installations.json`、工作流与按子目录防覆盖 LoRA 同步、重启验活续期）。
+| 插件 | 主要职责 | 依赖缺席时 |
+| --- | --- | --- |
+| trainer-studio | 数据集、训练参数、显卡选择、启动、监控和只读历史 | 支持直填本地目录，缺引擎或算力时阻止启动 |
+| training-engine | 配置校验与预设、模型包、脚本、控制命令和遥测 | 本机检查可独立进行，训练需对应环境 |
+| dataset-studio | 相册、视频与配对图、标注、移除和恢复 | 保留手动编辑 |
+| dataset-tagger | 批量打标与标注改写 | 停用后隐藏相关操作 |
+| dataset-collector | 素材采集和标签字典 | 停用后使用普通文本输入 |
+| provider-colab | 账号与会话、预算、文件传输、WSL 和端口转发 | 不可用时停止分配，未知余额与真实零余额分开 |
+| storage-cloud | 模型源、下载与缓存、产物清单、归档 | 缺 ComfyUI 时隐藏推送 |
+| workload-comfyui | 环境管理、工作流体检、隧道、文件热装 | 无存储插件时仍可使用本机文件 |
+| workflow-automation | 队列、流水线、对比实验、通知 | 停用后保留单次训练 |
 
-7. `stelaxis.storage-cloud`（`plugins/storage-cloud`）负责多源模型下载、持久缓存和训练产物多目标归档。
-8. `stelaxis.workflow-automation`（`plugins/workflow-automation`）负责队列、网格实验、异常熔断和脱敏通知。
+云端应用只保留设计记录。已退役的两个引擎只在历史兼容测试中保留夹具，无法从正式插件目录启动。三种模型包的边界见[模型检查指南](./docs/MODEL_PROFILE_DEBUGGING.md)。
 
-## 4. 数据持久化与实时通信
+## 持久化与退出
 
-- **本地 SQLite（`data/stelaxis.db`）**：6 张表（`settings`、`plugins`、`datasets`、`recipes`、`runs`、`run_events`），开启 WAL 模式；密钥字段写入 `is_secret=1`，所有设置查询接口自动返回 `__REDACTED__`。
-- **统一 SSE 事件总线（`GET /api/core/events`）**：前端全站共享 1 条长连接接收 `plugin.changed`、`run.updated`、`run.log`、`compute.changed`、`dataset.changed`、`settings.changed`、`notification` 事件，彻底消除轮询风暴。
+桌面数据目录为 `%LOCALAPPDATA%\Stelaxis\data`，SQLite 使用 WAL。旧库导入仅涉及历史任务和事件，旧引擎记录只供查看。停机备份时复制完整目录并单独备份外部素材。密钥经设置存储的受保护接口读写，诊断包排除配置正文、命令、凭据、文件路径和日志原文。
 
-## 5. 桌面运行时与发布验证
+`logs` 下的内核日志和桌面故障日志分别按 10 MiB 轮换，含当前文件各保留五份。内核日志只记时间、级别与事件类别。运行任务的业务日志单独通过任务历史查看。
 
-`pnpm stage:desktop` 从实际构建复制 Web、微内核、官方插件清单与入口、Colab Python 脚本和模型画像。Windows x64 桌面候选随包携带 Node 24.21.0 Windows x64 及许可证，GNU 构建将对应架构的 `WebView2Loader.dll` 放在应用程序同级。WebView2 Runtime 需预先存在。部署运行时不依赖源码树或 `node_modules`。
+退出前核对活跃任务、算力会话与尚未保存的修改。保留云端会话退出时，程序只关闭自有后端。自动停卡须同时满足用户启用、非复用、非 G4、交付校验成功及全部必需目标归档完成。暂停保留恢复信息。计费状态不确定时需核实服务端状态。
 
-桌面壳只管理自身启动的 Node 子进程。子进程完成绑定和插件发现后通过进程管道报告实例身份，桌面壳再核对环回健康响应。端口冲突时不接入原监听者。退出请求经过任务与会话保护。批量停止前逐个复查授权和剩余会话，提供器在释放前再次核对账号和实际云端实例。旧缓存或实时结果不完整只用于展示，退出时可以保留会话。桌面壳随后以 stdin EOF 关停自身子进程。SSE 活跃时也应关停并清除本次控制令牌。
+## 从缓存构建 Windows 未签名候选
 
-候选需要通过全量 `pnpm verify`、文案扫描、真实构建入口压测、桌面资源检查和未签名 NSIS 产物逐文件核验。离线运行场景包括零插件、仅训练线、仅 ComfyUI 线和全开，配合本机替身行使跨域写入、热切换和两个工作流。真实安装、签名、真实 WSL/云端及 GPU 另验。
+准备 Node 24、仓库锁定的 pnpm、可用的 Python 和 Git Bash、锁文件依赖缓存、Rust 目标工具链和已缓存的 Tauri 与 NSIS 工具。运行机器须已有 WebView2 Runtime。`STELAXIS_NODE_RUNTIME_DIR` 指向含 `node.exe` 与 `LICENSE` 的官方 Node 24.21.0 Windows x64 分发目录。脚本核对两者的摘要。Windows 构建还需将锁定版 `webview2-com-sys` 的 x64 `WebView2Loader.dll` 置于 `apps/desktop/src-tauri/resources/loader/`。
 
-压测以带齐八个插件的隔离打包运行时计时，从 spawn 到首次真实 health 200 小于 1,500 ms，活跃 SSE 下 stdin EOF 到进程退出小于 200 ms。10,000 条日志和 200 点 Loss 排空后 RSS 增量须小于 40 MiB。20 轮停用、启用、重载后监听与句柄零增量，Web 入口 gzip 小于 150 KB。参见[路线图与门槛](./docs/roadmap/07-PHASES-18-TO-20-POLISH-AND-RELEASE.md#phase-20生产级稳定性压测性能基线与-30-发布交付)。
-
-### 从缓存构建 Windows 未签名候选
-
-从 Stelaxis 源码根开始。先准备已核验的 Node 24.21.0 Windows x64 分发目录（含 `node.exe` 和 `LICENSE`）、锁文件所需的 pnpm 与 Cargo 缓存、目标工具链和 NSIS 缓存。在隔离构建会话中设置 `STELAXIS_NODE_RUNTIME_DIR`、`CARGO_NET_OFFLINE=true` 和实际工具链路径。Windows GNU 构建还需将锁定 `webview2-com-sys` 依赖提供的 x64 `WebView2Loader.dll` 放入 `apps/desktop/src-tauri/resources/loader/`。该文件由 Windows 配置映射到应用 EXE 同级。使用该 Windows 配置的 Tauri 开发和发布构建都需要先准备 Loader 并完成 staging。纯 Web 开发只需要 Web 构建和本机服务。
+在已配置上述工具的 PowerShell 会话中，从仓库根目录执行以下命令。
 
 ```powershell
+$env:CARGO_NET_OFFLINE = 'true'
+$env:pnpm_config_offline = 'true'
 pnpm install --offline --frozen-lockfile
-if ($LASTEXITCODE -ne 0) { throw 'Offline dependency install failed' }
+if ($LASTEXITCODE -ne 0) { throw '依赖缓存不完整' }
 pnpm build
-if ($LASTEXITCODE -ne 0) { throw 'Initial packages and plugin build failed' }
-pnpm verify
-if ($LASTEXITCODE -ne 0) { throw 'Stelaxis verification failed' }
-pnpm stage:desktop -- --node-dir $env:STELAXIS_NODE_RUNTIME_DIR
-if ($LASTEXITCODE -ne 0) { throw 'Desktop resource staging failed' }
-$stelaxisBenchReport = Join-Path $env:TEMP ('stelaxis-p20-' + [guid]::NewGuid().ToString('N') + '.json')
-node scripts/bench-runtime.mjs --out $stelaxisBenchReport
-if ($LASTEXITCODE -ne 0) { throw 'Runtime performance gate failed' }
-
-Push-Location apps/desktop
-try {
-    node ./node_modules/@tauri-apps/cli/tauri.js build --ci --no-sign --bundles nsis -- --locked --offline
-    if ($LASTEXITCODE -ne 0) { throw 'Offline Tauri build failed' }
-} finally {
-    Pop-Location
-}
+if ($LASTEXITCODE -ne 0) { throw '初始构建失败' }
+pnpm release
+if ($LASTEXITCODE -ne 0) { throw '候选构建失败' }
 ```
 
-干净检出时，首次 `pnpm build` 会生成插件工具测试使用的共享包和官方插件产物。工作区可将本机的附加 Tauri 合并配置通过 `--config` 传入。正式封包使用已离线准备的 NSIS 和 Cargo 缓存。执行后检查安装包、应用 EXE、Loader、Node 及运行时资源清单和哈希。
+`pnpm release` 生成图标和共享包，执行 `pnpm verify` 与 `pnpm audit:copy`，组装临时桌面资源并压测，再按文件摘要逐项对照正式资源，最后离线生成本地未签名 NSIS 包和校验清单。该命令不安装、不上传。`CARGO_TARGET_DIR` 决定构建根目录，未设置时使用 `apps/desktop/src-tauri/target`。安装包位于 `release/bundle/nsis`，报告位于 `candidates` 子目录，也可由 `STELAXIS_CANDIDATE_DIR` 指定。
+
+### 性能与复核
+
+- 使用随包 Node 至少采样五次。从进程启动到健康响应的目标为 1,500 ms 以内，活跃 SSE 下 EOF 退出须低于 200 ms。`STELAXIS_CANDIDATE_DEFER_COLD=1` 只允许冷启动一项超标时生成候选，报告仍标记该项未通过。
+- 10,000 条日志与 200 个曲线点完成后，RSS 增量须低于 40 MiB。连续 20 轮启停和重载检查监听与句柄。另测端口冲突、重启归属、网络隔离与资源清理。
+- Web 入口脚本 gzip 须低于 150 KiB。报告单列所有 HTML、JS、CSS 的压缩量。插件按需加载，首页网络传输量和主入口文件大小是两个指标。梯度采集开销低于 2% 需在训练环境单测。
+- `STELAXIS_SKIP_TOOL_PROBE=1` 跳过环境卡片的 WSL 与 CLI 探测，状态保持未知。它只影响探测，不提供网络隔离。离线复核需配合隔离账户目录、受控本机服务和网络限制。
+- 分发前核对安装包解压后的 EXE、图标、加载器、Node、第三方许可和所有运行资源。桌面候选不附带模型权重、完整训练 Python 环境或云服务身份。真实安装、签名、实卡和第三方连接需要单独验证。

@@ -158,7 +158,14 @@ export interface ComputeConfirmedRelease {
   signal: AbortSignal;
 }
 
+export interface LocalComputeTools {
+  wsl2: boolean | null;
+  colabCli: boolean | null;
+}
+
 export interface ComputeProvider {
+  /** Read-only local checks. No sign-in, remote traffic, allocation or installation. */
+  inspectLocalTools?(signal: AbortSignal): Promise<LocalComputeTools>;
   readonly id: string;
   /** This provider enforces AcquireGpuRequest.expectedAccountId at its assignment boundary. */
   readonly supportsAccountBoundAcquire?: true;

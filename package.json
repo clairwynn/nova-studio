@@ -30,6 +30,9 @@
     "typecheck": "pnpm -r --if-present typecheck",
     "test": "vitest run",
     "test:watch": "vitest",
+    "audit:copy": "node scripts/audit-ui-copy.mjs",
+    "bench": "node scripts/bench-runtime.mjs",
+    "release": "node scripts/release.mjs",
     "verify": "pnpm typecheck && pnpm test && pnpm build"
   },
   "devDependencies": {

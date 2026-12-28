@@ -145,7 +145,8 @@ export class ModelReviews {
     combined.throwIfAborted();
     const key = report.artifactSha256;
     if (!key || report.family !== family || report.completeness !== 'complete' ||
-        report.train_gate !== 'require_manual_confirmation') return { report, inspectionId:null };
+        report.train_gate !== 'require_manual_confirmation' ||
+        report.reason_codes.includes('SUSPECTED_DMD_ALL_F32_REQUIRE_CONFIRMATION')) return { report, inspectionId:null };
     const inspectionId = randomUUID();
     if (this.inspected.size >= 64) this.inspected.delete(this.inspected.keys().next().value!);
     this.inspected.set(inspectionId, { ...request, family, artifactSha256:key, packSha256:pack.sha256 });

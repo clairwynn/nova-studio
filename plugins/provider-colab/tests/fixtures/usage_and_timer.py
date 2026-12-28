@@ -1,4 +1,5 @@
 """Run only pure parsing and mocked timer checks, with no account storage, requests or WSL."""
+import io
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,22 @@ def offline(event, _args):
 
 sys.addaudithook(offline)
 scripts = Path(__file__).resolve().parents[2] / "scripts"
-usage = runpy.run_path(str(scripts / "stelaxis_account_helper.py"))["_parse_usage"]
+before = list(sys.path)
+protocol = io.StringIO()
+requests = io.TextIOWrapper(io.BytesIO(b'{}\n{"op":"usage","args":[]}\nnot-json\n'))
+with patch("sys.stdin", requests), patch("sys.stdout", protocol):
+    helper = runpy.run_path(str(scripts / "stelaxis_account_helper.py"))
+    assert helper["main"](["serve"]) == 0
+assert before == sys.path
+assert all(callable(helper[name]) for name in ("parse_token", "pending_backup", "read_account", "read_slot", "same_identity"))
+responses = protocol.getvalue().splitlines()
+assert len(responses) == 3
+for line in responses:
+    marker, record = line.split(" ", 1)
+    assert marker == "__STELAXIS_RESULT__"
+    parsed = json.loads(record)
+    assert not parsed["ok"] and parsed["error"]["kind"] == "invalid_input"
+usage = helper["_parse_usage"]
 assert usage("{}")["balance"] is None
 assert usage('{"currentBalance":null}')["stale"]
 assert usage('{"currentBalance":0,"paidComputeUnitsBalance":5}')["balance"] == 0

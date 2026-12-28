@@ -134,7 +134,7 @@ export function RunControls({run,host,move}:Props){
       onClose={close} closeDisabled={busy}>
       <div className="space-y-4 text-sm">
         {panel==='authorize'&&permit?.config?<><pre className={keyStyle+' max-h-[38vh] overflow-auto whitespace-pre-wrap break-words'}>
-          {executionText(permit.config)}</pre><code className="break-all">{permit.executionReview?.sha256}</code></>:
+          {executionText(permit.config)}</pre><code data-stelaxis-copy={permit.executionReview?.sha256} role="button" tabIndex={0} aria-label="复制脚本摘要" className="break-all">{permit.executionReview?.sha256}</code></>:
           <p>{panel==='force'?'将终止本次训练进程，未保存的进度会丢失。':'已保存的权重和断点会保留。'}算力会话不会释放，可能继续计费。</p>}
         {error&&<p style={red}>{error}</p>}
         <div className="flex justify-end gap-2">

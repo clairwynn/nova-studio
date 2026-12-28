@@ -86,7 +86,7 @@ export function RunLogs({run,host,items}:{run:RunRecord;host:Host;items:RunEvent
       style={{height:'min(54vh,580px)',background:'var(--stelaxis-surface)',...border}}
       onScroll={e=>{const n=e.currentTarget;bottom.current=n.scrollHeight-n.clientHeight-n.scrollTop<30;scroll(n.scrollTop);}}>
       {!lines.length?<p className="p-5" style={quiet}>没有符合条件的日志</p>:<div style={{height:lines.length*26,position:'relative'}}>
-        {visible.map((x,i)=><div key={x.seq} title={x.message} className="px-3 whitespace-pre absolute w-max min-w-full"
+        {visible.map((x,i)=><div key={x.seq} title={x.message} data-stelaxis-copy={x.message} className="px-3 whitespace-pre absolute w-max min-w-full"
           style={{height:26,lineHeight:'26px',top:(start+i)*26,color:x.level==='error'?'var(--stelaxis-red)':x.level==='warn'?'var(--stelaxis-amber)':'var(--stelaxis-text)'}}>
           <span style={quiet}>{stamp(x)}　</span>{flatten(x.message)}
         </div>)}

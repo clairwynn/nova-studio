@@ -1,7 +1,7 @@
 {
   "id": "stelaxis.trainer-studio",
   "name": "训练",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "apiVersion": "3",
   "category": "workload",
   "description": "配置训练任务，查看进度、历史与断点",
@@ -17,7 +17,7 @@
       {
         "id": "train",
         "label": "训练",
-        "description": "极简 3 步云端 LoRA 训练向导",
+        "description": "选择数据集、训练参数与显卡，检查后启动训练",
         "path": "/p/stelaxis.trainer-studio",
         "icon": "Flame",
         "order": 30,

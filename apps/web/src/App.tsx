@@ -11,9 +11,13 @@ import { activePluginVersion, fetchActivePlugin, pluginIdFromPath } from './lib/
 import { PluginDirectory, renderPluginSlot, retainActivePluginClients } from './lib/pluginHost.js';
 import { useToast } from './lib/toast.js';
 import { DashboardPage } from './pages/DashboardPage.js';
-import { PluginRoutePage } from './pages/PluginRoutePage.js';
-import { PluginsPage } from './pages/PluginsPage.js';
-import { SettingsPage } from './pages/SettingsPage.js';
+import { RouteMemory } from './components/RouteMemory.js';
+import { Skeleton } from '@stelaxis/ui';
+
+const PluginRoutePage = React.lazy(async () => ({ default: (await import('./pages/PluginRoutePage.js')).PluginRoutePage }));
+const PluginsPage = React.lazy(async () => ({ default: (await import('./pages/PluginsPage.js')).PluginsPage }));
+const SettingsPage = React.lazy(async () => ({ default: (await import('./pages/SettingsPage.js')).SettingsPage }));
+const LocalPanel = React.lazy(() => import('./pages/LocalPanel.js'));
 
 const pluginsQuery = {
   queryKey: ['plugins'],
@@ -86,13 +90,16 @@ export const App: React.FC = () => {
   return (
     <PluginDirectory.Provider value={directory}>
       <AppShell plugins={plugins} groups={groups} navigation={navigation} pluginsLoading={pluginsLoading} pluginsError={pluginsError} host={host} readPluginVersion={readVersion} onScanPlugins={() => runOp()} onReloadPlugin={runOp}>
+        <RouteMemory ready={!!q.data && !pluginsLoading && !pluginsError} plugins={plugins}/>
+        <React.Suspense fallback={<div className="p-6"><Skeleton lines={5} label="读取页面"/></div>}>
         <Routes>
-          <Route path="/" element={<DashboardPage plugins={plugins} groups={groups} navigation={navigation} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRetryPlugins={retry} />} />
+          <Route path="/" element={<DashboardPage environment={<React.Suspense fallback={null}><LocalPanel compact/></React.Suspense>} plugins={plugins} groups={groups} navigation={navigation} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRetryPlugins={retry} />} />
           <Route path="/plugins" element={<PluginsPage plugins={plugins} groups={groups} compatibility={compatibility} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRefresh={retry} />} />
-          <Route path="/settings" element={<SettingsPage />} />
+          <Route path="/settings" element={<SettingsPage><LocalPanel plugins={plugins} navigation={navigation}/></SettingsPage>} />
           <Route path="/p/:pluginId/*" element={<PluginRoutePage plugins={plugins} pluginsLoading={pluginsLoading} pluginsError={pluginsError} onRetryPlugins={retry} host={host} readPluginVersion={readVersion} handoff={handoff} onReloadPlugin={runOp} />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
+        </React.Suspense>
       </AppShell>
     </PluginDirectory.Provider>
   );

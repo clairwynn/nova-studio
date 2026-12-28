@@ -16,6 +16,7 @@ import {
 } from '../lib/hostDiscovery.js';
 
 export interface DashboardPageProps {
+  environment?: React.ReactNode;
   plugins: PluginDescriptor[];
   groups?: PluginGroupSummary[];
   navigation?: SidebarNavItem[];
@@ -87,7 +88,7 @@ const formatBytes = (bytes: number) => {
 };
 
 export const DashboardPage: React.FC<DashboardPageProps> = ({
-  plugins, groups, navigation, pluginsLoading, pluginsError, onRetryPlugins,
+  plugins, groups, navigation, pluginsLoading, pluginsError, onRetryPlugins, environment,
 }) => {
   const navigate = useNavigate();
   const [inspectRunId, setInspectRunId] = useState<string | null>(null);
@@ -178,6 +179,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           <span className="text-xs" style={SUB}>{runStatusLabel(run.status)}</span><ArrowRight className="w-4 h-4" /></button>)}
         {rSt ? stateBox(rSt > 1, () => { void runsQuery.refetch(); }) : null}
       </Card>}
+      {environment}
       <section className="space-y-3" aria-label="主线入口">
         <div className="grid md:grid-cols-3 gap-3">
           {[tracks[0]!, library, tracks[1]!].map((track) => {
@@ -185,7 +187,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             const isTrain = track.id === 'training';
             const Icon = isTrain ? Flame : track.id === 'dataset' ? Images : Sparkles;
             const ready = !pSt && track.available && Boolean(track.navPath);
-            const rawSub = pSt > 1 ? (pluginsError || FAIL) : pSt ? LOAD : ready ? stText(cSt, track.subtitle) : (track.lastError || track.subtitle);
+            const pending = ready && track.id !== 'dataset' && hasCompute && balance === null;
+            const rawSub = pending ? '云端可用额度待确认' : pSt > 1 ? (pluginsError || FAIL) : pSt ? LOAD : ready ? stText(cSt, track.subtitle) : (track.lastError || track.subtitle);
             return (
               <Card key={track.id} elevated className="p-4 space-y-3 min-w-0">
                 <div className={ROW}>
@@ -198,7 +201,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                     </span>
                     <span className="text-sm font-semibold truncate">{track.title}</span>
                   </div>
-                  <Badge tone={badge} className={FIX}><StatusDot tone={dot} />{label}</Badge>
+                  <Badge tone={pending?'neutral':badge} className={FIX}><StatusDot tone={pending?'idle':dot} />{pending?'插件已启用':label}</Badge>
                 </div>
                 <div className={ROW}>
                   <p className="text-xs [overflow-wrap:anywhere] min-w-0 flex-1" style={dot === 'error' || (ready && cSt > 1) ? ERR : SUB}>

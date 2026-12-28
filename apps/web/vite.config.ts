@@ -20,5 +20,9 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    // Application changes should not invalidate the shared renderer cached by WebView2.
+    rollupOptions: {
+      output: { manualChunks: { 'react-runtime': ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client'] } },
+    },
   },
 });

@@ -72,7 +72,7 @@ export function createColabComputeProvider(
     displayName: 'Google Colab（Stelaxis原生引擎）',
     supportsAccountBoundAcquire: true,
     getOverview: async (o) => {
-      const knownEmpty = o?.bypassCache && driver.getKnownEmptySessionsOverview?.();
+      const knownEmpty = driver.getKnownEmptySessionsOverview?.();
       return withLockOwners(ctx, knownEmpty || await driver.getOverview(Boolean(o?.bypassCache)));
     },
     switchAccount: async (accountId) => {

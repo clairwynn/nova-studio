@@ -7,6 +7,23 @@ import {expect,it} from 'vitest';
 import type {StorageFavorite,VerifiedModelInventory} from '@stelaxis/plugin-sdk';
 import {matchFavorite,verifyCopy} from '../src/v3/favorite.js';
 
+import {checkOverrides} from '../src/v3/inputs.js';
+import {modelLabel,modelReason,versionNotice,versions} from '../src/v3/modelVersions.js';
+
+it('separates model variants, derivatives, unverified records and inference-only versions',()=>{
+  expect(Object.keys(versions)).toEqual(['krea2','moss_image','anima']);
+  expect(modelLabel('krea2','raw','finetune')).toBe('Krea 2 RAW · 同架构特调');
+  expect(modelLabel('anima','aesthetic','merge')).toBe('Anima Aesthetic · 同架构合并');
+  expect(modelLabel('moss_image','base','original')).toBe('MOSS Image Base · 原版');
+  for(const [family,variant] of [['moss_image','sft'],['moss_image','fp16_healed'],['anima','aesthetic'],['anima','preview']] as const){
+    expect(versionNotice(family,variant)?.fact).toContain(versions[family]![variant]);
+  }
+  expect(versionNotice('anima','base')).toBeUndefined();
+  expect(modelReason('VARIANT_UNVERIFIED_CANNOT_DISTINGUISH_RAW_VS_TURBO')).toContain('无法区分');
+  expect(modelReason('DISTILLED_TURBO_INFERENCE_ONLY')).toContain('仅供推理');
+  expect(modelReason('NEEDS_DIRECTORY_VAE')).toContain('目录');
+});
+
 const sha=createHash('sha256').update('payload').digest('hex');
 const origin:StorageFavorite={id:'verified',identity:'a'.repeat(64),name:'test',category:'base_model',
   asset:{role:'transformer',sourceType:'huggingface',repoOrUrl:'fixture/model',revision:'pinned',
@@ -46,3 +63,29 @@ it('binds the copied bytes before publishing and cannot replace a prior target',
     fs.rmSync(root,{recursive:true,force:true,maxRetries:3});
   }
 },30000);
+
+it('requires the exact reviewed root and companion layout, including standalone shard indexes',()=>{
+  const root=path.resolve(os.tmpdir(),'test-models','version-one');
+  const item=(relative:string,localPath:string)=>({relative,localPath,bytes:7,sha256:sha});
+  const model:VerifiedModelInventory={modelPackId:'anima',family:'anima',variant:'base',derivative:'finetune',
+    artifactSha256:'a'.repeat(64),packSha256:'b'.repeat(64),roots:{repo:'repo'},
+    files:[item('repo/transformer/a.safetensors',path.join(root,'transformer','a.safetensors')),
+      item('repo/vae/config.json',path.join(root,'vae','config.json'))]};
+  const repo=(p:string)=>checkOverrides({config:{modelOverridePath:p}},model);
+  expect(()=>repo(root)).not.toThrow();
+  expect(()=>repo(path.dirname(root))).toThrow(/不匹配/);
+  expect(()=>repo(path.join(root,'transformer'))).toThrow(/不匹配/);
+  const index=path.join(root,'model.safetensors.index.json');
+  const vae=path.join(root,'vae');
+  model.roots={transformer:'transformer/model.safetensors.index.json',vae:'vae'};
+  model.files=[item('transformer/model.safetensors.index.json',index),
+    item('transformer/a.safetensors',path.join(root,'a.safetensors')),
+    item('vae/config.json',path.join(vae,'config.json'))];
+  const check=(main:string, auxiliary:string)=>checkOverrides({config:{assets:[
+    {role:'transformer',path:main},{role:'vae',path:auxiliary},
+  ]}},model);
+  expect(()=>check(index,vae)).not.toThrow();
+  expect(()=>check(root,vae)).toThrow(/不匹配/);
+  expect(()=>check(index,root)).toThrow(/不匹配/);
+  expect(()=>check(path.join(root,'a.safetensors'),vae)).toThrow(/不匹配/);
+});

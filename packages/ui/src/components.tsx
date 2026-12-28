@@ -166,13 +166,14 @@ export const SegmentedControl: FC<{
       <button
         key={o.value}
         type="button"
+        aria-pressed={o.value === value}
         onClick={() => onChange(o.value)}
         style={
           o.value === value
-            ? { background: 'var(--stelaxis-surface-elevated)', color: 'var(--stelaxis-text)', boxShadow: 'var(--stelaxis-shadow-sm)' }
+            ? { background: 'var(--stelaxis-accent-soft)', color: 'var(--stelaxis-accent)', boxShadow: 'inset 0 0 0 1px var(--stelaxis-accent)' }
             : { color: 'var(--stelaxis-text-secondary)' }
         }
-        className="px-3 py-1 rounded-lg text-xs font-medium transition cursor-pointer select-none"
+        className="px-3 py-1 rounded-lg text-xs font-medium cursor-pointer select-none"
       >
         {o.label}
       </button>

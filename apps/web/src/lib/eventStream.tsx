@@ -49,6 +49,11 @@ export const EventStreamProvider: React.FC<{ children: React.ReactNode }> = ({ c
       void queryClient.invalidateQueries({ queryKey: ['dashboard-business'] });
     };
 
+    const refreshEnvironment = () => {
+      void queryClient.cancelQueries({ queryKey: ['desktop-environment'] });
+      void queryClient.invalidateQueries({ queryKey: ['desktop-environment'] });
+    };
+
     const connect = () => {
       if (closed) return;
       if (retryTimer) {
@@ -67,6 +72,7 @@ export const EventStreamProvider: React.FC<{ children: React.ReactNode }> = ({ c
         void queryClient.cancelQueries({ queryKey: ['dashboard-business'] });
         refreshCatalog();
         if (hasConnectedOnce) {
+          refreshEnvironment();
           queryClient.invalidateQueries({ queryKey: ['runs'] });
           queryClient.invalidateQueries({ queryKey: ['settings'] });
           queryClient.invalidateQueries({ queryKey: ['datasets'] });
@@ -91,6 +97,7 @@ export const EventStreamProvider: React.FC<{ children: React.ReactNode }> = ({ c
             catalogTimer = setTimeout(() => {
               catalogTimer = null;
               refreshCatalog();
+              refreshEnvironment();
               void queryClient.invalidateQueries({ queryKey: ['settings'] });
             }, 100);
           } else if (parsed.type === 'workflow.queue.updated' || parsed.type === 'compute.changed' || parsed.type === 'storage.cache.changed') {
@@ -109,6 +116,7 @@ export const EventStreamProvider: React.FC<{ children: React.ReactNode }> = ({ c
             );
           } else if (parsed.type === 'settings.changed') {
             queryClient.invalidateQueries({ queryKey: ['settings'] });
+            refreshEnvironment();
           } else if (parsed.type === 'dataset.changed') {
             queryClient.invalidateQueries({ queryKey: ['datasets'] });
           } else if (parsed.type === 'notification') {

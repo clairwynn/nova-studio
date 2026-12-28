@@ -11,12 +11,26 @@ export function registerCoreAndAccountRoutes(ctx: PluginContext, driver: ColabDr
   ctx.registerRoute({
     method: 'GET',
     path: '/overview',
-    handler: async (req) => ({ body: withLockOwners(ctx, await driver.getOverview(req.query.fresh === '1')) }),
+    handler: async (req) => {
+      const fresh = req.query.fresh === '1';
+      const local = !fresh && driver.getKnownEmptySessionsOverview?.();
+      return { body: withLockOwners(ctx, local || await driver.getOverview(fresh)) };
+    },
   });
   ctx.registerRoute({
     method: 'GET',
     path: '/pool-summary',
-    handler: async (req) => ({ body: await driver.getPoolSummary(req.query.fresh === '1') }),
+    handler: async (req) => {
+      const fresh = req.query.fresh === '1';
+      // The top bar is present on every page. A verified empty profile has no cloud balance to fetch.
+      if (!fresh && driver.getKnownEmptySessionsOverview?.()) return { body: {
+        ready: false, totalBalanceCu: null, balanceState: 'unknown', balanceUpdatedAt: null,
+        burnRatePerHour: null, activeSessionsCount: 0, activeTunnelsCount: 0, accountsCount: 0,
+        proxyMode: 'unchecked', activeAccountEmail: null, activeAccountId: null, activeAccountBalanceCu: null,
+        issueSummary: '尚未配置云端账号',
+      } };
+      return { body: await driver.getPoolSummary(fresh) };
+    },
   });
   ctx.registerRoute({
     method: 'GET',

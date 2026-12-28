@@ -5,8 +5,8 @@ import path from 'node:path';
 import { EventBus, StelaxisDatabase, RunOrchestrator } from '@stelaxis/core';
 import type { ComputeProvider, ComputeSession, StelaxisEvent, PluginContext, TrainingEngine } from '@stelaxis/plugin-sdk';
 import { expect, it } from 'vitest';
-import { analyzeTrainingDiagnostic } from '../../../plugins/engine-headless-lora/src/diagnostics.js';
-import { parseHeadlessTelemetryLine } from '../../../plugins/engine-headless-lora/src/telemetryParser.js';
+import { analyzeTrainingDiagnostic } from '../../../plugins/training-engine/tests/compatibility/headless/src/diagnostics.js';
+import { parseHeadlessTelemetryLine } from '../../../plugins/training-engine/tests/compatibility/headless/src/telemetryParser.js';
 import { monitorRemoteAndFinish, type ActiveRunControl } from '../../../plugins/trainer-studio/src/monitor.js';
 
 it('P16 keeps credential-bearing artifact paths and transfer failures out of SQLite and SSE events', async () => {

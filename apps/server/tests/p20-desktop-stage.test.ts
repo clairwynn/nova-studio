@@ -13,7 +13,7 @@ const { buildPluginEntry } = createRequire(import.meta.url)('../../../scripts/bu
 import { trainingRoot, trainingFiles, codecs } from '../../../scripts/lib/desktop-plugin-resources.mjs';
 const names = [
   'dataset-collector', 'dataset-tagger', 'training-engine',
-  'dataset-studio', 'engine-custom-script', 'engine-headless-lora', 'provider-colab',
+  'dataset-studio', 'provider-colab',
   'storage-cloud', 'trainer-studio', 'workflow-automation', 'workload-comfyui',
 ];
 let root: string;
@@ -57,13 +57,14 @@ function fixture() {
       write('plugins/' + name + '/src/' + clientFile, 'export const currentEntry = "client";\n');
     }
   }
-  for (const location of ['plugins/provider-colab/scripts', 'plugins/engine-headless-lora/src/profiles']) {
+  for (const location of ['plugins/provider-colab/scripts']) {
     for (const file of fs.readdirSync(path.join(project, location))) {
       const rel = location + '/' + file;
       write(rel, fs.readFileSync(path.join(project, rel), 'utf8'));
     }
   }
   write('LICENSE', 'test license\n');
+  write('THIRD-PARTY-NOTICES.md', 'test credits\n');
   write('scripts/stelaxis-ctl.mjs', 'export {};\n');
   write('scripts/stelaxis-mcp.mjs', 'export {};\n');
   write('scripts/lib/control-target.mjs', 'export {};\n');
@@ -89,32 +90,41 @@ describe('P20 desktop runtime staging boundary', () => {
     expect(files.filter((name) => name.endsWith('/stelaxis.plugin.json'))).toHaveLength(names.length);
     expect(files.filter((name) => /\/dist\/(client|server)\.mjs$/.test(name))).toEqual([]);
     expect(pluginEntries.filter(({ role }) => role === 'server')).toHaveLength(names.length);
-    expect(pluginEntries.filter(({ role }) => role === 'client')).toHaveLength(names.length - 2);
+    expect(pluginEntries.filter(({ role }) => role === 'client')).toHaveLength(names.length);
     for (const { file, id, manifestFile, role, source, version } of pluginEntries) {
       const manifest = JSON.parse(fs.readFileSync(path.join(root, manifestFile), 'utf8'));
       expect({ id, version }).toEqual({ id: manifest.id, version: manifest.version });
       expect(file).toBe(path.posix.join(path.posix.dirname(manifestFile), manifest.entry[role]));
       expect(source).toMatch(new RegExp('/src/' + role + '\\.tsx?$'));
     }
-    expect(files.filter((name) => name.includes('provider-colab/scripts/') && name.endsWith('.py'))).toHaveLength(7);
+    const provider = files.filter(name => name.includes('provider-colab/scripts/') && name.endsWith('.py'));
+    expect(provider.map(name => path.posix.basename(name)).sort()).toEqual([
+      'patch_colab_cli.py', 'stelaxis_account_cloud.py', 'stelaxis_account_helper.py', 'stelaxis_account_ops.py',
+      'stelaxis_account_vault.py', 'stelaxis_bound_alloc.py', 'stelaxis_drive_mount.py', 'stelaxis_proxy_guard.py',
+      'stelaxis_watchdog.py', 'stelaxis_wsl_proxy_bridge.py',
+    ]);
     expect(files.filter((name) => name.endsWith('/pack.json'))).toHaveLength(3);
     expect(files.filter((name) => name.endsWith('.wasm'))).toHaveLength(3);
     expect(files.filter((name) => name.startsWith(trainingRoot+'/'))).toHaveLength(trainingFiles.length);
-    expect(files.filter((name) => name.includes('/profiles/'))).toHaveLength(5);
+    expect(files.filter((name) => name.includes('/profiles/'))).toHaveLength(0);
     expect(files.some((name) => /\.map|\.env|node_modules|debug-Fixture|\.sqlite/.test(name))).toBe(false);
   });
 
   it('fails on missing current entry sources even when old bundles are present, and on missing required assets', () => {
     fixture();
     for (const rel of [
-      'plugins/engine-custom-script/stelaxis.plugin.json',
+      'plugins/training-engine/stelaxis.plugin.json',
       'plugins/dataset-studio/src/client.tsx',
       trainingRoot + '/data/cache.py',
       trainingRoot + '/model_packs/builtin/anima/adapter.py',
       'plugins/dataset-studio/node_modules/@jsquash/webp/codec/dec/webp_dec.wasm',
-      'plugins/engine-custom-script/src/server.ts',
+      'plugins/dataset-tagger/src/server.ts',
       'plugins/provider-colab/scripts/stelaxis_bound_alloc.py',
-      'plugins/engine-headless-lora/src/profiles/dit_generic.json',
+      'plugins/provider-colab/scripts/stelaxis_account_vault.py',
+      'plugins/provider-colab/scripts/stelaxis_account_ops.py',
+      'plugins/provider-colab/scripts/stelaxis_account_cloud.py',
+      trainingRoot+'/model_packs/builtin/moss_image/pack.json',
+      'THIRD-PARTY-NOTICES.md',
       'apps/web/dist/assets/chunk-BcaGefD3.js',
       'apps/web/dist/first-paint.js',
       'apps/web/dist/stelaxis.svg',

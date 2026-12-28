@@ -9,7 +9,7 @@ export interface PoolSummaryView {
   balanceUpdatedAt?: number | null;
   burnRatePerHour: number | null;
   activeSessionsCount: number;
-  proxyMode: 'direct' | 'custom_proxy' | 'windows_bridge' | 'unreachable';
+  proxyMode: 'direct' | 'custom_proxy' | 'windows_bridge' | 'unreachable' | 'unchecked';
   activeAccountEmail: string | null;
   activeAccountId?: string | null;
   activeAccountBalanceCu?: number | null;

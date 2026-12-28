@@ -44,6 +44,12 @@ export async function setCloseToTray(enabled: boolean): Promise<void> {
 }
 
 let pendingQuitRequest: string | null = null;
+type QuitPrompt = (resume: () => void) => boolean;
+let quitPrompt: QuitPrompt | undefined;
+export function registerQuitPrompt(fn: QuitPrompt) {
+  quitPrompt = fn;
+  return () => { if (quitPrompt === fn) quitPrompt = undefined; };
+}
 
 export function getDesktopQuitRequest(): string | null {
   return pendingQuitRequest;
@@ -88,7 +94,9 @@ export async function onDesktopQuitRequested(handler: () => void): Promise<() =>
   const unlisten = await listen<string>('stelaxis://request-quit', ({ payload }) => {
     if (typeof payload !== 'string' || !/^[0-9a-f]{32}$/.test(payload)) return;
     pendingQuitRequest = payload;
-    handler();
+    if (!quitPrompt?.(() => {
+      if (pendingQuitRequest === payload) handler();
+    })) handler();
   }, { target: { kind: 'WebviewWindow', label: 'main' } });
   return () => {
     unlisten();

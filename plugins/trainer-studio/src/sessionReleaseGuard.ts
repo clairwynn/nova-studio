@@ -59,6 +59,22 @@ export function isProtectedG4Session(context: SessionHardwareContext): boolean {
   return detectProtectedG4Hardware(context) !== null;
 }
 
+/** Older records can be monitored, but cannot release a session without proof of ownership. */
+export function resolveMonitorSession(saved: ComputeSession, sessions: readonly ComputeSession[]): ComputeSession {
+  const matches = sessions.filter(s => s.name === saved.name);
+  const live = matches[0];
+  if (matches.length !== 1 || !live || live.status !== 'running' || !saved.id || saved.id !== live.id ||
+      !saved.providerId || saved.providerId !== live.providerId || saved.hardware !== live.hardware ||
+      (saved.accountId && saved.accountId !== live.accountId) || (saved.endpoint && saved.endpoint !== live.endpoint) ||
+      (saved.startedAt && saved.startedAt !== live.startedAt)) {
+    throw new Error('无法确认原算力会话，未接管或释放同名会话');
+  }
+  return {
+    ...live, reused: saved.reused !== false || Boolean(live.reused),
+    unmanaged: Boolean(saved.unmanaged || live.unmanaged || !saved.accountId || !saved.endpoint || !saved.startedAt),
+  };
+}
+
 export function evaluateCatchSessionRelease(input: CatchReleaseDecisionInput): CatchReleaseDecision {
   if (!input.session || input.foreignOrUnverifiedSession) {
     return {
@@ -69,7 +85,7 @@ export function evaluateCatchSessionRelease(input: CatchReleaseDecisionInput): C
   }
 
   const baseShouldRelease = !input.session.unmanaged && shouldReleaseOnPrelaunchFailure({
-    ...input, reused: Boolean(input.session.reused),
+    ...input, reused: input.session.reused !== false,
     hardware: input.session.hardware, gpuName: input.session.gpuName,
   });
 
@@ -117,22 +133,20 @@ export function createG4GuardedProvider(
   context: SessionHardwareContext,
   onBlockedRelease?: (session: ComputeSession, hardwareLabel: string) => void,
 ): ComputeProvider {
+  const originalProtection = detectProtectedG4Hardware(context);
   return new Proxy(provider, {
     get(target, prop, receiver) {
       if (prop === 'release') {
         return async (targetSession: ComputeSession): Promise<void> => {
-          const protectedLabel = detectProtectedG4Hardware({
-            session: targetSession,
-            fallbackSession: context.session ?? context.fallbackSession,
-            requestedHardware: context.requestedHardware,
-          });
+          const protectedLabel = detectProtectedG4Hardware({ session: targetSession })
+            ?? originalProtection ?? detectProtectedG4Hardware(context);
           if (protectedLabel) {
             onBlockedRelease?.(targetSession, protectedLabel);
             throw new Error(
               `已触发 G4 保护：拒绝自动释放受保护 G4 会话 ${targetSession.name}（${protectedLabel}）`,
             );
           }
-          if (targetSession.reused || targetSession.unmanaged) throw new Error('保留复用或未托管的会话');
+          if (targetSession.reused !== false || targetSession.unmanaged) throw new Error('保留复用或未托管的会话');
           return target.release(targetSession);
         };
       }

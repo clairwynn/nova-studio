@@ -29,7 +29,7 @@ import {
   type AutoStopDecisionInput,
 } from '../src/policy.js';
 import { createCancelTrainingInternal, registerInterventionRoutes } from '../src/runIntervention.js';
-import { createG4GuardedProvider, evaluateCatchSessionRelease } from '../src/sessionReleaseGuard.js';
+import { createG4GuardedProvider, evaluateCatchSessionRelease, resolveMonitorSession } from '../src/sessionReleaseGuard.js';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = path.resolve(THIS_DIR, '../src');
@@ -668,6 +668,35 @@ describe('P15 runtime guard: G4 / RTX PRO 6000 / reused zero-release & ignoreCan
     await expect(guarded.release(g4Sess)).rejects.toThrow(/G4 保护/);
     expect(h.releasedSessions.length).toBe(0);
     expect(blocked).toEqual(['NVIDIA RTX PRO 6000']);
+  });
+
+  it('retains a saved G4 guard when an overview and the release target both say L4', async () => {
+    const h = createMockRuntimeHarness();
+    const session = makeSession();
+    for (const saved of [makeSession({ hardware: 'G4' }), makeSession({ gpuName: 'NVIDIA RTX PRO 6000' })]) {
+      const wrapped = createG4GuardedProvider(h.provider, { session, fallbackSession: saved });
+      await expect(wrapped.release(session)).rejects.toThrow(/G4 保护/);
+    }
+    expect(h.releasedSessions).toHaveLength(0);
+    const ordinary = createG4GuardedProvider(h.provider, { session, fallbackSession: session });
+    await ordinary.release(session);
+    expect(h.releasedSessions).toHaveLength(1);
+  });
+
+  it('requires unique matching identity for old monitors and preserves reuse on either side', () => {
+    const saved = makeSession({ accountId: 'sample', endpoint: 'local-only', startedAt: 't1' });
+    const attach = (patch: Partial<ComputeSession>) => resolveMonitorSession(saved, [{ ...saved, ...patch }]);
+    for (const field of ['accountId', 'endpoint', 'startedAt', 'id', 'providerId', 'hardware']) {
+      expect(() => attach({ [field]: 'changed' })).toThrow(/未接管/);
+    }
+    expect(() => resolveMonitorSession(saved, [saved, saved])).toThrow(/未接管/);
+    expect(() => attach({ status: 'stopped' })).toThrow(/未接管/);
+    expect(attach({ reused: true }).reused).toBe(true);
+    expect(resolveMonitorSession({ ...saved, reused: true }, [saved]).reused).toBe(true);
+    expect(attach({ unmanaged: true }).unmanaged).toBe(true);
+    expect(resolveMonitorSession({ ...saved, unmanaged: true }, [saved]).unmanaged).toBe(true);
+    expect(resolveMonitorSession(makeSession(), [saved]).unmanaged).toBe(true);
+    expect(attach({})).toMatchObject({ reused: false, unmanaged: false });
   });
 
   it('keeps ignoreCancel: true present on kill -TERM in monitor.ts and graceful-stop in runIntervention.ts', () => {

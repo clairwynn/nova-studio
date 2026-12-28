@@ -1,3 +1,4 @@
+import { compatibilityPath, manifestName } from './compatibilityPaths.js';
 import { provideMockDeliveryInventory } from './deliveryFixture.js';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -273,8 +274,8 @@ function loadRealSiblingPlugin(dirName: string): Promise<LoadedSiblingPlugin> {
   const cached = siblingPluginCache.get(dirName);
   if (cached) return cached;
   const loading = (async () => {
-    const rootDir = path.join(WORKSPACE_PLUGINS_ROOT, dirName);
-    const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'stelaxis.plugin.json'), 'utf8')) as PluginManifest;
+    const rootDir = compatibilityPath(WORKSPACE_PLUGINS_ROOT, dirName);
+    const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, manifestName(dirName)), 'utf8')) as PluginManifest;
     const entryPath = path.join(rootDir, 'src', 'server.ts');
     const loaded = (await import(pathToFileURL(entryPath).href)) as { default: PluginServerModule };
     return { rootDir, manifest, plugin: loaded.default };

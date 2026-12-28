@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Download, Globe, HardDrive, Loader2, Plus, RefreshCw, Search, ShieldCheck, Trash2, XCircle, Zap } from 'lucide-react';
 import type { CloudDownloadProgress, ModelAssetRole, PluginClientHost } from '@stelaxis/plugin-sdk';
-import { Badge, Button, Card, CardContent, EmptyState, ErrorState, Input, Modal, ProgressBar, Select, Skeleton, Switch, Tabs } from '@stelaxis/ui';
+import { useDraftGuard, Badge, Button, Card, CardContent, EmptyState, ErrorState, Input, Modal, ProgressBar, Select, Skeleton, Switch, Tabs } from '@stelaxis/ui';
 import {TransferTab} from './TransferTab.js';
 import {ArtifactsTab} from './ArtifactsTab.js';
 import { CacheTab, fmtBytes } from './CacheTab.js';
@@ -39,6 +39,8 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const sourceRequest = useRef<AbortController | null>(null);
   const busyRef = useRef(false);
   const patchForm = (patch: Partial<DraftForm>) => { setFormTouched(true); setForm((prev) => ({ ...prev, ...patch })); };
+  const discard = () => { setForm(EMPTY_FORM); setFormTouched(false); setAddOpen(false); };
+  const guard = useDraftGuard(addOpen, [{ ...form, repoOrUrl: Boolean(form.repoOrUrl) }], discard, busyKey === 'create');
   const openAddModal = () => { setForm(EMPTY_FORM); setFormTouched(false); setAddOpen(true); };
 
   const loadSources = useCallback(async () => {
@@ -220,16 +222,17 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           )}
         </div>
       )}
-      <Modal open={addOpen} title="添加模型源" onClose={() => { if (busyKey !== 'create') setAddOpen(false); }}>
+      <Modal open={addOpen} title="添加模型源" closeDisabled={busyKey === 'create'} onClose={guard.requestClose}>
+        {guard.prompt}
         <div className="space-y-3">
-          <div className="grid grid-cols-2 gap-3"><Field label="模型名称"><Input value={form.name} onChange={(e) => patchForm({ name: e.target.value })} placeholder="例如：FLUX.1-dev" /></Field><Field label="自定义 ID（选填）"><Input value={form.id} onChange={(e) => patchForm({ id: e.target.value })} placeholder="flux-dev" className="font-mono" /></Field></div>
+          <div className="grid grid-cols-2 gap-3"><Field label="模型名称"><Input value={form.name} onChange={(e) => patchForm({ name: e.target.value })} placeholder="例如 MOSS Image Base" /></Field><Field label="自定义 ID（选填）"><Input value={form.id} onChange={(e) => patchForm({ id: e.target.value })} placeholder="moss-image-base" className="font-mono" /></Field></div>
           <div className="grid grid-cols-3 gap-3"><Field label="分类"><Select value={form.category} onChange={(e) => patchForm({ category: e.target.value as ModelSourceCategory })}>{renderOptions(CATEGORY_LABELS)}</Select></Field><Field label="资产角色"><Select value={form.role} onChange={(e) => patchForm({ role: e.target.value as ModelAssetRole })}>{renderOptions(ROLE_LABELS)}</Select></Field><Field label="源站"><Select value={form.sourceType} onChange={(e) => patchForm({ sourceType: e.target.value as CloudSourceType })}>{renderOptions(SOURCE_LABELS)}</Select></Field></div>
           <Field label="仓库 ID 或下载链接"><Input value={form.repoOrUrl} onChange={(e) => patchForm({ repoOrUrl: e.target.value })} placeholder={repoPlaceholder} className="font-mono" /></Field>
           <div className="grid grid-cols-2 gap-3"><Field label="分支 / 版本"><Input value={form.revision} onChange={(e) => patchForm({ revision: e.target.value })} placeholder="main" className="font-mono" /></Field><Field label="单文件筛选（选填）"><Input value={form.filename} onChange={(e) => patchForm({ filename: e.target.value })} placeholder="model.safetensors" className="font-mono" /></Field></div>
-          <div className="grid grid-cols-2 gap-3"><Field label="SHA-256（选填）"><Input value={form.sha256} onChange={(e) => patchForm({ sha256: e.target.value })} placeholder="64 位十六进制" className="font-mono" /></Field><Field label="标签（逗号分隔）"><Input value={form.tags} onChange={(e) => patchForm({ tags: e.target.value })} placeholder="flux, bf16" /></Field></div>
+          <div className="grid grid-cols-2 gap-3"><Field label="SHA-256（选填）"><Input value={form.sha256} onChange={(e) => patchForm({ sha256: e.target.value })} placeholder="64 位十六进制" className="font-mono" /></Field><Field label="标签（逗号分隔）"><Input value={form.tags} onChange={(e) => patchForm({ tags: e.target.value })} placeholder="moss, bf16" /></Field></div>
           <Switch checked={form.requiresAuth} onChange={(requiresAuth) => patchForm({ requiresAuth })} label="需要源站凭据" />
           {formTouched && formError ? <div className="text-xs" style={{ color: 'var(--stelaxis-red)' }}>{formError}</div> : null}
-          <div className="flex justify-end gap-2 pt-2"><Button variant="secondary" disabled={busyKey === 'create'} onClick={() => setAddOpen(false)}>取消</Button><Button variant="primary" disabled={Boolean(formError) || isBusy} onClick={() => void handleCreate()}>{busyKey === 'create' ? '保存中...' : '保存'}</Button></div>
+          <div className="flex justify-end gap-2 pt-2"><Button variant="secondary" disabled={busyKey === 'create'} onClick={guard.requestClose}>取消</Button><Button variant="primary" disabled={Boolean(formError) || isBusy} onClick={() => void handleCreate()}>{busyKey === 'create' ? '保存中...' : '保存'}</Button></div>
         </div>
       </Modal>
       <Modal dangerous open={deleting !== null} title="移除模型来源" closeDisabled={isBusy} onClose={() => { if (!busyRef.current) setDeleting(null); }}>

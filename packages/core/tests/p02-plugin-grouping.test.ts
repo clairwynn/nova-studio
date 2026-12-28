@@ -111,14 +111,14 @@ describe('P02 plugin grouping, legacy compatibility, visibility & determinism', 
     const descriptors = fs.readdirSync(pluginsDir, { withFileTypes: true })
       .filter((d) => d.isDirectory() && fs.existsSync(path.join(pluginsDir, d.name, 'stelaxis.plugin.json')))
       .map((d) => mkDesc(JSON.parse(fs.readFileSync(path.join(pluginsDir, d.name, 'stelaxis.plugin.json'), 'utf8')) as PluginManifestInput, 'active', 'builtin'));
-    expect(descriptors).toHaveLength(11);
+    expect(descriptors).toHaveLength(9);
     for (const desc of descriptors) {
       expect(desc.manifest.apiVersion).toBe('3');
     }
     expect(Object.fromEntries(descriptors.map((d) => [d.manifest.id, resolvePluginGroup(d.manifest)]))).toEqual({
       'stelaxis.provider-colab': 'compute', 'stelaxis.storage-cloud': 'storage', 'stelaxis.dataset-studio': 'training', 'stelaxis.trainer-studio': 'training',
       'stelaxis.dataset-collector':'training', 'stelaxis.dataset-tagger':'training', 'stelaxis.training-engine':'training',
-      'stelaxis.engine-headless-lora': 'training', 'stelaxis.engine-custom-script': 'training', 'stelaxis.workload-comfyui': 'comfyui',
+      'stelaxis.workload-comfyui': 'comfyui',
       'stelaxis.workflow-automation': 'automation',
     });
     expect(PLUGIN_GROUP_DEFINITIONS.map((d) => d.id)).toEqual(['compute', 'storage', 'training', 'comfyui', 'automation', 'system']);
@@ -127,7 +127,7 @@ describe('P02 plugin grouping, legacy compatibility, visibility & determinism', 
     expect(grp(groups, 'storage').pluginIds).toEqual(['stelaxis.storage-cloud']);
     expect(grp(groups, 'training').pluginIds).toEqual([
       'stelaxis.dataset-collector','stelaxis.dataset-studio','stelaxis.dataset-tagger',
-      'stelaxis.engine-custom-script','stelaxis.engine-headless-lora','stelaxis.trainer-studio','stelaxis.training-engine',
+      'stelaxis.trainer-studio','stelaxis.training-engine',
     ]);
     expect(grp(groups, 'comfyui').pluginIds).toEqual(['stelaxis.workload-comfyui']);
     expect(grp(groups, 'automation').pluginIds).toEqual(['stelaxis.workflow-automation']);

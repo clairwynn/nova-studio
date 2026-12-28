@@ -13,3 +13,5 @@ export * from './plugins/pluginInstaller.js';
 export * from './plugins/pluginManager.js';
 export * from './plugins/settingsMigration.js';
 export { PluginUpgradeConflictError, PluginUpgradeRollbackError } from './plugins/pluginRelease.js';
+export { sanitizeLifecycleMessage } from './plugins/lifecycleError.js';
+export * from './diagnosticBundle.js';

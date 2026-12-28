@@ -1,5 +1,6 @@
 import { defineServerPlugin, type PluginContext } from '@stelaxis/plugin-sdk';
 import { WslColabDriver, type ColabDriver } from './driver.js';
+import { inspectLocalTools } from './localTools.js';
 import type { ColabDefaults } from './ledger.js';
 import { createColabComputeProvider } from './computeProvider.js';
 import { claimManualSession } from './sessionOwnership.js';
@@ -192,7 +193,9 @@ export default defineServerPlugin({
     });
     ctx.subscriptions.push({ dispose: () => driver.dispose() });
     ctx.subscriptions.push(ctx.events.on('settings.changed', (ev) => { if (ev.scope === ctx.pluginId) driver.onSettingsChanged(); }));
-    ctx.registry.registerComputeProvider(createColabComputeProvider(ctx, driver));
+    const provider = createColabComputeProvider(ctx, driver);
+    provider.inspectLocalTools = signal => inspectLocalTools(ctx.settings, signal);
+    ctx.registry.registerComputeProvider(provider);
     registerColabRoutes(ctx, driver);
   },
 });

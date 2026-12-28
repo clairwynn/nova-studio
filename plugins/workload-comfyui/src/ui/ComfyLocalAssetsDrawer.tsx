@@ -43,6 +43,9 @@ export const ComfyLocalAssetsDrawer: React.FC<ComfyLocalAssetsDrawerProps> = ({
   onChangeSelectedCloudAssetIds,
 }) => {
   const [assetsOpen, setAssetsOpen] = useState(false);
+  const selected = cloudOptions.filter(opt => selectedCloudAssetIds.includes(opt.id));
+  const bytes = selected.reduce((sum, opt) => sum + (opt.asset.approxBytes || 0), 0);
+  const known = selected.every(opt => Boolean(opt.asset.approxBytes));
 
   return (
     <div className="space-y-4">
@@ -173,18 +176,25 @@ export const ComfyLocalAssetsDrawer: React.FC<ComfyLocalAssetsDrawerProps> = ({
 
       {/* Optional Cloud Base Model Selector — Hidden Completely When !hasStorageCloud */}
       {hasStorageCloud ? (
-        <div className="space-y-2">
-          <div className="flex items-center gap-1.5">
-            <Cloud className="w-3.5 h-3.5" style={{ color: 'var(--stelaxis-accent)' }} />
-            <span className="text-xs font-semibold">云端直下底模</span>
-            <InfoTooltip content="通过云端存储插件将选中底模直下至云端 ComfyUI/models" />
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+        <details className="rounded-xl border overflow-hidden" style={{ borderColor: 'var(--stelaxis-border)' }}>
+          <summary className="flex flex-wrap gap-2 items-center justify-between cursor-pointer text-xs px-3.5 py-2.5"
+            style={{ background: 'var(--stelaxis-surface)' }}>
+            <span className="inline-flex items-center gap-2 font-semibold"><Cloud size={14} />云端直下底模<ChevronDown size={14} /></span>
+            <span style={{ color: 'var(--stelaxis-text-secondary)' }} aria-live="polite">
+              {selected.length ? `已选 ${selected.length} 项 · ${known ? (bytes / 1e9).toFixed(2) + ' GB' : '总大小待确认'}`
+                : 'Krea 2 / MOSS Image / Anima'}
+            </span>
+          </summary>
+          <p className="px-3.5 pt-3 text-xs leading-relaxed" style={{ color: 'var(--stelaxis-text-secondary)' }}>
+            启动时下载到云端画布。主干、文本编码器和 VAE 分开选择，只勾选工作流缺少的文件。使用前请核对发布方许可。
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-3">
             {cloudOptions.map((opt) => {
               const checked = selectedCloudAssetIds.includes(opt.id);
               return (
                 <label
                   key={opt.id}
+                  title={opt.asset.filename}
                   style={{
                     background: checked ? 'var(--stelaxis-accent-soft)' : 'var(--stelaxis-surface)',
                     borderColor: checked ? 'var(--stelaxis-accent)' : 'var(--stelaxis-border)',
@@ -206,7 +216,7 @@ export const ComfyLocalAssetsDrawer: React.FC<ComfyLocalAssetsDrawerProps> = ({
               );
             })}
           </div>
-        </div>
+        </details>
       ) : null}
     </div>
   );

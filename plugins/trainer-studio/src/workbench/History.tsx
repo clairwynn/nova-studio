@@ -36,7 +36,7 @@ export function History({records,close,choose,view}:Props){
           <span>{r.metrics.step??'—'} / {r.metrics.totalSteps??'—'} 步</span>
           <span>{duration((r.finishedAt??r.updatedAt)-r.startedAt)}</span><span>{r.engineId||'引擎未记录'}</span>
         </div>
-        <code className="break-all text-xs" style={quiet}>{r.id}</code>
+        <code data-stelaxis-copy={r.id} role="button" tabIndex={0} aria-label="复制任务编号" className="break-all text-xs" style={quiet}>{r.id}</code>
         <div className="flex gap-2 flex-wrap">
           <Button size="sm" onClick={()=>view(r.id)}>查看详情</Button>
           <Button size="sm" onClick={()=>choose(r,'replay')} disabled={legacy} title={legacy?label:undefined}>复用配置</Button>

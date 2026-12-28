@@ -1,7 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { FolderOpen, Image as ImageIcon, Upload } from 'lucide-react';
 import type { DatasetRecord, PluginClientHost } from '@stelaxis/plugin-sdk';
-import { Button, InfoTooltip, Input, Modal, SegmentedControl, Textarea } from '@stelaxis/ui';
+import { useDraftGuard, Button, InfoTooltip, Input, Modal, SegmentedControl, Textarea } from '@stelaxis/ui';
 
 export type DatasetWithImages = DatasetRecord & { imageCount: number; broken?: boolean };
 
@@ -35,6 +35,11 @@ export const DatasetImportModal: React.FC<DatasetImportModalProps> = ({
   const pending = useRef(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [archiveFile, setArchiveFile] = useState<File | null>(null);
+
+  const guard = useDraftGuard(open, [datasetName, sourcePath, Boolean(archiveFile)], () => {
+    if (pending.current) return;
+    setSourcePath(''); setDatasetName(''); setArchiveFile(null); setFormError(null); onClose();
+  }, busy);
 
   const finishImport = async (name: string) => {
     onClose(); setSourcePath(''); setDatasetName(''); setArchiveFile(null);
@@ -82,7 +87,8 @@ export const DatasetImportModal: React.FC<DatasetImportModalProps> = ({
   };
 
   return (
-    <Modal open={open} title="导入数据集" onClose={() => { if (!pending.current) onClose(); }} closeDisabled={busy}>
+    <Modal open={open} title="导入数据集" onClose={guard.requestClose} closeDisabled={busy}>
+      {guard.prompt}
       <div className="space-y-4">
         <SegmentedControl
           value={importTab}
@@ -135,7 +141,7 @@ export const DatasetImportModal: React.FC<DatasetImportModalProps> = ({
               />
             </div>
             <div className="flex justify-end gap-2 pt-1">
-              <Button variant="secondary" onClick={onClose}>
+              <Button variant="secondary" disabled={busy} onClick={guard.requestClose}>
                 取消
               </Button>
               <Button type="button" data-testid="dataset-import-folder-submit" variant="primary" disabled={busy || !sourcePath.trim()} onClick={() => void handleImportFolder()}>

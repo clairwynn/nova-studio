@@ -14,15 +14,16 @@ import { shortcutDestination, spotlightDestinations } from '../lib/spotlightSear
 import { useTheme } from '../lib/theme.js';
 import { QuitGuardModal } from './QuitGuardModal.js';
 import { SpotlightModal } from './SpotlightModal.js';
-import { SidebarVisitor } from './SidebarVisitor.js';
+import { ShellFeedback } from './ShellFeedback.js';
+import { SidebarVisitor, type Visitor } from './SidebarVisitor.js';
 
 type IconCmp = React.ComponentType<{ className?: string }>;
-type VisitorPress = { pointerId: number; at: number; x: number; y: number };
-type VisitorSequence = { clicks: number[]; press?: VisitorPress };
+type VisitorPress = { kind: Visitor; pointerId: number; at: number; x: number; y: number };
+type VisitorSequence = { kind?: Visitor; clicks: number[]; press?: VisitorPress };
 
 function hasVisitorSpace(nav: HTMLElement | null): boolean {
   if (!nav?.lastElementChild || nav.scrollHeight > nav.clientHeight + 1) return false;
-  return nav.getBoundingClientRect().bottom - nav.lastElementChild.getBoundingClientRect().bottom >= 60;
+  return nav.getBoundingClientRect().bottom - nav.lastElementChild.getBoundingClientRect().bottom >= 78;
 }
 
 const BDR = '1px solid var(--stelaxis-border)', SIDE = 'var(--stelaxis-sidebar)', MUTED: React.CSSProperties = { color: 'var(--stelaxis-text-muted)' }, DRAG = <div data-tauri-drag-region className="flex-1 h-full min-w-1" />, I35 = 'w-3.5 h-3.5';
@@ -55,7 +56,8 @@ export const AppShell: React.FC<AppShellProps> = ({
   const versionLabel = useRef<HTMLSpanElement>(null);
   const sidebarNav = useRef<HTMLElement>(null);
   const visitorSequence = useRef<VisitorSequence>({ clicks: [] });
-  const [visitorVisible, setVisitorVisible] = useState(false);
+  const spoken = useRef<Record<Visitor, number>>({ gemini: -1, dragon: -1 });
+  const [visitorVisible, setVisitorVisible] = useState<Visitor | false>(false);
   const clearVisitorSequence = React.useCallback(() => {
     visitorSequence.current = { clicks: [] };
   }, []);
@@ -95,11 +97,14 @@ export const AppShell: React.FC<AppShellProps> = ({
   const rememberVisitorPress = (event: React.PointerEvent<HTMLDivElement>) => {
     const sequence = visitorSequence.current;
     if (!event.isTrusted || event.target !== versionLabel.current || event.button !== 0 || event.buttons !== 1 || event.pointerType !== 'mouse' ||
-        !event.isPrimary || sequence.press || visitorBlocked()) {
+        !event.isPrimary || event.ctrlKey || event.metaKey || event.altKey || sequence.press || visitorBlocked()) {
       clearVisitorSequence();
       return;
     }
-    sequence.press = { pointerId: event.pointerId, at: event.timeStamp, x: event.clientX, y: event.clientY };
+    const kind = event.shiftKey ? 'dragon' : 'gemini';
+    if (sequence.kind !== kind) sequence.clicks = [];
+    sequence.kind = kind;
+    sequence.press = { kind, pointerId: event.pointerId, at: event.timeStamp, x: event.clientX, y: event.clientY };
   };
   const finishVisitorPress = (event: React.PointerEvent<HTMLSpanElement>) => {
     const sequence = visitorSequence.current;
@@ -107,7 +112,8 @@ export const AppShell: React.FC<AppShellProps> = ({
     sequence.press = undefined;
     const now = event.timeStamp;
     if (!event.isTrusted || !press || press.pointerId !== event.pointerId || event.button !== 0 || event.buttons !== 0 || event.pointerType !== 'mouse' ||
-        !event.isPrimary || now - press.at > 500 || Math.hypot(event.clientX - press.x, event.clientY - press.y) > 6 ||
+        !event.isPrimary || event.ctrlKey || event.altKey || event.metaKey || (press.kind === 'dragon') !== event.shiftKey ||
+        now - press.at > 500 || Math.hypot(event.clientX - press.x, event.clientY - press.y) > 6 ||
         visitorBlocked()) {
       clearVisitorSequence();
       return;
@@ -116,7 +122,10 @@ export const AppShell: React.FC<AppShellProps> = ({
     sequence.clicks.push(now);
     if (sequence.clicks.length === 7) {
       clearVisitorSequence();
-      if (hasVisitorSpace(sidebarNav.current)) setVisitorVisible(true);
+      if (hasVisitorSpace(sidebarNav.current)) {
+        spoken.current[press.kind]++;
+        setVisitorVisible(press.kind);
+      }
     }
   };
 
@@ -232,6 +241,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           )}
         </div>
       </header>
+      <ShellFeedback connected={connected} />
       <div className="flex-1 flex min-h-0 min-w-0">
         <aside aria-label="主导航" style={{ background: SIDE, borderRight: BDR }} className={cn('flex flex-col py-3 transition-all shrink-0 overflow-hidden', collapsed ? 'w-[56px] px-1' : 'w-[196px] lg:w-[216px] px-2.5')}>
           <nav ref={sidebarNav} className="min-h-0 flex-1 space-y-4 overflow-y-auto px-1.5 py-1.5 [scroll-padding-block:6px]">
@@ -257,9 +267,9 @@ export const AppShell: React.FC<AppShellProps> = ({
           {!collapsed && (
             <div style={{ borderTop: BDR, ...MUTED }} className="relative pt-2.5 px-2.5 flex items-center justify-between gap-2 text-[11px]">
               {visitorVisible && !spot && !quit && (
-                <div className="absolute inset-x-0 bottom-full flex justify-center pointer-events-none pb-1"><SidebarVisitor /></div>
+                <div className="absolute inset-x-0 bottom-full flex justify-center pointer-events-none pb-1"><SidebarVisitor visitor={visitorVisible} index={spoken.current[visitorVisible]} /></div>
               )}
-              <span ref={versionLabel} data-shell-version className="tabular-nums shrink-0"
+              <span ref={versionLabel} data-shell-version className="tabular-nums shrink-0 select-none"
                 onPointerUp={finishVisitorPress} onPointerLeave={() => { if (visitorSequence.current.press) clearVisitorSequence(); }}>v{appVersion}</span>
               <Link to="/plugins" className="hover:underline tabular-nums [overflow-wrap:anywhere]">{pluginsError ? '加载失败' : pluginsLoading ? '加载中' : act.length + ' 活跃'}</Link>
             </div>

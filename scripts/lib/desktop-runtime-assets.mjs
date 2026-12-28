@@ -10,8 +10,6 @@ const PLUGINS = Object.freeze({
   'dataset-tagger': true,
   'training-engine': true,
   'dataset-studio': true,
-  'engine-custom-script': false,
-  'engine-headless-lora': false,
   'provider-colab': true,
   'storage-cloud': true,
   'trainer-studio': true,
@@ -21,12 +19,9 @@ const PLUGINS = Object.freeze({
 export const officialPluginCount = Object.keys(PLUGINS).length;
 const PYTHON = Object.freeze([
   'stelaxis_account_helper.py', 'stelaxis_bound_alloc.py', 'stelaxis_drive_mount.py',
+  'stelaxis_account_vault.py', 'stelaxis_account_ops.py', 'stelaxis_account_cloud.py',
   'stelaxis_proxy_guard.py', 'stelaxis_watchdog.py', 'stelaxis_wsl_proxy_bridge.py', 'patch_colab_cli.py',
 ]);
-const PROFILES = Object.freeze([
-  'anima.json', 'dit_generic.json', 'flux1_dev.json', 'moss_image.json', 'sdxl_illustrious.json',
-]);
-
 export const NODE_RELEASE = Object.freeze({
   version: '24.21.0',
   arch: 'x64',
@@ -226,18 +221,11 @@ function strictResourceSet(root, rel, names, extension, assets) {
 
 export function planDesktopAssets(projectRoot, sdk) {
   const assets = new Map();
-  addAssets(projectRoot, assets, ['LICENSE', 'scripts/stelaxis-ctl.mjs', 'scripts/stelaxis-mcp.mjs', 'scripts/lib/control-target.mjs']);
+  addAssets(projectRoot, assets, ['LICENSE', 'THIRD-PARTY-NOTICES.md', 'scripts/stelaxis-ctl.mjs', 'scripts/stelaxis-mcp.mjs', 'scripts/lib/control-target.mjs']);
   requireAsset(projectRoot, 'apps/server/dist/index.js');
   requireAsset(projectRoot, 'apps/server/src/index.ts');
   const pluginEntries = pluginAssets(projectRoot, assets, sdk.PluginManifestSchema);
   strictResourceSet(projectRoot, 'plugins/provider-colab/scripts', PYTHON, '.py', assets);
-  const profileDir = 'plugins/engine-headless-lora/src/profiles';
-  strictResourceSet(projectRoot, profileDir, PROFILES, '.json', assets);
-  for (const name of PROFILES) {
-    const key = profileDir + '/' + name;
-    const result = sdk.ModelProfileSchema.safeParse(readJsonFile(assets.get(key), key));
-    if (!result.success) throw new Error('无效的内置模型画像 ' + name);
-  }
   pluginResources(projectRoot, assets, requireAsset);
   webAssets(projectRoot, assets);
   return { assets, pluginEntries };

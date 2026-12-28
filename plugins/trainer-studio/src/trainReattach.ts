@@ -6,7 +6,7 @@ import { monitorRemoteAndFinish, type ActiveRunControl } from './monitor.js';
 import { isProtectedGpu, resolveSafeLocalOutputDir, sanitizeJobName, shQuote } from './policy.js';
 import { diagnoseTerminalTrainingError, diagnosticSecrets, redactDiagnosticText } from './trainingDiagnosis.js';
 import {
-  createG4GuardedProvider,
+  createG4GuardedProvider, resolveMonitorSession,
   detectProtectedG4Hardware,
   formatG4ProtectionLog,
 } from './sessionReleaseGuard.js';
@@ -119,8 +119,10 @@ export function createReattachHandler(
       throw new Error('缺少算力插件或训练器引擎，无法重附着');
     }
     const ov = await provider.getOverview({ bypassCache: true });
-    const live = ov.sessions.find((s) => s.name === run.session?.name);
-    if (!live) throw new Error(`云端会话 ${run.session.name} 已不存在`);
+    if (ov.sessionsFresh === false || run.session.providerId !== run.providerId) {
+      throw new Error('当前会话信息不可用，未接管原任务');
+    }
+    const live = resolveMonitorSession(run.session, ov.sessions);
     const expectedAcc = normalizeTrimmed(run.config?.expectedAccountId);
     const liveAcc = normalizeTrimmed(live.accountId);
     const activeAcc = normalizeTrimmed(ov.activeAccountId);
@@ -141,7 +143,7 @@ export function createReattachHandler(
     const localOutputDir = resolveReattachLocalOutputDir(run, getLocalOutputRoot(), safeName);
     const remoteOutputDir = `${run.remoteRunDir}/output`;
     const driveOutputDir = typeof run.config.driveOutputDir === 'string' ? run.config.driveOutputDir : undefined;
-    const session = { ...live, reused: Boolean(run.session?.reused) };
+    const session = live;
     const profileId =
       typeof run.config.profileId === 'string' && run.config.profileId.trim()
         ? run.config.profileId.trim()
@@ -184,7 +186,7 @@ export function createReattachHandler(
     };
     controls.set(run.id, ctrl);
     ctx.runs.appendLog(run.id, 'info', `[+] 服务重启后已自动重附着云端会话 ${live.name}，继续监控与 15m 自动续期`);
-    const protectedRun: RunRecord = isG4 ? { ...run, autoStop: false } : run;
+    const protectedRun: RunRecord = isG4 || session.reused || session.unmanaged ? { ...run, autoStop: false } : run;
     void monitorRemoteAndFinish({
       ctx,
       run: protectedRun,

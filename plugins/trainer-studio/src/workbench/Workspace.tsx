@@ -76,7 +76,7 @@ function Wizard({form,store,records,step,go,view,openHistory,paused,clearPause}:
       {!!store.saveIssue&&<p className="text-xs break-all" role="status" style={red}>{store.saveIssue}</p>}
       {paused&&<Card className="flex flex-wrap gap-3 items-center px-4 py-3">
         <div className="flex-1 min-w-0"><strong>恢复暂停任务</strong>
-          <p style={quiet} className="truncate text-xs" title={value(sheet.config.resumeStatePath)}>{value(sheet.config.resumeStatePath)}</p>
+          <p data-stelaxis-copy={value(sheet.config.resumeStatePath)} role="button" tabIndex={0} aria-label="复制断点路径" style={quiet} className="truncate text-xs" title={value(sheet.config.resumeStatePath)}>{value(sheet.config.resumeStatePath)}</p>
         </div><Button onClick={clearPause} disabled={busy}>返回监控</Button>
       </Card>}
       {!hasEngine&&<Missing host={host}>训练引擎未启用，仍可选择本机目录和查看历史。</Missing>}

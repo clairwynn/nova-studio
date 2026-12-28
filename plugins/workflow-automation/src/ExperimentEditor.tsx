@@ -1,5 +1,5 @@
 import React,{useMemo,useState} from 'react';
-import {Button,Input,Modal,Select,Switch} from '@stelaxis/ui';
+import {useDraftGuard,Button,Input,Modal,Select,Switch} from '@stelaxis/ui';
 import {ConfigChoice,type ComposerProps} from './ConfigChoice.js';
 import {experiment} from './experiment.js';
 
@@ -14,6 +14,7 @@ export function ExperimentEditor({host,choices,close,busy,state,act}:ComposerPro
   const [quote,setQuote]=useState(String(choices[0]?.quote||''));
   const [relay,toggle]=useState(false);
   const [fields,setFields]=useState([{key:'learningRate',path:'',text:'5e-5, 1e-4, 2e-4'},{key:'rank',path:'',text:'16, 32'}]);
+  const guard=useDraftGuard(true,[name,selected,quote,relay,fields],close,busy);
   const set=(index:number,row:Partial<typeof fields[number]>)=>setFields(fields.map((f,i)=>i===index?{...f,...row}:f));
   const current=choices.find(c=>c.id===selected);
   const plan=useMemo(()=>{
@@ -31,7 +32,7 @@ export function ExperimentEditor({host,choices,close,busy,state,act}:ComposerPro
       return {preview,request,error:preview.exceedsCuBudget?'预计超出预算 '+(preview.estimatedTotalCu-remaining).toFixed(2)+' CU':''};
     }catch(e){return {error:e instanceof Error?e.message:'请检查对比参数'};}
   },[fields,current,state,quote,name,relay]);
-  return <Modal open title="新建对比实验" onClose={close} closeDisabled={busy} maxWidthClass="max-w-xl">
+  return <Modal open title="新建对比实验" onClose={guard.requestClose} closeDisabled={busy} maxWidthClass="max-w-xl">
     <div className="space-y-4 text-sm">
       <Input aria-label="实验批次" value={name} maxLength={80} onChange={e=>change(e.target.value)}/>
       <ConfigChoice host={host} choices={choices} id={selected} select={id=>{
@@ -57,10 +58,11 @@ export function ExperimentEditor({host,choices,close,busy,state,act}:ComposerPro
         <Switch checked={relay} onChange={toggle} label="允许从已回传的完整状态接力"/>
       </>}
       <div className="flex justify-end gap-2">
-        <Button variant="ghost" disabled={busy} onClick={close}>取消</Button>
+        <Button variant="ghost" disabled={busy} onClick={guard.requestClose}>取消</Button>
         <Button variant="primary" disabled={busy||!!plan.error||!plan.preview||!name.trim()}
           onClick={async()=>{if(await act('/grid-enqueue',plan.request,'已加入对比实验'))close();}}>确认入队</Button>
       </div>
     </div>
+    {guard.prompt}
   </Modal>;
 }

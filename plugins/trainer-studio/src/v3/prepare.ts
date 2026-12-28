@@ -7,6 +7,7 @@ import { checkLocalDiskPreflight } from '../preflightDisk.js';
 import { inspectTarget, record, text, tier, type Target } from './compute.js';
 import { selectedFavorite, matchFavorite } from './favorite.js';
 import { resumeFiles, verifyLocal } from './checkpoints.js';
+import { modelLabel, versionNotice } from './modelVersions.js';
 import { checkOverrides, datasetsFor, type TrainingSource } from './inputs.js';
 
 export const nativeId = 'stelaxis.training-engine';
@@ -113,7 +114,7 @@ export async function prepare(ctx: PluginContext, p: Body, localOutput: string, 
     const origin = model && (p.storageFavorite || p.storageFavoriteIdentity) ? await selectedFavorite(ctx,p) : undefined;
     const file = origin && model ? matchFavorite(origin,model) : undefined;
     const favorite = origin && file ? {id:origin.id,identity:origin.identity,hash:file.sha256,bytes:file.bytes,relative:file.relative} : undefined;
-    add(...current, model ? '本机文件已复验 · ' + model.variant + ' · ' + model.derivative : '脚本由用户提供，外部权限由脚本管理');
+    add(...current, model ? '本机文件已复验 · ' + modelLabel(model.family,model.variant,model.derivative) : '脚本由用户提供，外部权限由脚本管理');
     current = ['assets', '资产可达性'];
     const resume = await readResume(ctx, p, initial, signal);
     const n = (model?.files.length ?? 0) + (resume?.files.length ?? 0);
@@ -127,6 +128,8 @@ export async function prepare(ctx: PluginContext, p: Body, localOutput: string, 
     });
     const estimate = plan.estimate;
     const risk = [...plan.risks];
+    const notice = model && versionNotice(model.family,model.variant);
+    if (notice) risk.push(notice);
     const prepareEnv = plan.mode === 'engine' && p.prepareEnv === true;
     if(origin&&!favorite)risk.push({field:'storageFavorite',code:'LOCAL_PRIMARY',
       fact:'所选收藏未提供单文件名或摘要，使用本机已核实的模型文件，不下载收藏链接'});

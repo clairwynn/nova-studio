@@ -31,7 +31,7 @@ export function ScriptReview({gate}:{gate:Preflight}){
         <p className="text-sm">仅确认当前配置。脚本可以读取或写入目标会话中的文件。</p>
         <pre className={keyStyle+' whitespace-pre-wrap overflow-y-auto max-h-[42vh] break-all p-4 rounded-xl'}
           style={{background:'var(--stelaxis-surface)'}}>{executionText(config)}</pre>
-        <code className="text-xs block break-all">SHA-256 {review.sha256}</code>
+        <code data-stelaxis-copy={review.sha256} role="button" tabIndex={0} aria-label="复制脚本摘要" className="text-xs block break-all">SHA-256 {review.sha256}</code>
         {gate.error&&<p style={red}>{gate.error}</p>}
         <div className="flex justify-end gap-2"><Button disabled={gate.busy} data-stelaxis-cancel onClick={()=>show(false)}>取消</Button>
           <Button variant="primary" disabled={gate.busy} onClick={()=>void gate.authorize()}>确认本次内容</Button></div>

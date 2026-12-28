@@ -1,0 +1,28 @@
+{
+  "id": "example.hello-plugin",
+  "name": "本机示例",
+  "version": "0.1.0",
+  "apiVersion": "3",
+  "category": "utility",
+  "description": "查看插件服务状态。",
+  "entry": {
+    "server": "./dist/server.mjs",
+    "client": "./dist/client.mjs"
+  },
+  "contributes": {
+    "group": "system",
+    "navItems": [
+      {
+        "id": "home",
+        "label": "本机示例",
+        "path": "/p/example.hello-plugin",
+        "icon": "Puzzle",
+        "order": 50,
+        "section": "system"
+      }
+    ],
+    "topbarWidget": false,
+    "settings": []
+  },
+  "permissions": []
+}

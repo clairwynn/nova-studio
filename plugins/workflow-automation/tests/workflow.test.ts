@@ -26,7 +26,7 @@ import type {
 } from '@stelaxis/plugin-sdk';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import trainerPlugin from '../../trainer-studio/src/server.js';
-import headlessPlugin from '../../engine-headless-lora/src/server.js';
+import headlessPlugin from '../../training-engine/tests/compatibility/headless/src/server.js';
 import { expandGridSweep, GridValidationError, validateGridSweepRequest } from '../src/gridExpander.js';
 import { makeTrainingPayload, readTrainerDraft } from '../src/trainerDraft.js';
 import {

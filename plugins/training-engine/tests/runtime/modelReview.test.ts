@@ -27,6 +27,14 @@ describe('reviewed model binding', () => {
     expect(r.train_gate.startsWith('block_')).toBe(true);
     expect(r.evidence.filename_used_for_decision).toBe(false);
   },45000);
+  it('never offers a confirmation receipt for a possible all-F32 DMD export',async()=>{
+    const gate=new ModelReviews(root,job.store,async()=>({
+      ...sample(),reason_codes:['SUSPECTED_DMD_ALL_F32_REQUIRE_CONFIRMATION'],
+    }));
+    const result=await gate.inspect({modelPackId:'moss_image',assets:{repo:job.root}},signal);
+    expect(result.inspectionId).toBeNull();
+    gate.dispose();
+  });
   it('fails when files change, ignores client claims and drops approvals on unload', async () => {
     const input = {modelPackId:'moss_image', assets:{repo:job.root}};
     let calls = 0;

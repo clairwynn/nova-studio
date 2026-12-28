@@ -52,8 +52,7 @@ export function registerPluginRoutes(app: FastifyInstance, plugins: PluginManage
       if (reply.sent) return;
       if (matched.signal.aborted) return retiredResponse;
       if (err instanceof LegacyRunReadOnlyError) return rejectLegacyWrite(reply);
-      const message = err instanceof Error ? err.message : String(err);
-      return reply.code(500).send({ ok: false, error: message });
+      return reply.code(500).send({ ok: false, code: 'PLUGIN_HANDLER_FAILED', error: '插件处理请求时出错，请核对插件状态' });
     } finally {
       reply.raw.off('close', onClose);
     }

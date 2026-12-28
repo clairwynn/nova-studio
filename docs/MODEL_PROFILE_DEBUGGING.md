@@ -1,56 +1,72 @@
-# ModelProfile 接入与调试
+# 模型文件检查与训练前排错
 
-P16 内置画像的显存、耗时和推荐设置用于离线规划。矩阵以 T4 15 GiB、L4 22.5 GiB、A100 40 GiB、H100 80 GiB 为参考容量。素材版本、驱动、框架、数据分桶和加速配置变化后应重新测量。
+本版内置三家图像模型。表中的链接指向内置 `pack.json` 登记的上游仓库。权重不随桌面程序分发，请按各发布方的要求自行取得并核对使用范围。
 
-## 15 分钟起步
+| 家族 | 可确认的版本 | 主干与配套要求 |
+| --- | --- | --- |
+| [Krea 2](https://huggingface.co/krea/Krea-2-Raw) | RAW | 28 层，原生单流或 Diffusers 布局，Qwen3-VL 文本编码器和 Qwen Image VAE |
+| [MOSS Image](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base) | Base、SFT、FP16 Healed | 42 层，QKV 合并或拆分，Qwen3.5 文本编码器、含对话模板的分词器、Flux2 VAE 和 MOSSImageScheduler |
+| [Anima](https://huggingface.co/circlestone-labs/Anima-Base-v1.0-Diffusers) | Base、Aesthetic、Preview | 28 层，Qwen3、Qwen Image VAE、两套分词器，以及内嵌或单独导出的文本条件适配器 |
 
-1. 复制相近族的 v2 JSON 画像，改为独立小写 ID，设置名称、模型族及适配器。通用 DiT 模板使用 FLUX.1-schnell 作参考资产。接入其他模型时填写该模型的实际资产和适配器。
-2. 按角色列出主干、VAE 和文本编码器等资产。填写固定版本和必要的登录要求。分文件发布时写清文件名与目标子目录。准备已知的大小和校验值时可一并填写。
-3. 声明架构实际支持的量化、缓存、梯度检查点、采样及续训。选择明确受支持的分辨率，再给出一套能编译的默认配方。将任何显存数据标为估计，待实卡流程完成后才记录测量值。
-4. 在炼丹工坊导入画像，或向引擎的 POST /profiles/import 导入 JSON。列出画像后用 POST /vram-estimate 检查冲突，再通过当前引擎编译任务 YAML。核对模型角色、精度、优化器、学习率调度器、分辨率、缓存和采样间隔，再进入正式预检。
+每一项均可登记为原版、同架构特调或同架构合并。SFT 与 Aesthetic 已有微调倾向，Preview 须核对具体批次。FP16 Healed 描述权重来源，MOSS Image 计算仍使用 BF16 或 FP32，文本编码器保持冻结。结构相近的其他层数、双编码器模型与改动网络结构的变体不在本版范围内。
 
-| 字段 | 配置依据 |
-| --- | --- |
-| schemaVersion、id、family、engineAdapter | v2 画像使用独立 ID。模型族与实际后端适配器一致。 |
-| assets | 每个已声明的角色都应能映射到真实来源。使用 requiresAuth 标记门控仓库，密钥由既有凭据设置提供。 |
-| capabilities | quantizeModes、supportedResolutions 以当前适配器能力为准。关闭不适用的缓存、续训或训练中采样。 |
-| vram | 分开记录基础和量化权重、文本嵌入缓存节省、1024 分辨率单批激活、rank 32 开销、最低和推荐显存。 |
-| defaults | 指定初始训练步数、学习率、批次和累积、LoRA Rank、分辨率、精度、量化、缓存、采样间隔、优化器与调度器。 |
-| conflictRules | 用 when 描述冲突条件。hardware 取明确设备档位，maxVramGb 与 minVramGb 匹配容量。修复只建议该画像支持的训练值。 |
-| advancedFields | 为配置工具声明可选值，例如优化器与学习率调度器。 |
-| estimatedSecPerStepL4 | 在固定画像和样例数据下记录每个优化器步的估算或经注明的实测耗时。 |
+## 在 ComfyUI 中选组件
 
-## 内置参考配方
+打开 **ComfyUI → 工作流与资产 → 云端直下底模**。新建配置时默认不选文件。只勾选工作流还缺的组件，先确认模型许可和云端磁盘容量。清单使用上游文件版本和 SHA-256，下载发生在启动云端环境时。清单与安装包均不包含权重。
 
-| 画像 | 默认精度 / 量化 / 文本嵌入缓存 | 学习率、Rank、分辨率起点 | 优化器 / 调度器 |
+| 来源 | 主干 | 文本编码器 | VAE |
 | --- | --- | --- | --- |
-| Anima | BF16 / qfloat8 / 关闭 | 1e-4、32、1024 | AdamW 8-bit / Constant |
-| MOSS-Image | BF16 / qfloat8 / 开启 | 1e-4、32、1024 | AdamW 8-bit / Constant |
-| FLUX.1-dev | BF16 / qfloat8 / 关闭 | 1e-4、16、1024 | AdamW 8-bit / Constant |
-| SDXL Illustrious | FP16 / 无量化 / 关闭 | 1e-4、32、1024 | AdamW 8-bit / Cosine |
-| 通用 DiT | BF16 / qfloat8 / 开启 | 5e-5、16、768 | AdamW 8-bit / Constant |
+| [Krea 2 画布文件](https://huggingface.co/Comfy-Org/Krea-2) | RAW BF16 | Qwen3-VL 4B BF16 | Qwen Image VAE |
+| [MOSS Image 画布文件](https://huggingface.co/Comfy-Org/MOSS-Image) | Base 或 SFT BF16 | Qwen3.5 9B BF16 | flux2-vae |
+| [Anima 画布文件](https://huggingface.co/circlestone-labs/Anima) | Base 1.0、Aesthetic 1.1 或 Preview 3 Base | Qwen3 0.6B | Qwen Image VAE |
 
-按各画像的 supportedResolutions 在 512、768、1024 中选择。SDXL Illustrious 仅列 768 与 1024。默认批次为 1，训练中采样关闭。启用采样后可从每 500 步开始。L4 上的 MOSS-Image 保持文本嵌入缓存开启。T4 选择 BF16 时检查精度警告并切换到 FP16。低于画像最低显存的组合需更换显卡，修改精度也不会解除最低显存门槛。
+Krea 2 和 Anima 共用同一份 VAE。工作流需要的文件名应与云端实际文件相符。表中组件用于画布推理，训练前仍需按照下面的布局准备分词器、配置、调度器等文件。同架构特调可通过“模型与存储”登记自己的来源。
 
-## L4 / A100 四步校准
+## 选择文件
 
-1. 固定引擎提交、模型版本、驱动与运行时，选一份已知样例。记录 GPU 的具体规格与实读可用显存。A100 同时记录容量版本。分别准备 L4 和 A100 的独立测量记录。
-2. 先通过数据、资产和显存预检。测默认配方，用可确认完成的优化器步记录预热后的步耗时、GPU 峰值显存与采样和保存时峰值。更换可控配置前记录底模、输入分辨率、批次、累积、精度、量化和 Rank。
-3. 两张卡各做小步对照。只改一个开关，分别比较量化、文本嵌入缓存、梯度检查点和分辨率的峰值差。用实读峰值调整画像对应系数，为采样和保存留足余量。记录明确退出码和稳定性。
-4. 重跑起点并另测一组配置，核对公式估计、实读峰值与最小/推荐显存边界。随画像更新保存模型版本、设备容量、输入和原始读数。缺测的精度、分辨率或设备仍按估计使用。
+1. 在 **训练 → 训练参数 → 模型包与底模** 选择匹配的模型包。以本机完整目录开始，或切换到 **分组件** 逐项填写。切换家族后需要重新选择。
+2. 完整目录通常具有以下结构。取决于上游导出方式，根目录可以带 `model_index.json` 或 `modular_model_index.json`。保留发布者提供的全部关联分片。
 
-## 对照调试
+```text
+模型目录/
+  transformer/          主干权重、分片索引以及对应配置
+  vae/                  config.json 与 VAE 权重
+  text_encoder/         config.json 与文本编码器权重
+  tokenizer/            分词器配置、词表与所需模板
+  scheduler/            scheduler_config.json
+  t5_tokenizer/         Anima 额外需要的 T5 分词器
+  text_conditioner/     Anima 的独立文本条件适配器
+```
 
-先固定数据、种子、步数和采样提示词，使用已预检通过的默认组合。AdamW 8-bit 的第一轮学习率对照可取默认值的一半、默认值和两倍，Rank 从 16、32 中选相邻一档。量化对照从画像允许的模式中挑选，并记录文本嵌入缓存和梯度检查点状态。每组只改变一个因素，再择优组合。
+3. 选择分组件时，主干可以是相应目录、受支持的单文件 `safetensors` 或分片索引。选择单个分片仍会核对索引声明的全部同组分片。调度器可选目录或 `scheduler_config.json`。VAE 与文本编码器要选含配置和权重的目录。分词器也要选完整目录。Anima 模块化导出要求主干和独立适配器各有 `config.json`，已内嵌适配器的受支持主干无需再填一份。
+4. 点击 **检查文件**。本机需要可运行的 Python 3.10 以上解释器，文件检查只依赖标准库。检查器对照张量、维度、分片、元数据和辅助组件。完整内容摘要可能需要读取数十 GB，耗时取决于磁盘与文件大小。
+5. 从发布者说明、基础版本和合并来源核对实际权重，选择版本及来源关系，填写不含密钥的简短来源说明，再点 **确认版本与来源**。路径和参数可存在预设中，旧确认记录不能替代新文件的核验。传输和实际加载前会再次核对。
 
-对每组保留终态、有效步、损失走势、采样、峰值与诊断码。有 workflow-automation 时也可用网格统一记录。确定配置后回向导执行实际预检，确认要提交的修改。
+## 怎样处理检查结果
 
-| 症状 | 先看什么 |
+| 现象 | 处理方式 |
 | --- | --- |
-| CUDA OOM | 核对实际可用显存。有碎片线索时核对分配与保留显存。按画像支持项逐步尝试量化、文本嵌入缓存、梯度检查点、降低批次/分辨率/Rank。 |
-| NaN/Inf、梯爆、损失剧烈振荡 | 核对首次异常步、精度和学习率。先从最近稳定配置做一项改动。 |
-| BF16 不支持 | 核对 GPU 能力。T4 试 FP16。 |
-| HF 401/403 | 检查仓库授权和现有凭据入口，再重新预检。 |
-| 磁盘空间不足 | 检查运行目录、输出目录和配额，再重试对应操作。 |
-| 网络中断 | 核对云端连接状态和历史中的已校验检查点，由用户按实际状态选续训或新建。 |
-| 其余故障 | 查看出现异常的阶段及对应日志。交付失败时使用重试归档。 |
+| 无法区分基础版本 | 查实模型说明和来源。文件名与形状不足以证明 RAW、Base 或非蒸馏版本。来源不明时保留草稿。 |
+| 缺少组件或分片 | 核对相对路径、大小写、索引与完整权重。避免把下载缓存链接、空占位文件、单独配置或不同批次碎片混用。 |
+| 结构或来源冲突 | 检查 VAE 类型、编码器、调度器、主干层数及适配器。更改显示名不能消除冲突。 |
+| 独立 LoRA、Turbo、DMD、预量化封装或未知架构 | 不能作为本次训练底模。MOSS 主干全为 FP32 且无法排除蒸馏时也会拦截。 |
+| 模型包或文件已变更 | 重新选择并确认。保留原权重与断点，避免把新底模当作原任务直接续训。 |
+| 通过文件检查但运行失败 | 查看环境锁、依赖类、设备数、精度、实际显存与加载错误。文件检查不会证明完整权重能在目标设备运行。 |
+
+## 开发复核
+
+- [检查器](../plugins/training-engine/runtime/stelaxis_train/model_packs/inspection/)处理二进制范围、结构和版本。[来源绑定](../plugins/training-engine/runtime/stelaxis_train/model_packs/sources.py)生成内容指纹及传输清单。[加载器](../plugins/training-engine/runtime/stelaxis_train/model_packs/loading.py)仅使用本地组件和固定模型类。
+- [训练环境计划](../plugins/training-engine/src/runtime/environment.ts)按家族、优化器、注意力实现和并行配置确定依赖，并在安装、探测和启动阶段核对环境。显存与耗时估算仅用于事前规划。
+- [Python 测试](../plugins/training-engine/tests/python/)分别验证合成张量、真实小型网络和拒绝路径。缩小模型使用专用测试夹具，生产检查仍拒绝这些权重。下列命令需要已配好相应依赖的 CPU 测试环境。
+
+```powershell
+$env:HF_HUB_OFFLINE = '1'
+$env:TRANSFORMERS_OFFLINE = '1'
+$env:CUDA_VISIBLE_DEVICES = ''
+python -I -B -X utf8 -m unittest discover -s plugins/training-engine/tests/python -p "test_*.py" -v
+python -I -B -X utf8 plugins/training-engine/tests/python/bench_health.py
+```
+
+梯度开销脚本在三个缩小网络上各执行 100 步，计量实际快照与层指标计算，按去除该时间的损失计算和优化步耗时折算占比。单列墙钟与主线程开销。Windows 用主线程周期数计算比值，不将周期数换算为毫秒。其他系统采用线程 CPU 时间。载入、写盘和采样都不计入分母。结果仅适用于该次本机 CPU 配置。
+
+使用真实完整权重前，应在授权环境核对实际加载、单步训练、产物回读与断点恢复。云端单步探测也可能计费。报告问题时提供模型包 ID、版本、分片数量、错误类别与环境版本，去除用户路径、账号、凭据和私人素材。

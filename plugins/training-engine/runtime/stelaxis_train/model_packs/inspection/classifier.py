@@ -48,7 +48,7 @@ def _result(kind: str, family: str, gate: str, reasons: list[str], *, c: Catalog
     }
 
 
-def _classify(c: Catalog, expected: str | None, verified: str | None) -> dict:
+def _classify(c: Catalog, expected: str | None, verified: str | None, origin: str | None = None) -> dict:
     kind = "full_pipeline_dir" if c.directory else "single_backbone_checkpoint"
     if c.gguf:
         family, reasons = c.gguf
@@ -98,14 +98,14 @@ def _classify(c: Catalog, expected: str | None, verified: str | None) -> dict:
         status = "backbone_only_needs_companions" if bare else "missing_required_components"
         return _result(kind, family, _MISSING, ["MISSING_" + field.upper() for field in checks.missing],
                        missing=checks.missing, completeness=status, **architecture)
-    policy = variant(c, info, verified)
+    policy = variant(c, info, verified, origin)
     return _result(kind, family, policy.gate, [policy.reason, *checks.notes], version=policy.variant,
                    tier=policy.tier, completeness="complete", **architecture)
 
 
 def classify_artifact(target_path: Path | str, *, asset_slots: Mapping[str, Path | str] | None = None,
                       strict_production: bool = True, expected_family: str | None = None,
-                      verified_variant: str | None = None) -> dict:
+                      verified_variant: str | None = None, verified_origin: str | None = None) -> dict:
     """Inspect a pipeline directory, backbone or index plus companion overrides.
 
     Only the host can provide verified_variant after checking provenance for this
@@ -119,7 +119,8 @@ def classify_artifact(target_path: Path | str, *, asset_slots: Mapping[str, Path
             raise Rejected("INVALID_INSPECTION_MODE")
         if expected_family is not None and expected_family not in FAMILIES:
             raise Rejected("INVALID_EXPECTED_FAMILY")
-        response = _classify(collect(target_path, asset_slots, strict_production), expected_family, verified_variant)
+        response = _classify(collect(target_path, asset_slots, strict_production), expected_family,
+                             verified_variant, verified_origin)
     except Rejected as issue:
         if issue.missing:
             response = _result("incomplete_model", "unknown", _MISSING, [issue.code],

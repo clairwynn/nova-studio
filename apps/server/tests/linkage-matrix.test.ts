@@ -11,22 +11,26 @@ import { createStelaxisServer } from '../src/app.js';
 const workspace = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const hostHeaders = { host: '127.0.0.1:8675' };
 const ids = [
-  'provider-colab', 'storage-cloud', 'dataset-studio', 'engine-headless-lora',
-  'engine-custom-script', 'trainer-studio', 'workload-comfyui', 'workflow-automation',
+  'provider-colab', 'storage-cloud', 'dataset-studio', 'dataset-collector', 'dataset-tagger',
+  'training-engine', 'trainer-studio', 'workload-comfyui', 'workflow-automation',
 ] as const;
 type PluginName = typeof ids[number];
-const related = ['provider-colab', 'dataset-studio', 'engine-headless-lora', 'engine-custom-script', 'trainer-studio'] as const;
+const related = ['provider-colab', 'training-engine', 'trainer-studio'] as const;
 const topologies: Array<[string, readonly PluginName[]]> = [
   ['zero plugins', []],
-  ['ComfyUI alone', ['provider-colab', 'workload-comfyui']],
-  ['training alone', related],
+  ['trainer only', ['trainer-studio']],
+  ['without tagger', ['dataset-studio','dataset-collector']],
+  ['without collector', ['dataset-studio','dataset-tagger']],
+  ['training and compute only', related],
+  ['ComfyUI and compute only', ['provider-colab', 'workload-comfyui']],
   ['without storage', ids.filter((id) => id !== 'storage-cloud')],
   ['without automation', ids.filter((id) => id !== 'workflow-automation')],
-  ['all eight', ids],
+  ['all nine', ids],
 ];
-const routes: Partial<Record<PluginName, string>> = {
+const routes: Record<PluginName, string> = {
   'dataset-studio': '/list', 'trainer-studio': '/catalog', 'workload-comfyui': '/meta',
   'workflow-automation': '/state', 'storage-cloud': '/sources', 'provider-colab': '/defaults',
+  'dataset-collector':'/jobs', 'dataset-tagger':'/backends', 'training-engine':'/model-packs',
 };
 
 const fq = (name: string) => 'stelaxis.' + name;
@@ -46,6 +50,8 @@ beforeAll(() => {
     const out = path.join(products, name);
     expect(fs.statSync(path.join(out, 'dist/server.mjs')).size).toBeGreaterThan(100);
     fs.copyFileSync(path.join(source, 'stelaxis.plugin.json'), path.join(out, 'stelaxis.plugin.json'));
+    if (name==='training-engine') fs.cpSync(path.join(source,'runtime'),path.join(out,'runtime'),
+      { recursive:true,filter:file=>!file.includes('__pycache__')&&!file.endsWith('.pyc') });
     if (fs.existsSync(path.join(source, 'scripts'))) fs.cpSync(path.join(source, 'scripts'), path.join(out, 'scripts'), { recursive: true });
   }
 
@@ -75,21 +81,14 @@ afterAll(() => {
   }
 });
 
-function linkRuntimeFiles(from: string, to: string): void {
-  fs.mkdirSync(to, { recursive: true });
-  for (const item of fs.readdirSync(from, { withFileTypes: true })) {
-    const source = path.join(from, item.name);
-    const target = path.join(to, item.name);
-    if (item.isDirectory()) linkRuntimeFiles(source, target);
-    else if (item.isFile()) fs.linkSync(source, target);
-  }
-}
-
 function world(label: string, enabled: readonly PluginName[]): string {
   const root = path.join(temporary, label.replace(/[^\w]+/g, '-'));
   const pluginRoot = path.join(root, 'plugins');
   fs.mkdirSync(pluginRoot, { recursive: true });
-  for (const name of enabled) linkRuntimeFiles(path.join(products, name), path.join(pluginRoot, name));
+  // Use independent files just like the desktop payload. Model packs reject multi-link files.
+  for (const name of enabled) fs.cpSync(path.join(products, name), path.join(pluginRoot, name), {
+    recursive: true, force: false, errorOnExist: true,
+  });
   return root;
 }
 
@@ -117,14 +116,37 @@ describe('P17 real plugin artifact linkage and lifecycle', () => {
       expect(navigation.every((nav) => installed.includes(nav.pluginId))).toBe(true);
       const caps = (await call('/api/core/capabilities')).json();
       expect(caps.computeProviders.map((port: { id: string }) => port.id)).toEqual(enabled.includes('provider-colab') ? [fq('provider-colab')] : []);
-      expect(caps.trainingEngines.map((port: { id: string }) => port.id).sort()).toEqual(enabled.filter((id) => id.startsWith('engine-')).map(fq).sort());
+      expect(caps.trainingEngines.map((port: { id: string }) => port.id).sort()).toEqual(enabled.includes('training-engine')?[fq('training-engine')]:[]);
+      expect(caps.datasetTaggers.map((port:{id:string})=>port.id)).toEqual(enabled.includes('dataset-tagger')?[fq('dataset-tagger')]:[]);
+      expect(caps.datasetCollectors.map((port:{id:string})=>port.id)).toEqual(enabled.includes('dataset-collector')?[fq('dataset-collector')]:[]);
       expect(caps.hasDatasetProvider).toBe(enabled.includes('dataset-studio'));
       expect(caps.hasStorageProvider).toBe(enabled.includes('storage-cloud'));
       expect(caps.hasWorkflowPort).toBe(enabled.includes('workflow-automation'));
       expect(Boolean(ctx.registry.getTrainingWorkload(fq('trainer-studio')))).toBe(enabled.includes('trainer-studio'));
+      if (label === 'all nine') {
+        const empty = await call('/api/plugins/stelaxis.provider-colab/pool-summary');
+        expect(empty.statusCode).toBe(200);
+        expect(empty.json()).toMatchObject({
+          ready:false, balanceState:'unknown', totalBalanceCu:null, proxyMode:'unchecked', accountsCount:0,
+        });
+        const trainer=ctx.registry.getTrainingWorkload(fq('trainer-studio'))!;
+        for (const retired of ['engine-headless-lora','engine-custom-script']) {
+          const result=await trainer.startTraining({
+            providerId:fq('provider-colab'),engineId:fq(retired),profileId:'retired',
+            datasetId:'unavailable',datasetProviderId:fq('dataset-studio'),jobName:'retired',hardware:'L4',
+          });
+          expect(result.accepted).toBe(false);
+          expect(result.error).toContain('未启用训练器引擎');
+        }
+        expect(ctx.runs.countActiveRuns()).toBe(0);
+      }
       for (const [name, route] of Object.entries(routes)) {
         const found = await call(`/api/plugins/${fq(name)}${route}`);
-        expect(found.statusCode, `${label} ${name}`).toBe(installed.includes(fq(name)) ? 200 : 404);
+        expect(found.statusCode, label + ' ' + name).toBe(installed.includes(fq(name)) ? 200 : 404);
+        if (name === 'training-engine' && enabled.includes(name)) {
+          const result = found.json<{ packs: {id: string}[] }>();
+          expect(result.packs.map(pack => pack.id).sort()).toEqual(['anima', 'krea2', 'moss_image']);
+        }
       }
       for (const plugin of plugins.filter((item) => item.manifest.entry.client)) {
         const client = await call(`/api/core/plugins/${plugin.manifest.id}/client.mjs?v=${plugin.loadedAt}`);
@@ -243,7 +265,7 @@ describe('P17 real plugin artifact linkage and lifecycle', () => {
       const activeRevision = ctx.plugins.listPlugins().find((plugin) => plugin.manifest.id === trainer)?.loadedAt;
       ctx.runs.createRun({
         id: 'p17-active-run', kind: 'train', title: 'P17 local mock active task',
-        status: 'running', pluginId: trainer, providerId: fq('provider-colab'), engineId: fq('engine-headless-lora'),
+        status: 'running', pluginId: trainer, providerId: fq('provider-colab'), engineId: fq('training-engine'),
         session: null, config: { __stelaxisStorageProviderId: fq('storage-cloud') }, metrics: {}, autoStop: false,
       });
       for (const id of [trainer, fq('storage-cloud')]) {

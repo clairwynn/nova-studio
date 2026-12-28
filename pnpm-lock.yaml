@@ -243,21 +243,6 @@ importers:
         specifier: ^19.1.0
         version: 19.3.1
 
-  plugins/engine-custom-script:
-    dependencies:
-      '@stelaxis/plugin-sdk':
-        specifier: workspace:*
-        version: link:../../packages/plugin-sdk
-
-  plugins/engine-headless-lora:
-    dependencies:
-      '@stelaxis/plugin-sdk':
-        specifier: workspace:*
-        version: link:../../packages/plugin-sdk
-      yaml:
-        specifier: ^2.7.1
-        version: 2.9.1
-
   plugins/provider-colab:
     dependencies:
       '@stelaxis/plugin-sdk':

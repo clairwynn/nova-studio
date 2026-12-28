@@ -1767,13 +1767,27 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
     expect(validateLocalPortInput('8080').ok).toBe(false);
     expect(validateLocalPortInput('8188')).toEqual({ ok: true, port: 8188 });
     const opts = buildCloudModelOptions(BUILTIN_COMFY_PRESETS[1] ?? null, []);
-    expect(opts.length).toBeGreaterThanOrEqual(2);
+    expect(opts).toHaveLength(11);
+    const cloudModelAssets = opts.map(({ asset }) => asset);
+    expect(new Set(cloudModelAssets.map(asset => asset.sha256)).size).toBe(11);
+    expect(cloudModelAssets.filter(a => a.role === 'transformer')).toHaveLength(6);
+    expect(cloudModelAssets.filter(a => a.role === 'text_encoder')).toHaveLength(3);
+    expect(cloudModelAssets.filter(a => a.role === 'vae')).toHaveLength(2);
+    for (const asset of cloudModelAssets) {
+      expect(asset.sha256).toMatch(/^[a-f0-9]{64}$/);
+      expect(asset.approxBytes).toBeGreaterThan(0);
+      expect(asset.revision).toMatch(/^[a-f0-9]{40}$/);
+      expect(asset.filename).toMatch(/^[\w.-]+\.safetensors$/);
+      expect(asset.repoOrUrl).toMatch(/^https:\/\/huggingface\.co\/(Comfy-Org\/(Krea-2|MOSS-Image)|circlestone-labs\/Anima)\/resolve\//);
+      expect(asset.repoOrUrl.endsWith('/' + asset.targetSubdir + '/' + asset.filename)).toBe(true);
+    }
     const key = makeIdempotencyKey();
     expect(
       ComfyLaunchRequestSchema.safeParse({
         hardware: 'L4',
         presetId: 'standard-image',
         localPort: 8188,
+        cloudModelAssets,
         idempotencyKey: key,
       }).success,
     ).toBe(true);

@@ -8,3 +8,13 @@
   max-height: min(8rem, 22dvh);
   overflow-y: auto;
 }
+
+[data-stelaxis-copy] {
+  cursor: copy;
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+[data-stelaxis-copy]:focus-visible {
+  outline: 2px solid var(--stelaxis-accent);
+  outline-offset: 2px;
+}

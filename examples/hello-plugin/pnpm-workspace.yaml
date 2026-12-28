@@ -1,0 +1,2 @@
+# Build and test use the existing Stelaxis checkout via STELAXIS_DEV_ROOT.
+verifyDepsBeforeRun: false

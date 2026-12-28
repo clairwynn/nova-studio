@@ -182,10 +182,10 @@ describe('PluginManifestSchema v1/v2/v3 compatibility & superRefine invariants',
     }
   });
 
-  it('parses all 11 transitional plugins/*/stelaxis.plugin.json manifests with zero errors', () => {
+  it('parses all 9 official plugins/*/stelaxis.plugin.json manifests with zero errors', () => {
     const dirs = fs.readdirSync(PLUGINS_ROOT, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort();
     expect(dirs).toEqual([
-      'dataset-collector', 'dataset-studio', 'dataset-tagger', 'engine-custom-script', 'engine-headless-lora',
+      'dataset-collector', 'dataset-studio', 'dataset-tagger',
       'provider-colab', 'storage-cloud', 'trainer-studio', 'training-engine', 'workflow-automation', 'workload-comfyui',
     ]);
     for (const dir of dirs) {

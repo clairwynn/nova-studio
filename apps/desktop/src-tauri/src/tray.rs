@@ -49,6 +49,7 @@ pub fn create_startup_tray(app: &AppHandle) -> tauri::Result<()> {
                 show_or_check_startup(tray.app_handle());
             }
         });
-    tray.icon(icon(None)?).build(app)?;
+    let handle = tray.icon(icon(None)?).build(app)?;
+    if !super::interactive() { handle.set_visible(false)?; }
     Ok(())
 }

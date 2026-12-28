@@ -1,5 +1,5 @@
 import React,{useState} from 'react';
-import {Button,Input,InspectorDrawer,Select,Switch} from '@stelaxis/ui';
+import {useDraftGuard,Button,Input,InspectorDrawer,Select,Switch} from '@stelaxis/ui';
 import type {WorkflowStateSnapshot as State} from './types.js';
 import type {Act} from './QueueCards.js';
 export function QueueSettings({state,close,busy,act}:{state:State;close:()=>void;busy:boolean;act:Act}){
@@ -8,6 +8,7 @@ export function QueueSettings({state,close,busy,act}:{state:State;close:()=>void
   const [desktop,setDesktop]=useState(state.desktopNotify!==false),[enabled,setEnabled]=useState(!!state.webhookEnabled);
   const [url,setUrl]=useState(''),[secret,setSecret]=useState(''),[reset,clear]=useState(false);
   const [format,change]=useState<string>(state.webhookFormat);
+  const guard=useDraftGuard(true,[limit,floor,failures,relay,desktop,enabled,!!url,!!secret,reset,format],close,busy);
   const valid=!!limit&&!!floor&&+limit>=0&&+floor>=0&&Number.isInteger(+failures)&&+failures>=1&&+failures<=50&&
     (!enabled||!reset&&(!!url.trim()||state.webhookConfigured));
   async function save(){
@@ -16,7 +17,7 @@ export function QueueSettings({state,close,busy,act}:{state:State;close:()=>void
       ...(reset||secret?{webhookSecret:reset?'':secret}:{})};
     if(await act('/options',options,'已更新队列设置'))close();
   }
-  return <InspectorDrawer title="通知与熔断" open onClose={()=>{if(!busy)close();}}>
+  return <InspectorDrawer title="通知与熔断" open onClose={guard.requestClose}>
     <section className="space-y-3 text-sm">
       <h3 className="font-semibold">自动暂停</h3>
       <label className="block">同类连续失败次数<Input type="number" min="1" max="50" value={failures} onChange={e=>setFailures(e.target.value)}/></label>
@@ -39,8 +40,9 @@ export function QueueSettings({state,close,busy,act}:{state:State;close:()=>void
       {state.webhookConfigured&&<Switch checked={reset} onChange={v=>{clear(v);if(v)setEnabled(false);}} label="清除已保存的地址与密钥"/>}
     </section>
     <div className="flex gap-2 justify-end">
-      <Button disabled={busy} variant="ghost" onClick={close}>取消</Button>
+      <Button disabled={busy} variant="ghost" onClick={guard.requestClose}>取消</Button>
       <Button disabled={!valid||busy} variant="primary" onClick={()=>void save()}>保存设置</Button>
     </div>
+    {guard.prompt}
   </InspectorDrawer>;
 }

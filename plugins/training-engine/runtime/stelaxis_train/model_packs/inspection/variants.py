@@ -25,6 +25,8 @@ _QUANT = re.compile(
 _FLOAT = {"BF16", "F16", "F32"}
 _VARIANTS = {MOSS: {"base", "sft", "fp16_healed"}, KREA: {"raw"}, ANIMA: {"base", "aesthetic", "preview"}}
 _ALIASES = {"dmd": "turbo", "distilled": "turbo", "fp16_fixed": "fp16_healed"}
+_ORIGINS = {"merge": "merge", "merged": "merge", "custom-merge": "merge", "finetune": "finetune",
+            "fine-tune": "finetune", "fine_tune": "finetune", "finetuned": "finetune", "fine-tuned": "finetune"}
 RESTRICTED = "block_distilled_or_quantized"
 MANUAL = "require_manual_confirmation"
 CONFIG = "config_only_override"
@@ -129,11 +131,16 @@ def _accepted(family: str, name: str) -> Variant:
     return Variant(name, "allow_auto", reason, "shared_adapter")
 
 
-def variant(c: Catalog, info: Backbone, verified: str | None) -> Variant:
+def variant(c: Catalog, info: Backbone, verified: str | None, origin: str | None = None) -> Variant:
     family = info.family
     claims, distilled, fast = _claims(c, verified)
     if family == MOSS and ({"step_codes", "latent_mix.Q"} & info.tensors.keys()):
         return Variant("turbo", RESTRICTED, "DISTILLED_DMD_OR_TURBO_BLOCKED", SEPARATE)
+    # A relation describes parentage, never a replacement for a verified base version.
+    relations = {_ORIGINS[label] for label in claims if label in _ORIGINS}
+    claims.difference_update(_ORIGINS)
+    if len(relations) > 1 or (relations and verified is not None and origin not in relations):
+        raise Rejected("CONFLICTING_VARIANT_CLAIMS")
     if len(claims) > 1 or len(distilled) > 1:
         raise Rejected("CONFLICTING_VARIANT_CLAIMS")
     name = next(iter(claims), "")
@@ -146,6 +153,8 @@ def variant(c: Catalog, info: Backbone, verified: str | None) -> Variant:
         return Variant("unknown_unverified", MANUAL, "SUSPECTED_DMD_ALL_F32_REQUIRE_CONFIRMATION")
     if family == MOSS and any(t.dtype == "F16" for t in info.tensors.values()) and name != "fp16_healed":
         return Variant("unknown_unverified", MANUAL, "MOSS_FP16_REQUIRES_PROVENANCE")
+    if relations and verified is None:
+        return Variant("unknown_unverified", MANUAL, "UNVERIFIED_DERIVATIVE")
     if family == KREA and not name and False in distilled:
         name = "raw"
     if not name:

@@ -124,7 +124,7 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
   it('loads all official plugins with accurate group separation, navigation, and capabilities', async () => {
     const entries = readBuiltinManifests();
     const manifests = entries.map((e) => e.manifest);
-    expect(manifests).toHaveLength(11);
+    expect(manifests).toHaveLength(9);
     expect(manifests.every((m) => m.apiVersion === '3')).toBe(true);
     expect(manifests.find((m) => m.id === 'stelaxis.storage-cloud')).toMatchObject({
       apiVersion: '3',
@@ -182,7 +182,7 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
       };
       expect(caps.computeProviders).toHaveLength(1);
       expect(caps.datasetProviders).toHaveLength(1);
-      expect(caps.trainingEngines).toHaveLength(3);
+      expect(caps.trainingEngines).toHaveLength(1);
       expect(caps.trainingEngines.map(e=>e.id)).toContain('stelaxis.training-engine');
       expect(caps.trainingEngines.every((e) => e.supportsModelProfiles === false)).toBe(true);
     } finally {
@@ -296,7 +296,7 @@ describe('P02 discovery API, 0/multi-plugin matrix, 409 guards, and zero hardcod
 
   it('keeps zero hardcoded official plugin IDs across web, server, and pluginGrouping (HOST_PLUGIN_ID_HARDCODES=0)', () => {
     const officialIds = readBuiltinManifests().map((e) => e.manifest.id);
-    expect(officialIds).toHaveLength(11);
+    expect(officialIds).toHaveLength(9);
     expect(officialIds).toContain('stelaxis.storage-cloud');
     expect(officialIds).toContain('stelaxis.workflow-automation');
     const files = [

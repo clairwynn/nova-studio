@@ -6,7 +6,7 @@ import { performance } from 'node:perf_hooks';
 import { EventBus, StelaxisDatabase, RunOrchestrator } from '@stelaxis/core';
 import type { ComputeProvider, ComputeSession, ExecResult, LossHistoryPoint, PluginContext, TrainingEngine } from '@stelaxis/plugin-sdk';
 import { afterEach, describe, expect, it } from 'vitest';
-import { parseHeadlessProgressLine } from '../../../plugins/engine-headless-lora/src/server.js';
+import { parseHeadlessProgressLine } from '../../../plugins/training-engine/tests/compatibility/headless/src/server.js';
 import { monitorRemoteAndFinish, type ActiveRunControl } from '../../../plugins/trainer-studio/src/monitor.js';
 
 const PYTHON_BIN = process.platform === 'win32' ? 'python' : 'python3';

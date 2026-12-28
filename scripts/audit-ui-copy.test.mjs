@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 const script = fileURLToPath(new URL('./audit-ui-copy.mjs', import.meta.url));
 const targets = [
   'apps/web/src', 'packages/ui/src', 'plugins/dataset-studio/src',
-  'plugins/engine-custom-script/src', 'plugins/engine-headless-lora/src', 'plugins/provider-colab/src',
+  'plugins/dataset-collector/src', 'plugins/dataset-tagger/src', 'plugins/training-engine/src', 'plugins/provider-colab/src',
   'plugins/storage-cloud/src', 'plugins/trainer-studio/src', 'plugins/workflow-automation/src', 'plugins/workload-comfyui/src',
 ];
 
@@ -41,7 +41,7 @@ test('the scanner evaluates conditionals, referenced timers, CSS and mixed type 
   ].join('\n'), 'utf8');
   const clean = run(root);
   assert.equal(clean.status, 0, clean.stderr);
-  assert.equal(JSON.parse(clean.stdout).filesScanned, 11);
+  assert.equal(JSON.parse(clean.stdout).filesScanned, 12);
   assert.equal(JSON.parse(clean.stdout).findings.length, 0);
 
   await writeFile(page, [

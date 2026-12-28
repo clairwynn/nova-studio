@@ -30,27 +30,24 @@ const GPU_TIER_SET: ReadonlySet<string> = new Set(VALID_GPU_TIERS);
 export const BUILTIN_COMFY_PRESETS: readonly ComfyPreset[] = Object.freeze([
   {
     id: 'standard-image', name: '标准图像版', isBuiltin: true, recommendedHardware: 'L4',
-    description: '轻量通用出图环境（ComfyUI + ComfyUI-Manager），适合 SDXL 与通用工作流',
+    description: '包含 ComfyUI 与 ComfyUI-Manager，适用于使用基础节点的图像工作流',
     customNodes: [
       { name: 'ComfyUI-Manager', repoUrl: 'https://github.com/ltdrdata/ComfyUI-Manager.git', ref: 'main', installRequirements: true },
     ],
   },
   {
-    id: 'flux-anima', name: 'FLUX & Anima 生态版', isBuiltin: true, recommendedHardware: 'L4',
-    description: '预装 FLUX / Anima / GGUF 常用节点，适配高质量出图与训练 LoRA 验图',
+    // The original preset ID is part of saved environment snapshots.
+    id: 'flux-anima', name: '扩展图像版', isBuiltin: true, recommendedHardware: 'L4',
+    description: '增加 GGUF 与常用图像处理节点，模型文件另选',
     customNodes: [
       { name: 'ComfyUI-Manager', repoUrl: 'https://github.com/ltdrdata/ComfyUI-Manager.git', ref: 'main', installRequirements: true },
       { name: 'ComfyUI-GGUF', repoUrl: 'https://github.com/city96/ComfyUI-GGUF.git', ref: 'main', installRequirements: true },
       { name: 'ComfyUI_essentials', repoUrl: 'https://github.com/cubiq/ComfyUI_essentials.git', ref: 'main', installRequirements: true },
     ],
-    recommendedCloudAssets: [{
-      role: 'transformer', sourceType: 'huggingface', repoOrUrl: 'black-forest-labs/FLUX.1-schnell',
-      revision: 'main', filename: 'flux1-schnell.safetensors', targetSubdir: 'diffusion_models', requiresAuth: false,
-    }],
   },
   {
     id: 'custom', name: '自定义节点清单', isBuiltin: true, recommendedHardware: 'L4',
-    description: '纯净 ComfyUI 底座，可自由编辑或导入 JSON 自定义节点清单',
+    description: '仅部署 ComfyUI，可编辑或导入 JSON 自定义节点清单',
     customNodes: [],
   },
 ]);

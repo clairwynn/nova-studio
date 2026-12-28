@@ -1,0 +1,234 @@
+"""Stelaxis account selection, session records and pending-login state."""
+
+import datetime
+import json
+import os
+
+from stelaxis_account_vault import (
+    CLI_HISTORY_DIR, CLI_STATE_PATH, COLAB_SERVICE, COLAB_USER, ENDPOINT_RE, Fail,
+    LEGACY_TOKEN_PATH, NO_TOKEN_SENTINEL, PENDING_USER, VAULT_SERVICE, account_user,
+    inspect_token, kr_delete, kr_set, kr_set_verified, match_known, pending_backup,
+    read_account, read_slot, same_identity,
+)
+
+
+def _save_slot(user, raw):
+    token_json, email = inspect_token(raw)
+    kr_set_verified(VAULT_SERVICE, user, token_json)
+    if token_json != raw:
+        kr_set_verified(COLAB_SERVICE, COLAB_USER, token_json)
+    return email
+
+
+def op_status(args):
+    raw = read_slot()
+    matched = match_known(raw, args)
+    result = {
+        "has_token": bool(raw),
+        "email": None,
+        "matches": matched,
+        "pending_add": pending_backup() is not None,
+        "legacy_token": os.path.exists(LEGACY_TOKEN_PATH),
+    }
+    if raw:
+        try:
+            token_json, result["email"] = inspect_token(raw, timeout_s=6)
+            if token_json != raw:
+                try:
+                    kr_set_verified(COLAB_SERVICE, COLAB_USER, token_json)
+                    if matched:
+                        kr_set_verified(VAULT_SERVICE, account_user(matched), token_json)
+                except Fail:
+                    pass
+        except Fail as exc:
+            result["email_error"] = exc.kind
+            result["email_error_detail"] = exc.detail
+    return result
+
+
+def op_list(args):
+    return {"accounts": [{"id": a, "stored": read_account(a) is not None} for a in args]}
+
+
+def op_adopt(args):
+    if len(args) != 1:
+        raise Fail("invalid_input", "adopt <id>", field="account")
+    user = account_user(args[0])
+    raw = read_slot()
+    if not raw:
+        raise Fail("auth_required", "the CLI has no credential")
+    return {"email": _save_slot(user, raw)}
+
+
+def op_use(args):
+    if not args:
+        raise Fail("invalid_input", "use <id> [known...]", field="account")
+    target_id, known = args[0], args[1:]
+    target_user = account_user(target_id)
+    if pending_backup() is not None:
+        raise Fail("add_in_progress", "an add-account flow is pending")
+    target_raw = read_account(target_id)
+    if not target_raw:
+        raise Fail("account_not_found", "no saved credential", field="account")
+    original = read_slot()
+    current_id = match_known(original, known) if original else None
+    if original and current_id is None:
+        raise Fail("active_account_not_adopted", "save the current credential first")
+    if current_id == target_id:
+        token_json, email = inspect_token(original)
+        kr_set_verified(VAULT_SERVICE, target_user, token_json)
+        if token_json != original:
+            kr_set_verified(COLAB_SERVICE, COLAB_USER, token_json)
+        return {"email": email}
+    token_json, email = inspect_token(target_raw)
+    if token_json != target_raw:
+        kr_set_verified(VAULT_SERVICE, target_user, token_json)
+    if original and current_id:
+        kr_set_verified(VAULT_SERVICE, account_user(current_id), original)
+    try:
+        kr_set_verified(COLAB_SERVICE, COLAB_USER, token_json)
+    except BaseException:
+        if original:
+            kr_set(COLAB_SERVICE, COLAB_USER, original)
+        raise
+    return {"email": email}
+
+
+def op_remove(args):
+    if not args:
+        raise Fail("invalid_input", "remove <id> [known...]", field="account")
+    user = account_user(args[0])
+    raw, saved = read_slot(), read_account(args[0])
+    if raw and saved and (raw == saved or same_identity(raw, saved)):
+        if match_known(raw, [k for k in args[1:] if k != args[0]]) is None:
+            raise Fail("invalid_input", "cannot remove the active account", field="account")
+    kr_delete(VAULT_SERVICE, user)
+    return {}
+
+
+def _created_epoch(name, endpoint):
+    path = os.path.join(os.path.expanduser(CLI_HISTORY_DIR), name + ".jsonl")
+    created = None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if '"session_created"' not in line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                    if ev.get("event_type") == "session_created" and ev.get("endpoint") == endpoint:
+                        created = datetime.datetime.fromisoformat(ev["timestamp"]).timestamp()
+                except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                    continue
+    except OSError:
+        return None
+    return created
+
+
+def op_cli_sessions(args):
+    wanted = {e for e in args if ENDPOINT_RE.match(e)}
+    match_all = len(args) == 0
+    state_paths = [os.path.expanduser(CLI_STATE_PATH)]
+    xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    accounts_dir = os.path.join(xdg_data, "stelaxis", "accounts")
+    try:
+        if os.path.isdir(accounts_dir):
+            for entry in sorted(os.listdir(accounts_dir)):
+                p = os.path.join(accounts_dir, entry, "sessions.json")
+                if os.path.isfile(p):
+                    state_paths.append(p)
+    except OSError:
+        pass
+    sessions = []
+    seen_eps = set()
+    for state_path in state_paths:
+        try:
+            with open(state_path, encoding="utf-8") as fh:
+                records = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(records, dict):
+            continue
+        mapping = records.get("sessions") if isinstance(records.get("sessions"), dict) else records
+        for name, record in mapping.items():
+            endpoint = record.get("endpoint") if isinstance(record, dict) else None
+            if not isinstance(endpoint, str) or not name or "/" in name or "\0" in name:
+                continue
+            if not match_all and endpoint not in wanted:
+                continue
+            if endpoint in seen_eps:
+                continue
+            seen_eps.add(endpoint)
+            item = {"endpoint": endpoint, "name": name}
+            created = _created_epoch(name, endpoint)
+            if created is not None:
+                item["created_epoch"] = created
+                item["created_at"] = datetime.datetime.fromtimestamp(created, tz=datetime.timezone.utc).isoformat()
+            sessions.append(item)
+    return {"sessions": sessions}
+
+
+def op_clear_legacy(_args):
+    removed = False
+    try:
+        if os.path.exists(LEGACY_TOKEN_PATH):
+            os.remove(LEGACY_TOKEN_PATH)
+            removed = True
+    except OSError as exc:
+        raise Fail("io", "cannot remove legacy token (%s)" % type(exc).__name__)
+    return {"removed": removed}
+
+
+def op_begin_add(args):
+    force_replace = False
+    known = list(args)
+    if known and known[0] == "--force":
+        force_replace = True
+        known = known[1:]
+    if pending_backup() is not None:
+        raise Fail("add_in_progress", "an add-account flow is already pending")
+    if os.path.exists(LEGACY_TOKEN_PATH):
+        raise Fail("legacy_token_present", "~/.config/colab-cli/token.json exists")
+    original = read_slot()
+    if original:
+        current_id = match_known(original, known)
+        if current_id is None and not force_replace:
+            raise Fail("active_account_not_adopted", "save the current credential first")
+        if current_id is not None:
+            kr_set_verified(VAULT_SERVICE, account_user(current_id), original)
+        kr_set_verified(VAULT_SERVICE, PENDING_USER, original)
+    else:
+        kr_set_verified(VAULT_SERVICE, PENDING_USER, NO_TOKEN_SENTINEL)
+    kr_delete(COLAB_SERVICE, COLAB_USER)
+    if read_slot() is not None:
+        kr_delete(VAULT_SERVICE, PENDING_USER)
+        raise Fail("keyring_unavailable", "could not clear the CLI credential")
+    return {"had_token": bool(original)}
+
+
+def op_finish_add(args):
+    if len(args) != 1:
+        raise Fail("invalid_input", "finish-add <id>", field="account")
+    user = account_user(args[0])
+    if pending_backup() is None:
+        raise Fail("invalid_input", "no add-account flow is pending", field="state")
+    raw = read_slot()
+    if not raw:
+        raise Fail("login_cancelled", "login did not create a credential")
+    email = _save_slot(user, raw)
+    kr_delete(VAULT_SERVICE, PENDING_USER)
+    return {"email": email}
+
+
+def op_rollback_add(_args):
+    backup = pending_backup()
+    if backup is None:
+        return {"restored": False}
+    if backup == NO_TOKEN_SENTINEL:
+        kr_delete(COLAB_SERVICE, COLAB_USER)
+        if read_slot() is not None:
+            raise Fail("keyring_unavailable", "could not clear the CLI credential")
+    else:
+        kr_set_verified(COLAB_SERVICE, COLAB_USER, backup)
+    kr_delete(VAULT_SERVICE, PENDING_USER)
+    return {"restored": True}

@@ -605,6 +605,7 @@ function createSharedRuntime(options?: {
       if (id === './QuitSessionList.js') return loadFile(path.join(WEB_SRC, 'components/QuitSessionList.tsx'));
       if (id === './quitGuardSessions.js') return { getQuitSessionProtection, recheckQuitStopTargets };
       if (id === './SpotlightModal.js') return loadFile(SPOT_PATH);
+      if (id === './ShellFeedback.js') return { ShellFeedback: 'ShellFeedback' };
       if (id === './SidebarVisitor.js') return { SidebarVisitor: 'SidebarVisitor' };
       if (id === './QuitGuardModal.js') return loadFile(QUIT_PATH);
       if (id === './components.js') return loadFile(UI_CMP_PATH);

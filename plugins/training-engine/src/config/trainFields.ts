@@ -5,7 +5,8 @@ const precision = z.enum(['bf16', 'fp16', 'fp32']);
 const shortName = required.regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u, '类型名称无效');
 
 export const AssetOverrideSchema = z.object({
-  role: z.enum(['transformer', 'unet', 'vae', 'text_encoder', 'text_encoder_2', 'auxiliary']),
+  role: z.enum(['transformer', 'unet', 'vae', 'text_encoder', 'text_encoder_2', 'auxiliary',
+    'tokenizer', 't5_tokenizer', 'scheduler', 'text_conditioner', 'llm_adapter']),
   sourceType: z.enum(['huggingface', 'modelscope', 'civitai', 'direct_url', 'local_path']).optional(),
   path: modelSource.optional(), repoOrUrl: modelSource.optional(), sourceId: shortName.optional(),
   revision: required.regex(/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/).refine((s) => !s.includes('..')).optional(),
