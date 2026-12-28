@@ -6,6 +6,7 @@ import path from 'node:path';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { computeSessionKey, type GpuTier, type RunRecord } from '@stelaxis/plugin-sdk';
 import { createStelaxisServer, type StelaxisServerContext } from '../src/app.js';
+import { registerWorkbenchTests } from './workbenchCases.js';
 import { fakeCompute, fixtureEngine, nativeId } from './nativeComputeFixture.js';
 
 const project = fileURLToPath(new URL('../../..', import.meta.url));
@@ -42,6 +43,7 @@ afterAll(() => {
   fs.rmSync(root, { force: true, recursive: true, maxRetries: 3 });
 });
 
+export type HostWorld = Awaited<ReturnType<typeof boot>>;
 async function boot(actual = false) {
   const dir = fs.mkdtempSync(path.join(root, 'case-')), input = path.join(dir, 'input');
   fs.mkdirSync(input);
@@ -103,6 +105,8 @@ async function boot(actual = false) {
   }
   return { current: () => host, mock, payload, workload, start, post, wait, read, reopen, input };
 }
+
+registerWorkbenchTests(boot);
 
 it('checks an opted-in environment before transferring data and keeps the GPU on failure', async () => {
   const h = await boot();

@@ -1,8 +1,8 @@
-import type { PluginContext, PluginHttpRequest, PluginHttpResponse, RemoteTrainContext, RunRecord } from '@stelaxis/plugin-sdk';
+import type { PluginContext, PluginHttpRequest, PluginHttpResponse, RunRecord } from '@stelaxis/plugin-sdk';
 import { resolveEngineProfile } from './datasetHealth.js';
 import { CONTROL_CHAR_RE } from './fieldGuards.js';
 import { readTrainingSecrets, redactManifestText } from './manifestRedaction.js';
-import type { ActiveRunControl, TrainerRunMetrics } from './monitor.js';
+import type { ActiveRunControl } from './monitor.js';
 import { downloadAndRegisterSample, extractSamplePathFromText } from './monitorSamples.js';
 import { isProtectedGpu } from './policy.js';
 
@@ -26,36 +26,7 @@ function isTimeoutFailure(err: unknown, message: string, exitCode?: number | nul
   return TIMEOUT_MSG_RE.test(message);
 }
 
-function buildRemoteCtx(run: RunRecord, ctrl: ActiveRunControl, remoteRunDir: string): RemoteTrainContext {
-  const driveOutputDir = ctrl.driveOutputDir ?? (typeof run.config?.driveOutputDir === 'string' ? run.config.driveOutputDir : undefined);
-  return {
-    runId: run.id, remoteRunDir, driveOutputDir,
-    remoteDatasetDir: ctrl.remoteDatasetDir ?? `${remoteRunDir}/dataset`,
-    remoteOutputDir: ctrl.remoteOutputDir ?? `${remoteRunDir}/output`,
-    remoteSecretsPath: ctrl.remoteSecretsPath ?? `${remoteRunDir}/secrets.env`,
-  };
-}
-
-function recordPreGracefulSnapshot(run: RunRecord, ctrl: ActiveRunControl): void {
-  const metrics = run.metrics as TrainerRunMetrics | undefined;
-  ctrl.gracefulStopStep = typeof metrics?.step === 'number' && Number.isFinite(metrics.step) ? metrics.step : undefined;
-  const pre = ctrl.preGracefulCheckpoints ?? new Set<string>();
-  const ckpt = typeof metrics?.latestCheckpoint === 'string' ? metrics.latestCheckpoint.trim() : '';
-  if (ckpt) {
-    pre.add(ckpt);
-    const base = ckpt.replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop();
-    if (base && base !== '.' && base !== '..') pre.add(base);
-  }
-  ctrl.preGracefulCheckpoints = pre;
-}
-
-function pickDefaultSamplePrompt(run: RunRecord): string {
-  const cfg = isPlainRecord(run.config) ? run.config : {};
-  const extra = isPlainRecord(cfg.extraConfig) ? cfg.extraConfig : {};
-  const list = Array.isArray(cfg.samplePrompts) ? cfg.samplePrompts : Array.isArray(extra.samplePrompts) ? extra.samplePrompts : [];
-  const first = list.find((x): x is string => typeof x === 'string' && x.trim().length > 0);
-  return first ? first.trim() : '';
-}
+import { buildRemoteCtx, recordPreGracefulSnapshot, pickDefaultSamplePrompt } from './interventionSnapshot.js';
 
 async function execWithHardTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;

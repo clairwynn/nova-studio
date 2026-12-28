@@ -37,6 +37,16 @@ function toValidLossPoint(item: unknown): LossHistoryPoint | null {
   if (!isRecord(item) || !isFiniteNum(item.step) || !isFiniteNum(item.loss)) return null;
   const point: LossHistoryPoint = { step: item.step, loss: item.loss };
   if (isFiniteNum(item.ts)) point.ts = item.ts;
+  for (const key of ['lr','vramUsedGb','gradNorm','gpuUtilPct','secondsPerStep'] as const) {
+    const n=item[key];
+    if (isFiniteNum(n) && n>=0 && (key!=='gpuUtilPct'||n<=100)) point[key]=n;
+  }
+  if (isRecord(item.lrMap)) {
+    const rates=Object.entries(item.lrMap).filter((entry): entry is [string,number] =>
+      /^[^\0\r\n]{1,128}$/.test(entry[0])&&!['__proto__','prototype','constructor'].includes(entry[0])&&
+      isFiniteNum(entry[1])&&entry[1]>=0);
+    if (rates.length) point.lrMap=Object.fromEntries(rates.slice(0,64));
+  }
   if (isFiniteNum(item.validationLoss) && item.validationLoss >= 0) point.validationLoss = item.validationLoss;
   return point;
 }

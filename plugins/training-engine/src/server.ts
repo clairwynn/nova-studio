@@ -16,6 +16,7 @@ import { PackIdSchema, parsePackSource } from './packs/packSecurity.js';
 import { ENGINE_ID } from './runtime/security.js';
 import { ModelReviews } from './runtime/modelReview.js';
 import { previewEnvironment } from './scriptMode/envBuilder.js';
+import { attachWorkbench } from './config/workbench.js';
 import { TemplateStore } from './scriptMode/templateStore.js';
 
 const contextSchema = z.object({
@@ -56,7 +57,7 @@ function errorResponse(error: unknown) {
     } };
   }
   if (error instanceof ConfigFormatError) {
-    return { status: 400, body: { ok: false, code: 'INVALID_FORMAT', message: error.message } };
+    return { status: 400, body: { ok: false, code: 'INVALID_FORMAT', message: error.message, line: error.line } };
   }
   return { status: 500, body: { ok: false, code: 'ENGINE_ERROR', message: '训练引擎操作未完成' } };
 }
@@ -90,6 +91,8 @@ export function activate(ctx: PluginContext): void {
       } catch (error) { return errorResponse(error); }
     } });
   };
+  attachWorkbench(ctx, route);
+  route('POST', '/models/proof', ({body})=>reviews.describeProof(body));
   route('POST', '/models/inspect', (req) => reviews.inspect(req.body,req.signal));
   route('POST', '/models/confirm', (req) => reviews.confirm(req.body,req.signal));
   route('GET', '/version', () => engineStatus(ctx.rootDir));

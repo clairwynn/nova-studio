@@ -20,6 +20,7 @@ export interface DeliveryArchiveTargetsConfig { storageLocalDir?: string; comfyL
 export interface RunDeliveryState {
   deliveryVerified: boolean; archivedAllRequiredTargets: boolean; requiredTargets: DeliveryTargetId[];
   completedTargets: DeliveryTargetId[]; failedTargets: DeliveryTargetFailure[]; manifestPath?: string;
+  verifiedWeights?: Array<{file:string;bytes:number;sha256:string}>;
   primaryWeight?: { file: string; bytes: number; sha256: string }; totalWeightBytes?: number;
   loraFiles: string[]; comfyImported: boolean; deliveredEventEmitted: boolean; retryable: boolean; deliveredAt?: string;
   requirements?: DeliveryRequirements; manifestSha256?: string;
@@ -179,6 +180,8 @@ export async function executeDeliveryTransaction(opts: ExecuteDeliveryTransactio
   for (const target of extRes.completed) if (!completed.includes(target)) completed.push(target);
   const allOk = requiredTargets.every((target) => completed.includes(target)) && extRes.failed.length === 0;
   const state: RunDeliveryState = {
+    verifiedWeights: !localError ? staged.files.filter(f=>f.kind==='weight')
+      .map(f=>({file:f.relPath,bytes:f.bytes,sha256:f.sha256})) : undefined,
     deliveryVerified: !localError, archivedAllRequiredTargets: allOk, requiredTargets, completedTargets: completed, failedTargets: extRes.failed,
     ...(manifestPath ? { manifestPath } : {}), ...(staged.primaryWeight ? { primaryWeight: staged.primaryWeight } : {}), totalWeightBytes: staged.totalWeightBytes,
     loraFiles, comfyImported: extRes.comfyImported, deliveredEventEmitted: false, retryable: !allOk, requirements, manifestSha256, ...(allOk ? { deliveredAt } : {}),

@@ -166,11 +166,12 @@ export interface ModalProps {
 
 interface DialogOptions extends ModalProps {
   drawer?: boolean;
+  wide?: boolean;
   subtitle?: string;
 }
 
 function useDialog({
-  open, title, onClose, children, drawer, subtitle, maxWidthClass = 'max-w-lg',
+  open, title, onClose, children, drawer, wide, subtitle, maxWidthClass = 'max-w-lg',
   closeDisabled, onConfirm, confirmDisabled, dangerous,
 }: DialogOptions) {
   const panel = useRef<HTMLElement>(null);
@@ -230,7 +231,7 @@ function useDialog({
           borderColor: 'var(--stelaxis-border)',
           boxShadow: 'var(--stelaxis-shadow-md)',
         }}
-        className={`flex w-full min-w-0 flex-col outline-none ${drawer ? 'h-full max-w-[380px] border-l' : `stelaxis-modal-panel rounded-2xl border ${maxWidthClass}`}`}
+        className={`flex w-full min-w-0 flex-col outline-none ${drawer ? (wide ? 'h-full max-w-[760px] border-l' : 'h-full max-w-[380px] border-l') : `stelaxis-modal-panel rounded-2xl border ${maxWidthClass}`}`}
       >
         <div
           style={{ borderColor: 'var(--stelaxis-border)' }}
@@ -259,5 +260,5 @@ function useDialog({
 
 export const Modal: FC<ModalProps> = (props) => useDialog(props);
 
-export const InspectorDrawer: FC<Pick<DialogOptions, 'open' | 'title' | 'subtitle' | 'onClose' | 'children'>> =
+export const InspectorDrawer: FC<Pick<DialogOptions, 'open' | 'title' | 'subtitle' | 'onClose' | 'children' | 'wide'>> =
   (props) => useDialog({ ...props, drawer: true });

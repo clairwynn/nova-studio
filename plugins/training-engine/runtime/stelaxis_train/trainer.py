@@ -19,7 +19,7 @@ from .smoke import smoke_one_step
 from .telemetry import Telemetry, wire_path
 from .training_options import prepare
 from .training_session import Session
-from .memory import optimizer_on_device, attention
+from .memory import optimizer_on_device, attention, device_metrics
 from . import parallel
 
 __all__ = ["TrainResult", "train", "smoke_one_step"]
@@ -250,8 +250,7 @@ def _loop(job: Session, compute_loss, sample, stop_requested, validate_model) ->
                 fields["alert"] = "GRAD_ZERO"
         if norm > 10:
             fields["alert"] = "GRAD_EXPLODE"
-        if job.device.type == "cuda":
-            fields["vramUsedGb"] = torch.cuda.memory_allocated(job.device) / 2**30
+        fields.update(device_metrics(job))
         job.telemetry.emit(**fields)
         result = _boundary(job, sample, epoch, stop)
         if result:

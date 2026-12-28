@@ -85,6 +85,19 @@ export const TrainLayerHealthSchema = z.object({
   }).strict()).max(12),
 }).strict().refine((health) => health.minUpdateRatio <= health.maxUpdateRatio);
 
+export interface LossHistoryPoint {
+  validationLoss?: number;
+  step: number;
+  loss: number;
+  ts?: number;
+  lr?: number;
+  lrMap?: Record<string,number>;
+  gradNorm?: number;
+  vramUsedGb?: number;
+  gpuUtilPct?: number;
+  secondsPerStep?: number;
+}
+
 export const TrainTelemetryEventV3Schema = z.object({
   step: count.optional(),
   totalSteps: count.min(1).optional(),

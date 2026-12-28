@@ -5,6 +5,7 @@ import type {
 } from '@stelaxis/plugin-sdk';
 import { checkLocalDiskPreflight } from '../preflightDisk.js';
 import { inspectTarget, record, text, tier, type Target } from './compute.js';
+import { selectedFavorite, matchFavorite } from './favorite.js';
 import { resumeFiles, verifyLocal } from './checkpoints.js';
 import { checkOverrides, datasetsFor, type TrainingSource } from './inputs.js';
 
@@ -26,6 +27,7 @@ export interface Job {
   mirror: boolean;
   prepareEnv: boolean;
   storageId?: string;
+  favorite?: {id:string;identity:string;hash:string;bytes:number;relative:string};
   report: {
     checks: PreflightCheckItem[];
     risks: TrainingPlanV3['risks'];
@@ -108,6 +110,9 @@ export async function prepare(ctx: PluginContext, p: Body, localOutput: string, 
     if (initial.mode === 'engine' && (!proofId || !engine.verifiedModel)) throw new Error('请先检查本机权重并确认来源、版本和衍生关系');
     const model = initial.mode === 'engine' ? await engine.verifiedModel!(proofId!, initial.modelPackId, signal) : undefined;
     if (model) checkOverrides(initial, model);
+    const origin = model && (p.storageFavorite || p.storageFavoriteIdentity) ? await selectedFavorite(ctx,p) : undefined;
+    const file = origin && model ? matchFavorite(origin,model) : undefined;
+    const favorite = origin && file ? {id:origin.id,identity:origin.identity,hash:file.sha256,bytes:file.bytes,relative:file.relative} : undefined;
     add(...current, model ? '本机文件已复验 · ' + model.variant + ' · ' + model.derivative : '脚本由用户提供，外部权限由脚本管理');
     current = ['assets', '资产可达性'];
     const resume = await readResume(ctx, p, initial, signal);
@@ -123,6 +128,8 @@ export async function prepare(ctx: PluginContext, p: Body, localOutput: string, 
     const estimate = plan.estimate;
     const risk = [...plan.risks];
     const prepareEnv = plan.mode === 'engine' && p.prepareEnv === true;
+    if(origin&&!favorite)risk.push({field:'storageFavorite',code:'LOCAL_PRIMARY',
+      fact:'所选收藏未提供单文件名或摘要，使用本机已核实的模型文件，不下载收藏链接'});
     if (prepareEnv) risk.push({ field: 'prepareEnv', code: 'INSTALL_WHEELS',
       fact: '若缺少依赖，将在所选会话内联网安装预设版本的二进制包。不会替换系统 PyTorch、显卡驱动或修改本机' });
     if (missing) risk.push({ field: 'datasets', code: 'MISSING_CAPTION', fact: missing + ' 张图片没有标注' });
@@ -135,7 +142,7 @@ export async function prepare(ctx: PluginContext, p: Body, localOutput: string, 
     if (estimatedCu !== null && estimatedCu + target.minBalanceCu > target.balanceCu) throw new Error('预计消耗将超过可用余额');
     signal.throwIfAborted();
     const riskId = createHash('sha256').update(JSON.stringify([target.hardware, model?.artifactSha256, risk])).digest('hex');
-    return { engine, plan, target, sources, proofId, model, resume, useDrive, driveSubdir, prepareEnv, storageId: storage?.id,
+    return { engine, plan, target, favorite, sources, proofId, model, resume, useDrive, driveSubdir, prepareEnv, storageId: storage?.id,
       cache: p.cache === true && !!storage, mirror: p.mirror === true && !!storage, smoke: p.smoke === true,
       report: { checks, risks: risk, estimate, riskId, estimatedCu, accountId: target.accountId, availableVramGb: target.availableVramGb } };
   } catch (e) {

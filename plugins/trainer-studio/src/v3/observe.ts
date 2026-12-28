@@ -95,8 +95,13 @@ async function onEvent(w: Watch, event: TrainTelemetryEventV3) {
       ctx.runs.appendLog(id, 'metric', '步数 ' + event.step + ' · Loss ' + event.loss.toPrecision(6),
         { step: event.step, loss: event.loss });
     }
+    const seconds = event.speedText?.match(/^(\d+(?:\.\d+)?)\s*(s\/it|it\/s)$/);
+    const rate = seconds ? Number(seconds[1]) : undefined;
+    const secondsPerStep = seconds?.[2]==='it/s' ? rate ? 1/rate : undefined : rate;
     patch.lossHistory = [...(metrics.lossHistory ?? []).filter(p => p.step !== event.step),
-      { step: event.step, loss: event.loss, validationLoss: event.validationLoss, ts: Date.now() }].slice(-200);
+      { step: event.step, loss: event.loss, validationLoss: event.validationLoss, ts: Date.now(),
+        lr:event.lr, lrMap:event.lrMap, vramUsedGb:event.vramUsedGb,
+        gpuUtilPct:event.gpuUtilPct, gradNorm:event.gradNorm, secondsPerStep }].slice(-200);
   }
   const merged = { ...metrics.telemetry, ...event };
   if (event.checkpointPath) {

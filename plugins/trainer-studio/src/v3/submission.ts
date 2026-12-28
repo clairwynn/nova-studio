@@ -48,6 +48,7 @@ export function fromRequest(ctx: PluginContext, p: Body, opts?: TrainStartOption
     datasetId, datasetProviderId: safeId(p.datasetProviderId, '数据集插件'), autoRelayOnDisconnect: p.autoRelayOnDisconnect === true,
     steps: plan.steps, learningRate: plan.learningRate, loraRank: plan.loraRank, gradAccum: plan.gradAccum, batchSize: plan.batchSize,
     acceptedRiskId: safeId(p.acceptedRiskId, '风险确认'), cache: p.cache === true, mirror: p.mirror === true, smoke: p.smoke === true,
+    storageFavorite: safeId(p.storageFavorite, '收藏来源'), storageFavoriteIdentity: safeId(p.storageFavoriteIdentity, '来源版本'),
     prepareEnv: plan.mode === 'engine' && p.prepareEnv === true,
     useDrive: p.useDrive === true, driveSubdir: text(p.driveSubdir) || 'Stelaxis', queueId: safeId(p.queueId, '队列标识'),
     extraConfig: { stelaxisV3: plan.config, stelaxisHandoff: handoff, stelaxisProofId: assetProof,
@@ -94,6 +95,7 @@ export function references(ctx: PluginContext) {
       if (resourceId) refs.push({ resourceType, resourceId, refLabel: run.title });
     }
     keep('model_pack', cfg.modelPackId);
+    keep('model_source', run.config.storageFavorite);
     for (const ds of Array.isArray(cfg.datasets) ? cfg.datasets : []) keep('dataset', record(ds).id);
     for (const slot of [cfg.resumeStatePath, cfg.initWeightsPath, run.metrics.verifiedHandoff?.weights.path,
       run.metrics.verifiedHandoff?.state?.path, record(record(extra.stelaxisHandoff).weights).path]) {

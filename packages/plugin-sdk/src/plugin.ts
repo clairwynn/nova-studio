@@ -1,4 +1,4 @@
-import type { TrainTelemetryEventV3 } from './trainProtocol.js';
+import type { LossHistoryPoint, TrainTelemetryEventV3 } from './trainProtocol.js';
 import type { ComputeProvider, ComputeSession } from './compute.js';
 import type { DatasetCollectorProvider, DatasetProvider, DatasetTaggerProvider } from './dataset.js';
 import type { ComfyWorkloadPort, ResourceReference, ResourceRefProvider, SessionLockOwner } from './resources.js';
@@ -64,12 +64,7 @@ export function isTerminalRunStatus(status: RunStatus): boolean {
 
 export const MAX_LOSS_HISTORY_POINTS = 200;
 
-export interface LossHistoryPoint {
-  validationLoss?: number;
-  step: number;
-  loss: number;
-  ts?: number;
-}
+export type { LossHistoryPoint } from './trainProtocol.js';
 
 export interface RunRecord {
   id: string;

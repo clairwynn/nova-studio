@@ -21,7 +21,13 @@ async function inspectFolder(dir: string, ext: string, signal: AbortSignal) {
     signal.throwIfAborted();
     const current = stack.pop()!;
     const entries = await fs.readdir(current, { withFileTypes: true });
-    const members = new Set(entries.map(entry => entry.name));
+    const members = new Map<string,string>();
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')||entry.isDirectory())continue;
+      const key=entry.name.toLowerCase();
+      if (members.has(key)) throw new Error('目录中有仅大小写不同的同名文件');
+      members.set(key,entry.name);
+    }
     const bases = new Set<string>();
     for (const item of entries) {
       signal.throwIfAborted();
@@ -34,13 +40,22 @@ async function inspectFolder(dir: string, ext: string, signal: AbortSignal) {
       const st = await fs.lstat(local);
       if (!st.isFile() || !st.size || st.nlink > 1) throw new Error('素材文件为空或包含链接');
       const base = path.parse(item.name).name;
+      const parts=path.relative(root,local).split(path.sep);
+      if (/_(?:src|tgt)$/i.test(base) || parts.length===2&&/^(source|target)$/i.test(parts[0]!)) {
+        throw new Error('当前家族仅接受单张图片，目录含配对素材或未配对的源图');
+      }
       if (bases.has(base.toLowerCase())) throw new Error('多张图片使用了同一个标注名');
       bases.add(base.toLowerCase());
-      const caption = base + '.' + ext;
-      if (members.has(caption)) {
+      const caption = members.get((base+'.'+ext).toLowerCase());
+      if (caption) {
         const side = await fs.lstat(path.join(current, caption));
         if (!side.isFile() || side.isSymbolicLink() || side.nlink > 1 || side.size > 1024 ** 2) throw new Error('标注文件无效或过大');
-        if (!side.size) missing++;
+        const data=await fs.readFile(path.join(current,caption),{signal});
+        let content:string;
+        try { content=new TextDecoder('utf-8',{fatal:true}).decode(data); }
+        catch { throw new Error('标注无法按 UTF-8 读取 · '+caption); }
+        if (content.includes('\0')) throw new Error('标注含不可用的二进制内容 · '+caption);
+        if (!content.trim()) missing++;
         bytes += side.size;
       } else missing++;
       count++;
@@ -55,7 +70,7 @@ export async function datasetsFor(ctx: PluginContext, plan: TrainingPlanV3, prov
   const sources: TrainingSource[] = [];
   for (const item of plan.datasets) {
     if (item.id && item.localPath) throw new Error('数据来源冲突，请使用相册或本机目录其中之一');
-    if (/^(?:jpg|jpeg|png|bmp|webp|gif|mp4|exe|dll|bat|ps1|cmd|py|safetensors|key|pem|env)$/i.test(item.captionExt)) {
+    if (!/^[a-zA-Z0-9_-]{1,32}$/.test(item.captionExt)||/^(?:jpg|jpeg|png|bmp|webp|gif|mp4|mov|webm|exe|dll|bat|ps1|cmd|py|safetensors|key|pem|env)$/i.test(item.captionExt)) {
       throw new Error('请使用标注文本扩展名');
     }
     const result = await resolveTrainingDataset(ctx, item.id

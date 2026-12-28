@@ -1,5 +1,3 @@
-import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import {
   VALID_GPU_TIERS,
@@ -8,7 +6,7 @@ import {
   type StorageCloudProvider, type TrainingEngine, type TrainJobSpec,
 } from '@stelaxis/plugin-sdk';
 import { readDatasetHealth, resolveEngineProfile, type DatasetHealthSummary } from './datasetHealth.js';
-import { CONTROL_CHAR_RE, validateStartExtraConfig, validateStartTopLevelFields } from './fieldGuards.js';
+import { validateStartExtraConfig, validateStartTopLevelFields } from './fieldGuards.js';
 import { checkTokenAccessPreflight, DEFAULT_SOURCE_CHECK_TIMEOUT_MS, redactSecretText } from './preflightAuth.js';
 import { checkDatasetPreflight } from './preflightDataset.js';
 import { checkLocalDiskPreflight, checkRemoteDiskPreflight, computeRequiredRemoteDiskBytes } from './preflightDisk.js';
@@ -21,7 +19,6 @@ import { parseTrainingFavoriteInput } from './trainingFavoriteInput.js';
 import { resolveTrainingDataset } from './trainingDataset.js';
 import { CHANGED_TRAINING_FAVORITE, isTrainingModelSourceActive, isTrainingModelSourceStillBound, registerTrainingFavoritePreview, resolveTrainingModelSource, type TrainingModelSource } from './trainingModelSource.js';
 
-const SMOKE_SEEN_FILENAME = 'smoke-seen-profiles.json';
 export const SMOKE_UNSUPPORTED_CODE = 'SMOKE_UNSUPPORTED';
 export const DISABLE_SMOKE_ACTION: Readonly<PreflightActionHint> = Object.freeze({ kind: 'disable_smoke', label: '关闭冒烟并重试' });
 const GPU_TIER_SET: ReadonlySet<string> = new Set(VALID_GPU_TIERS);
@@ -138,33 +135,7 @@ function finalizeReport(
   };
 }
 
-function writeJsonAtomic(filePath: string, data: unknown): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = path.join(path.dirname(filePath), `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
-  fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-  try { fs.renameSync(tmp, filePath); } catch (err) { fs.rmSync(tmp, { force: true }); throw err; }
-}
-
-export function listSmokeSeenProfileIds(dataDir: string): string[] {
-  const filePath = path.join(dataDir, SMOKE_SEEN_FILENAME);
-  try {
-    const st = fs.lstatSync(filePath);
-    if (st.isSymbolicLink() || !st.isFile()) return [];
-    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
-    const arr = Array.isArray(raw) ? raw : isPlainRecord(raw) && Array.isArray(raw.profileIds) ? raw.profileIds : [];
-    const seen = new Set<string>();
-    for (const item of arr) if (typeof item === 'string' && item.trim() && !CONTROL_CHAR_RE.test(item)) seen.add(item.trim());
-    return Array.from(seen);
-  } catch { return []; }
-}
-
-export function markProfileSmokeSeen(dataDir: string, profileId: string): string[] {
-  const cleanId = profileId.trim(), current = listSmokeSeenProfileIds(dataDir);
-  if (!cleanId || CONTROL_CHAR_RE.test(cleanId) || current.includes(cleanId)) return current;
-  const next = [...current, cleanId];
-  writeJsonAtomic(path.join(dataDir, SMOKE_SEEN_FILENAME), next);
-  return next;
-}
+export { listSmokeSeenProfileIds, markProfileSmokeSeen } from './smokeHistory.js';
 
 export async function runPreAcquirePreflight(opts: PreAcquirePreflightOptions): Promise<TrainerPreflightReport> {
   const hfToken = (opts.hfToken ?? opts.ctx.settings.getCore<string>('hfToken', '')).trim();

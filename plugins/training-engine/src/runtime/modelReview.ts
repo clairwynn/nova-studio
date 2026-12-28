@@ -121,6 +121,15 @@ export class ModelReviews {
     return {item,decision};
   }
 
+  describeProof(body:unknown) {
+    const {proofId,modelPackId}=z.object({proofId:z.string().uuid(),modelPackId:PackIdSchema}).strict().parse(body);
+    const row=this.entry(proofId);
+    if(!row||row.item.modelPackId!==modelPackId ||
+        this.packs.resolveForTrainingSync(modelPackId).sha256!==row.item.packSha256)return {evidence:null};
+    const {variant,derivative,source}=row.decision;
+    return {assets:row.item.assets,evidence:{proofId,modelPackId,sha256:row.item.artifactSha256,variant,derivative,source}};
+  }
+
   dispose() {
     this.controller.abort();
     this.inspected.clear();

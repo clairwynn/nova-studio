@@ -2,6 +2,7 @@
 from __future__ import annotations
 from contextlib import contextmanager
 import re
+import time
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -150,6 +151,25 @@ def optimizer_on_device(job):
     finally:
         if enabled:
             move(True)
+
+
+def device_metrics(job):
+    """Utilization is optional. Never substitute a zero for an unavailable driver sample."""
+    if job.device.type != "cuda":
+        return {}
+    result = {"vramUsedGb": torch.cuda.memory_allocated(job.device) / 2**30}
+    now = time.monotonic()
+    if now >= getattr(job, "_next_util_check", 0.0):
+        job._next_util_check = now + 1.
+        try:
+            measured = torch.cuda.utilization(job.device)
+        except Exception:
+            # NVML need not be installed on every CUDA training host.
+            job._next_util_check = now + 60.
+        else:
+            if type(measured) in (float, int) and 0 <= measured <= 100:
+                result["gpuUtilPct"] = measured
+    return result
 
 
 @contextmanager

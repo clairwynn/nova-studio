@@ -7,6 +7,8 @@ import { record, text } from './compute.js';
 import { lock, reattach, safeMessage, type Active } from './lifecycle.js';
 import { CheckError, nativeId, prepare, type Body } from './prepare.js';
 import { fromRequest, lookup, references, submit } from './submission.js';
+import { workbenchCatalog, hardwareStatus } from './catalog.js';
+import { favoriteSummary, selectedFavorite } from './favorite.js';
 import { resume, resumePayload } from './resume.js';
 
 export function registerNative(ctx: PluginContext, root: () => string, previous: TrainStartController) {
@@ -61,6 +63,9 @@ export function registerNative(ctx: PluginContext, root: () => string, previous:
     } });
   }
 
+  post('favorite', async (_request, data) => favoriteSummary(await selectedFavorite(ctx, data)));
+  post('catalog', async req => workbenchCatalog(ctx, req.signal));
+  post('hardware', async (req, body) => hardwareStatus(ctx, body, req.signal));
   post('runs/:id/resume-input', async (_req, _data, id) => {
     // Reconstruct on the server. Only the checkpoint already bound to this run can be approved.
     const payload = resumePayload(ctx, id);

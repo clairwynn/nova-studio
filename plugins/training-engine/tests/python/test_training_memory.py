@@ -12,6 +12,25 @@ from stelaxis_train.tensor_paths import native
 
 
 class FrozenLayerTests(unittest.TestCase):
+    def test_device_counters_distinguish_unavailable_and_real_zero(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from stelaxis_train.memory import device_metrics
+
+        self.assertEqual(device_metrics(SimpleNamespace(device=torch.device("cpu"))), {})
+        with patch.object(torch.cuda, "memory_allocated", return_value=2**30), \
+                patch.object(torch.cuda, "utilization", side_effect=[0, ImportError(), 82]) as utilization:
+            job = SimpleNamespace(device=torch.device("cuda"))
+            self.assertEqual(device_metrics(job), {"gpuUtilPct": 0, "vramUsedGb": 1.0})
+            self.assertEqual(device_metrics(job), {"vramUsedGb": 1.0})
+            utilization.assert_called_once()
+            job._next_util_check = 0.
+            self.assertNotIn("gpuUtilPct", device_metrics(job))
+            self.assertNotIn("gpuUtilPct", device_metrics(job))
+            self.assertEqual(utilization.call_count, 2)
+            job._next_util_check = 0.
+            self.assertEqual(device_metrics(job)["gpuUtilPct"], 82)
+
     def test_packed_storage_and_exact_input_derivative(self):
         torch.manual_seed(410)
         layer = nn.Linear(23,15)
