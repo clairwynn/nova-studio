@@ -7,7 +7,8 @@ import { decodeZipEntryName,sanitizeDatasetName } from './pathSafety.js';
 import { describeDocuments,isChildZip,isMedia,moveDocuments,prepareAlbum,walkArchive } from './archiveLayout.js';
 import type { ArchiveGroupPreview,ZipImportPreview } from './archiveImportTypes.js';
 
-const maxChild=128*1024**2;
+// Bounded by the shared decompressed budget and processed one child at a time.
+const maxChild=512*1024**2;
 const maxGroups=12;
 export interface PreparedZip {
   root:string;
@@ -59,7 +60,7 @@ export async function prepareZip(root:string,id:string,buffer:Buffer,filename:st
     for(const child of nested){
       signal?.throwIfAborted();
       const stat=await fs.promises.stat(child.location);
-      if(stat.size>maxChild)throw new Error('单个子 ZIP 超过 128 MiB：'+child.key);
+      if(stat.size>maxChild)throw new Error('单个子 ZIP 超过 512 MiB：'+child.key);
       const raw=path.join(stage,'child-'+groups.length);
       await fs.promises.mkdir(raw);
       await extractZip(await fs.promises.readFile(child.location),raw,MAX_ARCHIVE_BYTES,MAX_ARCHIVE_FILES,{budget,signal});

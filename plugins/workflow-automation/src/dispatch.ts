@@ -44,7 +44,7 @@ export async function dispatchNext(opts:WorkflowSchedulerOptions,deps:RunLifecyc
   catch{if(!signal.aborted)await handleDispatchError(deps,next,new Error('阶段交接文件已变化，无法继续'));return;}
   if(signal.aborted)return;
   const provider=opts.ctx.registry.getComputeProvider(typeof next.payload.providerId==='string'?next.payload.providerId.trim()||undefined:undefined);
-  const gate=await api.retry.inspect(provider,deps.now,()=>evaluateComputeGate(opts.ctx,opts.notifier,next,settings,signal));
+  const gate=await api.retry.inspect(provider??undefined,deps.now,()=>evaluateComputeGate(opts.ctx,opts.notifier,next,settings,signal));
   if(!gate)return;
   if (signal.aborted) return;
   if (!gate.ok) {
