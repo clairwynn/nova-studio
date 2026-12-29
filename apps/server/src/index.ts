@@ -2,6 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createStelaxisServer, type StelaxisServerContext } from './app.js';
 import { attachRuntimeBenchIpc, trackRuntimeBenchTimers } from './runtimeBenchIpc.js';
+import { listenLoopback } from './listenLoopback.js';
 import { serverVersion } from './serverVersion.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -63,20 +64,18 @@ async function main(): Promise<void> {
   }
   // Reserve our endpoint before starting providers. Until discovery finishes,
   // even /health returns 503, so no caller can mistake a partial boot for readiness.
-  await ctx.app.listen({ host, port });
+  const boundPort = await listenLoopback(ctx.app, host, port, process.env.STELAXIS_ALLOW_PORT_FALLBACK === '1');
   traceStartup?.('server.bound');
   if (stopping) return;
   await ctx.plugins.discoverAndLoadAll(traceStartup);
   traceStartup?.('plugins.ready');
   if (stopping) return;
 
-  const boundAddr = ctx.app.server.address();
-  if (!boundAddr || typeof boundAddr === 'string') throw new Error('微内核未绑定有效地址');
-  ctx.publishControlToken(boundAddr.port);
+  ctx.publishControlToken(boundPort);
   attachRuntimeBenchIpc(ctx, benchTimers);
   traceStartup?.('control.published');
-  console.log('STELAXIS_KERNEL_READY ' + JSON.stringify({ ...ctx.instance, port: boundAddr.port }));
-  console.log(`[stelaxis-server] Stelaxis ${serverVersion} listening on http://${host.includes(':') ? '[' + host + ']' : host}:${boundAddr.port}`);
+  console.log('STELAXIS_KERNEL_READY ' + JSON.stringify({ ...ctx.instance, port: boundPort }));
+  console.log(`[stelaxis-server] Stelaxis ${serverVersion} listening on http://${host.includes(':') ? '[' + host + ']' : host}:${boundPort}`);
 
   void ctx.runs.reconcileActiveRuns({ isPluginDisabled: (id) => ctx.plugins.isPluginDisabled(id) })
     .then(({ reattached, orphaned, deferred }) => {

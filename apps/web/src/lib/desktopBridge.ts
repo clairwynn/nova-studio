@@ -1,6 +1,7 @@
 declare global {
   interface Window {
     __TAURI_INTERNALS__?: unknown;
+    readonly __STELAXIS_API_PORT__?: number;
   }
 }
 
@@ -10,9 +11,19 @@ export function isTauriDesktop(): boolean {
 
 export function getApiBase(): string {
   if (isTauriDesktop()) {
-    return 'http://127.0.0.1:8675';
+    const port = window.__STELAXIS_API_PORT__;
+    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('本机后端端口未通过启动校验');
+    }
+    return `http://127.0.0.1:${port}`;
   }
   return '';
+}
+
+export async function reportDesktopFirstPaint(): Promise<void> {
+  if (!isTauriDesktop()) return;
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('desktop_first_paint');
 }
 
 export async function minimizeWindow(): Promise<void> {

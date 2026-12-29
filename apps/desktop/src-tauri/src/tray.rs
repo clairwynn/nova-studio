@@ -4,7 +4,7 @@ use tauri::{AppHandle, Theme, image::Image};
 use super::{TRAY_ID, STARTING, request_app_quit, show_or_check_startup};
 
 #[cfg(windows)]
-fn system_dark() -> Option<bool> {
+pub(crate) fn system_dark() -> Option<bool> {
     use winreg::{RegKey, enums::HKEY_CURRENT_USER};
     let desktop = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize").ok()?;

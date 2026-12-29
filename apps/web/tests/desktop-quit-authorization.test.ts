@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cancelDesktopQuit, confirmDesktopQuit, getDesktopQuitRequest, onDesktopQuitRequested, validateDesktopQuitRequest } from '../src/lib/desktopBridge.js';
+import { cancelDesktopQuit, confirmDesktopQuit, getApiBase, getDesktopQuitRequest, onDesktopQuitRequested, validateDesktopQuitRequest } from '../src/lib/desktopBridge.js';
 
 const desktop = vi.hoisted(() => ({
   invoke: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<boolean | void>>(),
@@ -31,6 +31,14 @@ describe('native desktop quit authorization bridge', () => {
   afterEach(async () => {
     await cancelDesktopQuit();
     vi.unstubAllGlobals();
+  });
+
+  it('uses only the launch-validated desktop port and fails closed without one', () => {
+    expect(() => getApiBase()).toThrow('本机后端端口未通过启动校验');
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: {}, __STELAXIS_API_PORT__: 49152 });
+    expect(getApiBase()).toBe('http://127.0.0.1:49152');
+    vi.stubGlobal('window', {});
+    expect(getApiBase()).toBe('');
   });
 
   it('passes the current native request once and preserves it on a failed IPC attempt', async () => {

@@ -3,7 +3,6 @@ import type { FastifyInstance } from 'fastify';
 
 const trustedOrigins = new Set([
   'http://localhost:5173', 'http://127.0.0.1:5173',
-  'http://localhost:8675', 'http://127.0.0.1:8675', 'http://[::1]:8675',
   'http://tauri.localhost', 'https://tauri.localhost', 'tauri://localhost',
 ]);
 

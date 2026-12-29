@@ -109,6 +109,7 @@ export async function createStelaxisServer(opts: StelaxisServerOptions): Promise
     return {
       ok: true,
       name: 'Stelaxis',
+      product: 'Stelaxis',
       version: serverVersion,
       instance,
       uptimeSec: Math.floor(process.uptime()),

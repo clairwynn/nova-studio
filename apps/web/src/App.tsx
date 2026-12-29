@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { PluginClientHandoff, PluginClientHost, PluginDescriptor } from '@stelaxis/plugin-sdk';
 import { AppShell } from './components/AppShell.js';
 import { apiFetch } from './lib/api.js';
-import { getApiBase, openExternalUrl, pickDirectory, pickFile } from './lib/desktopBridge.js';
+import { getApiBase, isTauriDesktop, openExternalUrl, pickDirectory, pickFile, reportDesktopFirstPaint } from './lib/desktopBridge.js';
 import { useEventStream } from './lib/eventStream.js';
 import type { PluginsApiResponse } from './lib/hostDiscovery.js';
 import { activePluginVersion, fetchActivePlugin, pluginIdFromPath } from './lib/pluginRequests.js';
@@ -25,6 +25,15 @@ const pluginsQuery = {
 };
 
 export const App: React.FC = () => {
+  useEffect(() => {
+    if (!isTauriDesktop()) return;
+    document.getElementById('launch')?.remove();
+    const root = document.getElementById('root');
+    if (root) root.inert = false;
+    void reportDesktopFirstPaint().catch(() => {
+      // The native supervisor owns renderer startup errors and timeout reporting.
+    });
+  }, []);
   const navigate = useNavigate();
   const qc = useQueryClient();
   const { toast } = useToast();
