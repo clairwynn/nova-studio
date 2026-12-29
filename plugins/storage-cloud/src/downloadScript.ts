@@ -226,6 +226,7 @@ export function buildRemoteDownloadScript(params: {
       downloadMode: plan.downloadMode,
       authKind: plan.authKind,
       requiresAuth: plan.asset.requiresAuth === true,
+      probeUrl: plan.probeUrl,
       downloadUrl: plan.downloadMode === 'repo' ? '' : (plan.downloadUrl ?? ''),
       hfEndpoint: plan.hfEndpoint ?? '',
       hfRepoId: plan.hfRepoId ?? '',

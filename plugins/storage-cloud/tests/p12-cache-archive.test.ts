@@ -446,7 +446,7 @@ function makeFakeRepoSnapHeader(repoFiles: Record<string, string>, forbidNetwork
     'urllib.request.urlopen = _boom_url',
     `_REPO_FILES = json.loads(${JSON.stringify(filesJson)})`,
     'm = types.ModuleType("huggingface_hub")',
-    'def _snap(repo_id, revision, local_dir, token=None, max_workers=8):',
+    'def _snap(repo_id, revision, local_dir, token=None, max_workers=8, endpoint=None):',
     '    print("__SNAP_CALL__ " + repo_id, flush=True)',
     ...(forbidNetwork ? ['    raise AssertionError("repo cache hit must not call snapshot_download")'] : []),
     '    os.makedirs(local_dir, exist_ok=True)',
@@ -524,12 +524,12 @@ describe('P12-2: persistent volume cache hit (0 network), fallback & P11 batch g
 
     // Seed single-file weight in temp persistent volume
     const singleContent = 'CACHED_FLUX_SINGLE_WEIGHTS_V1';
-    const singleSeedPath = path.join(srcSeed, 'flux-dev.safetensors');
+    const singleSeedPath = path.join(srcSeed, 'flux-dev.bin');
     fs.writeFileSync(singleSeedPath, singleContent, 'utf8');
     const singleAsset = makeAsset({
       role: 'transformer',
       sourceType: 'direct_url',
-      repoOrUrl: 'https://example.org/flux-dev.safetensors',
+      repoOrUrl: 'https://example.org/flux-dev.bin',
       sha256: sha256Text(singleContent),
     });
     const writtenSingle = writeCacheEntryAtomic({
@@ -537,7 +537,7 @@ describe('P12-2: persistent volume cache hit (0 network), fallback & P11 batch g
       keyInput: { sourceType: 'direct_url', repoOrUrl: singleAsset.repoOrUrl, revision: 'main' },
       mode: 'file',
       sourcePath: singleSeedPath,
-      entryFileRelPath: 'flux-dev.safetensors',
+      entryFileRelPath: 'flux-dev.bin',
       name: 'FLUX Dev Cached',
       nowMs: 1_700_000_001_000,
     });
@@ -560,7 +560,7 @@ describe('P12-2: persistent volume cache hit (0 network), fallback & P11 batch g
     expect(hitRun.events.some((e) => e.progress.stage === 'checking_cache')).toBe(true);
     expect(hitRun.events.some((e) => e.progress.stage === 'linking')).toBe(true);
     expect(hitRun.events.some((e) => e.progress.stage === 'done' && e.progress.cacheHit === true)).toBe(true);
-    expect(fs.readFileSync(path.join(hitRun.modelsDir, 'flux-dev.safetensors'), 'utf8')).toBe(singleContent);
+    expect(fs.readFileSync(path.join(hitRun.modelsDir, 'flux-dev.bin'), 'utf8')).toBe(singleContent);
     expect(hitRun.modelsLeftovers).toEqual([]);
     expect(hitRun.cacheLeftovers).toEqual([]);
 
@@ -571,18 +571,18 @@ describe('P12-2: persistent volume cache hit (0 network), fallback & P11 batch g
     // 2) Sharded repo cache hit -> 0 snapshot_download calls, all shards materialized
     const repoSeedDir = path.join(srcSeed, 'repo-sharded');
     fs.mkdirSync(repoSeedDir, { recursive: true });
-    fs.writeFileSync(path.join(repoSeedDir, 'model-00001-of-00002.safetensors'), 'SHARD_1_DATA', 'utf8');
-    fs.writeFileSync(path.join(repoSeedDir, 'model-00002-of-00002.safetensors'), 'SHARD_2_DATA', 'utf8');
+    fs.writeFileSync(path.join(repoSeedDir, 'model-00001-of-00002.bin'), 'SHARD_1_DATA', 'utf8');
+    fs.writeFileSync(path.join(repoSeedDir, 'model-00002-of-00002.bin'), 'SHARD_2_DATA', 'utf8');
     fs.writeFileSync(path.join(repoSeedDir, 'config.json'), '{"arch":"flux"}', 'utf8');
     const repoAsset = makeAsset({
       role: 'repo',
       sourceType: 'huggingface',
       repoOrUrl: 'org/sharded-flux',
-      revision: 'main',
+      revision: 'b'.repeat(40),
     });
     const writtenRepo = writeCacheEntryAtomic({
       cacheRoot: cacheVol,
-      keyInput: { sourceType: 'huggingface', repoOrUrl: 'org/sharded-flux', revision: 'main' },
+      keyInput: { sourceType: 'huggingface', repoOrUrl: 'org/sharded-flux', revision: 'b'.repeat(40) },
       mode: 'repo',
       sourcePath: repoSeedDir,
       name: 'Sharded Flux Repo',
@@ -594,17 +594,17 @@ describe('P12-2: persistent volume cache hit (0 network), fallback & P11 batch g
       assets: [repoAsset],
       remoteCacheEnabled: true,
       localCacheDir: cacheVol,
-      pyHeader: makeFakeRepoSnapHeader({ 'model-00001-of-00002.safetensors': 'NOPE' }, true),
+      pyHeader: makeFakeRepoSnapHeader({ 'model-00001-of-00002.bin': 'NOPE' }, true),
     });
     expect(repoHit!.result.ok).toBe(true);
     expect(repoHit!.repoSnapCount).toBe(0);
     expect(repoHit!.result.cacheHits).toBe(1);
     expect(repoHit!.result.downloadedBytes).toBe(0);
-    expect(fs.readFileSync(path.join(repoHit!.modelsDir, 'org__sharded-flux', 'model-00002-of-00002.safetensors'), 'utf8')).toBe('SHARD_2_DATA');
+    expect(fs.readFileSync(path.join(repoHit!.modelsDir, 'org__sharded-flux', 'model-00002-of-00002.bin'), 'utf8')).toBe('SHARD_2_DATA');
 
     // 3) Disabled (remoteCacheEnabled=false) -> transparently falls back to P11 download
     const disabledRun = await runRemoteCacheSandbox({
-      assets: [makeAsset({ role: 'transformer', sourceType: 'direct_url', repoOrUrl: 'https://example.org/flux-dev.safetensors' })],
+      assets: [makeAsset({ role: 'transformer', sourceType: 'direct_url', repoOrUrl: 'https://example.org/flux-dev.bin' })],
       remoteCacheEnabled: false,
       localCacheDir: cacheVol,
       pyHeader: makeFakeUrlopenHeader({ 'flux-dev': 'FRESH_NETWORK_WEIGHTS' }),
@@ -613,11 +613,11 @@ describe('P12-2: persistent volume cache hit (0 network), fallback & P11 batch g
     expect(disabledRun!.urlopenCount).toBe(1);
     expect(disabledRun!.result.cacheHits).toBe(0);
     expect(disabledRun!.result.downloadedBytes).toBe('FRESH_NETWORK_WEIGHTS'.length);
-    expect(fs.readFileSync(path.join(disabledRun!.modelsDir, 'flux-dev.safetensors'), 'utf8')).toBe('FRESH_NETWORK_WEIGHTS');
+    expect(fs.readFileSync(path.join(disabledRun!.modelsDir, 'flux-dev.bin'), 'utf8')).toBe('FRESH_NETWORK_WEIGHTS');
 
     // 4) Request-level useRemoteCache=false overrides enabled setting
     const optOutRun = await runRemoteCacheSandbox({
-      assets: [makeAsset({ role: 'transformer', sourceType: 'direct_url', repoOrUrl: 'https://example.org/flux-dev.safetensors' })],
+      assets: [makeAsset({ role: 'transformer', sourceType: 'direct_url', repoOrUrl: 'https://example.org/flux-dev.bin' })],
       remoteCacheEnabled: true,
       useRemoteCache: false,
       localCacheDir: cacheVol,
@@ -630,7 +630,7 @@ describe('P12-2: persistent volume cache hit (0 network), fallback & P11 batch g
     // 5) Unmounted volume (dir does not exist) -> falls back to P11 download and NEVER auto-creates cache dir
     const unmountedDir = path.join(makeTmp('stelaxis-p12-unmounted-'), 'not-mounted-yet');
     const unmountedRun = await runRemoteCacheSandbox({
-      assets: [makeAsset({ role: 'transformer', sourceType: 'direct_url', repoOrUrl: 'https://example.org/flux-dev.safetensors' })],
+      assets: [makeAsset({ role: 'transformer', sourceType: 'direct_url', repoOrUrl: 'https://example.org/flux-dev.bin' })],
       remoteCacheEnabled: true,
       remoteCacheWriteBack: true,
       localCacheDir: unmountedDir,
@@ -643,12 +643,12 @@ describe('P12-2: persistent volume cache hit (0 network), fallback & P11 batch g
 
     // 6) Batch integrity guard preserved: cache hit on task 0 must NOT publish if task 1 fails SHA validation
     const existingModels = makeTmp('stelaxis-p12-batch-');
-    fs.writeFileSync(path.join(existingModels, 'flux-dev.safetensors'), 'OLD_TARGET_0', 'utf8');
-    fs.writeFileSync(path.join(existingModels, 'vae-bad.safetensors'), 'OLD_TARGET_1', 'utf8');
+    fs.writeFileSync(path.join(existingModels, 'flux-dev.bin'), 'OLD_TARGET_0', 'utf8');
+    fs.writeFileSync(path.join(existingModels, 'vae-bad.bin'), 'OLD_TARGET_1', 'utf8');
     const batchFail = await runRemoteCacheSandbox({
       assets: [
         singleAsset,
-        makeAsset({ role: 'vae', sourceType: 'direct_url', repoOrUrl: 'https://example.org/vae-bad.safetensors', sha256: '0'.repeat(64) }),
+        makeAsset({ role: 'vae', sourceType: 'direct_url', repoOrUrl: 'https://example.org/vae-bad.bin', sha256: '0'.repeat(64) }),
       ],
       remoteCacheEnabled: true,
       localCacheDir: cacheVol,
@@ -656,8 +656,8 @@ describe('P12-2: persistent volume cache hit (0 network), fallback & P11 batch g
       pyHeader: makeFakeUrlopenHeader({ 'vae-bad': 'WRONG_SHA_BYTES' }),
     });
     expect(batchFail!.result.ok).toBe(false);
-    expect(fs.readFileSync(path.join(existingModels, 'flux-dev.safetensors'), 'utf8')).toBe('OLD_TARGET_0');
-    expect(fs.readFileSync(path.join(existingModels, 'vae-bad.safetensors'), 'utf8')).toBe('OLD_TARGET_1');
+    expect(fs.readFileSync(path.join(existingModels, 'flux-dev.bin'), 'utf8')).toBe('OLD_TARGET_0');
+    expect(fs.readFileSync(path.join(existingModels, 'vae-bad.bin'), 'utf8')).toBe('OLD_TARGET_1');
   }, 45_000);
 });
 
@@ -669,81 +669,81 @@ describe('P12-3: corrupt markers, missing shards, 0B weights & explicit atomic w
     fs.mkdirSync(modelsRoot, { recursive: true });
 
     // Healthy entry (must remain listed despite broken peers)
-    const healthyFile = path.join(seedDir, 'healthy.safetensors');
+    const healthyFile = path.join(seedDir, 'healthy.bin');
     fs.writeFileSync(healthyFile, 'HEALTHY_BYTES', 'utf8');
     const healthy = writeCacheEntryAtomic({
       cacheRoot: cacheVol,
-      keyInput: { sourceType: 'direct_url', repoOrUrl: 'https://example.org/healthy.safetensors' },
+      keyInput: { sourceType: 'direct_url', repoOrUrl: 'https://example.org/healthy.bin' },
       mode: 'file',
       sourcePath: healthyFile,
-      entryFileRelPath: 'healthy.safetensors',
+      entryFileRelPath: 'healthy.bin',
       name: 'Healthy Model',
     });
     // Preserves existing valid cache on duplicate write
     const dupWrite = writeCacheEntryAtomic({
       cacheRoot: cacheVol,
-      keyInput: { sourceType: 'direct_url', repoOrUrl: 'https://example.org/healthy.safetensors' },
+      keyInput: { sourceType: 'direct_url', repoOrUrl: 'https://example.org/healthy.bin' },
       mode: 'file',
       sourcePath: healthyFile,
-      entryFileRelPath: 'healthy.safetensors',
+      entryFileRelPath: 'healthy.bin',
     });
     expect(dupWrite.written).toBe(false);
     expect(dupWrite.preservedExisting).toBe(true);
 
     // Corrupt case A: missing .complete.json
-    const missMarkerUrl = 'https://example.org/no-marker.safetensors';
+    const missMarkerUrl = 'https://example.org/no-marker.bin';
     const missMarkerKey = computeModelCacheKey({ sourceType: 'direct_url', repoOrUrl: missMarkerUrl });
     fs.mkdirSync(path.join(modelsRoot, missMarkerKey), { recursive: true });
-    fs.writeFileSync(path.join(modelsRoot, missMarkerKey, 'no-marker.safetensors'), 'DATA_WITHOUT_MARKER', 'utf8');
+    fs.writeFileSync(path.join(modelsRoot, missMarkerKey, 'no-marker.bin'), 'DATA_WITHOUT_MARKER', 'utf8');
     expect(verifyCacheEntry(cacheVol, missMarkerKey).valid).toBe(false);
 
     // Corrupt case B: truncated/corrupt .complete.json
-    const badJsonUrl = 'https://example.org/bad-json.safetensors';
+    const badJsonUrl = 'https://example.org/bad-json.bin';
     const badJsonKey = computeModelCacheKey({ sourceType: 'direct_url', repoOrUrl: badJsonUrl });
     fs.mkdirSync(path.join(modelsRoot, badJsonKey), { recursive: true });
-    fs.writeFileSync(path.join(modelsRoot, badJsonKey, 'bad-json.safetensors'), 'DATA_BAD_JSON', 'utf8');
+    fs.writeFileSync(path.join(modelsRoot, badJsonKey, 'bad-json.bin'), 'DATA_BAD_JSON', 'utf8');
     fs.writeFileSync(path.join(modelsRoot, badJsonKey, CACHE_COMPLETE_FILENAME), '{truncated', 'utf8');
     expect(verifyCacheEntry(cacheVol, badJsonKey).valid).toBe(false);
 
     // Corrupt case C: missing shard in sharded repo
     const shardSeed = path.join(seedDir, 'shard-repo');
     fs.mkdirSync(shardSeed, { recursive: true });
-    fs.writeFileSync(path.join(shardSeed, 'model-00001-of-00002.safetensors'), 'S1', 'utf8');
-    fs.writeFileSync(path.join(shardSeed, 'model-00002-of-00002.safetensors'), 'S2', 'utf8');
+    fs.writeFileSync(path.join(shardSeed, 'model-00001-of-00002.bin'), 'S1', 'utf8');
+    fs.writeFileSync(path.join(shardSeed, 'model-00002-of-00002.bin'), 'S2', 'utf8');
     const shardRes = writeCacheEntryAtomic({
       cacheRoot: cacheVol,
-      keyInput: { sourceType: 'huggingface', repoOrUrl: 'org/missing-shard' },
+      keyInput: { sourceType: 'huggingface', repoOrUrl: 'org/missing-shard', revision:'c'.repeat(40) },
       mode: 'repo',
       sourcePath: shardSeed,
     });
-    fs.rmSync(path.join(shardRes.entryDir, 'model-00002-of-00002.safetensors'));
+    fs.rmSync(path.join(shardRes.entryDir, 'model-00002-of-00002.bin'));
     expect(verifyCacheEntry(cacheVol, shardRes.cacheKey).valid).toBe(false);
 
     // Corrupt case D: 0-byte weight file
-    const zeroUrl = 'https://example.org/zero-weight.safetensors';
+    const zeroUrl = 'https://example.org/zero-weight.bin';
     const zeroKey = computeModelCacheKey({ sourceType: 'direct_url', repoOrUrl: zeroUrl });
     const zeroDir = path.join(modelsRoot, zeroKey);
     fs.mkdirSync(zeroDir, { recursive: true });
-    fs.writeFileSync(path.join(zeroDir, 'zero-weight.safetensors'), Buffer.alloc(0));
+    fs.writeFileSync(path.join(zeroDir, 'zero-weight.bin'), Buffer.alloc(0));
     fs.writeFileSync(path.join(zeroDir, CACHE_COMPLETE_FILENAME), JSON.stringify({
       version: 1, cacheKey: zeroKey, sourceType: 'direct_url', repoOrUrl: zeroUrl, revision: 'main',
       filename: '', mode: 'file', bytes: 1, sha256: sha256Buf(Buffer.alloc(0)),
-      files: [{ relPath: 'zero-weight.safetensors', bytes: 0, sha256: sha256Buf(Buffer.alloc(0)) }],
+      files: [{ relPath: 'zero-weight.bin', bytes: 0, sha256: sha256Buf(Buffer.alloc(0)) }],
       ts: 1000, updatedAt: 1000,
     }), 'utf8');
     expect(verifyCacheEntry(cacheVol, zeroKey).valid).toBe(false);
 
     // Corrupt case E: tampered file bytes (SHA mismatch)
-    const tamperSeed = path.join(seedDir, 'tamper.safetensors');
+    const tamperSeed = path.join(seedDir, 'tamper.bin');
     fs.writeFileSync(tamperSeed, 'ORIGINAL_1234', 'utf8');
     const tamperRes = writeCacheEntryAtomic({
       cacheRoot: cacheVol,
-      keyInput: { sourceType: 'direct_url', repoOrUrl: 'https://example.org/tamper.safetensors' },
+      keyInput: { sourceType: 'direct_url', repoOrUrl: 'https://example.org/tamper.bin' },
       mode: 'file',
       sourcePath: tamperSeed,
-      entryFileRelPath: 'tamper.safetensors',
+      entryFileRelPath: 'tamper.bin',
     });
-    fs.writeFileSync(path.join(tamperRes.entryDir, 'tamper.safetensors'), 'TAMPERED_9999', 'utf8');
+    fs.writeFileSync(path.join(tamperRes.entryDir, 'tamper.bin'), 'TAMPERED_9999', 'utf8');
     expect(verifyCacheEntry(cacheVol, tamperRes.cacheKey).valid).toBe(false);
 
     // Bad entries + corrupt index.json MUST NOT crash listCachedModels()
@@ -757,7 +757,7 @@ describe('P12-3: corrupt markers, missing shards, 0B weights & explicit atomic w
 
     // Remote download treats missing .complete.json & missing shard as cache MISS and safely downloads
     const missRun = await runRemoteCacheSandbox({
-      assets: [makeAsset({ sourceType: 'direct_url', repoOrUrl: missMarkerUrl })],
+      assets: [makeAsset({ sourceType: 'direct_url', repoOrUrl: missMarkerUrl, sha256:sha256Text('RECOVERED_FROM_ORIGIN') })],
       remoteCacheEnabled: true,
       remoteCacheWriteBack: false,
       localCacheDir: cacheVol,
@@ -767,18 +767,18 @@ describe('P12-3: corrupt markers, missing shards, 0B weights & explicit atomic w
     expect(missRun.result.ok).toBe(true);
     expect(missRun.urlopenCount).toBe(1);
     expect(missRun.result.cacheHits).toBe(0);
-    expect(fs.readFileSync(path.join(missRun.modelsDir, 'no-marker.safetensors'), 'utf8')).toBe('RECOVERED_FROM_ORIGIN');
+    expect(fs.readFileSync(path.join(missRun.modelsDir, 'no-marker.bin'), 'utf8')).toBe('RECOVERED_FROM_ORIGIN');
     // Write-back OFF -> still NOT written as valid cache
     expect(verifyCacheEntry(cacheVol, missMarkerKey).valid).toBe(false);
 
     const shardMissRun = await runRemoteCacheSandbox({
-      assets: [makeAsset({ role: 'repo', sourceType: 'huggingface', repoOrUrl: 'org/missing-shard' })],
+      assets: [makeAsset({ role: 'repo', sourceType: 'huggingface', repoOrUrl: 'org/missing-shard', revision:'c'.repeat(40) })],
       remoteCacheEnabled: true,
       remoteCacheWriteBack: false,
       localCacheDir: cacheVol,
       pyHeader: makeFakeRepoSnapHeader({
-        'model-00001-of-00002.safetensors': 'FRESH_S1',
-        'model-00002-of-00002.safetensors': 'FRESH_S2',
+        'model-00001-of-00002.bin': 'FRESH_S1',
+        'model-00002-of-00002.bin': 'FRESH_S2',
       }),
     });
     expect(shardMissRun!.result.ok).toBe(true);
@@ -786,7 +786,7 @@ describe('P12-3: corrupt markers, missing shards, 0B weights & explicit atomic w
     expect(shardMissRun!.result.cacheHits).toBe(0);
 
     // Write-back OFF on fresh URL -> does NOT write to cache
-    const wbUrl = 'https://example.org/wb-model.safetensors';
+    const wbUrl = 'https://example.org/wb-model.bin';
     const wbKey = computeModelCacheKey({ sourceType: 'direct_url', repoOrUrl: wbUrl });
     const wbAsset = makeAsset({ sourceType: 'direct_url', repoOrUrl: wbUrl, sha256: sha256Text('WRITEBACK_WEIGHTS_OK') });
 
@@ -830,7 +830,7 @@ describe('P12-3: corrupt markers, missing shards, 0B weights & explicit atomic w
     expect(secondPull!.result.cacheHits).toBe(1);
     expect(secondPull!.result.downloadedBytes).toBe(0);
     expect(secondPull!.events.some((e) => e.progress.stage === 'done' && e.progress.cacheHit === true)).toBe(true);
-    expect(fs.readFileSync(path.join(secondPull!.modelsDir, 'wb-model.safetensors'), 'utf8')).toBe('WRITEBACK_WEIGHTS_OK');
+    expect(fs.readFileSync(path.join(secondPull!.modelsDir, 'wb-model.bin'), 'utf8')).toBe('WRITEBACK_WEIGHTS_OK');
   }, 45_000);
 });
 
@@ -850,18 +850,18 @@ describe('P12-4: cache eviction, traversal defense, provider & REST GET /cache /
     serverPlugin.deactivate?.();
 
     // Seed 2 cached models in temp volume
-    const f1 = path.join(seedDir, 'model-a.safetensors');
-    const f2 = path.join(seedDir, 'model-b.safetensors');
+    const f1 = path.join(seedDir, 'model-a.bin');
+    const f2 = path.join(seedDir, 'model-b.bin');
     fs.writeFileSync(f1, 'A'.repeat(256), 'utf8');
     fs.writeFileSync(f2, 'B'.repeat(512), 'utf8');
-    const urlA = 'https://example.org/model-a.safetensors';
-    const urlB = 'https://example.org/model-b.safetensors';
+    const urlA = 'https://example.org/model-a.bin';
+    const urlB = 'https://example.org/model-b.bin';
     const e1 = writeCacheEntryAtomic({
       cacheRoot: cacheVol,
       keyInput: { sourceType: 'direct_url', repoOrUrl: urlA },
       mode: 'file',
       sourcePath: f1,
-      entryFileRelPath: 'model-a.safetensors',
+      entryFileRelPath: 'model-a.bin',
       name: 'Model A',
       nowMs: 1_700_000_010_000,
     });
@@ -870,7 +870,7 @@ describe('P12-4: cache eviction, traversal defense, provider & REST GET /cache /
       keyInput: { sourceType: 'direct_url', repoOrUrl: urlB },
       mode: 'file',
       sourcePath: f2,
-      entryFileRelPath: 'model-b.safetensors',
+      entryFileRelPath: 'model-b.bin',
       name: 'Model B',
       nowMs: 1_700_000_020_000,
     });
@@ -932,7 +932,7 @@ describe('P12-4: cache eviction, traversal defense, provider & REST GET /cache /
 
     // After eviction, pulling model-a again must fall back to origin download (urlopen === 1)
     const rePull = await runRemoteCacheSandbox({
-      assets: [makeAsset({ sourceType: 'direct_url', repoOrUrl: urlA })],
+      assets: [makeAsset({ sourceType: 'direct_url', repoOrUrl: urlA,sha256:sha256Text('REDOWNLOADED_AFTER_EVICT') })],
       remoteCacheEnabled: true,
       remoteCacheWriteBack: false,
       localCacheDir: cacheVol,
@@ -942,7 +942,7 @@ describe('P12-4: cache eviction, traversal defense, provider & REST GET /cache /
     expect(rePull.result.ok).toBe(true);
     expect(rePull.urlopenCount).toBe(1);
     expect(rePull.result.cacheHits).toBe(0);
-    expect(fs.readFileSync(path.join(rePull.modelsDir, 'model-a.safetensors'), 'utf8')).toBe('REDOWNLOADED_AFTER_EVICT');
+    expect(fs.readFileSync(path.join(rePull.modelsDir, 'model-a.bin'), 'utf8')).toBe('REDOWNLOADED_AFTER_EVICT');
 
     // Diagnostics report cache state without leaking anything
     const diags = await h.diagnostics[0]!();
@@ -1243,7 +1243,8 @@ describe('P12-6: audit rework regressions (#440 disabled remoteCacheDir gate & t
       expect(first.urlopenCount, label).toBe(1);
       expect(first.result.cacheHits, label).toBe(0);
       expect(first.cacheLeftovers, label).toEqual([]);
-      expect(verifyCacheEntry(cacheVol, key).valid, label).toBe(true);
+      const installed=verifyCacheEntry(cacheVol,key);
+      expect(installed.valid,label+' '+installed.reason+' '+fs.readdirSync(cacheVol).join(',')+' '+first.stderr).toBe(true);
 
       const second = await runRemoteCacheSandbox({
         assets: [asset],

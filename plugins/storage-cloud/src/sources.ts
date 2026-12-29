@@ -1,13 +1,14 @@
 import {buildSourceAuthHeaders} from './sourceAuth.js';
 export {buildSourceAuthHeaders} from './sourceAuth.js';
 import {hubLocation} from './hubLocation.js';
-import {head} from './publicProbe.js';
+import { pinnedFetch } from './publicProbe.js';
+import { probeSource } from './sourceProbe.js';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import type { ModelAssetSource } from '@stelaxis/plugin-sdk';
 import {
   HF_MIRROR_ENDPOINT,
   type CheckAccessResponse,
-  type FetchLike,
   type ResolvedSourcePlan,
   type SourceCheckOptions,
   type SourceCredentials,
@@ -19,8 +20,6 @@ import {
   resolveHfEndpoint,
   sanitizeSecretText,
   validateHttpUrl,
-  validateRedirectLocation,
-  validateRepoId,
   validateRevision,
   validateSafeRelPath,
 } from './urlGuard.js';
@@ -54,7 +53,7 @@ export function resolveModelAssetSource(
   const hf = asset.sourceType === 'huggingface';
   const hfEndpoint = hf && asset.requiresAuth === true ? 'https://huggingface.co' :
     hf ? resolveHfEndpoint(opts.hfEndpoint, opts.preferMirror) : '';
-  const location = hf || asset.sourceType === 'modelscope'
+  const location = asset.sourceType === 'huggingface' || asset.sourceType === 'modelscope'
     ? hubLocation(asset, asset.sourceType, hf ? new URL(hfEndpoint).hostname : undefined)
     : {filename: asset.filename ? validateSafeRelPath(asset.filename, 'filename') : undefined,
       revision: validateRevision(asset.revision), repoOrUrl: asset.repoOrUrl};
@@ -65,7 +64,7 @@ export function resolveModelAssetSource(
     const isRepo = !filename;
     const filePath = !isRepo ? filename! : undefined;
     const probeUrl = filePath
-      ? `${hfEndpoint}/${repoId}/resolve/${encodePathSegments(revision)}/${encodePathSegments(filePath)}`
+      ? `${hfEndpoint}/${repoId}/resolve/${encodeURIComponent(revision)}/${encodePathSegments(filePath)}`
       : `${hfEndpoint}/api/models/${repoId}${revision === 'main' ? '' : `/revision/${encodeURIComponent(revision)}`}`;
     const tag = hfEndpoint === HF_MIRROR_ENDPOINT ? 'HF-Mirror' : 'HuggingFace';
     return {
@@ -86,7 +85,7 @@ export function resolveModelAssetSource(
     const isRepo = !filename;
     const filePath = !isRepo ? filename! : undefined;
     const probeUrl = filePath
-      ? `https://modelscope.cn/models/${repoId}/resolve/${encodePathSegments(revision)}/${encodePathSegments(filePath)}`
+      ? `https://modelscope.cn/models/${repoId}/resolve/${encodeURIComponent(revision)}/${encodePathSegments(filePath)}`
       : `https://modelscope.cn/api/v1/models/${repoId}${revision === 'main' ? '' : `?Revision=${encodeURIComponent(revision)}`}`;
     return {
       asset: normAsset,
@@ -134,14 +133,14 @@ export function resolveModelAssetSource(
       sourceLabel: `Civitai:${versionId ?? 'custom'}`,
       probeUrl: downloadUrl,
       downloadUrl,
-      targetRelPath: joinTargetRel(subdir, filename ?? `civitai-${versionId ?? asset.role}.safetensors`),
+      targetRelPath: joinTargetRel(subdir, filename ?? `civitai-${versionId ?? createHash('sha256').update(downloadUrl).digest('hex').slice(0,12)}.safetensors`),
     };
   }
 
   if (asset.sourceType === 'direct_url') {
     const url = validateHttpUrl(asset.repoOrUrl, '直链 URL');
-    const rawLeaf = path.posix.basename(url.pathname) || `${asset.role}.bin`;
-    const safeLeaf = isSafeFileSegment(rawLeaf) ? rawLeaf : `${asset.role}.bin`;
+    const rawLeaf = url.pathname.endsWith('/')?'':path.posix.basename(url.pathname);
+    const safeLeaf = isSafeFileSegment(rawLeaf)?rawLeaf:asset.role+'-'+createHash('sha256').update(url.href).digest('hex').slice(0,12)+'.bin';
     return {
       asset: normAsset,
       sourceType: 'direct_url',
@@ -201,71 +200,20 @@ export async function checkSourceAccess(opts: SourceCheckOptions): Promise<Check
     return { ok: false, endpoint: safeEndpoint, detail: sanitizeSecretText(msg, secrets) };
   }
 
-  const fetchFn: FetchLike = opts.fetchImpl ?? head;
   const controller = new AbortController();
   const abort = () => controller.abort();
   if (opts.signal?.aborted) abort();
   else opts.signal?.addEventListener('abort', abort, { once: true });
-  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 10_000);
-  const followRedirects = opts.followRedirects === true;
-  const maxRedirects = 5;
+  const timer = setTimeout(abort, opts.timeoutMs ?? 10_000);
   try {
-    let currentUrl = new URL(plan.probeUrl);
-    let currentHeaders: Record<string, string> = { ...headers };
-    const visited = new Set<string>([currentUrl.toString()]);
-
-    for (let hop = 0; hop <= maxRedirects; hop += 1) {
-      const res = await fetchFn(currentUrl.toString(), {
-        method: 'HEAD',
-        headers: currentHeaders,
-        redirect: 'manual',
-        signal: controller.signal,
-      });
-      if (res.status >= 200 && res.status < 300) {
-        return { ok: true, statusCode: res.status, endpoint: safeEndpoint, detail: `源站可访问（HTTP ${res.status}）` };
-      }
-      if (res.status >= 300 && res.status < 400) {
-        const loc = res.headers?.get?.('location')?.trim();
-        if (!loc) {
-          return { ok: true, statusCode: res.status, endpoint: safeEndpoint, detail: `源站可访问（HTTP ${res.status} 重定向）` };
-        }
-        let nextUrl: URL;
-        try {
-          nextUrl = validateRedirectLocation(loc, currentUrl);
-        } catch {
-          return { ok: false, statusCode: res.status, endpoint: safeEndpoint, detail: '重定向目标命中安全拦截策略' };
-        }
-        if (!followRedirects) {
-          return { ok: true, statusCode: res.status, endpoint: safeEndpoint, detail: `源站可访问（HTTP ${res.status} 重定向）` };
-        }
-        const nextStr = nextUrl.toString();
-        if (visited.has(nextStr)) {
-          return { ok: false, statusCode: res.status, endpoint: safeEndpoint, detail: '重定向目标存在循环跳转，已拦截' };
-        }
-        if (hop === maxRedirects) {
-          return { ok: false, statusCode: res.status, endpoint: safeEndpoint, detail: '重定向次数超过安全上限，已拦截' };
-        }
-        if (nextUrl.origin !== currentUrl.origin) {
-          currentHeaders = {};
-        }
-        visited.add(nextStr);
-        currentUrl = nextUrl;
-        continue;
-      }
-      if (res.status === 401 || res.status === 403) {
-        return { ok: false, statusCode: res.status, endpoint: safeEndpoint, detail: `源站鉴权失败或模型受限（HTTP ${res.status}）` };
-      }
-      if (res.status === 404) {
-        return { ok: false, statusCode: res.status, endpoint: safeEndpoint, detail: '目标仓库或文件不存在（HTTP 404）' };
-      }
-      return { ok: false, statusCode: res.status, endpoint: safeEndpoint, detail: `源站返回异常状态（HTTP ${res.status}）` };
-    }
-    return { ok: false, endpoint: safeEndpoint, detail: '重定向次数超过安全上限，已拦截' };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return { ok: false, endpoint: safeEndpoint, detail: `源站探测失败：${sanitizeSecretText(msg, secrets)}` };
+    const result=await probeSource(plan.probeUrl,headers,opts.fetchImpl??pinnedFetch,controller.signal,
+      opts.followRedirects!==false,secrets);
+    return {...result,endpoint:safeEndpoint};
+  } catch (error) {
+    const text=sanitizeSecretText(error instanceof Error?error.message:String(error),secrets);
+    return {ok:false,endpoint:safeEndpoint,detail:controller.signal.aborted?'源站探测已取消或超时':'源站探测失败：'+text};
   } finally {
     clearTimeout(timer);
-    opts.signal?.removeEventListener('abort', abort);
+    opts.signal?.removeEventListener('abort',abort);
   }
 }

@@ -80,6 +80,9 @@ def dl_url(url,out_path,tok,role,approx):
                 if tok: req.add_unredirected_header("Authorization","Bearer "+tok)
                 with urllib.request.urlopen(req,timeout=60) as response:
                     hd=getattr(response,"headers",{})
+                    mime=str(header_ci(hd,"Content-Type") or "").split(";",1)[0].strip().lower()
+                    if mime in ("text/html","application/xhtml+xml") or (task["finalPath"].lower().endswith((".safetensors",".bin",".gguf",".ckpt",".pt",".pth",".onnx")) and mime in ("text/plain","application/json")):
+                        raise RuntimeError("源站返回网页、登录内容或错误信息，拒绝作为权重")
                     length=header_ci(hd,"Content-Length")
                     expected=int(length) if length is not None and str(length).strip() else None
                     if expected is not None and expected<=0: raise RuntimeError("响应内容为空（Content-Length=0）")

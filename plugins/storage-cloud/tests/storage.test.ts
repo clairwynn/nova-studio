@@ -449,7 +449,7 @@ describe('P11 credential isolation, secret temp file trap, SHA-256 & abort clean
       request: {
         session: makeSession(),
         assets: [
-          makeAsset({ role: 'lora_base', sourceType: 'civitai', repoOrUrl: '9001' }),
+          makeAsset({ role: 'lora_base', sourceType: 'civitai', repoOrUrl: '9001', requiresAuth:true }),
           makeAsset({ role: 'vae', sourceType: 'direct_url', repoOrUrl: 'https://cdn.example.com/vae.safetensors' }),
         ],
         remoteTargetDir: '/content/models',
@@ -490,7 +490,7 @@ describe('P11 credential isolation, secret temp file trap, SHA-256 & abort clean
       taskId: 'up_fail_01',
       request: {
         session: makeSession(),
-        assets: [makeAsset()],
+        assets: [makeAsset({requiresAuth:true})],
         remoteTargetDir: '/content/models',
         hfToken: FAKE_HF,
       },
@@ -507,7 +507,7 @@ describe('P11 credential isolation, secret temp file trap, SHA-256 & abort clean
       taskId: 'crlf_tok_01',
       request: {
         session: makeSession(),
-        assets: [makeAsset()],
+        assets: [makeAsset({requiresAuth:true})],
         remoteTargetDir: '/content/models',
         hfToken: 'hf_bad\r\ninject=1',
       },
@@ -1101,7 +1101,7 @@ describe('P11 0021 targeted repair regressions', () => {
       'import os, sys, types, shutil',
       'shutil.which = lambda x: None',
       'm = types.ModuleType("huggingface_hub")',
-      'def _snap(repo_id, revision, local_dir, token=None, max_workers=8):',
+      'def _snap(repo_id, revision, local_dir, token=None, max_workers=8, endpoint=None):',
       '    os.makedirs(local_dir, exist_ok=True)',
       '    open(os.path.join(local_dir, "metadata.json"), "w", encoding="utf-8").write("{\\"metadata\\":true}")',
       'm.snapshot_download = _snap',
@@ -1121,7 +1121,7 @@ describe('P11 0021 targeted repair regressions', () => {
       'import os, sys, types, shutil',
       'shutil.which = lambda x: None',
       'm = types.ModuleType("huggingface_hub")',
-      'def _snap(repo_id, revision, local_dir, token=None, max_workers=8):',
+      'def _snap(repo_id, revision, local_dir, token=None, max_workers=8, endpoint=None):',
       '    os.makedirs(local_dir, exist_ok=True)',
       '    open(os.path.join(local_dir, "model.bin"), "wb").write(b"new-weights")',
       'm.snapshot_download = _snap',
@@ -1173,7 +1173,7 @@ describe('P11 0021 targeted repair regressions', () => {
           taskId: `clean_${mode}_${cleanupMode}`,
           request: {
             session: makeSession(),
-            assets: [makeAsset({ sourceType: 'civitai', repoOrUrl: '42' })],
+            assets: [makeAsset({ sourceType: 'civitai', repoOrUrl: '42', requiresAuth:true })],
             remoteTargetDir: '/content/models',
             civitaiToken: FAKE_CIV,
             signal: controller.signal,
@@ -1222,6 +1222,7 @@ describe('P11 0021 targeted repair regressions', () => {
       repoOrUrl: 'demo/repo',
       filename: 'weights.bin',
       token: FAKE_HF,
+      followRedirects:false,
       fetchImpl: async (url) => {
         singleCalls.push(url);
         return makeFakeResponse(302, { Location: 'https://cdn.example.org/file?Expires=1&Signature=fake' });
@@ -1346,7 +1347,7 @@ describe('P11 0022 targeted repair regressions', () => {
     'import os, sys, types, shutil',
     'shutil.which = lambda x: None',
     'm = types.ModuleType("huggingface_hub")',
-    'def _snap(repo_id, revision, local_dir, token=None, max_workers=8):',
+    'def _snap(repo_id, revision, local_dir, token=None, max_workers=8, endpoint=None):',
     '    os.makedirs(local_dir, exist_ok=True)',
     '    open(os.path.join(local_dir, "model.bin"), "wb").write(b"new-weights")',
     'm.snapshot_download = _snap',
@@ -1429,7 +1430,7 @@ describe('P11 0022 targeted repair regressions', () => {
       'import os, sys, types, shutil',
       'shutil.which = lambda x: None',
       'm = types.ModuleType("huggingface_hub")',
-      'def _snap(repo_id, revision, local_dir, token=None, max_workers=8):',
+      'def _snap(repo_id, revision, local_dir, token=None, max_workers=8, endpoint=None):',
       '    os.makedirs(local_dir, exist_ok=True)',
       'm.snapshot_download = _snap',
       'sys.modules["huggingface_hub"] = m',
@@ -1448,7 +1449,7 @@ describe('P11 0022 targeted repair regressions', () => {
       'import os, sys, types, shutil',
       'shutil.which = lambda x: None',
       'm = types.ModuleType("huggingface_hub")',
-      'def _snap(repo_id, revision, local_dir, token=None, max_workers=8):',
+      'def _snap(repo_id, revision, local_dir, token=None, max_workers=8, endpoint=None):',
       '    os.makedirs(local_dir, exist_ok=True)',
       '    open(os.path.join(local_dir, "model.bin"), "wb").write(b"")',
       'm.snapshot_download = _snap',
@@ -1817,23 +1818,26 @@ describe('P11 0023 targeted repair regressions', () => {
 
   it('rejects repos with 0-byte weights+README, 0-byte shards, or docs-only files while replacing valid non-empty repos', () => {
     const pyRepoCases = [
-      'import os, sys, types, shutil',
+      'import os, sys, types, shutil, json',
+      'def tensor(payload):',
+      '    hdr=json.dumps({"t":{"dtype":"U8","shape":[len(payload)],"data_offsets":[0,len(payload)]}}).encode()',
+      '    return len(hdr).to_bytes(8,"little")+hdr+payload',
       'shutil.which = lambda x: None',
       'm = types.ModuleType("huggingface_hub")',
-      'def _snap(repo_id, revision, local_dir, token=None, max_workers=8):',
+      'def _snap(repo_id, revision, local_dir, token=None, max_workers=8, endpoint=None):',
       '    os.makedirs(local_dir, exist_ok=True)',
       '    if repo_id == "demo/readme":',
       '        open(os.path.join(local_dir, "README.md"), "wb").write(b"Model card")',
       '        open(os.path.join(local_dir, "model.safetensors"), "wb").close()',
       '    elif repo_id == "demo/sharded-empty":',
       '        open(os.path.join(local_dir, "README.md"), "wb").write(b"Model card")',
-      '        open(os.path.join(local_dir, "model.safetensors.index.json"), "wb").write(b"{\\"weight_map\\":{}}")',
-      '        open(os.path.join(local_dir, "model-00001-of-00002.safetensors"), "wb").write(b"shard1")',
+      '        open(os.path.join(local_dir, "model.safetensors.index.json"), "wb").write(json.dumps({"weight_map":{"t":"model-00002-of-00002.safetensors"}}).encode())',
+      '        open(os.path.join(local_dir, "model-00001-of-00002.safetensors"), "wb").write(tensor(b"shard1"))',
       '        open(os.path.join(local_dir, "model-00002-of-00002.safetensors"), "wb").close()',
       '    elif repo_id == "demo/nested-empty":',
       '        os.makedirs(os.path.join(local_dir, "unet"), exist_ok=True)',
       '        os.makedirs(os.path.join(local_dir, "vae"), exist_ok=True)',
-      '        open(os.path.join(local_dir, "unet", "diffusion_pytorch_model.safetensors"), "wb").write(b"unet-ok")',
+      '        open(os.path.join(local_dir, "unet", "diffusion_pytorch_model.safetensors"), "wb").write(tensor(b"unet-ok"))',
       '        open(os.path.join(local_dir, "vae", "diffusion_pytorch_model.safetensors"), "wb").close()',
       '    elif repo_id == "demo/docs-only":',
       '        open(os.path.join(local_dir, "README.md"), "wb").write(b"Model card only")',
@@ -1841,10 +1845,10 @@ describe('P11 0023 targeted repair regressions', () => {
       '        open(os.path.join(local_dir, "config.json"), "wb").write(b"{\\"model_type\\":\\"flux\\"}")',
       '    elif repo_id == "demo/valid":',
       '        open(os.path.join(local_dir, "README.md"), "wb").write(b"Model card")',
-      '        open(os.path.join(local_dir, "model.safetensors"), "wb").write(b"newweights")',
+      '        open(os.path.join(local_dir, "model.safetensors"), "wb").write(tensor(b"newweights"))',
       '    elif repo_id == "demo/valid-sharded":',
-      '        open(os.path.join(local_dir, "model-00001-of-00002.safetensors"), "wb").write(b"part1")',
-      '        open(os.path.join(local_dir, "model-00002-of-00002.safetensors"), "wb").write(b"part2")',
+      '        open(os.path.join(local_dir, "model-00001-of-00002.safetensors"), "wb").write(tensor(b"part1"))',
+      '        open(os.path.join(local_dir, "model-00002-of-00002.safetensors"), "wb").write(tensor(b"part2"))',
       'm.snapshot_download = _snap',
       'sys.modules["huggingface_hub"] = m',
     ].join('\n');
@@ -1899,7 +1903,7 @@ describe('P11 0023 targeted repair regressions', () => {
     })!;
     expect(validRepo.status).toBe(0);
     expect(fs.existsSync(path.join(validRepo.targetPath, 'keep.txt'))).toBe(false);
-    expect(fs.readFileSync(path.join(validRepo.targetPath, 'model.safetensors'), 'utf8')).toBe('newweights');
+    expect(fs.readFileSync(path.join(validRepo.targetPath, 'model.safetensors')).subarray(-10).toString()).toBe('newweights');
     expect(validRepo.leftovers).toEqual([]);
 
     const validSharded = runPythonDownloadSandbox({
@@ -1910,7 +1914,7 @@ describe('P11 0023 targeted repair regressions', () => {
     })!;
     expect(validSharded.status).toBe(0);
     expect(fs.existsSync(path.join(validSharded.targetPath, 'keep.txt'))).toBe(false);
-    expect(fs.readFileSync(path.join(validSharded.targetPath, 'model-00002-of-00002.safetensors'), 'utf8')).toBe('part2');
+    expect(fs.readFileSync(path.join(validSharded.targetPath, 'model-00002-of-00002.safetensors')).subarray(-5).toString()).toBe('part2');
     expect(validSharded.leftovers).toEqual([]);
   }, 45_000);
 

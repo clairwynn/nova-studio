@@ -10,7 +10,6 @@ import {
   validateRemoteTargetDir,
 } from './remoteDownloader.js';
 import {
-  buildCacheStatusResponse,
   buildSourceProviderStatus,
   pickTokenForSource,
 
@@ -66,7 +65,7 @@ export function registerStorageRoutes(
         query: req.query.q?.trim() || undefined,
       });
       const storage=readStorageSettings(ctx),endpoint=storage.hfEndpoint;
-      const inventory=new Map(cache.inventory().filter(item=>item.valid).map(item=>[item.sourceKey??item.key,item]));
+      const inventory=new Map((await cache.inventory()).filter(item=>item.valid).map(item=>[item.sourceKey??item.key,item]));
       const listed = sources.map((entry) => {
         const favorite = buildStorageFavorite(entry, toModelAssetSource(entry), endpoint);
         const cached=favorite&&inventory.get(computeModelCacheKey(favorite.asset));
@@ -170,7 +169,7 @@ export function registerStorageRoutes(
     method: 'GET',
     path: '/cache',
     handler:async(req)=>{
-      try{return {body:req.query.live==='1'?await cache.status(req.signal):buildCacheStatusResponse(ctx),status:200};}
+      try{return {body:req.query.live==='1'?await cache.status(req.signal):await cache.cachedStatus(),status:200};}
       catch(e){return {status:409,body:{ok:false,error:e instanceof Error?e.message:'无法读取缓存'}};}
     },
   });

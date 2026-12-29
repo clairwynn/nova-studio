@@ -1,25 +1,33 @@
-import {lookup} from 'node:dns/promises';
-import {request} from 'node:https';
-import {isBlockedHostname,validateHttpUrl} from './urlGuard.js';
+import { lookup } from 'node:dns/promises';
+import { request } from 'node:https';
+import { Readable } from 'node:stream';
+import { isBlockedHostname,validateHttpUrl } from './urlGuard.js';
 
-/** DNS resolution and the actual socket use the same checked address, including at redirect hops. */
-export async function head(input:string,init?:RequestInit){
-  const url=validateHttpUrl(input,'重定向与源站', true);
+/** A checked DNS address is bound to the connection, without a proxy or automatic redirects. */
+export async function pinnedFetch(input:string,init?:RequestInit){
+  const url=validateHttpUrl(input,'重定向与源站',true);
   const host=url.hostname.replace(/^\[|\]$/g,'');
   const signal=init?.signal??undefined;
+  const method=init?.method==='GET'?'GET':'HEAD';
   signal?.throwIfAborted();
   const rows=await lookup(host,{all:true});
-  if(!rows.length||rows.some(r=>isBlockedHostname(r.address)))throw new Error('域名解析到受限网络');
-  const pin=rows.find(r=>r.family===4)??rows[0]!;
+  if(!rows.length||rows.some(row=>isBlockedHostname(row.address)))throw new Error('域名解析到受限网络');
+  const pin=rows.find(row=>row.family===4)??rows[0]!;
   signal?.throwIfAborted();
   return new Promise<Response>((resolve,reject)=>{
-    const req=request(url,{method:'HEAD',signal,agent:false,family:pin.family,
+    const req=request(url,{method,signal,agent:false,family:pin.family,
       lookup:(_host,_options,done)=>done(null,pin.address,pin.family),
       headers:Object.fromEntries(new Headers(init?.headers))},reply=>{
         const status=reply.statusCode??0;
-        reply.resume();
-        if(status<200||status>599){reject(new Error('无效响应'));return;}
-        resolve(new Response(null,{status,headers:reply.headers.location?{location:reply.headers.location}:{}}));
+        if(status<200||status>599){reply.destroy();reject(new Error('无效响应'));return;}
+        const headers=new Headers();
+        for(const [key,value] of Object.entries(reply.headers)){
+          if(typeof value==='string')headers.set(key,value);
+        }
+        const bodyAllowed=method==='GET'&&status!==204&&status!==205&&status!==304;
+        if(!bodyAllowed)reply.resume();
+        const body=bodyAllowed?Readable.toWeb(reply) as ReadableStream<Uint8Array>:null;
+        resolve(new Response(body,{status,headers}));
       });
     req.once('error',()=>reject(new Error('无法连接源站')));
     req.end();

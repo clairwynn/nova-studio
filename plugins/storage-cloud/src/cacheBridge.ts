@@ -55,6 +55,8 @@ export async function listRemote(io:IO,root:string){
 
 async function serve(entry:ResolvedBatchTargetEntry,cacheRoot:string,io:IO,report:(m:Meter)=>void){
   const input=entry.plan.asset,key=computeModelCacheKey(input);
+  if(!input.sha256&&(!/^[a-f0-9]{40,64}$/i.test(input.revision??'')||
+    (input.sourceType!=='huggingface'&&input.sourceType!=='modelscope')))return false;
   const hit=verifyCacheEntry(cacheRoot,key,{expectedSha256:input.sha256});
   if(!hit.valid||!hit.marker||hit.marker.mode!==entry.plan.downloadMode)return false;
   let done=0;
@@ -107,7 +109,7 @@ export async function withLocalCache(io:IO,req:EnsureAssetsRequest,settings:Stor
   const cache=path.resolve(settings.localCacheVolumeDir);
   const misses:ResolvedBatchTargetEntry[]=[];
   for(const entry of batch.entries){
-    if(!await serve(entry,cache,io,report))misses.push(entry);
+    if(req.useRemoteCache===false||!await serve(entry,cache,io,report))misses.push(entry);
   }
   let transferred=0;
   if(misses.length){

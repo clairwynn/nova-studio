@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { ComputeSession, ModelAssetSource, PluginContext } from '@stelaxis/plugin-sdk';
-import { inspectCacheVolume } from './cacheIndex.js';
+import type { CacheVolumeSummary } from './cacheTypes.js';
 import { clampConcurrency } from './remoteDownloader.js';
 import { resolveHfEndpoint, sanitizeSecretText } from './sources.js';
 import {
@@ -56,13 +56,13 @@ export function resolveManageableCacheRoot(settings: StorageCloudSettings): {
   if (settings.remoteCacheEnabled) {
     return { cacheDir: settings.remoteCacheDir, shouldInspect: true };
   }
-  return { cacheDir: settings.remoteCacheDir, shouldInspect: false };
+  return { cacheDir: '/content/.stelaxis/model-cache', shouldInspect: false };
 }
 
-export function buildCacheStatusResponse(ctx: PluginContext, includeInvalid = false): CacheStatusResponse {
+export function buildCacheStatusResponse(ctx: PluginContext,summary?:CacheVolumeSummary,includeInvalid=false): CacheStatusResponse {
   const settings = readStorageSettings(ctx);
   const { cacheDir, shouldInspect } = resolveManageableCacheRoot(settings);
-  if (!shouldInspect || !settings.localCacheVolumeDir) {
+  if (!shouldInspect || !settings.localCacheVolumeDir || !summary) {
     return {
       mode:settings.cacheMode,maxMBps:settings.maxMBps,
       ok: true,
@@ -77,12 +77,10 @@ export function buildCacheStatusResponse(ctx: PluginContext, includeInvalid = fa
       entries: [],
     };
   }
-  // An inventory is advisory. Integrity is verified at use and before destructive actions.
-  const summary = inspectCacheVolume(cacheDir, { includeInvalid, verifySha256: false });
   return {
     mode:settings.cacheMode,maxMBps:settings.maxMBps,
     ok: true,
-    enabled: settings.remoteCacheEnabled,
+    enabled:true,
     mounted: summary.mounted,
     cacheDir,
     writeBack: settings.remoteCacheWriteBack,
@@ -90,7 +88,7 @@ export function buildCacheStatusResponse(ctx: PluginContext, includeInvalid = fa
     entryCount: summary.entryCount,
     invalidCount: summary.invalidCount,
     lastHitAt: summary.lastHitAt ?? null,
-    entries: summary.entries,
+    entries: includeInvalid?summary.entries:summary.entries.filter(entry=>entry.valid),
   };
 }
 

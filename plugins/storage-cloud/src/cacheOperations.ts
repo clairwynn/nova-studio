@@ -1,3 +1,4 @@
+import { localInventory } from './cacheInventory.js';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -73,14 +74,15 @@ const schema=z.array(z.object({key:z.string().regex(/^[a-f0-9]{64}$/),name:z.str
 type Binding={session:ComputeSession;provider:ComputeProvider;root:string;key:string};
 export function cacheOperations(ctx:PluginContext,library:ModelLibrary,transfers?:Pick<Transfers,'list'|'clean'>){
   const bindings=new Map<string,Binding>();
+  const local=localInventory();
   let latest:{root:string;until:number;entries:CacheEntryItem[]}|undefined;
-  const invalidate=()=>{latest=undefined;};
+  const invalidate=()=>{latest=undefined;local.invalidate();};
   ctx.events.on?.('storage.cache.changed',invalidate);
   ctx.events.on?.('compute.changed',invalidate);
   ctx.events.on?.('settings.changed',invalidate);
-  function inventory(){
+  async function inventory():Promise<CacheEntryItem[]>{
     const config=readStorageSettings(ctx);
-    if(config.localCacheVolumeDir)return buildCacheStatusResponse(ctx).entries;
+    if(config.localCacheVolumeDir)return (await local.read(config.localCacheVolumeDir)).entries;
     const root=config.cacheMode==='remote_drive'?config.remoteCacheDir:fastCache;
     return latest?.root===root&&latest.until>Date.now()?latest.entries:[];
   }
@@ -92,10 +94,14 @@ export function cacheOperations(ctx:PluginContext,library:ModelLibrary,transfers
     if(!result.ok||result.exitCode!==0||!line)throw new Error('缓存清单读取或校验失败');
     return schema.parse(JSON.parse(line.slice('STELAXIS_CACHE:'.length)));
   }
+  async function cachedStatus(includeInvalid=false){
+    const config=readStorageSettings(ctx);
+    return buildCacheStatusResponse(ctx,config.localCacheVolumeDir?await local.read(config.localCacheVolumeDir):undefined,includeInvalid);
+  }
   async function status(signal?:AbortSignal):Promise<CacheStatusResponse>{
     const config=readStorageSettings(ctx);
-    const fallback=buildCacheStatusResponse(ctx,true);
-    if(config.localCacheVolumeDir)return {...fallback,enabled:true};
+    if(config.localCacheVolumeDir)return cachedStatus(true);
+    const fallback=buildCacheStatusResponse(ctx);
     const root=config.cacheMode==='remote_drive'?validateRemoteCacheDir(config.remoteCacheDir):fastCache;
     const entries:CacheEntryItem[]=[],next=new Map<string,Binding>();
     const errors:string[]=[];
@@ -143,6 +149,7 @@ export function cacheOperations(ctx:PluginContext,library:ModelLibrary,transfers
       await guard();signal?.throwIfAborted();
       if(!evictCacheEntry(cacheDir,key))return false;
     }
+    invalidate();
     ctx.events.emit({type:'storage.cache.changed'});
     return true;
   }
@@ -192,6 +199,6 @@ export function cacheOperations(ctx:PluginContext,library:ModelLibrary,transfers
       return gone;
     });
   }
-  return {status,evict,forSession,evictForSession,inventory};
+  return {status,evict,forSession,evictForSession,inventory,cachedStatus};
 }
 export type CacheOps=ReturnType<typeof cacheOperations>;

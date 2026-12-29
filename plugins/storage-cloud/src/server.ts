@@ -14,7 +14,6 @@ import {cacheOperations} from './cacheOperations.js';
 import {registerTransfers} from './storageRoutesV3.js';
 import { registerStorageRoutes } from './routes.js';
 import {
-  buildCacheStatusResponse,
   formatByteSummary,
   pickTokenForSource,
   readCoreHfToken,
@@ -77,7 +76,7 @@ export default defineServerPlugin({
       getCacheMode:()=>readStorageSettings(ctx).cacheMode??'ephemeral',
       getLocalCacheDirectory:()=>readStorageSettings(ctx).localCacheVolumeDir||undefined,
       getRemoteCacheDirectory:()=>readStorageSettings(ctx).remoteCacheDir,
-      listCachedModels: async () => active ? cache.inventory().filter(entry=>entry.valid) : [],
+      listCachedModels: async () => active ? (await cache.inventory()).filter(entry=>entry.valid) : [],
       evictCacheEntry:(key)=>cache.evict(key),
       archiveArtifacts: async (req) => {
         const settings = readStorageSettings(ctx);
@@ -93,7 +92,7 @@ export default defineServerPlugin({
         const settings = readStorageSettings(ctx);
         const token = opts.token ?? (opts.requiresAuth ? pickTokenForSource(opts.sourceType, ctx, settings) : undefined);
         const res = await checkSourceAccess({ ...opts, signal, token, hfEndpoint: settings.hfEndpoint });
-        return { ok: res.ok, detail: res.detail, statusCode: res.statusCode };
+        return { ok: res.ok, detail: res.detail, statusCode: res.statusCode, metadata:res.metadata };
       }),
     };
 
@@ -106,7 +105,7 @@ export default defineServerPlugin({
       const msReady = settings.modelscopeToken.length > 0 ? '已配置' : '公开模式';
       const civReady = settings.civitaiToken.length > 0 ? '已配置' : '未配置 Token';
       const computeProviders = ctx.registry.listComputeProviders();
-      const cacheState = buildCacheStatusResponse(ctx);
+      const cacheState = await cache.cachedStatus();
       const invalidNote =
         cacheState.invalidCount && cacheState.invalidCount > 0
           ? ` · 忽略 ${cacheState.invalidCount} 条损坏项`

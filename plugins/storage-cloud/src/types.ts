@@ -163,7 +163,10 @@ export type ListedModelSource = ModelSourceEntry & { identity?: string;place?:'ä
 export interface ListSourcesResponse { ok: true; sources: ListedModelSource[]; status: SourceProviderStatus; }
 export interface CreateSourceResponse { ok: true; source: ModelSourceEntry; }
 export interface DeleteSourceResponse { ok: true; id: string; }
-export interface CheckAccessResponse extends SourceAccessCheckResult { statusCode?: number; endpoint?: string; }
+export interface ProbeMetadata {
+  contentLength?:number; linkedSize?:number; repoCommit?:string; etag?:string; contentType?:string; contentDisposition?:string;
+}
+export interface CheckAccessResponse extends SourceAccessCheckResult { endpoint?: string;metadata?:ProbeMetadata; }
 export interface DownloadToSessionResponse extends EnsureAssetsResult { sessionId?: string; sessionName?: string; }
 export interface ModelLibraryOptions { dataDir: string; fileName?: string; logger?: Pick<ScopedLogger, 'info' | 'warn' | 'error'>; }
 export interface ModelLibraryFilter { category?: ModelSourceCategory; sourceType?: CloudSourceType; query?: string; }
