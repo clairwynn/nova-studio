@@ -1,5 +1,6 @@
 import { defineServerPlugin, type PluginRouteDefinition, type PluginHttpRequest } from '@stelaxis/plugin-sdk';
 import { z } from 'zod';
+import { dictionaryInput, parseDictionaryCsv } from './dictionary.js';
 import { collector } from './job.js';
 
 export default defineServerPlugin({
@@ -30,6 +31,13 @@ export default defineServerPlugin({
       const {q,limit}=z.object({q:z.string().max(100).default(''),limit:z.coerce.number().int().positive().max(50).default(15)})
         .parse(req.query);
       return {entries:await provider.searchDictionary(q,limit)};
+    });
+    route('POST','/dictionary/import',req=>{
+      const payload=z.discriminatedUnion('format',[
+        z.object({format:z.literal('csv'),text:z.string().max(4*1024**2)}).strict(),
+        z.object({format:z.literal('json'),entries:dictionaryInput}).strict(),
+      ]).parse(req.body);
+      return jobs.updateDictionary(payload.format==='csv'?parseDictionaryCsv(payload.text):payload.entries);
     });
     route('POST','/jobs',r=>jobs.start(r.body));
     route('GET','/jobs',()=>({job:jobs.latest()}));

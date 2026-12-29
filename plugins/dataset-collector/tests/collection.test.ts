@@ -2,7 +2,7 @@ import { expect, it } from 'vitest';
 import type { PluginContext, StelaxisEvent } from '@stelaxis/plugin-sdk';
 import { collector } from '../src/job.js';
 import { allowed, Filter, network, pageUrl, Throttled, type Post } from '../src/danbooru.js';
-import { canonical, search } from '../src/dictionary.js';
+import { canonical, search, parseDictionaryCsv } from '../src/dictionary.js';
 
 const input=Filter.parse({targetDatasetDir:'演示',tags:['猫耳','blue eyes'],preset:'character',sort:'favcount',
   minResolution:512,maxCount:3});
@@ -16,7 +16,9 @@ it('normalizes aliases, offers spelling corrections and respects limits',()=>{
   expect(search('blue eeys')[0]?.tag).toBe('blue_eyes');
   expect(search('长头发')[0]?.tag).toBe('long_hair');
   expect(search('裙',3)).toHaveLength(3);
-  expect(pageUrl(input,2).searchParams.get('tags')).toBe('cat_ears blue_eyes order:favcount');
+  expect(pageUrl(input,2).searchParams.get('tags')).toBe('cat_ears blue_eyes');
+  expect(pageUrl({...input,tags:['猫耳']},1).searchParams.get('tags')).toBe('cat_ears order:favcount');
+  expect(()=>pageUrl({...input,tags:['cat_ears','blue_eyes','solo']},1)).toThrow('最多');
   expect(()=>Filter.parse({...input,tags:['rating:e']})).toThrow();
   expect(()=>Filter.parse({...input,targetDatasetDir:'../other'})).toThrow();
 });
@@ -54,7 +56,7 @@ it('serializes retrieval and honors cancellation during the rate window',async()
   expect(calls).toBe(1);
 });
 
-function testHost(client:typeof fetch,hasRefs=false){
+function testHost(client:typeof fetch,hasRefs=false,saved=new Map<string,unknown>()){
   const writes:string[][]=[],events:StelaxisEvent[]=[];
   const album={
     getDataset:async()=>({id:'演示'}),listMedia:async()=>[{filename:'danbooru_1.png',kind:'image',size:4}],
@@ -64,6 +66,7 @@ function testHost(client:typeof fetch,hasRefs=false){
   let end!:()=>void;
   const done=new Promise<void>(ok=>{end=ok;});
   const ctx={
+    settings:{get:(key:string,fallback?:unknown)=>saved.get(key)??fallback,set:(key:string,value:unknown)=>saved.set(key,value)},
     subscriptions:[],registry:{getDatasetProvider:()=>album,listResourceRefs:async()=>hasRefs?[{}]:[]},
     events:{emit:(e:StelaxisEvent)=>{events.push(e);if(e.type==='dataset.collector.progress'&&e.stage!=='running')end();}},
   } as unknown as PluginContext;
@@ -106,4 +109,31 @@ it('cancels an in-flight image on disable and skips the pair write',async()=>{
   await started;
   await dispose();
   expect(events.at(-1)).toMatchObject({stage:'cancelled',done:0});expect(writes).toEqual([]);
+});
+
+it('persists dictionary updates and usage across plugin activation',async()=>{
+  const saved=new Map<string,unknown>();
+  const provider:typeof fetch=async url=>String(url).includes('posts.json')?
+    Response.json([post(9,{tag_string:'solo my_tag'})]):reply('data');
+  const first=testHost(provider,false,saved);
+  const result=first.jobs.updateDictionary(parseDictionaryCsv('tag,zh,aliases\nmy_tag,"新, 标签",新名|别名\n'));
+  expect(result).toEqual({imported:1,total:1});
+  await first.jobs.start({...input,tags:['新名']});
+  await first.done;
+  expect(first.writes).toHaveLength(1);
+  await first.dispose();
+  const next=testHost(provider,false,saved);
+  expect(next.jobs.search('别名')[0]).toMatchObject({tag:'my_tag',zh:'新, 标签',count:1});
+  await next.dispose();
+});
+
+it('locally sorts only the fetched two-tag results by the requested metric',async()=>{
+  const query:{url?:URL}={};
+  const response=network(async url=>{
+    query.url=new URL(String(url));
+    return Response.json([post(1,{score:1,fav_count:10}),post(2,{score:50,fav_count:5})]);
+  },0);
+  const fetched=await response.page({...input,sort:'score'},1,new AbortController().signal);
+  expect(query.url?.searchParams.get('tags')).toBe('cat_ears blue_eyes');
+  expect(fetched.entries.map(x=>x.id)).toEqual([2,1]);
 });

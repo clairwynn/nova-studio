@@ -12,10 +12,13 @@ function Page({host,pluginId,subPath}:{host:PluginClientHost;pluginId:string;sub
   const [sort,setSort]=useState('score'),[preset,setPreset]=useState('character');
   const [min,setMin]=useState(768),[max,setMax]=useState(20),[rating,setRating]=useState(['g']);
   const [job,setJob]=useState<Collection|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false);
+  const [importing,setImporting]=useState(false);
   const active=job?.stage==='running',current=useRef('');
   const failure=(e:unknown)=>setError(e instanceof Error?e.message:'操作未完成');
   const refresh=async()=>{
+    const requested=current.current;
     const result=await host.fetchJson<{job:Collection|null}>(api+'/jobs');
+    if(current.current!==requested)return;
     current.current=result.job?.jobId??'';
     setJob(result.job);
   };
@@ -51,9 +54,28 @@ function Page({host,pluginId,subPath}:{host:PluginClientHost;pluginId:string;sub
     try{
       const route=cancel?'/jobs/'+job?.jobId+'/cancel':'/jobs';
       const value={tags:words,preset,sort,rating,minResolution:min,maxCount:max,targetDatasetDir:target};
-      await host.fetchJson(api+route,{method:'POST',body:JSON.stringify(cancel?{}:value)});
-      await refresh();
+      if(cancel){
+        await host.fetchJson(api+route,{method:'POST',body:'{}'});
+        await refresh();
+      }else{
+        const {jobId}=await host.fetchJson<{jobId:string}>(api+route,{method:'POST',body:JSON.stringify(value)});
+        current.current=jobId;
+        const result=await host.fetchJson<Collection>(api+'/jobs/'+encodeURIComponent(jobId));
+        if(current.current===jobId)setJob(previous=>previous?.jobId===jobId&&
+          (previous.stage!=='running'||previous.done>result.done)?previous:result);
+      }
     }catch(e){failure(e);}finally{setBusy(false);}
+  };
+  const importDictionary=async(file:File)=>{
+    setImporting(true);setError('');
+    try{
+      if(file.size>4*1024**2)throw new Error('词库文件最大 4 MiB');
+      const text=await file.text();
+      const data=file.name.toLowerCase().endsWith('.csv')?{format:'csv',text}:{format:'json',entries:JSON.parse(text)};
+      const result=await host.fetchJson<{imported:number}>(api+'/dictionary/import',{method:'POST',body:JSON.stringify(data)});
+      setSuggest([]);
+      host.toast('success','已导入 '+result.imported+' 个标签');
+    }catch(e){failure(e);}finally{setImporting(false);}
   };
   return <div className="space-y-4 text-sm">
     <label className="block space-y-1">存到相册<Select value={target} disabled={active} onChange={e=>setTarget(e.target.value)}>
@@ -64,6 +86,13 @@ function Page({host,pluginId,subPath}:{host:PluginClientHost;pluginId:string;sub
     {!!suggest.length&&<div className="flex flex-wrap gap-1">
       {suggest.map(t=><Button key={t.tag} size="sm" onClick={()=>setTags([...words.slice(0,-1),t.tag,''].join(', '))}>
         {t.zh} · {t.tag}</Button>)}</div>}
+    <p className="text-xs" role="status">匿名查询 {words.length} / 2 个标签。
+      {sort!=='new'&&(words.length>=2?' 双标签使用逐页本地排序。':' 站点排序占用 1 个标签名额。')}</p>
+    <details className="text-xs"><summary>导入本地词库</summary>
+      <label className="block mt-2">CSV 或 JSON<Input type="file" accept=".csv,.json" disabled={importing||active}
+        onChange={e=>{const file=e.currentTarget.files?.[0];e.currentTarget.value='';if(file)void importDictionary(file);}}/></label>
+      <p>CSV 列顺序为 tag、zh、aliases。JSON 使用相同字段，aliases 为数组。</p>
+    </details>
     <div className="grid grid-cols-2 gap-3">
       <label>筛选<Select value={preset} onChange={e=>setPreset(e.target.value)}>
         <option value="character">人物 · 单人</option><option value="style">画风</option>
@@ -78,6 +107,7 @@ function Page({host,pluginId,subPath}:{host:PluginClientHost;pluginId:string;sub
         <label key={k}><input type="checkbox" checked={rating.includes(k)}
           onChange={e=>setRating(e.target.checked?[...rating,k]:rating.filter(r=>r!==k))}/> {title}</label>)}
     </fieldset>
+    {!rating.length&&<p role="status" className="text-xs">采集前至少选择一个内容分级。</p>}
     {job&&<div className="space-y-2 text-xs" aria-live="polite">
       <p>{stages[job.stage]} · {job.album} · 已存 {job.done} / {job.total} · 跳过重复 {job.duplicates}</p>
       <ProgressBar value={job.done} max={job.total}/>
@@ -88,7 +118,7 @@ function Page({host,pluginId,subPath}:{host:PluginClientHost;pluginId:string;sub
       将向 Danbooru 发送查询，按站点限速保存原图及同名标注。请遵守站点条款，仅使用已获授权的作品，版权责任由使用者承担。
     </p>
     {active?<Button disabled={busy} onClick={()=>void submit(true)}>停止采集</Button>:
-      <Button variant="primary" disabled={busy||!target||!words.length||!rating.length||max<1||max>500||min<0}
+      <Button variant="primary" disabled={busy||!target||!words.length||words.length>2||!rating.length||max<1||max>500||min<0}
         onClick={()=>void submit(false)}>开始采集</Button>}
   </div>;
 }
