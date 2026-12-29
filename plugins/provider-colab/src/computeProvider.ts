@@ -85,6 +85,7 @@ export function createColabComputeProvider(
     },
     checkHealth: () => driver.checkHealth(),
     acquire: (req, onEvent, signal) => driver.acquire(req, onEvent, signal),
+    completeStartup: driver.completeStartup?.bind(driver),
     releaseConfirmedSession: driver.stopConfirmedSession ? async (request) => {
       const { session } = request;
       const persisted = inspectPersistedReleaseGuard(session, ctx.dataDir);

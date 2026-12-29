@@ -1,5 +1,6 @@
 import {
-  computeSessionKey, VALID_GPU_TIERS, type ComputeProvider, type ComputeSession, type GpuTier, type PluginContext,
+  computeSessionKey, rollbackStartup, sameComputeSession, VALID_GPU_TIERS,
+  type ComputeProvider, type ComputeSession, type GpuTier, type PluginContext,
 } from '@stelaxis/plugin-sdk';
 import { isProtectedGpu, shouldAutoStopAfterFinish } from '../policy.js';
 import { resolveGpuVramGb } from '../requestSchemas.js';
@@ -15,10 +16,7 @@ export function tier(v: unknown): GpuTier {
   return hw;
 }
 
-export function sameSession(a: ComputeSession, b: ComputeSession) {
-  return !!a.accountId && !!a.startedAt && !!a.endpoint && a.providerId === b.providerId && a.accountId === b.accountId
-    && a.startedAt === b.startedAt && a.endpoint === b.endpoint && a.id === b.id && a.hardware === b.hardware;
-}
+export const sameSession = sameComputeSession;
 
 export interface Target {
   provider: ComputeProvider;
@@ -50,7 +48,7 @@ export async function inspectTarget(ctx: PluginContext, payload: Record<string, 
   if (typeof balance !== 'number' || !Number.isFinite(balance)) throw new Error('当前账号余额未知');
   if (balance <= 0) throw new Error('当前账号没有可用算力额度');
   const minBalanceCu = typeof payload.minBalanceCu === 'number' ? payload.minBalanceCu : 0;
-  if (!Number.isFinite(minBalanceCu) || minBalanceCu < 0 || balance < minBalanceCu) throw new Error('账号可用余额低于任务下限');
+  if (!Number.isFinite(minBalanceCu) || minBalanceCu < 0 || balance <= minBalanceCu) throw new Error('账号可用余额未超过任务下限');
   const min = payload.minVramMib ?? 0;
   if (typeof min !== 'number' || ![0, 22528, 40960, 76800].includes(min)) throw new Error('最小显存选项无效');
   const chosen = text(payload.reuseSession);
@@ -72,26 +70,32 @@ export async function inspectTarget(ctx: PluginContext, payload: Record<string, 
     autoStop: payload.autoStopOnFinish === true && !reuse && !isProtectedGpu(hardware) };
 }
 
-export async function allocate(ctx: PluginContext, id: string, target: Target, signal: AbortSignal) {
+export async function allocate(ctx: PluginContext, id: string, target: Target, signal: AbortSignal, idempotencyKey = id) {
   const { provider, accountId, hardware, reuse } = target;
   const grab = ctx.runs.acquireGlobalGrabLock(id);
   if (!grab) throw new Error('其他任务正在申请算力');
+  let session: ComputeSession | undefined;
   try {
-    const session = await provider.acquire({ hardware, expectedAccountId: accountId, minVramMib: target.minVramMib,
+    signal.throwIfAborted();
+    session = await provider.acquire({ hardware, expectedAccountId: accountId, minVramMib: target.minVramMib, idempotencyKey,
       minBalanceCu: target.minBalanceCu, reuseSession: reuse?.name, autoRetry: false, maxAttempts: 1,
-      onExhausted: 'keep_last', maxRuntimeSec: null, idleTimeoutSec: null, maxSpendCu: null },
+      onExhausted: 'keep_last', maxRuntimeSec: !reuse && !isProtectedGpu(hardware) && provider.completeStartup ? 7200 : null,
+      idleTimeoutSec: null, maxSpendCu: null },
       event => { if (!signal.aborted) ctx.runs.updateRun(id, { metrics: { message: event.message } }); }, signal);
     signal.throwIfAborted();
     if (session.accountId !== accountId || session.hardware !== hardware || session.providerId !== provider.id ||
-        session.status !== 'running' || !session.endpoint || !session.startedAt ||
+        session.status !== 'running' || session.unmanaged || !session.endpoint || !session.startedAt ||
         (reuse ? !sameSession(session, reuse) : session.reused !== false) || (target.minVramMib && (session.vramMib ?? 0) < target.minVramMib)) {
-      throw new Error('实际分配的会话身份、显卡或容量与申请不一致，已保留会话');
+      throw new Error('实际分配的会话身份、显卡或容量与申请不一致');
     }
     const key = computeSessionKey(session);
     if (!ctx.runs.acquireSessionLock?.(key, id, ctx.runs.getRun(id)?.title || '训练')) {
       throw new Error('会话已被其他任务占用，未启动训练');
     }
     return { ...session, reused: !!reuse || session.reused !== false };
+  } catch (error) {
+    if (session) await rollbackStartup(ctx, { runId: id, provider, session, accountId, hardware, requestedReuse: !!reuse });
+    throw error;
   } finally { await grab.dispose(); }
 }
 

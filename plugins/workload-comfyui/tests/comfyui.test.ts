@@ -2133,6 +2133,7 @@ function createRealP04ColabFixture(opts: RealP04ColabFixtureOpts = {}) {
   const state = {
     allocCalls: 0,
     provisionerStopCalls: 0,
+    watchdogCancellations: 0,
     releaseCalls: 0,
     closedForwards: [] as number[],
   };
@@ -2160,7 +2161,10 @@ function createRealP04ColabFixture(opts: RealP04ColabFixtureOpts = {}) {
     keepalive: {} as unknown as ProvisionerDeps['keepalive'],
     accounts: accountsStub as unknown as ProvisionerDeps['accounts'],
     ledger,
-    execRunner: {} as unknown as ProvisionerDeps['execRunner'],
+    execRunner: {updateWatchdogConfig: async (_name: string, _id: string, patch: {cancelled:boolean}) => {
+      if(patch.cancelled)state.watchdogCancellations++;
+      return true;
+    }} as unknown as ProvisionerDeps['execRunner'],
     onChange: () => {},
     getAccountUsage: () => ({
       accountId: 'acct-alpha',
@@ -2201,7 +2205,7 @@ function createRealP04ColabFixture(opts: RealP04ColabFixtureOpts = {}) {
     getOverview: async (): Promise<ComputeOverview> => {
       const sessions: ComputeSession[] = opts.exposeSessionsOnOverview
         ? ledger.listManaged().map((m) => ({
-            id: m.endpoint || m.name,
+            id: m.name,
             name: m.name,
             providerId: 'stelaxis.provider-colab',
             accountId: m.accountId,
@@ -2217,8 +2221,8 @@ function createRealP04ColabFixture(opts: RealP04ColabFixtureOpts = {}) {
         providerId: 'stelaxis.provider-colab',
         connected: true,
         canMutate: true,
-        activeAccountId: 'acct-alpha',
-        accounts: [],
+        activeAccountId: 'acct-alpha', sessionsFresh: true,
+        accounts: [{id:'acct-alpha',label:'Alpha',active:true,balanceCu:100}],
         sessions,
         forwards: [],
       };
@@ -2428,8 +2432,8 @@ describe('P10 0027 real P04+P10 integration: retry key preservation, refresh rec
     expect(p04Main.state.provisionerStopCalls).toBe(0);
   });
 
-  it('reuses known managed instances via both ColabProvisioner ledger and overview with ZERO new cloud allocations', async () => {
-    // Path 1: overview.sessions is empty -> hits real ColabProvisioner.acquire({ reuseSession: 'protected' })
+  it('refuses an unverified ledger entry and protects a visible managed session without allocating', async () => {
+    // A ledger entry cannot prove that the selected session is still live.
     const p04Ledger = createRealP04ColabFixture({ exposeSessionsOnOverview: false });
     p04Ledger.ledger.upsertManaged({
       name: 'protected',
@@ -2455,14 +2459,13 @@ describe('P10 0027 real P04+P10 integration: retry key preservation, refresh rec
       body: { hardware: 'G4', reuseSession: 'protected', presetId: 'standard-image', localPort: 8188 },
     });
     expect(res1.status).toBe(200);
-    const run1 = await hLedger.waitForRun((res1.body.run as RunRecord).id, (r) => r.status === 'running');
-    expect(run1.session?.name).toBe('protected');
-    expect(run1.session?.reused).toBe(true);
-    expect(run1.metrics.forwardUrl).toBe('http://127.0.0.1:8188');
+    const run1 = await hLedger.waitForRun((res1.body.run as RunRecord).id, (r) => r.status === 'failed');
+    expect(run1.metrics.message).toContain('复用会话不可用');
+    expect(run1.session).toBeNull();
     expect(p04Ledger.state.allocCalls).toBe(0);
     expect(p04Ledger.state.releaseCalls).toBe(0);
 
-    // Path 2: overview.sessions exposes the live managed session -> direct reuse via real useComfyState
+    // A live managed session must still pass through provisioner protection.
     const p04Overview = createRealP04ColabFixture({ exposeSessionsOnOverview: true });
     p04Overview.ledger.upsertManaged({
       name: 'protected-ov',
@@ -2473,8 +2476,8 @@ describe('P10 0027 real P04+P10 integration: retry key preservation, refresh rec
       highMem: false,
       startedAtMs: Date.now(),
       policy: { maxRuntimeSec: null, idleTimeoutSec: null, maxSpendCu: null, minBalanceCu: null, winddownGraceSec: 60 },
-      autoStopAtMs: null,
-      watchdogArmed: false,
+      autoStopAtMs: Date.now() + 3600000,
+      watchdogArmed: true,
       driveMounted: false,
       estimatedSpendCu: 0,
       lastSpendTickMs: Date.now(),
@@ -2500,6 +2503,10 @@ describe('P10 0027 real P04+P10 integration: retry key preservation, refresh rec
     expect(run2.session?.reused).toBe(true);
     expect(ui.render().readyUrl).toBe('http://127.0.0.1:8188');
     expect(p04Overview.state.allocCalls).toBe(0);
+    expect(p04Overview.state.watchdogCancellations).toBe(1);
+    expect(p04Overview.ledger.getManaged('protected-ov','acct-alpha')).toMatchObject({
+      reused:true,watchdogArmed:false,autoStopAtMs:null,
+    });
     expect(p04Overview.state.releaseCalls).toBe(0);
   });
 

@@ -31,6 +31,7 @@ const QueueMetricsSchema = z.object({
 export const WorkflowQueueItemSchema = z.object({
   id: z.string().min(1),
   kind: z.enum(['train_single','train_resume','train_grid_sweep','train_pipeline']),
+  capacityRetries:z.number().int().nonnegative().optional(),
   pipeline: PipelineSchema.optional(),manualPause:z.boolean().optional(),retryCount:z.number().int().nonnegative().optional(),
   lastCheckpointStep:z.number().int().nonnegative().optional(),verifiedCheckpoint:AutoRelayCheckpointSchema.optional(),
   handoff:TrainingHandoffSchema.optional(),

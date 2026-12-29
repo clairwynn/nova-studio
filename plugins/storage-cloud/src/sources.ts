@@ -1,5 +1,6 @@
 import {buildSourceAuthHeaders} from './sourceAuth.js';
 export {buildSourceAuthHeaders} from './sourceAuth.js';
+import {hubLocation} from './hubLocation.js';
 import {head} from './publicProbe.js';
 import path from 'node:path';
 import type { ModelAssetSource } from '@stelaxis/plugin-sdk';
@@ -14,7 +15,6 @@ import {
 } from './types.js';
 import {
   SourceValidationError,
-  extractRepoFromUrl,
   isSafeFileSegment,
   resolveHfEndpoint,
   sanitizeSecretText,
@@ -51,24 +51,17 @@ export function resolveModelAssetSource(
   }
 
   const subdir = validateSafeRelPath(asset.targetSubdir ?? '', 'targetSubdir');
-  const filename = asset.filename ? validateSafeRelPath(asset.filename, 'filename') : undefined;
-  const revision = validateRevision(asset.revision);
-  const normAsset: ModelAssetSource = { ...asset, revision, filename, targetSubdir: subdir };
+  const hf = asset.sourceType === 'huggingface';
+  const hfEndpoint = hf && asset.requiresAuth === true ? 'https://huggingface.co' :
+    hf ? resolveHfEndpoint(opts.hfEndpoint, opts.preferMirror) : '';
+  const location = hf || asset.sourceType === 'modelscope'
+    ? hubLocation(asset, asset.sourceType, hf ? new URL(hfEndpoint).hostname : undefined)
+    : {filename: asset.filename ? validateSafeRelPath(asset.filename, 'filename') : undefined,
+      revision: validateRevision(asset.revision), repoOrUrl: asset.repoOrUrl};
+  const {filename, revision, repoOrUrl: repoId} = location;
+  const normAsset: ModelAssetSource = { ...asset, ...location, targetSubdir: subdir };
 
   if (asset.sourceType === 'huggingface') {
-    const hfEndpoint = resolveHfEndpoint(opts.hfEndpoint, opts.preferMirror);
-    const epHost = new URL(hfEndpoint).hostname.toLowerCase();
-    let repoId: string;
-    if (/^https?:\/\//i.test(asset.repoOrUrl.trim())) {
-      const url = validateHttpUrl(asset.repoOrUrl, 'HuggingFace 地址');
-      const host = url.hostname.toLowerCase();
-      if (host !== 'huggingface.co' && host !== 'hf-mirror.com' && host !== epHost) {
-        throw new SourceValidationError('HuggingFace 地址域名不受信任');
-      }
-      repoId = extractRepoFromUrl(url);
-    } else {
-      repoId = validateRepoId(asset.repoOrUrl, 'HuggingFace 仓库');
-    }
     const isRepo = !filename;
     const filePath = !isRepo ? filename! : undefined;
     const probeUrl = filePath
@@ -90,17 +83,6 @@ export function resolveModelAssetSource(
   }
 
   if (asset.sourceType === 'modelscope') {
-    let repoId: string;
-    if (/^https?:\/\//i.test(asset.repoOrUrl.trim())) {
-      const url = validateHttpUrl(asset.repoOrUrl, 'ModelScope 地址');
-      const host = url.hostname.toLowerCase();
-      if (host !== 'modelscope.cn' && host !== 'www.modelscope.cn') {
-        throw new SourceValidationError('ModelScope 地址域名必须为 modelscope.cn');
-      }
-      repoId = extractRepoFromUrl(url, 'models');
-    } else {
-      repoId = validateRepoId(asset.repoOrUrl, 'ModelScope 仓库');
-    }
     const isRepo = !filename;
     const filePath = !isRepo ? filename! : undefined;
     const probeUrl = filePath
@@ -177,6 +159,7 @@ export function resolveModelAssetSource(
 
 export async function checkSourceAccess(opts: SourceCheckOptions): Promise<CheckAccessResponse> {
   const secrets = [opts.token];
+  if (opts.requiresAuth === false) opts = { ...opts, token: undefined };
   let plan: ResolvedSourcePlan;
   try {
     plan = resolveModelAssetSource(

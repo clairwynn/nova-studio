@@ -38,6 +38,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, compa
   const busyRef = useRef(false);
   const zipRef = useRef<HTMLInputElement>(null);
   const packageTarget = useRef<PackageTarget | undefined>(undefined);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [upload, setUpload] = useState<{ file: File; target?: PackageTarget } | null>(null);
 
   const resolved = resolvePluginGroupsWithFallback(plugins, groups);
@@ -83,6 +84,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, compa
     return run(file ? 'i' : '', verb, async () => {
       const dir = file ? '' : await pickDirectory();
       if (!file && !dir) return;
+      setUploadError(null);
       setBusyId('i');
       const query = target ? '?' + new URLSearchParams({ expectedPluginId: target.id, expectedVersion: target.version }) : '';
       try {
@@ -98,6 +100,8 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, compa
           toast('error', '更新失败，已恢复旧版', error.message);
           setUpload(null);
           onRefresh();
+        } else if (file) {
+          setUploadError(error instanceof Error ? error.message : String(error));
         } else throw error;
       }
     });
@@ -177,7 +181,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, compa
           e.target.value = '';
           const target = packageTarget.current;
           packageTarget.current = undefined;
-          if (f) setUpload({ file: f, target });
+          if (f) { setUploadError(null); setUpload({ file: f, target }); }
         }} />
         {actions}
       </div>
@@ -262,6 +266,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, compa
       )}
       <Modal dangerous open={!!upload} closeDisabled={busyId !== null} title={upload?.target ? '确认更新' : '确认导入'} onClose={() => setUpload(null)}>
         {upload && <div className="space-y-3">
+          {uploadError && <p role="alert" className="text-sm text-[var(--stelaxis-danger-fg)] [overflow-wrap:anywhere]">{uploadError}</p>}
           {upload.target && <p className="text-sm [overflow-wrap:anywhere]">更新 {upload.target.name} v{upload.target.version}</p>}
           <p className="text-xs [overflow-wrap:anywhere]" style={S_SEC}>{upload.file.name}。确认来源可信后再继续。</p>
           <div className="flex justify-end gap-2">

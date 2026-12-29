@@ -215,7 +215,7 @@ export const PoolSummaryCapsule: React.FC<PoolSummaryCapsuleProps> = ({
               </Button>
             ) : null}
           </div>
-          {tunnelsCount > 0 && <p className="text-xs text-[var(--stelaxis-text-secondary)] tabular-nums">${""}{tunnelsCount} 条活跃隧道</p>}
+          {tunnelsCount > 0 && <p className="text-xs text-[var(--stelaxis-text-secondary)] tabular-nums">{tunnelsCount} 条活跃隧道</p>}
         </div>
       ) : null}
     </div>

@@ -1,12 +1,11 @@
+import {hubLocation} from './hubLocation.js';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import type { CachedModelEntry, ModelAssetSource } from '@stelaxis/plugin-sdk';
 import { CloudSourceTypeSchema, DEFAULT_REMOTE_CACHE_DIR, type CloudSourceType } from './types.js';
 import {
   SourceValidationError,
-  extractRepoFromUrl,
   validateHttpUrl,
-  validateRepoId,
   validateRevision,
   validateSafeRelPath,
 } from './urlGuard.js';
@@ -163,19 +162,10 @@ export function normalizeModelCacheKeyInput(input: ModelCacheKeyInput): Normaliz
   if (!rawRepo) throw new CacheValidationError('缓存键计算失败：repoOrUrl 不能为空');
 
   let repoOrUrl: string;
-  if (sourceType === 'huggingface') {
-    repoOrUrl = /^https?:\/\//i.test(rawRepo)
-      ? extractRepoFromUrl(validateHttpUrl(rawRepo, 'HuggingFace 地址'))
-      : validateRepoId(rawRepo.replace(/^\/+|\/+$/g, ''), 'HuggingFace 仓库');
-  } else if (sourceType === 'modelscope') {
-    if (/^https?:\/\//i.test(rawRepo)) {
-      const url = validateHttpUrl(rawRepo, 'ModelScope 地址');
-      const host = url.hostname.toLowerCase();
-      if (host !== 'modelscope.cn' && host !== 'www.modelscope.cn') throw new CacheValidationError('ModelScope 地址域名必须为 modelscope.cn');
-      repoOrUrl = extractRepoFromUrl(url, 'models');
-    } else {
-      repoOrUrl = validateRepoId(rawRepo.replace(/^\/+|\/+$/g, ''), 'ModelScope 仓库');
-    }
+  if (sourceType === 'huggingface' || sourceType === 'modelscope') {
+    const hub = hubLocation(input, sourceType);
+    const filename = hub.filename ?? '';
+    return {sourceType, ...hub, filename, canonical:[sourceType, hub.repoOrUrl, hub.revision, filename].join('|')};
   } else if (sourceType === 'civitai') {
     const idMatch = CIVITAI_ID_RE.exec(rawRepo);
     if (idMatch) {

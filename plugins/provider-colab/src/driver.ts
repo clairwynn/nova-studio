@@ -232,13 +232,16 @@ export class WslColabDriver implements ColabDriver {
   listPendingAllocations(): PendingAllocationRecord[] { return this.provisioner.listPendingAllocations(); }
   reconcilePendingAllocations(accountId?: string): Promise<PendingReconcileReport> { return this.provisioner.reconcilePendingAllocations(accountId); }
   cancelProvision(taskId: string): boolean { return this.provisioner.cancelTask(taskId); }
-
+  async completeStartup(session: ComputeSession, key: string) {
+    this.assertActive(session.accountId);
+    await this.costGuard.completeStartup(session, key);
+    this.overviewCache = null; this.opts.onChanged();
+  }
   async stopConfirmedSession(request: ComputeConfirmedRelease): Promise<void> {
     await this.costGuard.stopConfirmedSession(request);
     this.overviewCache = null;
     this.opts.onChanged();
   }
-
   async stopSession(target: Pick<ComputeSession, 'name' | 'endpoint' | 'accountId'>, reason: 'user' | 'cli' | 'cost_guard' | 'automatic' = 'user'): Promise<void> {
     await this.costGuard.stopSession(target, reason); this.overviewCache = null;
     await this.usage.refreshAll().catch(() => {}); this.opts.onChanged();

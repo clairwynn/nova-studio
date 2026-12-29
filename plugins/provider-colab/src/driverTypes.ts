@@ -62,6 +62,7 @@ export interface ColabDriver {
   reconcilePendingAllocations?(accountId?: string): Promise<PendingReconcileReport>;
   cancelProvision(taskId: string): boolean;
   stopConfirmedSession?(request: ComputeConfirmedRelease): Promise<void>;
+  completeStartup?(session: ComputeSession, idempotencyKey: string): Promise<void>;
   stopSession(
     target: Pick<ComputeSession, 'name' | 'endpoint' | 'accountId'>,
     reason?: 'user' | 'cli' | 'cost_guard' | 'automatic',

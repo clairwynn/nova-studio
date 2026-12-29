@@ -123,6 +123,7 @@ export interface WorkflowQueueItem {
   pipeline?:import('./pipelineSchema.js').Pipeline;
   manualPause?:boolean;
   retryCount?:number;
+  capacityRetries?:number;
   lastCheckpointStep?:number;
   verifiedCheckpoint?:AutoRelayCheckpoint;
   handoff?:import('@stelaxis/plugin-sdk').TrainingHandoff;

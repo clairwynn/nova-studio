@@ -14,11 +14,12 @@ export function ShellFeedback({ connected }: { connected: boolean }) {
     function copy(event: MouseEvent | KeyboardEvent) {
       if (event.defaultPrevented || !(event.target instanceof Element)) return;
       const source = event.target.closest<HTMLElement>('[data-stelaxis-copy]');
-      if (!source || source.closest('input,textarea,[contenteditable=true],[inert]')) return;
+      const control = event.target.closest('button,a,input,select,textarea,[role=button],[contenteditable=true]');
+      if (!source || (control && control !== source) || source.closest('input,textarea,[contenteditable=true],[inert]')) return;
       if (event instanceof KeyboardEvent) {
         if (event.key !== 'Enter' && event.key !== ' ') return;
         if (event.repeat || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
-      } else if (event.button === 1 || window.getSelection()?.toString()) return;
+      } else if (event.button !== 0 || window.getSelection()?.toString()) return;
       const text = source.dataset.stelaxisCopy;
       if (!text || !text.trim()) return;
       event.preventDefault();
@@ -28,11 +29,9 @@ export function ShellFeedback({ connected }: { connected: boolean }) {
       } catch { fail(); }
     }
     document.addEventListener('click', copy);
-    document.addEventListener('contextmenu', copy);
     document.addEventListener('keydown', copy);
     return () => {
       document.removeEventListener('click', copy);
-      document.removeEventListener('contextmenu', copy);
       document.removeEventListener('keydown', copy);
     };
   }, [toast]);

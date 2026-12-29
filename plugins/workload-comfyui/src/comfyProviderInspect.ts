@@ -108,17 +108,17 @@ export function findReusableOverviewSession(
   pending: readonly PendingAllocationSummary[],
 ): ComputeSession | null {
   const target = optTrimmed(reuseSession);
-  if (!target || !overview) return null;
-  if (findBlockingPendingAllocation(pending, { reuseSession: target })) return null;
-  const activeAcc = optTrimmed(overview.activeAccountId);
-  for (const sess of overview.sessions ?? []) {
-    if (sess.status !== 'running' || sess.unmanaged === true) continue;
-    const matchesTarget = sess.name === target || sess.id === target || (sess.endpoint && sess.endpoint === target);
-    if (!matchesTarget) continue;
-    if (activeAcc && sess.accountId && sess.accountId !== activeAcc) continue;
-    return { ...sess, reused: true };
-  }
-  return null;
+  if (!target || !overview?.connected || !overview.canMutate || !overview.sessionsFresh) return null;
+  const owner = optTrimmed(overview.activeAccountId);
+  if (!owner || findBlockingPendingAllocation(pending, { reuseSession: target })) return null;
+  const matches = overview.sessions.filter(s => s.accountId === owner && s.providerId === overview.providerId &&
+    (s.name === target || s.id === target || s.endpoint === target));
+  const session = matches[0];
+  if (matches.length !== 1 || !session || !session.endpoint || !session.startedAt ||
+      session.status !== 'running' || session.unmanaged || session.lockOwner ||
+      findBlockingPendingAllocation(pending, { reuseSession: session.name }) ||
+      findBlockingPendingAllocation(pending, { reuseSession: session.endpoint })) return null;
+  return { ...session };
 }
 
 export function buildLatestRetryableRunSummary(

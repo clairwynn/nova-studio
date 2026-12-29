@@ -45,6 +45,24 @@ if src.stat().st_size!=int(sys.argv[4]) or dest.exists() or dest.is_symlink():ra
 dest.parent.mkdir(parents=True,exist_ok=True)
 if dest.parent.resolve()!=dest.parent:raise ValueError()
 h=hashlib.sha256()
+# When the downloader staged an owned single file, publish that inode without an extra full copy.
+owned = (base.name=="selected-model" and dest.is_relative_to(base.parent/"models") and src.stat().st_nlink==1)
+if owned:
+    before=src.stat()
+    with src.open("rb") as f:
+        for b in iter(lambda:f.read(4194304),b""):h.update(b)
+    if h.hexdigest()!=sys.argv[5] or src.stat().st_mtime_ns!=before.st_mtime_ns:raise ValueError()
+    os.link(src,dest,follow_symlinks=False)
+    if dest.is_symlink() or not os.path.samestat(before,dest.stat()) or dest.stat().st_mtime_ns!=before.st_mtime_ns:
+        raise ValueError()
+    src.unlink()
+    parent=src.parent
+    while parent.is_relative_to(base):
+        try:parent.rmdir()
+        except OSError:break
+        parent=parent.parent
+    print("STELAXIS_SOURCE_VERIFIED:"+h.hexdigest())
+    sys.exit(0)
 fd,name=tempfile.mkstemp(dir=dest.parent)
 tmp=Path(name)
 try:
@@ -55,6 +73,13 @@ try:
         os.fsync(out.fileno())
     if tmp.stat().st_size!=int(sys.argv[4]) or h.hexdigest()!=sys.argv[5]:raise ValueError()
     os.link(tmp,dest)
+    if base.name=="selected-model" and dest.is_relative_to(base.parent/"models"):
+        src.unlink()
+        parent=src.parent
+        while parent.is_relative_to(base):
+            try:parent.rmdir()
+            except OSError:break
+            parent=parent.parent
 finally:tmp.unlink(missing_ok=True)
 print("STELAXIS_SOURCE_VERIFIED:"+h.hexdigest())`;
 

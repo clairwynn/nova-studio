@@ -152,6 +152,7 @@ function makeHealthyOverview(balanceCu: number | null = 20, extra: Partial<Compu
     providerId: 'stelaxis.compute-mock',
     connected: true,
     canMutate: true,
+    sessionsFresh: true,
     activeAccountId: 'acct-a',
     accounts: [{ id: 'acct-a', label: 'A', active: true, balanceCu }],
     sessions: [],
@@ -811,6 +812,38 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
     expect(ghostRig.dispatched).toHaveLength(1);
   });
 
+  it('backs off unknown balances, ignores a refresh echo and wakes immediately on a real compute change', async () => {
+    const rig = createSchedulerRig();
+    let balance:number|null=null;
+    const lookup=vi.fn(async()=>{
+      void rig.scheduler.computeChanged();
+      return makeHealthyOverview(balance);
+    });
+    rig.harness.setComputeProviders([makeComputeProvider(lookup)]);
+    await rig.scheduler.enqueue({ kind: 'train_single', title:'offline', payload:{} });
+    for(let i=0;i<12;i++){rig.advance(5_000);await rig.scheduler.tick();}
+    expect(lookup).toHaveBeenCalledTimes(3);
+    expect(rig.dispatched).toHaveLength(0);
+    balance=20;
+    await rig.scheduler.computeChanged();
+    expect(rig.dispatched).toHaveLength(1);
+  });
+
+  it.each(['HTTP 503', 'HTTP 412', '无可用 GPU'])('requeues %s without tripping the training breaker',async message=>{
+    const rig=createSchedulerRig({failureThreshold:1});
+    const item=await rig.scheduler.enqueue({kind:'train_single',title:'capacity',payload:{}});
+    const run=makeRun('run-1','failed',{metrics:{message}},rig.now());
+    await rig.scheduler.handleRunUpdated(run);
+    const waiting=rig.store.getItem(item.id)!;
+    expect(waiting.status).toBe('waiting_schedule');
+    expect(waiting.scheduleAt).toBeGreaterThan(rig.now());
+    expect(rig.store.getState().circuitBreaker.recentFailures).toHaveLength(0);
+    rig.advance(30_000);
+    await rig.scheduler.tick();
+    expect(rig.dispatched).toHaveLength(2);
+    expect(rig.dispatched[0]!.idempotencyKey).not.toBe(rig.dispatched[1]!.idempotencyKey);
+  });
+
   it('blocks blind dispatch when balance is unknown/stale/overview fails and degrades cleanly when providers absent', async () => {
     const rig = createSchedulerRig({ maxTotalCuBudget: 50, minBalanceCu: 5 });
     // Null balanceCu blocks dispatch
@@ -860,16 +893,29 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
     expect(rig.dispatched).toHaveLength(1);
   });
 
+  it('will not switch using a stale session list or spend the balance floor', async () => {
+    const rig = createSchedulerRig({minBalanceCu:5});
+    const switchAccount = vi.fn(async () => ({ok:true,message:'ok'}));
+    rig.harness.setComputeProviders([makeComputeProvider(async () => makeHealthyOverview(5,{
+      sessionsFresh:false, accounts:[{id:'acct-a',label:'A',active:true,balanceCu:5},
+        {id:'acct-b',label:'B',active:false,balanceCu:50}],
+    }), switchAccount)]);
+    const item=await rig.scheduler.enqueue({kind:'train_single',title:'hold',payload:{},autoSwitchAccountOnLowCu:true});
+    expect(switchAccount).not.toHaveBeenCalled();
+    expect(rig.store.getItem(item.id)?.blockedReason).toContain('会话状态未核实');
+    expect(rig.dispatched).toHaveLength(0);
+  });
+
   it('switches account on low balance when enabled and respects scheduleAt ordering', async () => {
     const switchedTo: string[] = [];
     let activeAccountId = 'acct-low';
     const rig = createSchedulerRig({ maxTotalCuBudget: 50, minBalanceCu: 10 });
     rig.harness.setComputeProviders([makeComputeProvider(
       async () => ({
-        providerId: 'stelaxis.compute-mock', connected: true, canMutate: true, activeAccountId,
+        providerId: 'stelaxis.compute-mock', connected: true, canMutate: true, sessionsFresh: true, activeAccountId,
         accounts: [
-          { id: 'acct-low', label: 'Low', active: true, balanceCu: 2 },
-          { id: 'acct-rich', label: 'Rich', active: false, balanceCu: 40 },
+          { id: 'acct-low', label: 'Low', active: activeAccountId === 'acct-low', balanceCu: 2 },
+          { id: 'acct-rich', label: 'Rich', active: activeAccountId === 'acct-rich', balanceCu: 40 },
         ],
         sessions: [], forwards: [], totalBalanceCu: 42,
       }),
@@ -915,7 +961,7 @@ describe('WorkflowScheduler: CU budget, relays, 5-min breaker, cancel, idempoten
     expect(switchFn).toHaveBeenCalledTimes(1);
     expect(rig.dispatched).toHaveLength(0);
     active = 'acct-rich';
-    await Promise.all([rig.scheduler.tick(), rig.scheduler.tick()]);
+    await Promise.all([rig.scheduler.computeChanged(), rig.scheduler.tick()]);
     expect(rig.dispatched.map(({ accountId }) => accountId)).toEqual(['acct-rich']);
     expect(switchFn).toHaveBeenCalledTimes(1);
 

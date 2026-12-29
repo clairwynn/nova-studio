@@ -1,6 +1,6 @@
 import type { ModelAssetSource, PluginContext, PluginHttpResponse } from '@stelaxis/plugin-sdk';
 import { archiveArtifacts } from './artifactArchiver.js';
-import {CacheKeySchema,computeModelCacheKey,verifyCacheEntry} from './cacheIndex.js';
+import {CacheKeySchema,computeModelCacheKey} from './cacheIndex.js';
 import {assertUnused,type CacheOps} from './cacheOperations.js';
 import { ModelLibraryError, toModelAssetSource } from './modelLibrary.js';
 import { buildStorageFavorite } from './favoriteIdentity.js';
@@ -66,15 +66,13 @@ export function registerStorageRoutes(
         query: req.query.q?.trim() || undefined,
       });
       const storage=readStorageSettings(ctx),endpoint=storage.hfEndpoint;
-      const cloud=storage.cacheMode==='remote_drive'&&!storage.localCacheVolumeDir?
-        await cache.status(req.signal).catch(()=>null):null;
-      const available=new Set(cloud?.entries.filter(item=>item.valid).map(e=>e.sourceKey??e.key));
+      const inventory=new Map(cache.inventory().filter(item=>item.valid).map(item=>[item.sourceKey??item.key,item]));
       const listed = sources.map((entry) => {
         const favorite = buildStorageFavorite(entry, toModelAssetSource(entry), endpoint);
-        const local=storage.localCacheVolumeDir;
-        const place=local&&favorite&&verifyCacheEntry(local,computeModelCacheKey(entry),{expectedSha256:entry.sha256,
-          verifySha256:true}).valid?'本机':favorite&&available.has(computeModelCacheKey(entry))?'云盘':'仅链接';
-        return favorite ? { ...entry, identity: favorite.identity,place } : { ...entry, repoOrUrl: '请重新核对模型源地址',place };
+        const cached=favorite&&inventory.get(computeModelCacheKey(favorite.asset));
+        const present=cached&&(!entry.sha256||entry.sha256.toLowerCase()===cached.sha256);
+        const place=!present?'仅链接':storage.localCacheVolumeDir?'本机':storage.cacheMode==='remote_drive'?'云盘':'会话临时盘';
+        return favorite ? { ...entry, revision:favorite.asset.revision,filename:favorite.asset.filename,identity: favorite.identity,place } : { ...entry, repoOrUrl: '请重新核对模型源地址',place };
       });
       return { status: 200, body: { ok: true, sources: listed, status: await buildSourceProviderStatus(ctx) } };
     },
@@ -157,10 +155,11 @@ export function registerStorageRoutes(
         const msg = sanitizeSecretText(err instanceof Error ? err.message : String(err), [d.token]);
         return { status: 400, body: { ok: false, error: msg, detail: msg } };
       }
-      const token = d.token ?? (source?.requiresAuth === false ? undefined : pickTokenForSource(sourceType!, ctx, settings));
+      const requiresAuth=source?.requiresAuth??d.requiresAuth??Boolean(d.token);
+      const token = requiresAuth ? d.token ?? pickTokenForSource(sourceType!,ctx,settings) : undefined;
       const res = await checkSourceAccess({
         sourceType: sourceType!, repoOrUrl: repoOrUrl!, revision, filename, token,
-        role: source?.role, requiresAuth: source?.requiresAuth, signal: req.signal,
+        role: source?.role, requiresAuth, signal: req.signal,
         hfEndpoint: settings.hfEndpoint, preferMirror: d.preferMirror,
       });
       return { status: 200, body: res };

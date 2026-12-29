@@ -1,6 +1,6 @@
 import path from 'node:path';
 import {
-  computeSessionKey, isTerminalRunStatus, type ComputeSession, type PluginContext, type RunRecord,
+  computeSessionKey, isTerminalRunStatus, rollbackStartup, type ComputeSession, type PluginContext, type RunRecord,
 } from '@stelaxis/plugin-sdk';
 import { resolveIsolatedLocalOutputDir } from '../trainReattach.js';
 import { executeDeliveryTransaction } from '../delivery.js';
@@ -52,7 +52,7 @@ export function follow(ctx: PluginContext, active: Active, ctrl: ActiveRunContro
       await closeMeter(ctx,run,ctrl.provider).catch(()=>undefined);
     }
     if (ctrl.pluginDisposing) return;
-    const message = ctrl.cancelled ? '训练已停止，原会话保留' : safeMessage(ctx, e);
+    const message = ctrl.cancelled ? '训练已停止' : safeMessage(ctx, e);
     ctx.runs.appendLog(id, ctrl.cancelled ? 'warn' : 'error', message);
     let lost = false;
     if (e instanceof ConnectionLost && run.session && ctrl.provider && !ctrl.cancelled) {
@@ -127,18 +127,28 @@ export async function execute(ctx: PluginContext, ctrl: ActiveRunControl, payloa
       reuseSession: target.reuse?.id, launchPending: false },
     metrics: { message: '正在核对算力会话', telemetry: undefined, diagnostics: undefined, failureKind: undefined,
       relayEligible: false, controls: [] } });
-  const session = original ?? await allocate(ctx, id, target, signal);
-  signal.throwIfAborted();
-  lock(ctx, checkedRun(ctx, id), session);
-  ctx.runs.updateRun(id, { session, config: openMeter(checkedRun(ctx,id),session,target.reuse), metrics:{estimatedRunCu:undefined} });
-  ctrl.session = session;
-  ctrl.provider = provider;
-  ctrl.engine = engine;
-  ctrl.remoteRunDir = remote.remoteRunDir;
-  ctrl.remoteOutputDir = remote.remoteOutputDir;
-  const input = job.resume?.mode === 'initWeightsPath' && job.resume.files[0];
-  if (input) ctrl.resumeInputFingerprint = { size: input.size, sha256: input.sha256, baseName: 'init.safetensors' };
-  await launch({ ctx, id, ctrl, job, session, remote });
+  const key = id + '-' + attempt;
+  const session = original ?? await allocate(ctx, id, target, signal, key);
+  try {
+    signal.throwIfAborted();
+    lock(ctx, checkedRun(ctx, id), session);
+    ctx.runs.updateRun(id, { session, config: openMeter(checkedRun(ctx,id),session,target.reuse), metrics:{estimatedRunCu:undefined} });
+    ctrl.session = session;
+    ctrl.provider = provider;
+    ctrl.engine = engine;
+    ctrl.remoteRunDir = remote.remoteRunDir;
+    ctrl.remoteOutputDir = remote.remoteOutputDir;
+    const input = job.resume?.mode === 'initWeightsPath' && job.resume.files[0];
+    if (input) ctrl.resumeInputFingerprint = { size: input.size, sha256: input.sha256, baseName: 'init.safetensors' };
+    await launch({ ctx, id, ctrl, job, session, remote }, original ? undefined : key);
+  } catch (error) {
+    const run = ctx.runs.getRun(id);
+    if (!original && run && run.config.launchPending === false && run.status !== 'running') {
+      await rollbackStartup(ctx, { runId: id, provider, session, accountId: target.accountId,
+        hardware: target.hardware, requestedReuse: !!target.reuse });
+    }
+    throw error;
+  }
   await finish({ ctx, id, ctrl, session, provider, remote, engine, script: plan.mode === 'script' }, outputRoot);
 }
 

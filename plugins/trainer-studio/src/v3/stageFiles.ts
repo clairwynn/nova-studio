@@ -107,7 +107,7 @@ export async function stageInputs(stage: Stage, beforeUpload?: () => Promise<voi
   const resume = job.resume;
   const inputs = resume?.files.map(f => ({ localPath: f.path, sha256: f.sha256, bytes: f.size,
     target: root + '/resume/' + (resume.mode === 'resumeStatePath' ? path.basename(f.path) : 'init.safetensors') })) ?? [];
-  const bytes = [...assets, ...inputs, ...job.sources].reduce((sum, f) => sum + f.bytes, job.favorite?.bytes??0);
+  const bytes = [...assets, ...inputs, ...job.sources].reduce((sum, f) => sum + f.bytes, 0);
   const disk = await checkRemoteDiskPreflight({ provider, session, remoteDir: '/content', signal, assets: [{ approxBytes: bytes }] });
   if (!disk.ok || disk.code === 'REMOTE_DISK_CHECK_FAILED') throw new Error(disk.detail);
   await mountDriveIfNeeded({ ctx, run, ctrl, provider, effectiveUseDrive: job.useDrive, driveSubdir: job.driveSubdir }, session, []);

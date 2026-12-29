@@ -124,7 +124,7 @@ export const SpotlightModal: React.FC<{
 
   if (!open) return null;
   return renderOverlayPortal(
-    <div data-stelaxis-overlay className="fixed inset-0 z-[80] flex items-start justify-center pt-[12vh] px-3 bg-[var(--stelaxis-overlay-scrim)] backdrop-blur-sm"
+    <div data-stelaxis-overlay className="stelaxis-overlay fixed inset-0 flex items-start justify-center pt-[12vh] px-3"
       onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div ref={dialogRef} tabIndex={-1} role="dialog" aria-modal aria-label="命令面板"
         style={{ background: 'var(--stelaxis-surface-elevated)', border: '1px solid var(--stelaxis-border)', boxShadow: 'var(--stelaxis-shadow-md)' }}

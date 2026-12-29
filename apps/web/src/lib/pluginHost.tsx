@@ -9,7 +9,7 @@ import {
   ChevronRight, ChevronDown, Clock, HardDrive, Shield, ShieldCheck, Zap, Copy,
   RotateCcw, RotateCw, Eye, FileCode, Image, Images, Pause, ArrowRight, ArrowLeft,
   Info, Key, Link2, CheckCircle2, XCircle, Loader2, Activity, Globe, Wrench,
-  Monitor, Flame, LayoutGrid, Save, Sun, Moon, Server, Package,
+  Monitor, Flame, SlidersHorizontal, LayoutGrid, Save, Sun, Moon, Server, Package,
 } from 'lucide-react';
 import type {
   PluginClientHandoff, PluginClientHost, PluginClientModule, PluginDescriptor, PluginSlotProps,
@@ -24,7 +24,7 @@ export const HOST_ICONS = {
   ChevronRight, ChevronDown, Clock, HardDrive, Shield, ShieldCheck, Zap, Copy,
   RotateCcw, RotateCw, Eye, FileCode, Image, Images, Pause, ArrowRight, ArrowLeft,
   Info, Key, Link2, CheckCircle2, XCircle, Loader2, Activity, Globe, Wrench,
-  Monitor, Flame, LayoutGrid, Save, Sun, Moon, Server, Package,
+  Monitor, Flame, SlidersHorizontal, LayoutGrid, Save, Sun, Moon, Server, Package,
 };
 
 declare global {

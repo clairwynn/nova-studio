@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { ArrowRight, Flame, RefreshCw, Sparkles, Images } from 'lucide-react';
+import { ArrowRight, SlidersHorizontal, RefreshCw, Sparkles, Images } from 'lucide-react';
 import type {
   PluginDescriptor, PluginGroup, PluginGroupSummary, RunEventRecord, RunRecord, SidebarNavItem,
 } from '@stelaxis/plugin-sdk';
@@ -139,7 +139,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     navPath:dataNav?.path ?? null, fallbackPath:'/plugins?group=training', lastError:datasets?.lastError,
   };
   const te = (cap?.trainingEngines ?? []).filter((engine) => !retiredIds.has(engine.id));
-  const businessData = business.isError || business.isFetching ? undefined : business.data;
+  const businessData = hasBusiness ? business.data : undefined;
   const balance = metricValue(businessData?.balanceCu);
   const cache = metricValue(businessData?.cachedBytes);
   const queue = metricValue(businessData?.queuedCount);
@@ -167,6 +167,12 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
   return (
     <div className="max-w-6xl min-w-0 mx-auto p-4 space-y-4">
+      {hasBusiness && business.isError && (
+        <p role="status" className="text-xs text-[var(--stelaxis-amber)]">
+          {businessData ? '刷新失败，正在显示上次记录' : '暂时无法读取算力、缓存和队列'}
+          <button className="ml-2 underline" onClick={() => void business.refetch()}>重新加载</button>
+        </p>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-xl font-semibold">总控台</h1>
         <Button size="sm" onClick={refresh}><RefreshCw className="w-4 h-4" />刷新</Button>
@@ -185,7 +191,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           {[tracks[0]!, library, tracks[1]!].map((track) => {
             const [dot, badge, label, cta] = TRACK_UI[pSt || track.status];
             const isTrain = track.id === 'training';
-            const Icon = isTrain ? Flame : track.id === 'dataset' ? Images : Sparkles;
+            const Icon = isTrain ? SlidersHorizontal : track.id === 'dataset' ? Images : Sparkles;
             const ready = !pSt && track.available && Boolean(track.navPath);
             const pending = ready && track.id !== 'dataset' && hasCompute && balance === null;
             const rawSub = pending ? '云端可用额度待确认' : pSt > 1 ? (pluginsError || FAIL) : pSt ? LOAD : ready ? stText(cSt, track.subtitle) : (track.lastError || track.subtitle);

@@ -38,6 +38,7 @@ if root.is_dir() and root.resolve()==root:
         except (ValueError,OSError): d={}
         meta=dict(key=p.name,name=str(d.get('name') or d.get('filename') or p.name)[:320],size=0,valid=False,
                   signature=digest(marker),updated=int(marker.stat().st_mtime*1000),count=0,source=str(d.get('repoOrUrl',''))[:1024])
+        meta.update(sourceType=d.get('sourceType'),revision=d.get('revision'),filename=d.get('filename'),sha256=d.get('sha256'),mode=d.get('mode'))
         ok=d.get('version')==1 and d.get('cacheKey')==p.name
         files=d.get('files',[])
         if not isinstance(files,list): files=[]
@@ -50,7 +51,8 @@ if root.is_dir() and root.resolve()==root:
                 known.add(item)
                 meta['count']+=1
                 meta['size']+=item.stat().st_size
-                if item.stat().st_size!=row['bytes'] or digest(item)!=row['sha256']:ok=False
+                if item.stat().st_size!=row['bytes'] or not re.fullmatch("[a-f0-9]{64}",row["sha256"]):ok=False
+                elif remove and digest(item)!=row['sha256']:ok=False
             except (OSError,ValueError,KeyError,TypeError):ok=False
         meta['valid']=ok and bool(files) and meta['size']==d.get('bytes')
         if remove:
@@ -64,10 +66,24 @@ if root.is_dir() and root.resolve()==root:
 print("STELAXIS_CACHE:"+json.dumps(output,separators=(",",":")))
 `;
 const schema=z.array(z.object({key:z.string().regex(/^[a-f0-9]{64}$/),name:z.string(),source:z.string(),signature:z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  sourceType:z.enum(['huggingface','modelscope','civitai','direct_url']).catch('direct_url'),
+  revision:z.string().max(128).catch(''),filename:z.string().max(512).catch(''),
+  sha256:z.string().regex(/^[a-f0-9]{64}$/).nullish().catch(undefined),mode:z.enum(['file','repo']).catch('file'),
   size:z.number().nonnegative(),updated:z.number(),count:z.number().int().nonnegative(),valid:z.boolean()})).max(4096);
 type Binding={session:ComputeSession;provider:ComputeProvider;root:string;key:string};
 export function cacheOperations(ctx:PluginContext,library:ModelLibrary,transfers?:Pick<Transfers,'list'|'clean'>){
   const bindings=new Map<string,Binding>();
+  let latest:{root:string;until:number;entries:CacheEntryItem[]}|undefined;
+  const invalidate=()=>{latest=undefined;};
+  ctx.events.on?.('storage.cache.changed',invalidate);
+  ctx.events.on?.('compute.changed',invalidate);
+  ctx.events.on?.('settings.changed',invalidate);
+  function inventory(){
+    const config=readStorageSettings(ctx);
+    if(config.localCacheVolumeDir)return buildCacheStatusResponse(ctx).entries;
+    const root=config.cacheMode==='remote_drive'?config.remoteCacheDir:fastCache;
+    return latest?.root===root&&latest.until>Date.now()?latest.entries:[];
+  }
   async function remote(provider:ComputeProvider,session:ComputeSession,root:string,signal?:AbortSignal,key?:string,onlyBad=false,signature?:string){
     const data=Buffer.from(JSON.stringify({root,key,onlyBad,signature})).toString('base64');
     const result=await provider.exec(session,"python3 -I -B - "+data+" <<'STELAXIS_CACHE_SCAN'\n"+script+"\nSTELAXIS_CACHE_SCAN",
@@ -78,12 +94,8 @@ export function cacheOperations(ctx:PluginContext,library:ModelLibrary,transfers
   }
   async function status(signal?:AbortSignal):Promise<CacheStatusResponse>{
     const config=readStorageSettings(ctx);
-    const fallback=buildCacheStatusResponse(ctx);
-    if(config.cacheMode==='local'||config.localCacheVolumeDir){
-      const dir=config.localCacheVolumeDir;
-      const all=inspectCacheVolume(dir,{includeInvalid:true});
-      return {...fallback,enabled:true,cacheDir:dir,entries:all.entries};
-    }
+    const fallback=buildCacheStatusResponse(ctx,true);
+    if(config.localCacheVolumeDir)return {...fallback,enabled:true};
     const root=config.cacheMode==='remote_drive'?validateRemoteCacheDir(config.remoteCacheDir):fastCache;
     const entries:CacheEntryItem[]=[],next=new Map<string,Binding>();
     const errors:string[]=[];
@@ -100,13 +112,15 @@ export function cacheOperations(ctx:PluginContext,library:ModelLibrary,transfers
             next.set(key,{provider,session,root,key:e.key});
             entries.push({key,sourceKey:e.key,name:sanitizeSecretText(e.name),repoOrUrl:sanitizeSecretText(e.source),
               location:session.name+' · '+root+'/models/'+e.key,updatedAt:e.updated,sizeBytes:e.size,totalBytes:e.size,
-              revision:'',filename:'',mode:e.count>1?'repo':'file',fileCount:e.count,valid:e.valid,sourceType:'direct_url'});
+              revision:e.revision,filename:e.filename,mode:e.mode,fileCount:e.count,valid:e.valid,sourceType:e.sourceType,
+              sha256:e.sha256??undefined});
           }
         }
       }catch{signal?.throwIfAborted();errors.push(provider.displayName);}
     }
     if(errors.length)throw new Error('部分缓存无法核实 · '+errors.join('、'));
     bindings.clear();for(const [id,b] of next)bindings.set(id,b);
+    latest={root,entries,until:Date.now()+60000};
     return {...fallback,cacheDir:root,mounted:available,enabled:true,entries,entryCount:entries.length,
       invalidCount:entries.filter(e=>!e.valid).length,totalBytes:entries.reduce((n,e)=>n+e.sizeBytes,0)};
   }
@@ -178,6 +192,6 @@ export function cacheOperations(ctx:PluginContext,library:ModelLibrary,transfers
       return gone;
     });
   }
-  return {status,evict,forSession,evictForSession};
+  return {status,evict,forSession,evictForSession,inventory};
 }
 export type CacheOps=ReturnType<typeof cacheOperations>;

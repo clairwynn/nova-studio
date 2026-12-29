@@ -32,7 +32,12 @@ function rig(){
       else throw new Error('unexpected deploy or network');
       return {ok:true,stdout:'STELAXIS_COMFY:'+JSON.stringify(result),stderr:'',exitCode:0};
     },
-    acquire:async()=>{state.acquired++;return sessions[0]!;},release:async()=>{state.released++;},extend:async()=>({ok:true}),
+    acquire:async(req:{reuseSession?:string;expectedAccountId?:string})=>{
+      expect(req.expectedAccountId).toBe('owner');
+      const selected=sessions.find(s=>s.name===req.reuseSession);
+      if(!selected)throw new Error('unexpected new allocation');
+      state.acquired++;return {...selected,reused:true};
+    },release:async()=>{state.released++;},extend:async()=>({ok:true}),
     openPortForward:async(s:ComputeSession,r:number,p:number)=>{
       const f={sessionName:s.name,localPort:p,remotePort:r,url:'http://127.0.0.1:'+p};
       forwards.push(f);state.opened++;return f;
@@ -73,7 +78,7 @@ function rig(){
       throw new Error('invalid test directory');
     fs.rmSync(root,{recursive:true,force:true,maxRetries:4});
   });
-  const launch=(name:string)=>fleet.launch({reuseSession:name,localPort:8188,hardware:'L4'},new AbortController().signal);
+  const launch=(name:string)=>fleet.launch({reuseSession:name,localPort:8188,hardware:name==='first'?'G4':'L4'},new AbortController().signal);
   return {state,log,records,sessions,forwards,fleet,locks,account,launch,info};
 }
 describe('V3 instance ownership with a fake compute port',()=>{
@@ -92,7 +97,8 @@ describe('V3 instance ownership with a fake compute port',()=>{
     expect(h.state.opened).toBe(3);
     expect(h.state.closed).toEqual([]);
     expect(h.forwards.find(f=>f.sessionName==='second')?.localPort).toBe(8190);
-    expect(h.state.acquired+h.state.released).toBe(0);
+    expect(h.state.acquired).toBe(2);
+    expect(h.state.released).toBe(0);
     expect(h.log.some(line=>line.includes('install')||line.includes('kill'))).toBe(false);
     await h.fleet.stop(b.run.id,'disconnect');
     expect(h.state.closed).toEqual([8190]);expect(h.locks.size).toBe(1);

@@ -1,5 +1,6 @@
 export * from './manifest.js';
 export * from './compute.js';
+export * from './startupAllocation.js';
 export * from './training.js';
 export * from './trainingDiagnostics.js';
 export * from './dataset.js';

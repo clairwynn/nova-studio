@@ -86,6 +86,7 @@ export const CheckAccessRequestSchema = z
     revision: emptyToUndefined(z.string().trim().min(1).max(128).optional()),
     filename: emptyToUndefined(z.string().trim().min(1).max(512).optional()),
     preferMirror: z.boolean().optional(),
+    requiresAuth: z.boolean().optional(),
     token: emptyToUndefined(z.string().max(512).optional()),
   })
   .superRefine((data, ctx) => {
@@ -158,7 +159,7 @@ export interface SourceProviderStatus {
   trainFavoritesAvailable?: boolean;
   remoteCacheEnabled?: boolean; remoteCacheWriteBack?: boolean;
 }
-export type ListedModelSource = ModelSourceEntry & { identity?: string;place?:'仅链接'|'本机'|'云盘' };
+export type ListedModelSource = ModelSourceEntry & { identity?: string;place?:'仅链接'|'本机'|'云盘'|'会话临时盘' };
 export interface ListSourcesResponse { ok: true; sources: ListedModelSource[]; status: SourceProviderStatus; }
 export interface CreateSourceResponse { ok: true; source: ModelSourceEntry; }
 export interface DeleteSourceResponse { ok: true; id: string; }

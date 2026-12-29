@@ -4,9 +4,18 @@
 @tailwind utilities;
 
 .stelaxis-toast-rail {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
-  max-height: min(8rem, 22dvh);
-  overflow-y: auto;
+  z-index: var(--stelaxis-z-toast);
+  width: min(360px, calc(100vw - 2rem));
+  max-height: calc(100dvh - 4rem);
+  grid-auto-rows: max-content;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+}
+.stelaxis-toast-card {
+  background: var(--stelaxis-surface-elevated);
+  border: 1px solid var(--stelaxis-border);
+  box-shadow: var(--stelaxis-shadow-md);
 }
 
 [data-stelaxis-copy] {

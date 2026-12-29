@@ -360,7 +360,7 @@ function createSettingsHarness(options: HarnessOptions) {
     if (id === 'lucide-react') return iconStub;
     if (id === '@stelaxis/ui') return stelaxisUi;
     if (id === '../lib/api.js') return { apiFetch };
-    if (id === '../lib/desktopBridge.js') return { pickDirectory: async () => null, pickFile: async () => null };
+    if (id === '../lib/desktopBridge.js') return { isTauriDesktop: () => false, backgroundNotificationsEnabled: () => false, pickDirectory: async () => null, pickFile: async () => null };
     if (id === '../lib/theme.js') return { useTheme: () => ({ setMode: () => {} }) };
     if (id === '../lib/toast.js') {
       return {

@@ -25,7 +25,13 @@ export function applyItemAction(store:WorkflowQueueStore,id:string,action:ItemAc
       return;
     }
     if(action==='retry'){
+      if(item.blockedReason&&['waiting_schedule','queued','relay_pending'].includes(item.status)){
+        if(item.capacityRetries)item.scheduleAt=null;
+        delete item.capacityRetries;
+        queued(item,state,now);item.updatedAt=now;return;
+      }
       if(!['failed','cancelled'].includes(item.status))throw new Error('只能重试失败或取消的任务');
+      delete item.capacityRetries;
       item.retryCount=(item.retryCount??0)+1;
       item.relayCount=0;item.relayCheckpoint=null;
       item.userCancelled=false;item.cancelRequested=false;delete item.cancelRequestStatus;

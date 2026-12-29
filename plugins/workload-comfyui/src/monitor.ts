@@ -8,6 +8,7 @@ import {sameSession,checkedForward} from './sessionIdentity.js';
 export {sameSession,protectedSession,checkedForward} from './sessionIdentity.js';
 
 export const delays=[1000,2000,5000,10000];
+const wsDelays=[1000,2000,5000,15000,30000];
 type State={connected:boolean;attempts:number;vram:number|null;available:number|null;
   spend:number|null;lastError?:string;lost:boolean;port:number};
 type Options={probeLocal?:(port:number)=>Promise<boolean>;isPortOccupied?:PortOccupiedChecker;
@@ -17,6 +18,8 @@ export function monitor(ctx:PluginContext,runId:string,io:Channel,port:number,ba
   const {provider,session,signal}=io;
   const probe=opts.probeLocal??defaultProbeComfyLocal,occupied=opts.isPortOccupied??isLocalPortOccupied;
   let timer:ReturnType<typeof setTimeout>|undefined,socket:WebSocket|undefined;
+  let wsRetry:ReturnType<typeof setTimeout>|undefined,wsTimeout:ReturnType<typeof setTimeout>|undefined;
+  let wsAttempts=0;
   let disposed=false,current:Promise<void>|undefined,activeScan:Promise<void>|undefined;
   const live=()=>!disposed&&!signal.aborted&&!state.lost;
   const notify=()=>{if(!disposed)ctx.events.emit({type:'comfyui.instance.changed',runId});};
@@ -27,10 +30,29 @@ export function monitor(ctx:PluginContext,runId:string,io:Channel,port:number,ba
         .finally(()=>{activeScan=undefined;});
     }
   }
+  // The local event stream can be unavailable while HTTP is healthy. Reconnect it alone.
+  function retryEvents(){
+    if(!live()||wsRetry||opts.noBackground||!state.connected)return;
+    const delay=wsDelays[Math.min(wsAttempts++,wsDelays.length-1)]!;
+    wsRetry=setTimeout(()=>{wsRetry=undefined;openEvents();},Math.round(delay*(1+Math.random()*.2)));
+    wsRetry.unref();
+  }
   function openEvents(){
-    if(opts.noBackground||socket||!live())return;
-    const channel=new WebSocket('ws://127.0.0.1:'+state.port+'/ws');
+    if(opts.noBackground||socket||wsRetry||!live()||!state.connected)return;
+    let channel:WebSocket;
+    try{channel=new WebSocket('ws://127.0.0.1:'+state.port+'/ws');}
+    catch{retryEvents();return;}
     socket=channel;
+    let opened:number|undefined;
+    const dropped=()=>{
+      if(socket!==channel)return;
+      if(opened!==undefined&&Date.now()-opened>=30000)wsAttempts=0;
+      closeEvents();
+      retryEvents();
+    };
+    wsTimeout=setTimeout(dropped,15000);
+    wsTimeout.unref();
+    channel.onopen=()=>{if(channel===socket){opened=Date.now();clearTimeout(wsTimeout);}};
     channel.onmessage=event=>{
       if(!live()||typeof event.data!=='string')return;
       try{
@@ -48,12 +70,14 @@ export function monitor(ctx:PluginContext,runId:string,io:Channel,port:number,ba
         }
       }catch{ /* Non-product messages cannot trigger file writes. */ }
     };
-    channel.onerror=()=>channel.close();
-    channel.onclose=()=>{if(socket===channel){socket=undefined;if(live())arm(1000);}};
+    channel.onerror=dropped;
+    channel.onclose=dropped;
   }
   function closeEvents(){
+    clearTimeout(wsRetry);wsRetry=undefined;
+    clearTimeout(wsTimeout);wsTimeout=undefined;
     const s=socket;socket=undefined;
-    if(s){s.onclose=null;s.onmessage=null;s.onerror=null;s.close();}
+    if(s){s.onopen=null;s.onclose=null;s.onmessage=null;s.onerror=null;if(s.readyState<2)s.close();}
   }
   async function check(){
     if(!live())return;
@@ -79,12 +103,18 @@ export function monitor(ctx:PluginContext,runId:string,io:Channel,port:number,ba
           .filter(f=>f!==forward).map(f=>f.localPort))});
         if(!next||!live())throw new Error('没有可用端口');
         const reopened=await provider.openPortForward(found,8188,next,'/system_stats');
-        const url=checkedForward(reopened,found,next);
-        if(!live()){await provider.closePortForward(next);return;}
-        state.port=next;
-        if(!await probe(next))throw new Error('等待隧道响应');
-        if(!live())return;
-        ctx.runs.updateRun(runId,{metrics:{localPort:next,forwardUrl:url,message:'本机隧道已恢复'}});
+        let adopted=false;
+        try{
+          const url=checkedForward(reopened,found,next);
+          if(!live())return;
+          if(!await probe(next))throw new Error('等待隧道响应');
+          if(!live())return;
+          ctx.runs.updateRun(runId,{metrics:{localPort:next,forwardUrl:url,message:'本机隧道已恢复'}});
+          state.port=next;
+          adopted=true;
+        }finally{
+          if(!adopted)await provider.closePortForward(next).catch(()=>{});
+        }
       }else checkedForward(forward,found,state.port);
       if(!live())return;
       state.connected=true;state.attempts=0;state.lastError=undefined;openEvents();
@@ -101,7 +131,7 @@ export function monitor(ctx:PluginContext,runId:string,io:Channel,port:number,ba
     }finally{
       if(live()){
         notify();
-        arm(state.connected?30000:delays[Math.min(Math.max(0,state.attempts-1),3)]!);
+        arm(state.connected?30000:delays[Math.min(Math.max(0,state.attempts-1),delays.length-1)]!);
       }
     }
   }

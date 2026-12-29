@@ -1,4 +1,4 @@
-import {computeSessionKey,type AcquireGpuRequest,type PluginContext,type ComputeSession,type ComputeProvider,type ComputeOverview} from '@stelaxis/plugin-sdk';
+import {computeSessionKey,sameComputeSession,rollbackStartup,type AcquireGpuRequest,type PluginContext,type ComputeSession,type ComputeProvider,type ComputeOverview} from '@stelaxis/plugin-sdk';
 import {buildInstallScript,mountDriveInteractive} from './comfyScripts.js';
 import type {ComfyPreset,ComfyLaunchRequest} from './comfyPresets.js';
 import {toDriveOutDir,type ComfyControl} from './comfyLifecycleOps.js';
@@ -55,39 +55,45 @@ export async function prepareEnvironment(ctx:PluginContext,io:Channel,runId:stri
 
 import {findBlockingPendingAllocation,findReusableOverviewSession,readProviderPendingAllocations} from './comfyProviderInspect.js';
 import {ensureLinksActive,refreshFavoriteSelection,type PreparedComfyLinks} from './comfySelections.js';
-type AcquireReqWithIdem=AcquireGpuRequest&{idempotencyKey:string};
 export async function acquireForDeploy(ctx:PluginContext,provider:ComputeProvider,runId:string,req:ComfyLaunchRequest,
   ctrl:ComfyControl,links:PreparedComfyLinks,verifyManualAssets:()=>void,ovBefore:ComputeOverview|null,
   effectiveIdempotencyKey:string,isDeployStale:()=>boolean,hooks?:Lifecycle){
   const checkAborted=()=>{if(isDeployStale())throw new Error('已取消');};
-  let session:ComputeSession;
-  if(hooks&&(!ovBefore||balance(ovBefore)!==hooks.accountId))throw new Error('算力账号已切换，请重新核对');
-  const pendingBefore = await readProviderPendingAllocations(provider, ovBefore);
   if (links.favorite) links.favorite = await refreshFavoriteSelection(ctx, links.favorite);
   checkAborted(); verifyManualAssets(); ensureLinksActive(ctx, links);
-  const directReuse = findReusableOverviewSession(ovBefore, req.reuseSession, pendingBefore);
-  if (directReuse) {
-    session = directReuse;
-    ctx.runs.appendLog(runId, 'info', `[抢卡] 直接复用现有云端会话 ${session.name}（${session.gpuName || session.hardware}）`);
-    ctx.runs.updateRun(runId, { metrics: { message: `已复用云端会话 ${session.name}` } });
-  } else {
-    const blockingPending = findBlockingPendingAllocation(pendingBefore, { idempotencyKey: effectiveIdempotencyKey, reuseSession: req.reuseSession });
-    if (blockingPending) {
-      throw new Error(`存在待核清的挂起开卡记录（请求键 ${blockingPending.idempotencyKey ?? effectiveIdempotencyKey}，会话 ${blockingPending.sessionName}）；未核清前禁止另开新卡，请先刷新核对`);
-    }
-    if (req.reuseSession && req.requireVisibleSession) throw new Error('已选复用会话不可用，请重新选择');
-    const acquireReq: AcquireReqWithIdem = {
-      ...(hooks?{expectedAccountId:hooks.accountId}:{}),hardware: req.hardware, reuseSession: req.reuseSession || undefined,
-      autoRetry: true, retryIntervalSec: 15, maxAttempts: 20, labelPrefix: 'stelaxis-comfy',
-      maxRuntimeSec: req.autoStopMin ? req.autoStopMin * 60 : undefined, idempotencyKey: effectiveIdempotencyKey,
-    };
-    session = await provider.acquire(acquireReq, (ev) => {
-      if (isDeployStale()) return;
-      ctx.runs.appendLog(runId, 'info', `[抢卡] ${ev.message}`);
-      ctx.runs.updateRun(runId, { metrics: { message: ev.message } });
-    }, ctrl.abort.signal);
+  // The preview may be minutes old. Resolve identity again while holding the global grab lock.
+  const overview = await provider.getOverview({bypassCache:true});
+  const bound = !!(hooks || provider.supportsAccountBoundAcquire || overview.activeAccountId);
+  const account = bound ? balance(overview) : undefined;
+  if (!overview.connected || !overview.canMutate || (bound && (!overview.sessionsFresh ||
+      account !== (hooks?.accountId ?? ovBefore?.activeAccountId)))) throw new Error('算力账号或会话状态已变化，请重新核对');
+  const pending = await readProviderPendingAllocations(provider, overview);
+  const blocked = findBlockingPendingAllocation(pending, { idempotencyKey: effectiveIdempotencyKey, reuseSession: req.reuseSession });
+  if (blocked) throw new Error('存在待核清的挂起开卡记录 · ' + blocked.sessionName + '，请先在算力页核对');
+  const selected = findReusableOverviewSession(overview, req.reuseSession, pending);
+  if (req.reuseSession && (bound || req.requireVisibleSession)) {
+    const shown = findReusableOverviewSession(ovBefore, req.reuseSession, pending);
+    if (!shown || !selected || !sameComputeSession(shown, selected) || selected.hardware !== req.hardware ||
+        ctx.runs.getSessionLockOwner?.(computeSessionKey(selected))) throw new Error('已选复用会话不可用，请重新选择');
   }
-  if(isDeployStale())throw new Error('已中止，云端会话保留');
-  if(hooks&&session.accountId&&session.accountId!==hooks.accountId)throw new Error('返回的会话不属于已确认账号');
+  const request: AcquireGpuRequest = {
+    expectedAccountId: account, hardware: req.hardware, reuseSession: selected?.name || req.reuseSession || undefined,
+    autoRetry: true, labelPrefix: 'stelaxis-comfy', idempotencyKey: effectiveIdempotencyKey,
+    maxRuntimeSec: req.autoStopMin ? req.autoStopMin * 60 : undefined,
+  };
+  checkAborted();
+  const session = await provider.acquire(request, ev => {
+    if (isDeployStale()) return;
+    ctx.runs.appendLog(runId, 'info', '[抢卡] ' + ev.message);
+    ctx.runs.updateRun(runId, {metrics:{message: ev.message}});
+  }, ctrl.abort.signal);
+  if (isDeployStale() || session.status !== 'running' || session.unmanaged || session.hardware !== req.hardware ||
+      session.providerId !== provider.id || (account && session.accountId !== account) ||
+      (selected && (!sameComputeSession(selected, session) || session.watchdogArmed || session.autoStopAt)) ||
+      (req.reuseSession && session.reused !== true)) {
+    await rollbackStartup(ctx, { provider, session, runId, accountId: account ?? '', hardware: req.hardware,
+      requestedReuse: !!req.reuseSession });
+    throw new Error(isDeployStale() ? '已取消' : '无法确认算力会话身份或复用保护，未启动部署');
+  }
   return session;
 }

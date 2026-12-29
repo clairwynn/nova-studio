@@ -82,7 +82,7 @@ def invoke():
         (folder / "environment.json").write_text(json.dumps({"python": sys.version.split()[0]}), encoding="utf-8")
         print("__STELAXIS_DEBUG__ simulation only", flush=True)
         return 86
-    previous = artifact_scan(output)
+    previous = artifact_scan(output, snapshot=True)
     run_hook("pre_train")
     if mode == "engine":
         directory = root / "runtime"

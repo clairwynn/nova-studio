@@ -181,7 +181,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   const queue = official.find(n => n.category === 'automation');
   const inCompute = !!activeNav && (activeNav === compute || activeNav === queue);
   const mainLinks: [SidebarNavItem | undefined, string, string, string][] = [
-    [train, '训练', 'Flame', 'training'], [dataset, '数据集', 'Images', 'training'],
+    [train, '训练', 'SlidersHorizontal', 'training'], [dataset, '数据集', 'Images', 'training'],
     [comfy, 'ComfyUI', 'Sparkles', 'comfyui'], [storage, '模型与存储', 'HardDrive', 'storage'],
     [compute ?? queue, '算力与任务', 'Cpu', 'compute'],
   ];
@@ -243,8 +243,8 @@ export const AppShell: React.FC<AppShellProps> = ({
       </header>
       <ShellFeedback connected={connected} />
       <div className="flex-1 flex min-h-0 min-w-0">
-        <aside aria-label="主导航" style={{ background: SIDE, borderRight: BDR }} className={cn('flex flex-col py-3 transition-all shrink-0 overflow-hidden', collapsed ? 'w-[56px] px-1' : 'w-[196px] lg:w-[216px] px-2.5')}>
-          <nav ref={sidebarNav} className="min-h-0 flex-1 space-y-4 overflow-y-auto px-1.5 py-1.5 [scroll-padding-block:6px]">
+        <aside aria-label="主导航" style={{ background: SIDE, borderRight: BDR }} className={cn('flex flex-col py-3 transition-[width] motion-reduce:transition-none shrink-0 overflow-hidden', collapsed ? 'w-[56px] px-1' : 'w-[196px] lg:w-[216px] px-2.5')}>
+          <nav ref={sidebarNav} className="min-h-0 flex-1 flex flex-col gap-4 overflow-y-auto px-1.5 py-1.5 [scroll-padding-block:6px]">
             <ul className="space-y-1">
               {ni('/', '总控台', LayoutGrid, pathname === '/')}
               {mainLinks.map(([item, label, icon, group], i) => ni(

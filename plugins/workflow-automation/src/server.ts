@@ -121,9 +121,9 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
         void tick();
       });
       ctx.events.on('settings.changed', (ev) => {
-        if (ev.scope === ctx.pluginId) void tick();
+        if (phase === 'ready' && (ev.scope === ctx.pluginId || ev.scope === 'stelaxis.provider-colab')) void scheduler.computeChanged(true);
       });
-      ctx.events.on('compute.changed', () => { void tick(); });
+      ctx.events.on('compute.changed', () => { if (phase === 'ready') void scheduler.computeChanged(); });
       ctx.events.on('dataset.changed', () => { void tick(); });
 
       ctx.registry.registerResourceRefProvider?.(()=>queueReferences(store.listItems()));
@@ -179,7 +179,7 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
           const parsed = GridSweepRequestSchema.safeParse(req.body ?? {});
           if (!parsed.success) return { status: 400, body: { ok: false, error: formatZodError(parsed.error.issues) } };
           try {
-            return { body: { ok: true, preview: expandGridSweep(parsed.data, { maxTotalCuBudget: Math.max(0,readSettings(ctx).maxTotalCuBudget-store.getState().totalSpentCu) }) } };
+            return { body: { ok: true, preview: expandGridSweep(parsed.data, { maxTotalCuBudget: Math.max(0,readSettings(ctx).maxTotalCuBudget-store.getState().totalSpentCu-store.heldCu()) }) } };
           } catch (err) {
             return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
           }
@@ -192,10 +192,10 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
           const parsed = GridSweepRequestSchema.safeParse(req.body ?? {});
           if (!parsed.success) return { status: 400, body: { ok: false, error: formatZodError(parsed.error.issues) } };
           try {
-            let preview = expandGridSweep(parsed.data, { maxTotalCuBudget: Math.max(0,readSettings(ctx).maxTotalCuBudget-store.getState().totalSpentCu) });
+            let preview = expandGridSweep(parsed.data, { maxTotalCuBudget: Math.max(0,readSettings(ctx).maxTotalCuBudget-store.getState().totalSpentCu-store.heldCu()) });
             if (store.getBatch(preview.batchId)) {
               preview = expandGridSweep(parsed.data, {
-                maxTotalCuBudget: Math.max(0,readSettings(ctx).maxTotalCuBudget-store.getState().totalSpentCu),
+                maxTotalCuBudget: Math.max(0,readSettings(ctx).maxTotalCuBudget-store.getState().totalSpentCu-store.heldCu()),
                 batchId: `${preview.batchId}-${crypto.randomBytes(3).toString('hex')}`,
               });
             }

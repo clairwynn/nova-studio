@@ -1,26 +1,36 @@
 /** Executed on the target. A zero exit, a pre-existing file or an optimizer checkpoint cannot certify delivery. */
-export const ARTIFACT_SCANNER = String.raw`def artifact_scan(output):
+export const ARTIFACT_SCANNER = String.raw`def skipped(name, reason):
+    # Never interpolate raw paths or exception text into the telemetry channel.
+    print("[artifact] " + json.dumps(str(name)[:240]) + ": " + reason, file=sys.stderr, flush=True)
+
+def artifact_scan(output, snapshot=False):
     if output.is_symlink() or output.resolve() != output.absolute() or not output.is_dir():
         raise RuntimeError("invalid output directory")
-    rejected = re.compile(r"(?:^|[._-])(?:state|states|training|optim(?:izer)?|optimizers|scheduler|schedulers|rng|random|scaler|trainer|training_args|global_step|momentum)(?:$|[._-]|\d)", re.I)
-    def allowed(name):
-        return not (name.startswith(".") or rejected.search(name) or name.lower() in ("__pycache__", "cache", "logs"))
+    rejected = re.compile(r"(?:optim(?:izers?)?|schedulers?|(?:random|rng)(?:_states?)?|scaler|states?|training_args|training_state|trainer_state|global_step|momentum)(?:_states?)?(?:[._-]?\d+)?", re.I)
+    excluded = {"__pycache__", "cache", "logs", "training.safetensors"}
+    def ignored(path):
+        if (path.name.startswith(".") or path.name.lower() in excluded or rejected.fullmatch(path.stem)
+                or path.is_symlink() or path.resolve() != path.absolute()):
+            if not snapshot:
+                skipped(path.relative_to(output), "reserved state, cache or link")
+            return True
+        return False
     candidates = {}
     for folder, dirs, names in os.walk(output, followlinks=False):
         base = Path(folder)
-        dirs[:] = [d for d in dirs if allowed(d) and not (base / d).is_symlink()]
+        dirs[:] = [d for d in dirs if not ignored(base / d)]
         for name in names:
             file = base / name
-            if not allowed(name) or file.is_symlink() or not file.is_file():
+            if ignored(file) or not file.is_file():
                 continue
-            if file.suffix.lower() not in (".safetensors", ".pt", ".ckpt"):
-                config = base / "adapter_config.json"
-                if name != "adapter_model.bin" or not config.is_file() or config.is_symlink():
-                    continue
+            if file.suffix.lower() not in (".safetensors", ".pt", ".pth", ".ckpt", ".bin"):
+                continue
+            rel = file.relative_to(output).as_posix()
             stat = file.stat()
-            if stat.st_nlink != 1 or file.resolve() != file.absolute():
+            if stat.st_nlink != 1:
+                skipped(rel, "multiple links")
                 continue
-            candidates[file.relative_to(output).as_posix()] = stat.st_size
+            candidates[rel] = (stat.st_size, stat.st_mtime_ns, digest(file) if snapshot else None)
     return candidates
 
 def valid_safetensors(file, size):
@@ -81,17 +91,25 @@ def valid_torch_checkpoint(file):
             v.is_floating_point() and v.ndim > 0 and v.numel() > 0 and
             not re.search(r"(?:^|\.)(?:optimizer|rng|scheduler|scaler|exp_avg|exp_avg_sq)(?:$|\.)",k,re.I)
             for k,v in weights.items())
-    except Exception:
+    except Exception as exc:
+        skipped(file.name, "torch weights_only: " + type(exc).__name__)
         return False
 
 def new_weights(output, previous):
     candidates = artifact_scan(output)
     result = []
-    for name, size in candidates.items():
-        if name in previous or size <= 0:
+    for name, (size, modified, _) in candidates.items():
+        if size <= 0:
+            skipped(name, "empty output")
             continue
         item = output / name
+        old = previous.get(name)
+        if old and old[0] == size and old[2] == digest(item):
+            skipped(name, "unchanged" if old[1] == modified else "only timestamp changed")
+            continue
         ok = valid_safetensors(item,size) if item.suffix.lower()==".safetensors" else valid_torch_checkpoint(item)
         if ok:
             result.append(item)
+        else:
+            skipped(name, "invalid checkpoint or no weight tensors")
     return sorted(result)`;

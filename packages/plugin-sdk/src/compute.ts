@@ -82,6 +82,8 @@ export interface ComputeOverview {
 
 export interface AcquireGpuRequest {
   hardware: GpuTier;
+  /** Stable for retries of one work attempt, distinct across intentional restarts. */
+  idempotencyKey?: string;
   /** Required owner for every allocation attempt; providers must verify it before assigning. */
   expectedAccountId?: string;
   highMem?: boolean;
@@ -175,6 +177,8 @@ export interface ComputeProvider {
   launchClient?(): Promise<{ ok: boolean; message: string }>;
   checkHealth?(): Promise<{ ok: boolean; checks: { id: string; label: string; ok: boolean; detail: string }[] }>;
   acquire(req: AcquireGpuRequest, onEvent: (e: ProvisionEvent) => void, signal: AbortSignal): Promise<ComputeSession>;
+  /** Disarm only the temporary startup deadline for this newly allocated session. */
+  completeStartup?(session: ComputeSession, idempotencyKey: string): Promise<void>;
   release(session: ComputeSession): Promise<void>;
   /** Recheck the concrete session under the provider mutation boundary, then release only that identity. */
   releaseConfirmedSession?(request: ComputeConfirmedRelease): Promise<void>;

@@ -239,7 +239,8 @@ describe('host pages and modals UX/security contracts', () => {
     expect(src).toContain('dirtyKeys');
     expect(src).toContain('role="alert"');
     expect(src).toContain('errors={');
-    expect(src).toContain('savingScope !== null');
+    expect(src).toContain('savingScopes.has(id)');
+    expect(src).toContain('disabled={busy} aria-busy={busy}');
   });
 
   it('QuitGuardModal passes closeDisabled and never binds dangerous Enter onConfirm', () => {

@@ -1,4 +1,5 @@
 import type {RunRecord} from '@stelaxis/plugin-sdk';
+import {retryCapacity} from './computeRetry.js';
 import {extractAutoRelayCheckpoint} from './queueSchema.js';
 import {pauseForBudget,type RunLifecycleDeps} from './runLifecycle.js';
 import {checkedOutput,linkConfig} from './handoff.js';
@@ -16,6 +17,7 @@ export async function handleFailedRun(
 ): Promise<void> {
   if (deps.signal?.aborted) return;
   const failReason = deps.notifier.redactSensitiveText(run.metrics.message?.trim() || '训练任务异常中断');
+  if(retryCapacity(deps,fresh,failReason,run))return;
   const reason=run.metrics.diagnostics?.code||run.metrics.trainingDiagnostic?.code||failReason;
   const breaker=deps.store.recordFailureAndCheckBreaker(deps.notifier.redactSensitiveText(reason),fresh.id,settings.failureThreshold);
   if (breaker.tripped) {

@@ -36,7 +36,7 @@ export function verifyProbe(result: ExecResult, input: {
   return { seconds: r.stepDurationSec, peakGb: !cpu && positive(r.peakVramGb) ? r.peakVramGb : null };
 }
 
-export async function launch(stage: Stage) {
+export async function launch(stage: Stage, startupKey?: string) {
   const { job, id, ctx, ctrl, session, remote } = stage;
   const provider = job.target.provider;
   const signal = ctrl.abort.signal;
@@ -78,7 +78,14 @@ export async function launch(stage: Stage) {
   }
   await uploadRemoteFile(provider, session, { remotePath: root + '/_run_train.sh', content: start, mode: '0600' }, signal);
   signal.throwIfAborted();
-  ctx.runs.updateRun(id, { config: { launchPending: true }, metrics: { message: '正在启动训练进程' } });
+  // A setup deadline must never kill a running or paused trainer, or interrupt delivery.
+  if (startupKey && !job.target.reuse && session.reused === false && session.autoStopAt && provider.completeStartup) {
+    await provider.completeStartup(session, startupKey);
+    session.autoStopAt = null;
+    session.watchdogArmed = false;
+    signal.throwIfAborted();
+  }
+  ctx.runs.updateRun(id, { session, config: { launchPending: true }, metrics: { message: '正在启动训练进程' } });
   const quoted = shQuote(root);
   const script = 'set -eu\numask 077\ntest ! -e ' + quoted + '/train.pid\ntest ! -e ' + quoted + '/train.exit\n' +
     buildDetachedLaunchScript(root, '') + '\ntest -s ' + quoted + '/train.pid';

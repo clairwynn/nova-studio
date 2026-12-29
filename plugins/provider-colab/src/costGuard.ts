@@ -1,4 +1,4 @@
-import type { ComputeConfirmedRelease } from '@stelaxis/plugin-sdk';
+import type { ComputeConfirmedRelease, ComputeSession } from '@stelaxis/plugin-sdk';
 import type { ColabExecRunner } from './execRunner.js';
 import type { AccountStore } from './accountStore.js';
 import type { ColabLedgerStore, ManagedSessionRecord } from './ledger.js';
@@ -152,6 +152,17 @@ export class ColabCostGuard {
       rec.accountId,
     );
     return { ok: true, autoStopAtMs: nextAutoStopAtMs, watchdogArmed: armed };
+  }
+
+  async completeStartup(session: ComputeSession, key: string) {
+    const rec = session.endpoint && this.deps.ledger.getManaged(session.endpoint, session.accountId);
+    if (!rec || !key || rec.idempotencyKey !== key || rec.accountId !== session.accountId ||
+        rec.endpoint !== session.endpoint || rec.name !== session.name || rec.reused || session.reused !== false ||
+        rec.hardware !== session.hardware || rec.autoStopAtMs !== session.autoStopAt ||
+        new Date(rec.startedAtMs).toISOString() !== session.startedAt) {
+      throw new Error('启动保护期限或会话身份已变化，保留原策略');
+    }
+    await withSessionChange(this.deps.ledger, rec.endpoint, () => this.cancelLocked(rec));
   }
 
   async cancelAutoStop(nameOrEp: string, accountId?: string): Promise<{ ok: boolean }> {

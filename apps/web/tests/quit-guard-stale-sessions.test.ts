@@ -446,8 +446,9 @@ describe('QuitGuardModal stale session protection and stop target isolation', ()
     };
     const initial = await mountAndPrompt();
     await initial.enabledButton('全部停卡并退出')!.onClick!(); await flush();
-    expect([h.stopTargets, h.confirmCalls, h.toasts.length]).toEqual([['B1', 'B2'], 0, 1]);
-    expect(h.toasts[0]?.title).toContain('停卡失败');
+    expect([h.stopTargets, h.confirmCalls, h.toasts.length]).toEqual([['B1', 'B2'], 0, 0]);
+    expect(renderModal().text).toContain('停卡失败');
+    expect(renderModal().text).toContain('stop B2 failed');
 
     const afterFail = renderModal();
     expect(afterFail.open).toBe(true);

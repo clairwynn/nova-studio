@@ -1,5 +1,6 @@
 import {protectedSession} from './monitor.js';
-import type { ComputeProvider, ComputeSession, PluginContext, RunRecord } from '@stelaxis/plugin-sdk';
+import type { ComfyLaunchRequest } from './comfyPresets.js';
+import { rollbackStartup, type ComputeProvider, type ComputeSession, type PluginContext, type RunRecord } from '@stelaxis/plugin-sdk';
 import { classifyReleaseFailureStatus } from './comfyProviderInspect.js';
 import { buildStartComfyScript } from './comfyScripts.js';
 import {
@@ -32,6 +33,7 @@ const STALE_RESTART_MSG = '操作已被停止取代，已忽略过期热重启�
 
 export async function handleDeployFailure(opts: {
   ctx: PluginContext; runId: string; ctrl: ComfyControl; provider: ComputeProvider; localPort: number;
+  accountId?: string; req: ComfyLaunchRequest;
   session: ComputeSession | null; secretsUploaded: boolean; comfyStarted: boolean; forwardOpened: boolean;
   isStale: () => boolean; canRollbackForward: () => boolean; err: unknown;
 }) {
@@ -44,7 +46,10 @@ export async function handleDeployFailure(opts: {
   if (opts.forwardOpened && (!opts.isStale() || opts.canRollbackForward())) {
     await provider.closePortForward(localPort).catch(() => {});
   }
-  if (session && !ctrl.stopped) ctx.runs.appendLog(runId, 'warn', `[*] 已保留云端会话 ${session.name}（零主动停卡）`);
+  if (session && !opts.comfyStarted && !ctrl.handledByStop && opts.accountId) {
+    await rollbackStartup(ctx, { provider, session, runId, accountId: opts.accountId,
+      hardware: opts.req.hardware, requestedReuse: !!opts.req.reuseSession });
+  } else if (session && !ctrl.stopped) ctx.runs.appendLog(runId, 'warn', '已保留云端会话 ' + session.name);
   if (!ctrl.handledByStop) {
     if (opts.isStale()) {
       const curStatus = ctx.runs.getRun(runId)?.status;

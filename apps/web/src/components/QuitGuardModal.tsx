@@ -1,3 +1,4 @@
+import { useToast } from '../lib/toast.js';
 import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle } from 'lucide-react';
 import type { ComputeSession } from '@stelaxis/plugin-sdk';
@@ -8,18 +9,17 @@ import {
   setCloseToTray, validateDesktopQuitRequest,
 } from '../lib/desktopBridge.js';
 import { useEventStream } from '../lib/eventStream.js';
-import { useToast } from '../lib/toast.js';
 import { createQuitGuardController, type QuitGuardState } from './quitGuardCheck.js';
 import { getQuitSessionProtection, recheckQuitStopTargets } from './quitGuardSessions.js';
 import { renderQuitSessions } from './QuitSessionList.js';
 
 export const QuitGuardModal: React.FC<{ onActiveChange?: (active: boolean) => void }> = ({ onActiveChange } = {}) => {
-  const { toast } = useToast();
   const { subscribe } = useEventStream();
   const [open, setOpen] = useState(false);
   const [billingSessions, setBillingSessions] = useState<ComputeSession[]>([]);
   const [providerErrors, setProviderErrors] = useState<{ providerId: string; error: string }[]>([]);
   const [activeRunsCount, setActiveRunsCount] = useState<number | null>(null);
+  const { toast } = useToast();
   const [checkError, setCheckError] = useState<string | null>(null);
   const [sessionsIncomplete, setSessionsIncomplete] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -188,7 +188,11 @@ export const QuitGuardModal: React.FC<{ onActiveChange?: (active: boolean) => vo
         return;
       }
       const msg = err instanceof Error ? err.message : String(err);
-      toast('error', stoppedAll ? '退出确认失败，请重试' : '停卡失败，已中止退出以防漏卡计费', msg);
+      if (stoppedAll) { toast('error', '退出确认失败，请重试', msg); return; }
+      const reason = '停卡失败，已中止退出以防漏卡计费 · ' + msg;
+      const latest = controller.getLatestPromptState(promptEpoch);
+      if (latest) controller.reviewStopPrompt(promptEpoch, { ...latest, checkError: reason });
+      else if (controller.isActionable(promptEpoch)) setCheckError(reason);
     } finally {
       stoppingRef.current = false;
       setStopping(false);

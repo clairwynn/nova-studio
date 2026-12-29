@@ -199,7 +199,7 @@ export function writeCacheEntryAtomic(input: WriteCacheEntryInput): WriteCacheEn
   if (!isRealDir(lstatSafe(modelsDir))) throw new CacheValidationError('缓存 models 目录非法或为软链接');
   const finalDir = path.join(modelsDir, key);
   const preserveIfValid = (): WriteCacheEntryResult | null => {
-    const cur = verifyCacheEntry(root, key);
+    const cur = verifyCacheEntry(root, key, {expectedSha256:input.expectedSha256});
     if (!cur.valid || !cur.marker) return null;
     upsertIndexRecord(root, cur.marker, finalDir, now);
     return { written: false, preservedExisting: true, cacheKey: key, entryDir: finalDir, marker: cur.marker };

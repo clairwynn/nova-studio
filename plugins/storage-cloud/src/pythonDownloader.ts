@@ -199,7 +199,7 @@ export const PYTHON_DOWNLOADER_LINES: readonly string[] = [
   '    hit = try_stage_remote_cache(t)',
   '    if hit is not None: return "remote_hit", hit["totalBytes"], hit',
   '    role, part, final_path = t["role"], t["partPath"], t["finalPath"]',
-  '    tok, mode, approx = token_for(t["authKind"]), t["downloadMode"], t["approxBytes"]',
+  '    tok, mode, approx = token_for(t["authKind"]) if t.get("requiresAuth") else None, t["downloadMode"], t["approxBytes"]',
   '    emit(role, 0, approx, 0, "downloading")',
   '    try: ensure_parent_dir(final_path); assert_target_compatible(final_path, mode)',
   '    except BaseException: rm_path(part); emit(role, 0, 0, 0, "failed"); raise',

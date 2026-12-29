@@ -7,6 +7,7 @@ import {
 import {
   isTerminalOrCancelledRunStatus, readLocalRun, reconcileActiveInFlightItems,
 } from './runLookup.js';
+import {ComputeRetry} from './computeRetry.js';
 import {dispatchNext} from './dispatch.js';
 import {cancelItem} from './cancelItem.js';
 import {extractVerifiedCheckpoint} from './queueSchema.js';
@@ -26,6 +27,7 @@ export class WorkflowScheduler {
   private readonly now: () => number;
   private disposed = false;
   private readonly activity = new AbortController();
+  private readonly retry = new ComputeRetry();
   private gateChain: Promise<void> = Promise.resolve();
   private readonly pendingCancels = new Map<string, Promise<WorkflowQueueItem | null>>();
   private lastWarnSignature: string | null = null;
@@ -120,7 +122,10 @@ export class WorkflowScheduler {
         const res=await executor.controlJob?.(run.id,op);
         this.activity.signal.throwIfAborted();
         if(!res?.accepted)throw new Error(res?.error||'无法控制当前运行');
-      }else applyItemAction(store,id,op,this.now());
+      }else {
+        applyItemAction(store,id,op,this.now());
+        if(op==='resume'||op==='retry')this.retry.wake();
+      }
       this.emitQueueUpdated();await this.tickUnsafe();
     });
   }
@@ -145,7 +150,7 @@ export class WorkflowScheduler {
   resume(resetCircuitBreaker = false): Promise<WorkflowStateSnapshot> {
     return this.runSerialized(async () => {
       this.activity.signal.throwIfAborted();
-      this.lastWarnSignature = null; this.opts.store.resumeAll(resetCircuitBreaker);
+      this.retry.wake(); this.lastWarnSignature = null; this.opts.store.resumeAll(resetCircuitBreaker);
       this.emitQueueUpdated(); await this.tickUnsafe(); return this.getSnapshot();
     });
   }
@@ -199,6 +204,12 @@ export class WorkflowScheduler {
   }
 
   handleRunUpdated(run: RunRecord): Promise<void> { return this.runSerialized(async () => { if (!this.disposed) await processRunUpdated(this.lifecycleDeps(), run, true); }); }
+  async computeChanged(manual=false) {
+    if(this.disposed||(!manual&&this.retry.probing))return;
+    this.retry.wake();
+    await this.tick();
+  }
+
   tick(): Promise<void> { return this.runSerialized(async () => { if (!this.disposed) await this.tickUnsafe(); }); }
 
   private markBlocked(item: WorkflowQueueItem, reason: string): void {
@@ -239,7 +250,7 @@ export class WorkflowScheduler {
     const state = this.opts.store.getState();
     if (state.paused || state.circuitBreaker.tripped || this.opts.store.listInFlightItems().length >= 1 || this.opts.store.hasUnconfirmedDispatch()) return;
     await dispatchNext(this.opts,deps,this.activity.signal,{
-      block:(i,r)=>this.markBlocked(i,r),warn:(s,t,b)=>this.notifyOnce(s,t,b),
+      retry:this.retry,block:(i,r)=>this.markBlocked(i,r),warn:(s,t,b)=>this.notifyOnce(s,t,b),
       adopt:(i,r,d)=>this.adoptAndConverge(i,r,d),resetWarning:()=>{this.lastWarnSignature=null;},
     });
   }

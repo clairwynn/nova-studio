@@ -59,10 +59,10 @@ export function resolveManageableCacheRoot(settings: StorageCloudSettings): {
   return { cacheDir: settings.remoteCacheDir, shouldInspect: false };
 }
 
-export function buildCacheStatusResponse(ctx: PluginContext): CacheStatusResponse {
+export function buildCacheStatusResponse(ctx: PluginContext, includeInvalid = false): CacheStatusResponse {
   const settings = readStorageSettings(ctx);
   const { cacheDir, shouldInspect } = resolveManageableCacheRoot(settings);
-  if (!shouldInspect) {
+  if (!shouldInspect || !settings.localCacheVolumeDir) {
     return {
       mode:settings.cacheMode,maxMBps:settings.maxMBps,
       ok: true,
@@ -77,7 +77,8 @@ export function buildCacheStatusResponse(ctx: PluginContext): CacheStatusRespons
       entries: [],
     };
   }
-  const summary = inspectCacheVolume(cacheDir);
+  // An inventory is advisory. Integrity is verified at use and before destructive actions.
+  const summary = inspectCacheVolume(cacheDir, { includeInvalid, verifySha256: false });
   return {
     mode:settings.cacheMode,maxMBps:settings.maxMBps,
     ok: true,
@@ -142,9 +143,32 @@ export async function listActiveSessions(ctx: PluginContext): Promise<{
   return { computeAvailable: true, activeSessions };
 }
 
+const lastSessions = new WeakMap<PluginContext, {at: number; result: Awaited<ReturnType<typeof listActiveSessions>>}>();
+const loading = new WeakMap<PluginContext, Promise<Awaited<ReturnType<typeof listActiveSessions>>>>();
+
+async function recentSessions(ctx: PluginContext) {
+  const cached = lastSessions.get(ctx);
+  if (cached && Date.now() - cached.at < 3000) return cached.result;
+  let active = loading.get(ctx);
+  if (!active) {
+    active = listActiveSessions(ctx).then(result => {
+      lastSessions.set(ctx, {at: Date.now(), result});
+      return result;
+    }).finally(() => loading.delete(ctx));
+    loading.set(ctx, active);
+  }
+  // Never hold the model library behind a WSL/remote round trip.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const fallback = {computeAvailable: ctx.registry.listComputeProviders().length > 0, activeSessions: []};
+  try {
+    return await Promise.race([active, new Promise<typeof fallback>(resolve => {
+      timer = setTimeout(() => resolve(fallback), 25);
+    })]);
+  } finally { clearTimeout(timer); }
+}
 export async function buildSourceProviderStatus(ctx: PluginContext): Promise<SourceProviderStatus> {
   const settings = readStorageSettings(ctx);
-  const { computeAvailable, activeSessions } = await listActiveSessions(ctx);
+  const { computeAvailable, activeSessions } = await recentSessions(ctx);
   return {
     hfEndpoint: settings.hfEndpoint,
     usingMirror: settings.hfEndpoint === HF_MIRROR_ENDPOINT,

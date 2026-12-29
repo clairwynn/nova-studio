@@ -150,15 +150,15 @@ export function buildIsolatedSecretsPayload(
   creds: SourceCredentials = {},
 ): Record<string, string> {
   const out: Record<string, string> = {};
-  if (plans.some((p) => p.authKind === 'hf')) {
+  if (plans.some((p) => p.asset.requiresAuth === true && p.authKind === 'hf')) {
     const tok = validateCredentialValue(creds.hfToken, 'HF_TOKEN');
     if (tok) out.HF_TOKEN = tok;
   }
-  if (plans.some((p) => p.authKind === 'modelscope')) {
+  if (plans.some((p) => p.asset.requiresAuth === true && p.authKind === 'modelscope')) {
     const tok = validateCredentialValue(creds.modelscopeToken, 'MODELSCOPE_TOKEN');
     if (tok) out.MODELSCOPE_TOKEN = tok;
   }
-  if (plans.some((p) => p.authKind === 'civitai')) {
+  if (plans.some((p) => p.asset.requiresAuth === true && p.authKind === 'civitai')) {
     const tok = validateCredentialValue(creds.civitaiToken, 'CIVITAI_TOKEN');
     if (tok) out.CIVITAI_TOKEN = tok;
   }
@@ -225,6 +225,7 @@ export function buildRemoteDownloadScript(params: {
       sourceType: plan.sourceType,
       downloadMode: plan.downloadMode,
       authKind: plan.authKind,
+      requiresAuth: plan.asset.requiresAuth === true,
       downloadUrl: plan.downloadMode === 'repo' ? '' : (plan.downloadUrl ?? ''),
       hfEndpoint: plan.hfEndpoint ?? '',
       hfRepoId: plan.hfRepoId ?? '',

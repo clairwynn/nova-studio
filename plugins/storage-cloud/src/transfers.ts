@@ -40,8 +40,8 @@ export function createTransfers(ctx:PluginContext,library:ModelLibrary){
       const cfg=call.download;
       const req:EnsureAssetsRequest={session,signal,assets:plan.assets,remoteTargetDir:plan.target,
         preferMirror:plan.preferMirror,useRemoteCache:plan.cache,
-        hfToken:cfg?.hfToken??(readCoreHfToken(ctx)||undefined),
-        civitaiToken:cfg?.civitaiToken??(settings.civitaiToken||undefined),
+        hfToken:plan.assets.some(a=>a.sourceType==='huggingface'&&a.requiresAuth)?cfg?.hfToken??(readCoreHfToken(ctx)||undefined):undefined,
+        civitaiToken:plan.assets.some(a=>a.sourceType==='civitai'&&a.requiresAuth)?cfg?.civitaiToken??(settings.civitaiToken||undefined):undefined,
         onProgress:p=>{
           if(signal.aborted)return;
           report({done:p.downloadedBytes,total:p.totalBytes,speed:p.speedBytesPerSec,cacheHit:p.cacheHit,
@@ -49,7 +49,7 @@ export function createTransfers(ctx:PluginContext,library:ModelLibrary){
           cfg?.onProgress?.({...p,taskId:task.id});
         }};
       const fetch=(request:EnsureAssetsRequest)=>executeRemoteDownload({
-        computeProvider:provider,request,taskId:task.id,hfEndpoint:settings.hfEndpoint,modelscopeToken:settings.modelscopeToken||undefined,
+        computeProvider:provider,request,taskId:task.id,hfEndpoint:settings.hfEndpoint,modelscopeToken:request.assets.some(a=>a.sourceType==='modelscope'&&a.requiresAuth)?settings.modelscopeToken||undefined:undefined,
         concurrency:concurrency??settings.downloadConcurrency,maxMBps:settings.maxMBps,
         remoteCacheEnabled:settings.cacheMode!=='local',remoteCacheDir:settings.cacheMode==='ephemeral'?fastCache:settings.remoteCacheDir,
         remoteCacheWriteBack:settings.cacheMode==='ephemeral'||settings.cacheMode==='remote_drive'&&settings.remoteCacheWriteBack,logger:ctx.logger,

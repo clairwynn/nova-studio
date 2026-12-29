@@ -105,7 +105,7 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
     try {
       verifyManualAssets();
       links = await prepareComfyLinks(ctx, getOutputRoot(), req, signal);
-      ovBefore = await provider.getOverview().catch(() => null);
+      ovBefore = await provider.getOverview({bypassCache:!!req.reuseSession}).catch(() => null);
       if (epochAtEntry !== opEpoch || stoppingSyncLock) return STALE_START_409;
       const managedPorts = new Set<number>((ovBefore?.forwards ?? []).filter((f) => f.remotePort === 8188).map((f) => f.localPort));
       const portInfo = await checkPortAvailability(req.localPort, { isPortOccupied: deps.isPortOccupied, managedPorts });
@@ -202,8 +202,8 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
         if(!hooks)await provider.closePortForward(req.localPort).catch(()=>{});
         checkAborted();
         const fwd=await provider.openPortForward(session,8188,req.localPort,'/system_stats');
-        if(hooks)checkedForward(fwd,session,req.localPort);
         forwardOpened = true;
+        if(hooks)checkedForward(fwd,session,req.localPort);
         checkAborted();
         if (!(await waitForLocalStats(req.localPort, ctrl.abort.signal))) throw new Error(`ComfyUI 本地隧道 :${req.localPort} /system_stats 探活失败`);
         checkAborted();
@@ -217,7 +217,8 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
       } catch (err) {
         heldLock.dispose();
         if (ctrl.pluginDisposing) { if (activeCtrl === ctrl) clearActive(); return; }
-        await handleDeployFailure({ ctx, runId, ctrl, provider, localPort: req.localPort, session, secretsUploaded, comfyStarted, forwardOpened, isStale: isDeployStale, canRollbackForward: () => canRollbackForward(runId, req.localPort), err });
+        await handleDeployFailure({ ctx, runId, ctrl, provider, localPort: req.localPort, session, secretsUploaded, comfyStarted, forwardOpened,
+          accountId: hooks?.accountId ?? ovBefore?.activeAccountId, req, isStale: isDeployStale, canRollbackForward: () => canRollbackForward(runId, req.localPort), err });
         hooks?.failed(runId);
         if (activeCtrl === ctrl) clearActive();
       } finally { links.delivery?.dispose(); heldLock.dispose(); }
@@ -248,7 +249,7 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
       });
     } finally { if (activeRestart && activeRestart.epoch === myEpoch) activeRestart = null; }
   };
-  // SOLE path that may call provider.release(), strictly when user explicitly passes stopSession: true
+  // A running instance is released only on explicit stopSession confirmation.
   const stop = async (opts?: unknown) => {
     const decision = evaluateStopTarget(ctx, opts, getOwnershipState());
     if (decision.kind === 'respond') return decision.response;

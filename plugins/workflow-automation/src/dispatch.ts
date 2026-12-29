@@ -6,9 +6,11 @@ import {enforceBudgetPause,handleDispatchError,pauseUnconfirmedDispatch,processR
 import type {WorkflowQueueItem} from './types.js';
 import type {WorkflowSchedulerOptions} from './scheduler.js';
 import {nextDispatchKey} from './pipelineRunner.js';
+import type {ComputeRetry} from './computeRetry.js';
 import {checkIncoming} from './handoff.js';
 
 export async function dispatchNext(opts:WorkflowSchedulerOptions,deps:RunLifecycleDeps,signal:AbortSignal,api:{
+  retry:ComputeRetry;
   block:(item:WorkflowQueueItem,reason:string)=>void;
   warn:(sig:string,title:string,body:string)=>Promise<void>;
   resetWarning:()=>void;
@@ -20,7 +22,7 @@ export async function dispatchNext(opts:WorkflowSchedulerOptions,deps:RunLifecyc
   const budgetPaused = await enforceBudgetPause(deps, next.batchId, settings);
   if (signal.aborted || budgetPaused) return;
 
-  const conflicts=opts.ctx.runs.listRuns?.({kind:'train',limit:500})??[];
+  const conflicts=opts.ctx.runs.listRuns?.({kind:'train'})??[];
   const settled=new Set(opts.store.listItems().flatMap(i=>i.handledTerminalRunIds));
   if(conflicts.some(r=>r.kind==='train'&&!r.legacyReadOnly&&!settled.has(r.id)&&(isActiveRunStatus(r.status)||r.status==='paused'))){
     api.block(next,'有训练正在运行或暂停，等待释放占用');return;
@@ -41,7 +43,9 @@ export async function dispatchNext(opts:WorkflowSchedulerOptions,deps:RunLifecyc
   try{await checkIncoming(opts.ctx,next,signal);}
   catch{if(!signal.aborted)await handleDispatchError(deps,next,new Error('阶段交接文件已变化，无法继续'));return;}
   if(signal.aborted)return;
-  const gate = await evaluateComputeGate(opts.ctx, opts.notifier, next, settings, signal);
+  const provider=opts.ctx.registry.getComputeProvider(typeof next.payload.providerId==='string'?next.payload.providerId.trim()||undefined:undefined);
+  const gate=await api.retry.inspect(provider,deps.now,()=>evaluateComputeGate(opts.ctx,opts.notifier,next,settings,signal));
+  if(!gate)return;
   if (signal.aborted) return;
   if (!gate.ok) {
     const reason = gate.blockReason || '算力余额或状态不明，禁止盲目发车';

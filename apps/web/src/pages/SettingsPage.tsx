@@ -1,10 +1,10 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { RefreshCw, Save } from 'lucide-react';
 import type { PluginDiagnosticItem, SettingsField } from '@stelaxis/plugin-sdk';
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, hasActiveOverlay, InfoTooltip, SchemaForm, Skeleton } from '@stelaxis/ui';
 import { apiFetch } from '../lib/api.js';
-import { pickDirectory, pickFile } from '../lib/desktopBridge.js';
+import { backgroundNotificationsEnabled, isTauriDesktop, pickDirectory, pickFile, setBackgroundNotifications } from '../lib/desktopBridge.js';
 import { useTheme } from '../lib/theme.js';
 import { useToast } from '../lib/toast.js';
 
@@ -54,11 +54,12 @@ export const SettingsPage: React.FC<{ children?:React.ReactNode }> = ({ children
   const { setMode } = useTheme();
   const q = useQuery({ queryKey: KEY, queryFn: () => apiFetch<{ scopes: SettingsScope[] }>(`${API}settings`) });
   const [dirtyKeys, setDirtyKeys] = useState<Record<string, Dict>>({});
-  const [savingScope, setSavingScope] = useState<string | null>(null);
+  const [savingScopes, setSavingScopes] = useState<ReadonlySet<string>>(() => new Set<string>());
+  const focusedScope = useRef<string>('');
   const [scopeErrors, setScopeErrors] = useState<Record<string, string>>({});
   const [checks, setChecks] = useState<PluginDiagnosticItem[] | null>(null);
   const [checking, setChecking] = useState(false);
-  const savingRef = useRef<string | null>(null);
+  const savingRef = useRef(new Set<string>());
   const seqRef = useRef<Record<string, NumMap>>({});
   const verRef = useRef(0);
 
@@ -69,10 +70,14 @@ export const SettingsPage: React.FC<{ children?:React.ReactNode }> = ({ children
       fn(d);
       return patchRec(p, id, Object.keys(d).length ? d : undefined);
     });
-  const setSave = (v: string | null) => setSavingScope((savingRef.current = v));
+  const setSave = (id: string, busy: boolean) => {
+    if (busy) savingRef.current.add(id);
+    else savingRef.current.delete(id);
+    setSavingScopes(new Set(savingRef.current));
+  };
 
   const onField = (s: SettingsScope, k: string, v: unknown) => {
-    const id = s.scope, sv = s.values[k], saving = savingRef.current === id, sec = isSec(s, k), sameR = sv === REDACTED && v === REDACTED;
+    const id = s.scope, sv = s.values[k], saving = savingRef.current.has(id), sec = isSec(s, k), sameR = sv === REDACTED && v === REDACTED;
     const dm = (seqRef.current[id] ??= {});
     if (sec && saving && sameR && dirtyKeys[id]?.[k] === '') return;
     const rev = sec && (sameR || (sv !== REDACTED && v === ''));
@@ -83,11 +88,11 @@ export const SettingsPage: React.FC<{ children?:React.ReactNode }> = ({ children
   };
 
   const onSave = async (s: SettingsScope, draft: Dict, errs: Record<string, string>) => {
-    if (savingRef.current) return;
+    if (savingRef.current.has(s.scope)) return;
     const id = s.scope, bad = s.fields.find((f) => errs[f.key]);
-    const fail = (msg: string) => { setErr(id, msg); toast('error', '保存失败', msg); };
+    const fail = (msg: string) => { setErr(id, msg); };
     if (bad) return fail(`${bad.label}：${errs[bad.key]}`);
-    setSave(id);
+    setSave(id, true);
     setErr(id);
     try {
       const dm = seqRef.current[id], payload: Dict = {}, sent: NumMap = {};
@@ -105,9 +110,26 @@ export const SettingsPage: React.FC<{ children?:React.ReactNode }> = ({ children
       );
       toast('success', '已保存', id);
     } catch (e) { fail(errOf(e)); }
-    finally { setSave(null); }
+    finally { setSave(id, false); }
   };
 
+  const [notices, setNotices] = useState(() => backgroundNotificationsEnabled());
+  const [changingNotices, setChangingNotices] = useState(false);
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const saveDirty = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat || event.altKey ||
+          event.shiftKey || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's' || hasActiveOverlay()) return;
+      event.preventDefault();
+      const dirty = (q.data?.scopes ?? []).filter(s => dirtyKeys[s.scope]);
+      const selected = dirty.find(s => s.scope === focusedScope.current) ?? dirty[0];
+      if (!selected) return;
+      const draft = { ...selected.values, ...dirtyKeys[selected.scope] };
+      void onSave(selected, draft, collectErrors(selected.fields, draft));
+    };
+    document.addEventListener('keydown', saveDirty);
+    return () => document.removeEventListener('keydown', saveDirty);
+  });
   const qErr = q.isError;
   return (
     <div className="max-w-4xl mx-auto p-4 sm:p-7 space-y-5 min-w-0" data-stelaxis-unsaved={Object.keys(dirtyKeys).length > 0}>
@@ -126,6 +148,22 @@ export const SettingsPage: React.FC<{ children?:React.ReactNode }> = ({ children
         </Button>
       </div>
       {children}
+      {isTauriDesktop() && <Card elevated>
+        <CardContent className="flex items-center justify-between gap-3">
+          <div><h2 className="text-sm font-medium">后台系统通知</h2>
+            <p className="mt-1 text-xs text-[var(--stelaxis-text-secondary)]">仅在窗口失去焦点或最小化时发送，应用内通知始终可见。</p>
+          </div>
+          <Button role="switch" aria-label="后台系统通知" aria-checked={notices} disabled={changingNotices}
+            onClick={async () => {
+              setChangingNotices(true);
+              try {
+                if (await setBackgroundNotifications(!notices)) setNotices(!notices);
+                else toast('warning', '系统通知权限未开启');
+              } catch { toast('error', '无法更新系统通知设置'); }
+              finally { setChangingNotices(false); }
+            }}>{notices ? '已开启' : '已关闭'}</Button>
+        </CardContent>
+      </Card>}
       {checks && (
         <Card elevated>
           <CardHeader><CardTitle>环境自检结果</CardTitle></CardHeader>
@@ -151,15 +189,9 @@ export const SettingsPage: React.FC<{ children?:React.ReactNode }> = ({ children
         </Card>
       )}
       {(q.data?.scopes ?? []).map((s) => {
-        const id = s.scope, ps = s.pluginStatus, dirty = dirtyKeys[id], vals = dirty ? { ...s.values, ...dirty } : s.values, errs = collectErrors(s.fields, vals), busy = savingScope === id;
+        const id = s.scope, ps = s.pluginStatus, dirty = dirtyKeys[id], vals = dirty ? { ...s.values, ...dirty } : s.values, errs = collectErrors(s.fields, vals), busy = savingScopes.has(id);
         return (
-          <Card key={id} elevated onKeyDown={(event) => {
-            if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229
-                || event.repeat || event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey)
-                || event.key.toLowerCase() !== 's' || hasActiveOverlay()) return;
-            event.preventDefault();
-            if (dirty) void onSave(s, vals, errs);
-          }}>
+          <Card key={id} elevated onFocusCapture={() => { focusedScope.current = id; }}>
             <CardHeader>
               <div className="flex items-center gap-2 flex-wrap min-w-0 flex-1">
                 <CardTitle>{s.title}</CardTitle>
@@ -167,7 +199,7 @@ export const SettingsPage: React.FC<{ children?:React.ReactNode }> = ({ children
                 {ps && ps !== 'active' && <Badge tone={ps === 'error' ? 'danger' : 'neutral'}>{ps === 'error' ? '激活异常' : '已停用'}</Badge>}
                 {dirty && <Badge tone="warning">未保存</Badge>}
               </div>
-              <Button variant="primary" size="sm" disabled={savingScope !== null} aria-busy={busy} onClick={() => onSave(s, vals, errs)}>
+              <Button variant="primary" size="sm" disabled={busy} aria-busy={busy} onClick={() => onSave(s, vals, errs)}>
                 <Save className="size-3.5" />{busy ? '保存中...' : '保存'}
               </Button>
             </CardHeader>

@@ -5,6 +5,10 @@
    ========================================================================== */
 
 :root {
+  --stelaxis-z-sticky: 20;
+  --stelaxis-z-popover: 40;
+  --stelaxis-z-overlay: 100;
+  --stelaxis-z-toast: 300;
   color-scheme: light;
   --stelaxis-bg: #ffffff;
   --stelaxis-sidebar: #f5f5f7;
@@ -134,9 +138,8 @@ body {
 }
 
 .stelaxis-overlay {
-  z-index: 100;
+  z-index: var(--stelaxis-z-overlay);
   background: var(--stelaxis-overlay-scrim);
-  backdrop-filter: blur(3px);
 }
 
 .stelaxis-modal-panel {

@@ -144,18 +144,32 @@ export async function openExternalUrl(url: string): Promise<void> {
   window.open(trimmed, '_blank', 'noopener,noreferrer');
 }
 
+const noticeKey = 'stelaxis.background-notifications';
+
+export function backgroundNotificationsEnabled() {
+  try { return isTauriDesktop() && window.localStorage.getItem(noticeKey) === 'on'; }
+  catch { return false; }
+}
+
+export async function setBackgroundNotifications(enabled: boolean) {
+  if (!isTauriDesktop()) return false;
+  if (enabled) {
+    const mod = await import('@tauri-apps/plugin-notification');
+    if (!await mod.isPermissionGranted() && await mod.requestPermission() !== 'granted') return false;
+  }
+  window.localStorage.setItem(noticeKey, enabled ? 'on' : 'off');
+  return true;
+}
+
 export async function sendDesktopNotification(title: string, body?: string): Promise<void> {
-  if (!isTauriDesktop()) return;
+  const background = () => document.hidden || !document.hasFocus();
+  if (!backgroundNotificationsEnabled() || !background()) return;
   try {
     const mod = await import('@tauri-apps/plugin-notification');
-    let granted = await mod.isPermissionGranted();
-    if (!granted) {
-      granted = (await mod.requestPermission()) === 'granted';
-    }
-    if (granted) {
+    if (await mod.isPermissionGranted() && backgroundNotificationsEnabled() && background()) {
       mod.sendNotification({ title, body });
     }
   } catch {
-    // ignore notification errors
+    // In-app notifications remain available even if the OS denies permission.
   }
 }

@@ -57,11 +57,12 @@ export async function inspectProviderOverview(
     if (current !== pending) return deny('上次自动切号尚未核实，请在算力池确认账号后重试');
     pendingSwitch.delete(provider);
   }
-  if (available.active.balanceCu>0&&available.active.balanceCu>=settings.minBalanceCu) return { ok: true, accountId: current };
+  if (available.active.balanceCu>0&&available.active.balanceCu>settings.minBalanceCu) return { ok: true, accountId: current };
   if (expected || !item.autoSwitchAccountOnLowCu || typeof provider.switchAccount !== 'function') {
     return low(available.active.balanceCu===0?'当前账号余额为零':'当前账号余额低于设置的下限');
   }
 
+  if(available.overview.sessionsFresh!==true)return deny('会话状态未核实，暂缓自动切号');
   const { sessions, forwards } = available.overview;
   if (!Array.isArray(sessions) || !Array.isArray(forwards)) return low('余额低于下限，会话或端口转发状态未知，禁止自动切号');
   if (forwards.length) return low('余额低于下限，有现存的端口转发，禁止自动切号');
@@ -74,7 +75,7 @@ export async function inspectProviderOverview(
   if(sessions.some(s=>s.status!=='stopped'&&s.reused))return low('当前账号余额过低，复用会话仍在运行');
   const target = available.accounts.filter((account) => {
     const id = accountId(account.id);
-    return id && id !== current && usableBalance(account) && account.balanceCu>0 && account.balanceCu >= settings.minBalanceCu;
+    return id && id !== current && usableBalance(account) && account.balanceCu>0 && account.balanceCu > settings.minBalanceCu;
   }).sort((a, b) => (b.balanceCu ?? 0) - (a.balanceCu ?? 0))[0];
   if (!target) return low('算力池可用账号余额均低于安全阈值，禁止发车');
   const targetId = accountId(target.id);
@@ -88,7 +89,7 @@ export async function inspectProviderOverview(
     }
     const confirmed = await fetchOverview();
     if (signal?.aborted) return stopped();
-    if ('blockReason' in confirmed || accountId(confirmed.active.id) !== targetId || confirmed.active.balanceCu<=0||confirmed.active.balanceCu < settings.minBalanceCu) {
+    if ('blockReason' in confirmed || accountId(confirmed.active.id) !== targetId || confirmed.active.balanceCu<=0||confirmed.active.balanceCu <= settings.minBalanceCu || confirmed.overview.sessionsFresh!==true) {
       return deny('自动切号结果未核实，已暂停派发');
     }
     pendingSwitch.delete(provider);

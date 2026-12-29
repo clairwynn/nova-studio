@@ -44,11 +44,13 @@ export async function launchPlan(ctx:PluginContext,store:ComfyPresetStore,input:
   }
   const overview=provider&&(launch||req.reuseSession)?await provider.getOverview({bypassCache:true}):null;
   const accountId=launch&&overview?balance(overview):'';
+  if(launch&&overview?.sessionsFresh!==true)throw new Error('请先刷新算力会话再启动');
   let live:ComputeSession|null=null,cloud:Awaited<ReturnType<typeof readRemote>>|undefined;
   if(req.reuseSession&&overview&&provider){
     live=findReusableOverviewSession(overview,req.reuseSession,[]);
     if(!live)throw new Error('找不到指定的复用会话');
     requireFree(ctx,live);
+    if(live.hardware!==req.hardware)throw new Error('复用会话与所选硬件不一致，请重新选择');
     cloud=await readRemote({provider,session:live,signal},true);
   }
   const report=await inspectWorkflows(ctx,folders.root,folders.workflows,req.syncWorkflows??false,installed,cloud,signal);

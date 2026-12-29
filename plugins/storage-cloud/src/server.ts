@@ -5,7 +5,6 @@ import {
   type StorageCloudProvider,
 } from '@stelaxis/plugin-sdk';
 import { archiveArtifacts } from './artifactArchiver.js';
-import { listCachedModels } from './cacheIndex.js';
 import { buildStorageFavorite } from './favoriteIdentity.js';
 import { createModelLibrary, toModelAssetSource } from './modelLibrary.js';
 import {artifactCatalog} from './artifacts.js';
@@ -20,7 +19,6 @@ import {
   pickTokenForSource,
   readCoreHfToken,
   readStorageSettings,
-  resolveManageableCacheRoot,
 } from './runtimeContext.js';
 import { checkSourceAccess } from './sources.js';
 import { STORAGE_DISPLAY_NAME, STORAGE_PLUGIN_ID } from './types.js';
@@ -79,10 +77,7 @@ export default defineServerPlugin({
       getCacheMode:()=>readStorageSettings(ctx).cacheMode??'ephemeral',
       getLocalCacheDirectory:()=>readStorageSettings(ctx).localCacheVolumeDir||undefined,
       getRemoteCacheDirectory:()=>readStorageSettings(ctx).remoteCacheDir,
-      listCachedModels: async () => {
-        const { cacheDir, shouldInspect } = resolveManageableCacheRoot(readStorageSettings(ctx));
-        return shouldInspect ? listCachedModels(cacheDir) : [];
-      },
+      listCachedModels: async () => active ? cache.inventory().filter(entry=>entry.valid) : [],
       evictCacheEntry:(key)=>cache.evict(key),
       archiveArtifacts: async (req) => {
         const settings = readStorageSettings(ctx);
@@ -96,7 +91,7 @@ export default defineServerPlugin({
       checkSourceAccess: (opts) => withActiveRequest(opts.signal, async (signal) => {
         if (signal.aborted) return { ok: false, detail: '源站探测已取消' };
         const settings = readStorageSettings(ctx);
-        const token = opts.token ?? pickTokenForSource(opts.sourceType, ctx, settings);
+        const token = opts.token ?? (opts.requiresAuth ? pickTokenForSource(opts.sourceType, ctx, settings) : undefined);
         const res = await checkSourceAccess({ ...opts, signal, token, hfEndpoint: settings.hfEndpoint });
         return { ok: res.ok, detail: res.detail, statusCode: res.statusCode };
       }),

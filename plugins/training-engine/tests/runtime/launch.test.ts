@@ -59,6 +59,30 @@ describe('generated launch script on isolated local Bash with a synthetic proces
     expect(observed).toEqual(['pre_install', 'pre_train', 'on_step', 'on_sample', 'on_save', 'post_train']);
   }, 80_000);
 
+  it('discovers same-size overwrites in training folders and ignores touched copies and optimizer state', () => {
+    const script = program.replace('final.safetensors', 'training/training_lora.safetensors');
+    const run = prepare(config, script + [
+      'weight = root / "training/training_lora.safetensors"',
+      '(root / "old.safetensors").touch()',
+      '(root / "optimizer_state.safetensors").write_bytes(weight.read_bytes())',
+      '(root / "training.safetensors").write_bytes(weight.read_bytes())',
+    ].join('\n'));
+    const folder = path.join(job.outputRoot, 'output', 'training');
+    fs.mkdirSync(folder);
+    // Same JSON layout and tensor length as the file produced by the Python fixture.
+    const head = Buffer.from('{"demo.weight": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}');
+    const prior = Buffer.concat([Buffer.alloc(8), head, Buffer.alloc(4)]);
+    prior.writeBigUInt64LE(BigInt(head.length));
+    fs.writeFileSync(path.join(folder, 'training_lora.safetensors'), prior);
+    fs.writeFileSync(path.join(folder, '..', 'old.safetensors'), prior);
+    const result = run();
+    expect(result.status, result.stderr + result.stdout).toBe(0);
+    const events = result.stdout.split(/\r?\n/).map(parseTelemetryLine).filter(e => e?.checkpointPath);
+    expect(events.map(e => e?.checkpointPath)).toEqual(['/output/training/training_lora.safetensors']);
+    expect(fs.statSync(path.join(folder, 'training_lora.safetensors')).size).toBe(prior.length);
+    expect(result.stderr).toContain('optimizer_state.safetensors');
+  }, 65_000);
+
   it('refuses stale files, optimizer state and invalid weights even if the program exits successfully', () => {
     const run = prepare(config, [
       'from pathlib import Path', 'out = Path("output")',

@@ -8,6 +8,7 @@ import type { WorkflowQueueStore } from './queueStore.js';
 import {
   isTerminalOrCancelledRunStatus, reconcileActiveInFlightItems, UNKNOWN_ACTIVE_RUN_MSG,
 } from './runLookup.js';
+import {retryCapacity} from './computeRetry.js';
 import {handleFailedRun} from './runFailure.js';
 import {completeStage} from './pipelineRunner.js';
 import { type WorkflowJobExecutor, type WorkflowNotifierPort, type WorkflowQueueItem, type WorkflowSettings } from './types.js';
@@ -115,6 +116,7 @@ export async function handleDispatchError(
 ): Promise<void> {
   if (deps.signal?.aborted) return;
   const safeErr = deps.notifier.redactSensitiveText(err instanceof Error ? err.message : String(err));
+  if(retryCapacity(deps,item,safeErr))return;
   const breaker = deps.store.recordFailureAndCheckBreaker(safeErr, item.id,deps.getSettings().failureThreshold);
   deps.store.mutateItem(item.id, (t) => {
     t.status = 'failed';
