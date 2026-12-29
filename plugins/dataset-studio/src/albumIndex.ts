@@ -10,9 +10,12 @@ export const stem = (f:string) => f.slice(0,-path.extname(f).length);
 export interface PairPart { key:string; side:'left'|'right'; caption:string; alternate?:string; }
 export function pairInfo(file:string): PairPart | null {
   const id=stem(file);
-  const tree=/^(source|target)\/([^/]+)$/i.exec(id);
-  if(tree) return {key:'folder/'+tree[2]!.toLowerCase(), side:tree[1]!.toLowerCase()==='source'?'left':'right',
-    caption:'captions/'+tree[2]+'.txt',alternate:tree[1]+'/'+tree[2]+'.txt'};
+  const tree=/^(?:(.+)\/)?(source|target)\/([^/]+)$/i.exec(id);
+  if(tree){
+    const prefix=tree[1]?tree[1]+'/':'';
+    return {key:'folder/'+(prefix+tree[3]).toLowerCase(),side:tree[2]!.toLowerCase()==='source'?'left':'right',
+      caption:prefix+'captions/'+tree[3]+'.txt',alternate:prefix+tree[2]+'/'+tree[3]+'.txt'};
+  }
   const suffix=/^(.+)_(src|tgt)$/i.exec(id);
   return suffix ? {key:'suffix/'+suffix[1]!.toLowerCase(),side:suffix[2]!.toLowerCase()==='src'?'left':'right',
     caption:suffix[1]+'.txt'} : null;

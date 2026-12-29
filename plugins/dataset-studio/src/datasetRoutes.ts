@@ -1,3 +1,5 @@
+import { commitZip,registerZipPreviewRoutes } from './zipPreviewRoutes.js';
+import { includesNestedZip,prepareZip } from './zipPreview.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { albumOverview } from './albumOverview.js';
@@ -168,6 +170,7 @@ export function registerBaseDatasetRoutes(
     },
   });
 
+  registerZipPreviewRoutes(ctx,store.getRoot);
   ctx.registerRoute({
     method: 'POST',
     path: '/import-zip',
@@ -182,6 +185,20 @@ export function registerBaseDatasetRoutes(
       const dst = resolveSingleSegmentChild(store.getRoot(), name);
       if (!dst) return { status: 400, body: { ok: false, error: '非法路径' } };
       if (pathExistsOrSymlink(dst)) return { status: 409, body: { ok: false, error: `数据集「${name}」已存在` } };
+      if(/\.zip$/i.test(filename)){
+        try{
+          if(includesNestedZip(req.body)){
+            const root=fs.realpathSync.native(store.getRoot());
+            const staged=await prepareZip(root,'legacy',req.body,filename,name,req.signal);
+            try{
+              const result=await commitZip(ctx,staged,{mode:'single',name},root,req.signal);
+              return {body:{ok:true,name,extractedFiles:result.extractedFiles}};
+            }finally{await fs.promises.rm(staged.stage,{recursive:true,force:true}).catch(()=>{});}
+          }
+        }catch(error){
+          return {status:400,body:{ok:false,error:error instanceof Error?error.message:'压缩包导入失败'}};
+        }
+      }
       const stage=await fs.promises.mkdtemp(path.join(path.dirname(dst),'.incoming-'));
       try {
         const extracted = /\.(tar\.gz|tgz|tar)$/i.test(filename)

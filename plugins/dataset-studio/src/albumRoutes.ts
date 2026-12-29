@@ -1,3 +1,4 @@
+import { jpegThumbnailSource } from './jpegThumbnailSource.js';
 import { thumbnails } from './thumbnails.js';
 import { analyzeDatasetDuplicates } from './dedupe.js';
 import fs from 'node:fs';
@@ -186,6 +187,12 @@ export function registerAlbum(ctx:PluginContext,store:DatasetStoreHelpers,undo:C
     const item=await service.cache.preview(root,key);
     if(!item||item.corrupted)return {status:404,body:{error:'素材不可读'}};
     return thumb(root,key,size,req.headers?.['if-none-match']);
+  });
+  route('GET','/datasets/:id/thumb-source',async(req,_,root)=>{
+    const key=name.parse(req.query.key);
+    const item=await service.cache.preview(root,key);
+    if(!item||item.corrupted)return {status:404,body:{error:'素材不可读'}};
+    return jpegThumbnailSource(root,key,req.signal);
   });
   route('POST','/datasets/:id/dedupe',async(req,id,root)=>{
     const {includeNear}=z.object({includeNear:z.boolean().optional()}).strict().parse(req.body??{});

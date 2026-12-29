@@ -1,3 +1,4 @@
+import { Thumbnail } from './Thumbnail.js';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Download, FolderPlus, Images, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import type { PluginClientHost } from '@stelaxis/plugin-sdk';
@@ -99,7 +100,7 @@ function Page({host,pluginId}:{host:PluginClientHost;pluginId:string}){
           return <Card key={a.id} className="min-w-0 overflow-hidden">
             <button className="block w-full text-left" disabled={!!unavailable} onClick={()=>setCurrent(a.id)}>
               <div className="relative flex items-center justify-center" style={{aspectRatio:'16/10',background:'var(--stelaxis-surface-active)'}}>
-                {a.cover?<img alt={a.name} loading="lazy" decoding="async" className="object-cover absolute inset-0 w-full h-full"
+                {a.cover?<Thumbnail name={a.cover} className="object-cover absolute inset-0 w-full h-full"
                   src={host.apiBase+api+'/datasets/'+encodeURIComponent(a.id)+'/thumb?size=256&key='+encodeURIComponent(a.cover)+(a.coverRevision?'&v='+a.coverRevision:'')}/>:
                   <Images size={32} style={{color:'var(--stelaxis-text-muted)'}}/>}
                 <div className="absolute left-3 top-3 flex gap-1">{a.kinds?.map(k=><Badge key={k}>{labels[k]}</Badge>)}</div>
@@ -121,7 +122,7 @@ function Page({host,pluginId}:{host:PluginClientHost;pluginId:string}){
         })}
       </div>}
     <DatasetImportModal open={dialog==='import'} host={host} pluginId={pluginId} busy={busy} setBusy={setBusy}
-      onClose={()=>setDialog(null)} onImported={async name=>setCurrent(name)}/>
+      onClose={()=>setDialog(null)} onImported={async name=>{if(name)setCurrent(name);else await refresh();}}/>
     <DatasetDeleteModal target={deletion.target} referenceState={deletion.referenceState} onClose={deletion.close} busy={busy}
       onConfirm={()=>deletion.confirm(setBusy,()=>{},refresh)}/>
     <Modal open={dialog==='create'} title="新建相册" onClose={nameGuard.requestClose} closeDisabled={busy}>

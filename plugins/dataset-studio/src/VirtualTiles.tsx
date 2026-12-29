@@ -1,3 +1,4 @@
+import { Thumbnail } from './Thumbnail.js';
 import React, { useEffect, useRef, useState } from 'react';
 import { Badge, EmptyState } from '@stelaxis/ui';
 import { labels,type MediaRow } from './albumTypes.js';
@@ -63,11 +64,4 @@ export function VirtualTiles({rows,selected,thumb,annotation,toggle,onEdit}:Prop
       })}
     </div>
   </div>;
-}
-
-export function Thumbnail({src,name}:{src:string;name:string}){
-  const [invalid,setInvalid]=useState('');
-  if(invalid===src)return <span className="text-xs opacity-70">无缩略图</span>;
-  return <img loading="lazy" decoding="async" className="min-w-0 flex-1 h-full object-cover"
-    alt={name} src={src} onError={()=>setInvalid(src)}/>;
 }
