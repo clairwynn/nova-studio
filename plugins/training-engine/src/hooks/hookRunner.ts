@@ -79,7 +79,7 @@ def run_hook(stage, step=0, artifact=None):
             env["STELAXIS_RUN_DIR"] = str(root)
             target = location / ("hook.py" if hook["language"] == "python" else "hook.sh")
             target.write_text(hook["script"], encoding="utf-8")
-            cmd = [sys.executable, "-I", str(target)] if hook["language"] == "python" else ["bash", str(target)]
+            cmd = [sys.executable, "-I", str(target)] if hook["language"] == "python" else [shutil.which("bash") or "bash", str(target)]
             try:
                 proc = subprocess.Popen(cmd, cwd=root, env=env, start_new_session=True,
                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

@@ -1,7 +1,7 @@
 import { HOOK_RUNNER } from '../hooks/hookRunner.js';
 import { ARTIFACT_SCANNER } from '../scriptMode/artifactScanner.js';
 
-const prelude = String.raw`import hashlib, json, os, re, shlex, signal, subprocess, sys, tempfile
+const prelude = String.raw`import hashlib, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile
 from pathlib import Path
 root = Path(__file__).resolve().parent
 settings = json.loads((root / "_host_config.json").read_bytes())
@@ -44,7 +44,7 @@ const execution = String.raw`def install():
     run_hook("pre_install")
     script = settings.get("installScript")
     if script:
-        subprocess.run(["bash", "-eu", "-o", "pipefail", "-c", script], check=True, cwd=root,
+        subprocess.run([shutil.which("bash") or "bash", "-eu", "-o", "pipefail", "-c", script], check=True, cwd=root,
                        stdin=subprocess.DEVNULL, env=clean_environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 def check_state(event, created):
@@ -104,7 +104,7 @@ def invoke():
                     raise RuntimeError("environment reference unavailable")
                 value = os.environ[name]
             environment[key] = value
-        command = ["bash", "-eu", "-o", "pipefail", "-c", settings["launchCommand"] + " " + shlex.join(settings["extraArgs"])]
+        command = [shutil.which("bash") or "bash", "-eu", "-o", "pipefail", "-c", settings["launchCommand"] + " " + shlex.join(settings["extraArgs"])]
     signal.signal(signal.SIGTERM, forward)
     signal.signal(signal.SIGINT, forward)
     worker = subprocess.Popen(command, cwd=directory, env=environment, start_new_session=True, stdin=subprocess.DEVNULL,
