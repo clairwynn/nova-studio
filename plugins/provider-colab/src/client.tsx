@@ -135,7 +135,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const env = state?.environment;
   const ov = state?.overview;
   const hasAccount = Boolean(ov && ov.accounts.length > 0 && ov.activeAccountId);
-  const setupReady = Boolean(env?.wslOk && env.shellToolsOk && env.cliOk && (env.patchOk || env.patchDegraded) && hasAccount);
+  const setupReady = Boolean(env?.wslOk && env.shellToolsOk && env.cliOk && (env.patchOk || env.patchState === 'legacy_active') && hasAccount);
   const keyringBroken = Boolean(state?.slotStatus && (!state.slotStatus.keyringAvailable || !state.slotStatus.ok));
   const hasAnomaly = Boolean(env && (env.networkOk === false || !env.patchOk || keyringBroken));
   const derivedSummary: PoolSummaryView | null =
@@ -224,7 +224,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           <SessionsTab
             host={host} pluginId={pluginId} setupReady={setupReady}
             accounts={state.overview.accounts} sessions={state.overview.sessions} forwards={state.overview.forwards}
-            activeProvisions={state.activeProvisions} recentlyEnded={state.recentlyEnded}
+            activeProvisions={state.activeProvisions} pendingAllocations={state.pendingAllocations} recentlyEnded={state.recentlyEnded}
             defaultExtendMin={Math.round((state.defaults.maxRuntimeSec ?? 7200) / 60)}
             onRefresh={() => void load(false, false)} onOpenNewSession={() => setNewSessOpen(true)}
             onOpenQuickExec={(s) => setExecSession(s)} onOpenForward={(s) => setFwdModal({ open: true, session: s })}

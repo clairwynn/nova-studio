@@ -543,12 +543,10 @@ describe('provider-colab native standalone engine invariants', () => {
     expect(() => new BridgeFrameDecoder().push(Buffer.concat([BRIDGE_MAGIC, badHdr]))).toThrow(/too large/);
   });
 
-  it('keeps valid Python syntax in updateWatchdogConfig and avoids backup overwrite in patch_colab_cli.py', () => {
+  it('keeps valid Python syntax in updateWatchdogConfig', () => {
     const execSrc = fs.readFileSync(path.resolve(__dirname, '../src/watchdogScripts.ts'), 'utf8');
     expect(execSrc).not.toMatch(/except Exception:\r?\n\s+try:\r?\n\s+with open/);
-    const patchSrc = fs.readFileSync(path.resolve(__dirname, '../scripts/patch_colab_cli.py'), 'utf8');
-    expect(patchSrc).toContain('on_disk_has_marker = MARKER in src');
-    expect(patchSrc).toContain('if not on_disk_has_marker:');
+
   });
 
   it('enforces strict SlotLock mutual exclusion and unblocks readers on writer timeout', async () => {
@@ -1065,7 +1063,7 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
             return { ok: true, exitCode: 0, stdout: mode === '503' ? 'STELAXIS_STATE_EP:m-s-503-ok\n' : '', stderr: '' };
           }
           calls += 1;
-          const m = script.match(/'new' '-s' '([^']+)'/);
+          const m = script.replaceAll("'\\''", "'").match(/'new' '-s' '([^']+)'/);
           if (m?.[1]) seenNames.push(m[1]);
           if (mode === '412') return { ok: false, exitCode: 1, stdout: '', stderr: 'TooManyAssignmentsError: capacity limit' };
           if (calls === 2) return { ok: false, exitCode: 1, stdout: '', stderr: 'HTTP 503 Service Unavailable' };
@@ -4133,7 +4131,7 @@ describe('P16 verified account-bound Colab allocation', () => {
     expect(session.accountId).toBe(ACCT_ALPHA.id);
     expect(commands).toHaveLength(1);
     expect(commands[0]).toContain('/acct-alpha/sessions.json');
-    expect(commands[0]).toMatch(/stelaxis_bound_alloc\.py' 'acct-alpha' --config "\$STATE" 'new'/);
+    expect(commands[0]?.replaceAll("'\\''", "'")).toMatch(/stelaxis_bound_alloc\.py' 'acct-alpha' --config "\$STATE" 'new'/);
     expect(h.stopped).toEqual([]);
   });
 

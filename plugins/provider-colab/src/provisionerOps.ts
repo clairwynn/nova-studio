@@ -15,7 +15,7 @@ import {
 import type { AccountUsageSnapshot, RemoteAssignment } from './usageTracker.js';
 import { isValidAccountId, normalizeExpectedAccountId } from './validators.js';
 import { buildAccountStatePathExpr, buildColabResolveSnippet } from './wslHost.js';
-import { runWslScript, shellQuote, winPathToWsl } from './wslTransport.js';
+import { runWslScript, shellQuote, superviseWslCommand, winPathToWsl } from './wslTransport.js';
 
 const BOUND_ASSIGNMENT_REFUSED = '[stelaxis] bound allocation refused';
 const BOUND_ASSIGNMENT_REFUSED_EXIT = 77;
@@ -27,20 +27,18 @@ export function buildWslAllocationScript(opts: {
   const { req, sessionName, accountId } = opts;
   const args = buildColabNewArgs({ sessionName, hardware: req.hardware, highMem: req.highMem }).map(shellQuote).join(' ');
   const guard = winPathToWsl(path.join(opts.pluginRootDir, 'scripts', 'stelaxis_bound_alloc.py'));
-  const invoke = req.expectedAccountId
-    ? [
+  const invoke = [
         '[ -x "$STELAXIS_PY" ] && [ -r ' + shellQuote(guard) + ' ] || { echo ' + shellQuote(BOUND_ASSIGNMENT_REFUSED) + ' >&2; exit 77; }',
-        '"$STELAXIS_PY" -B ' + shellQuote(guard) + ' ' + shellQuote(req.expectedAccountId),
-      ].join('\n')
-    : '"$STELAXIS_COLAB"';
-  return [
+        '"$STELAXIS_PY" -B ' + shellQuote(guard) + ' ' + shellQuote(accountId),
+      ].join('\n');
+  return superviseWslCommand([
     'set -euo pipefail',
     buildColabResolveSnippet(opts.colabPath, opts.pythonPath, opts.proxyUrl),
     'STATE=' + buildAccountStatePathExpr(accountId),
     'mkdir -p "$(dirname "$STATE")"',
     'export COLAB_CLI_ASSIGN_RETRIES=0',
     invoke + ' --config "$STATE" ' + args,
-  ].join('\n');
+  ].join('\n'), 150);
 }
 
 export {
@@ -78,8 +76,8 @@ export async function dispatchWslAllocScript(opts: {
       throw new Error('派发前余额已过期、未知或触及保底下限，本次申请已中止');
     }
     try {
-      const raw = await (opts.execWsl ?? runWslScript)(opts.distro, opts.cmd, { timeoutMs: 900_000, signal: opts.signal });
-      if (opts.expectedAccountId && raw.exitCode === BOUND_ASSIGNMENT_REFUSED_EXIT && raw.stderr.includes(BOUND_ASSIGNMENT_REFUSED)) {
+      const raw = await (opts.execWsl ?? runWslScript)(opts.distro, opts.cmd, { timeoutMs: 161_000, signal: opts.signal, supervise: true });
+      if (raw.exitCode === BOUND_ASSIGNMENT_REFUSED_EXIT) {
         return { status: 'account_switched', error: '无法在云卡分配前确认核准账号，已中止本次申请' };
       }
       return {

@@ -2,11 +2,11 @@ import type { ComputeSession, ProvisionEvent } from '@stelaxis/plugin-sdk';
 import type { ColabExecRunner } from './execRunner.js';
 import type { ColabDefaults, ColabLedgerStore, ManagedSessionRecord } from './ledger.js';
 import {
-  clearPendingAllocation,
-  recordPendingAllocation,
+  clearPendingAllocation, hasNativePendingStore, recordPendingAllocation,
   type PendingAllocationReason,
 } from './pendingAllocStore.js';
 import { HIGH_MEM_ALLOWED, isG4Tier, type ColabAcquireRequest } from './provisionerGuards.js';
+import { isExplicitNonG4Hardware } from './allocErrorClassify.js';
 import { extractRegionFromProxyHost, type RemoteAssignment } from './usageTracker.js';
 
 export {
@@ -61,6 +61,7 @@ export async function finalizeAllocatedSession(ctx: PostAllocContext): Promise<P
 
   const isGpuTier = req.hardware !== 'CPU' && req.hardware !== 'V5E1' && req.hardware !== 'V6E1';
   let isG4 = isG4Tier(req.hardware, assignment.accelerator) || isG4Tier(assignment.variant);
+  const nonG4Confirmed = isExplicitNonG4Hardware(assignment.accelerator, assignment.variant);
   let committedToLedger = false;
   let releasedEarly = false;
   let g4WarningEmitted = false;
@@ -140,6 +141,7 @@ except Exception as e:
             ? `无法探测显存大小（门槛 ${(ctx.minVramMib / 1024).toFixed(1)} GB）`
             : `实得显存 ${(vramMib / 1024).toFixed(1)} GB 低于门槛 ${(ctx.minVramMib / 1024).toFixed(1)} GB`;
         if (isG4) throwG4Preserved(`${reasonText}（按 G4 保护策略不自动释放或重开）`, 'g4_post_alloc_aborted');
+        if (!nonG4Confirmed) throw new Error('云端硬件未核实，已保留实例等待对账');
         emit({ stage: 'warning', message: `${reasonText}，正在立即释放...` });
         await ctx.onStopSession({ name: sessionName, endpoint: assignment.endpoint, accountId }, req.hardware);
         releasedEarly = true;
@@ -158,7 +160,7 @@ except Exception as e:
     const autoStopAtMs = maxRuntimeSec ? now + maxRuntimeSec * 1000 : null;
 
     let watchdogArmed = false;
-    if (!isG4 && (autoStopAtMs !== null || idleTimeoutSec !== null)) {
+    if (nonG4Confirmed && !isG4 && (autoStopAtMs !== null || idleTimeoutSec !== null)) {
       watchdogArmed = await ctx.execRunner.deployWatchdog(
         sessionName,
         accountId,
@@ -169,6 +171,7 @@ except Exception as e:
     }
     assertNotAborted();
 
+    if (!isG4 && !nonG4Confirmed) throw new Error('云端硬件未核实，已保留实例等待对账');
     const region = extractRegionFromProxyHost(assignment.proxyHost);
     const managedRec: ManagedSessionRecord = {
       name: sessionName,
@@ -189,11 +192,10 @@ except Exception as e:
       guardWarnings: isG4 ? ['G4 不自动停卡，使用期间持续计费'] : [],
       idempotencyKey,
     };
-    ctx.ledger.upsertManaged(managedRec);
+    const pendingQuery = { idempotencyKey, accountId, sessionName, endpoint: assignment.endpoint };
+    ctx.ledger.upsertManaged(managedRec, pendingQuery);
+    if (!hasNativePendingStore(ctx.ledger)) clearPendingAllocation(ctx.ledger, pendingQuery);
     committedToLedger = true;
-    if (isG4) {
-      clearPendingAllocation(ctx.ledger, { idempotencyKey, accountId, sessionName, endpoint: assignment.endpoint });
-    }
 
     emit({
       stage: 'ready',
@@ -234,6 +236,11 @@ except Exception as e:
           emit({ stage: 'warning', message: msg });
           throw new Error(msg);
         }
+      } else if (!nonG4Confirmed) {
+        recordPendingAllocation(ctx.ledger, {
+          accountId, idempotencyKey, sessionName, hardware: req.hardware, endpoint: assignment.endpoint,
+          reason: 'unverified_ownership', detail: '云端硬件型号未核实，实例已保留',
+        });
       } else {
         try {
           await ctx.onStopSession({ name: sessionName, endpoint: assignment.endpoint, accountId }, req.hardware);

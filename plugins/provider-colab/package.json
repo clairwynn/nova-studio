@@ -8,7 +8,8 @@
   },
   "dependencies": {
     "@stelaxis/plugin-sdk": "workspace:*",
-    "@stelaxis/ui": "workspace:*"
+    "@stelaxis/ui": "workspace:*",
+    "zod": "^3.24.2"
   },
   "devDependencies": {
     "@types/react": "^19.1.2",

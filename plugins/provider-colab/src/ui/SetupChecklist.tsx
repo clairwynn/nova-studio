@@ -37,6 +37,7 @@ export const SetupChecklist: React.FC<SetupChecklistProps> = ({
   );
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const actionPending = useRef(false);
+  const [rollbackOpen, setRollbackOpen] = useState(false);
   const [clearLegacyOpen, setClearLegacyOpen] = useState(false);
 
   useEffect(() => {
@@ -71,12 +72,13 @@ export const SetupChecklist: React.FC<SetupChecklistProps> = ({
       host.toast('info', '正在安装 CLI');
     }, '启动安装失败');
 
-  const handleReapplyPatch = () =>
+  const handleReapplyPatch = (action: 'apply' | 'rollback' = 'apply') =>
     runAction('patch', async () => {
       const res = await host.fetchJson<{ ok: boolean; degraded?: boolean; summary: string }>(
-        `/api/plugins/${pluginId}/apply-patches`, { method: 'POST', body: '{}' },
+        `/api/plugins/${pluginId}/apply-patches`, { method: 'POST', body: JSON.stringify({ action }) },
       );
-      host.toast(res.ok ? 'success' : res.degraded ? 'warning' : 'error', res.ok ? '补丁已就绪' : '补丁异常', res.summary);
+      if (res.ok && action === 'rollback') setRollbackOpen(false);
+      host.toast(res.ok ? 'success' : res.degraded ? 'warning' : 'error', res.ok ? (action === 'apply' ? '补丁已就绪' : '补丁已回退') : '补丁异常', res.summary);
       onRefresh();
     }, '应用补丁失败');
 
@@ -158,8 +160,8 @@ export const SetupChecklist: React.FC<SetupChecklistProps> = ({
     {
       id: 'cli',
       label: 'Colab CLI',
-      ok: env.cliOk && (env.patchOk || Boolean(env.patchDegraded)),
-      warn: env.cliOk && !env.patchOk && Boolean(env.patchDegraded),
+      ok: env.cliOk && (env.patchOk || env.patchState === 'legacy_active'),
+      warn: env.cliOk && env.patchState === 'legacy_active',
       detail: env.cliOk ? `${env.cliVersion} · ${env.patchSummary}` : env.cliVersion ? `旧版 ${env.cliVersion}，需 ≥ 0.8.1` : '未安装',
     },
     { id: 'auth', label: 'Google 账号', ok: hasAccount, warn: false, detail: authDetail },
@@ -257,6 +259,9 @@ export const SetupChecklist: React.FC<SetupChecklistProps> = ({
               <Wrench className="w-3.5 h-3.5" />{busyKey === 'patch' ? '应用中...' : '应用补丁'}
             </Button>
           ) : null}
+          {env.wslOk && env.cliOk && env.patchState && (
+            <Button variant="secondary" size="sm" disabled={anyBusy} onClick={() => setRollbackOpen(true)}>回退补丁</Button>
+          )}
           {env.wslOk && env.cliOk && slotStatus?.legacyTokenPresent ? (
             <Button variant="secondary" size="sm" disabled={anyBusy} data-testid="provider-clear-legacy-token" onClick={() => setClearLegacyOpen(true)}>
               {busyKey === 'legacy' ? '清理中...' : '清理旧令牌'}
@@ -278,6 +283,10 @@ export const SetupChecklist: React.FC<SetupChecklistProps> = ({
             </>
           ) : null}
         </div>
+        <ProviderActionDialog open={rollbackOpen} title="回退 CLI 补丁" confirmLabel="回退" busy={anyBusy}
+          onClose={() => setRollbackOpen(false)} onConfirm={() => handleReapplyPatch('rollback')}>
+          从完好的本地备份恢复 CLI 文件。回退后需要重新应用补丁才能申请云卡。
+        </ProviderActionDialog>
         <ProviderActionDialog open={clearLegacyOpen} title="清理旧令牌" testId="provider-confirm-clear-legacy-token" confirmLabel="确认清理" busy={anyBusy}
           onClose={() => setClearLegacyOpen(false)} onConfirm={handleClearLegacy}>
           清理后，依赖这份旧令牌的 Colab CLI 需要重新登录。已保存的账号凭证会保留。

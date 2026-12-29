@@ -32,8 +32,8 @@ export class DriverEnvironment {
     this.inflightEnv = task;
     return task;
   }
-  async reapplyPatches() {
-    const res = await runPatchScript(this.opts.getDistro(), this.opts.pluginRootDir, this.opts.getColabPath(), this.opts.getPythonPath());
+  async reapplyPatches(action: 'apply' | 'rollback' = 'apply') {
+    const res = await runPatchScript(this.opts.getDistro(), this.opts.pluginRootDir, this.opts.getColabPath(), this.opts.getPythonPath(), action);
     this.clear();
     await this.get(true).catch(() => {});
     this.opts.onChanged();

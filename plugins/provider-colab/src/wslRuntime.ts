@@ -5,7 +5,12 @@ import { shellQuote } from './wslTransport.js';
 
 export type CliInstallMethod = 'uv' | 'uv_install' | 'pip_user';
 
+export type PatchState = 'active' | 'legacy_active' | 'degraded';
+
 export interface EnvironmentReport {
+  patchState?: PatchState;
+  patchVersions?: { cli: string | null; kernel: string | null; requiredKernel: string | null };
+  patchDependencyMismatch?: boolean;
   wslOk: boolean;
   wslDistro: string;
   distros: string[];

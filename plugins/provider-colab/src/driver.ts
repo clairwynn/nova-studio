@@ -19,7 +19,8 @@ import {
 import type { ColabDriver, SwitchImpactPreview, WslColabDriverOpts } from './driverTypes.js';
 import { ColabExecRunner } from './execRunner.js';
 import { ColabLedgerStore, type ColabDefaults, type PendingAllocationRecord, type StoppedSessionRecord } from './ledger.js';
-import { reconcilePendingFromLiveSessions } from './pendingReconcile.js';
+import type { PendingResolution } from './pendingResolution.js';
+import { reconcilePendingFromLiveSessions } from './pendingLiveReconcile.js';
 import { ColabProvisioner, type ColabAcquireRequest, type PendingReconcileReport } from './provisioner.js';
 import { ColabTunnelManager } from './tunnelManager.js';
 import { UsageTracker } from './usageTracker.js';
@@ -96,12 +97,15 @@ export class WslColabDriver implements ColabDriver {
     this.cliInstall = new CliInstallController({
       pluginRootDir: opts.pluginRootDir, getDistro: opts.getDistro, getProxyUrl: opts.getProxyUrl,
       proxyBridge: this.proxyBridge, onChanged: opts.onChanged,
-      onFinished: async () => {
+      onFinished: async (installed) => {
         this.environment.clear(); this.lastSlotStatus = null; this.accounts.stopHelper();
-        await this.getEnvironment(true).catch(() => {}); this.opts.onChanged();
+        if (installed) await this.environment.reapplyPatches('apply').catch(() => {});
+        else await this.getEnvironment(true).catch(() => {});
+        this.opts.onChanged();
       },
     });
     this.usage.start();
+    if (this.listPendingAllocations().length) void this.reconcilePendingAllocations().catch(() => {});
   }
 
   private transferDeps(): DriverTransferDeps {
@@ -128,7 +132,7 @@ export class WslColabDriver implements ColabDriver {
     void this.getEnvironment(true).then(() => this.usage.refreshAll()).catch(() => {}).finally(() => this.opts.onChanged());
   }
   getEnvironment(force = false): Promise<EnvironmentReport> { return this.environment.get(force); }
-  reapplyPatches() { return this.environment.reapplyPatches(); }
+  reapplyPatches(action?: 'apply' | 'rollback') { return this.environment.reapplyPatches(action); }
   getCliInstallState(): CliInstallState { return this.cliInstall.getState(); }
   startCliInstall(method: CliInstallMethod): Promise<CliInstallState> { return this.cliInstall.start(method); }
   cancelCliInstall(): void { this.cliInstall.cancel(); }
@@ -230,7 +234,17 @@ export class WslColabDriver implements ColabDriver {
   acquire(req: ColabAcquireRequest, onEvent: (e: ProvisionEvent) => void, signal?: AbortSignal) { return this.provisioner.acquire(req, onEvent, signal); }
   listActiveProvisions() { return this.provisioner.listActiveTasks(); }
   listPendingAllocations(): PendingAllocationRecord[] { return this.provisioner.listPendingAllocations(); }
-  reconcilePendingAllocations(accountId?: string): Promise<PendingReconcileReport> { return this.provisioner.reconcilePendingAllocations(accountId); }
+  async reconcilePendingAllocations(accountId?: string): Promise<PendingReconcileReport> {
+    const report = await this.provisioner.reconcilePendingAllocations(accountId);
+    if (report.items.some((item) => item.enrichedFromStateFile)) this.opts.onChanged();
+    return report;
+  }
+  async resolvePendingAllocation(input: PendingResolution) {
+    const result = await this.provisioner.resolvePendingAllocation(input);
+    this.overviewCache = null;
+    this.opts.onChanged();
+    return result;
+  }
   cancelProvision(taskId: string): boolean { return this.provisioner.cancelTask(taskId); }
   async completeStartup(session: ComputeSession, key: string) {
     this.assertActive(session.accountId);

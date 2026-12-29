@@ -2,12 +2,12 @@ import crypto from 'node:crypto';
 import type { ComputeSession, ProvisionEvent } from '@stelaxis/plugin-sdk';
 import type { SavedAccountMeta } from './accountStore.js';
 import {
-  countAccountActiveSessions, evaluateAccountPreAlloc, extractStateEndpoint,
+  countAccountActiveSessions, evaluateAccountPreAlloc,
   findDuplicateSessionConflict, isG4Tier, resolveEffectiveMinBalanceCu, sleepAbortable, validateSessionName,
-  verifyAllocatedAssignment, type ActiveProvisionTask, type ColabAcquireRequest, type ProvisionerDeps,
+  type ActiveProvisionTask, type ColabAcquireRequest, type ProvisionerDeps,
 } from './provisionerGuards.js';
 import {
-  buildWslAllocationScript, dispatchWslAllocScript, fetchAccountAssignments, formatIdempotencyConflictError, lookupEndpointInAccountStateFile,
+  formatIdempotencyConflictError,
   readAccountUsageWithOptionalRefresh, resolveActiveAccountOrNull,
   runValidateStartPreconditions, tryAutoSwitchAccount, type PreconditionIdempotencyState,
 } from './provisionerOps.js';
@@ -15,11 +15,12 @@ import {
   clearPendingAllocation, findPendingAllocation, formatPendingAllocationBlockError, isPendingManagedSentinel,
   listPendingAllocations, recordPendingAllocation, type PendingAllocationQuery, type PendingAllocationRecord,
 } from './pendingAllocStore.js';
-import { classifyAndReconcileAllocFailure, reconcilePendingAllocations, type PendingReconcileReport } from './pendingReconcile.js';
+import { reconcilePendingAllocations, type PendingReconcileReport } from './pendingReconcile.js';
 import { finalizeAllocatedSession, IdempotencyTracker } from './provisionerPostAlloc.js';
-import type { RemoteAssignment } from './usageTracker.js';
+import { runAllocationAttempt } from './allocationAttempt.js';
 import { isValidAccountId, normalizeExpectedAccountId } from './validators.js';
 import { runPatchScript } from './wslHost.js';
+import { resolvePendingAllocation, type PendingResolution } from './pendingResolution.js';
 import { protectReusedSession } from './sessionChanges.js';
 
 export {
@@ -30,7 +31,7 @@ export {
 export type { PendingReconcileItem, PendingReconcileReport } from './pendingReconcile.js';
 
 export class ColabProvisioner {
-  private allocationChain: Promise<unknown> = Promise.resolve();
+  private readonly allocationChains = new Map<string, Promise<unknown>>();
   private readonly activeTasks = new Map<string, ActiveProvisionTask>();
   private readonly idempotency = new IdempotencyTracker();
   private lastPatchSig = '';
@@ -42,6 +43,15 @@ export class ColabProvisioner {
   cancelTask(taskId: string): boolean { const t = this.activeTasks.get(taskId); if (!t) return false; t.abort.abort(); return true; }
   listPendingAllocations(): PendingAllocationRecord[] { return listPendingAllocations(this.deps.ledger); }
   clearPendingAllocation(query: PendingAllocationQuery): boolean { return clearPendingAllocation(this.deps.ledger, query); }
+  async resolvePendingAllocation(input: PendingResolution) {
+    const record = this.deps.ledger.findPendingAllocation({ id: input.id });
+    if (!record || this.listActiveTasks().some((task) => task.accountId === record.accountId)) {
+      return { ok: false as const, error: '待核对记录已变更或该账号正在申请会话' };
+    }
+    return this.runInAllocationGate(record.accountId, () => resolvePendingAllocation({
+      accounts: this.deps.accounts, ledger: this.deps.ledger, distro: this.deps.getDistro(), execWsl: this.deps.runWslScript,
+    }, input));
+  }
   reconcilePendingAllocations(accountId?: string): Promise<PendingReconcileReport> {
     return reconcilePendingAllocations({ accounts: this.deps.accounts, ledger: this.deps.ledger, distro: this.deps.getDistro(), accountId, execWsl: this.deps.runWslScript });
   }
@@ -65,15 +75,21 @@ export class ColabProvisioner {
   validateStartPreconditions(req: ColabAcquireRequest) {
     return runValidateStartPreconditions(this.deps, Array.from(this.activeTasks.values()), req, (accId, k) => this.inspectIdempotency(accId, k));
   }
-  private runInAllocationGate<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.allocationChain.then(fn, fn);
-    this.allocationChain = next.catch(() => {});
-    return next;
+  private async runInAllocationGate<T>(accountId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.allocationChains.get(accountId) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    this.allocationChains.set(accountId, next);
+    try {
+      return await next;
+    } finally {
+      if (this.allocationChains.get(accountId) === next) this.allocationChains.delete(accountId);
+    }
   }
   private async ensurePatched(): Promise<{ ok: boolean; summary: string }> {
     const sig = `${this.deps.getDistro()}|${this.deps.getColabPath()}|${this.deps.getPythonPath()}`;
     if (this.lastPatchSig === sig && Date.now() - this.lastPatchOkAt < 120_000) return { ok: true, summary: 'WSL 3 项热修复补丁已验证' };
     const res = await (this.deps.runPatchScript ?? runPatchScript)(this.deps.getDistro(), this.deps.pluginRootDir, this.deps.getColabPath(), this.deps.getPythonPath());
+    if (res.state === 'degraded') throw new Error(res.summary);
     if (res.ok) { this.lastPatchSig = sig; this.lastPatchOkAt = Date.now(); }
     return res;
   }
@@ -118,7 +134,7 @@ export class ColabProvisioner {
         return inflight.promise;
       }
     }
-    const promise = this.acquireFresh(req, initialId, initialAcc, onEvent, externalSignal);
+    const promise = Promise.resolve().then(() => this.acquireFresh(req, initialId, initialAcc, onEvent, externalSignal));
     return idemKey ? this.idempotency.track(initialId, idemKey, promise, expectedAccountId) : promise;
   }
 
@@ -171,7 +187,6 @@ export class ColabProvisioner {
         activeId = sw.id; activeAcc = sw;
       }
       if (taskAbort.signal.aborted) throw new Error('开卡已取消');
-      assertNoDup(activeId);
     } catch (err) {
       externalSignal?.removeEventListener('abort', onExtAbort);
       throw err;
@@ -182,7 +197,13 @@ export class ColabProvisioner {
       id: taskId, sessionName: baseName, hardware: req.hardware, accountId: activeId, stage: 'patching',
       message: '正在核验 WSL google-colab-cli 环境与补丁...', attempt: 1, maxAttempts, startedAt: Date.now(), abort: taskAbort,
     };
-    this.activeTasks.set(taskId, task);
+    try {
+      assertNoDup(activeId);
+      this.activeTasks.set(taskId, task);
+    } catch (error) {
+      externalSignal?.removeEventListener('abort', onExtAbort);
+      throw error;
+    }
     this.deps.onChange();
     const emit = (ev: ProvisionEvent) => { task.stage = ev.stage; task.message = ev.message; if (ev.attempt) task.attempt = ev.attempt; onEvent(ev); this.deps.onChange(); };
     const recordPending = (sessionName: string, endpoint: string | null, reason: 'unknown_outcome' | 'unverified_ownership', detail: string) =>
@@ -203,41 +224,9 @@ export class ColabProvisioner {
         task.sessionName = sessionName; task.accountId = activeId;
         emit({ stage: 'allocating', attempt, maxAttempts, message: `第 ${attempt}/${maxAttempts} 次申请 ${req.hardware}${req.highMem ? ' (High-RAM)' : ''} 云卡（${sessionName}）...` });
 
-        const allocRes = await this.runInAllocationGate(async () => {
-          if (taskAbort.signal.aborted) throw new Error('开卡已取消');
-          const before = await fetchAccountAssignments(this.deps.accounts, activeId).catch(() => ({ ok: false, list: [] as RemoteAssignment[] }));
-          if (taskAbort.signal.aborted) throw new Error('开卡已取消');
-          const cmd = buildWslAllocationScript({
-            req, sessionName, accountId: activeId, pluginRootDir: this.deps.pluginRootDir,
-            colabPath: this.deps.getColabPath(), pythonPath: this.deps.getPythonPath(), proxyUrl: this.deps.getProxyUrl?.(),
-          });
-          const res = await dispatchWslAllocScript({
-            accounts: this.deps.accounts, activeId, expectedAccountId: req.expectedAccountId,
-            readBalance: () => this.deps.getAccountUsage?.(activeId) ?? null, effectiveMinBalanceCu,
-            distro: this.deps.getDistro(), cmd, signal: taskAbort.signal, execWsl: this.deps.runWslScript,
-          });
-          if (res.status === 'cancelled_before_dispatch') throw new Error('开卡已取消');
-          if (res.status === 'account_switched') {
-            return { ok: false as const, is503: false, is412: false, fatalNoRetry: true as const, suspendedPending: false as const, canRetryAfterFailure: false as const, error: res.error };
-          }
-          const managedSet = new Set(this.deps.ledger.listManaged().filter((m) => m.accountId === activeId && !isPendingManagedSentinel(m)).map((m) => m.endpoint));
-          if (!res.ok) {
-            return classifyAndReconcileAllocFailure({
-              accounts: this.deps.accounts, distro: this.deps.getDistro(), accountId: activeId, sessionName, hardware: req.hardware,
-              before, managedEndpoints: managedSet, stdout: res.stdout, stderr: res.stderr, graceMs: this.deps.orphanReapGraceMs ?? 10_000,
-              signal: taskAbort.signal, emit, attempt, maxAttempts, execWsl: this.deps.runWslScript,
-              onRecordPending: (ep, reason, detail) => { recordPending(sessionName, ep, reason, detail); },
-            });
-          }
-          const after = await fetchAccountAssignments(this.deps.accounts, activeId).catch(() => ({ ok: false, list: [] as RemoteAssignment[] }));
-          const stateEp = extractStateEndpoint(res.stdout) ?? (await lookupEndpointInAccountStateFile(this.deps.getDistro(), activeId, sessionName, this.deps.runWslScript, taskAbort.signal.aborted ? 1_000 : 10_000).catch(() => null));
-          const verified = verifyAllocatedAssignment({ stateEp, before, after, managedEndpoints: managedSet });
-          if (!verified.ok) {
-            recordPending(sessionName, verified.knownEndpoint, verified.reason, verified.error);
-            return { ok: false as const, is503: false, is412: false, fatalNoRetry: true as const, suspendedPending: true as const, canRetryAfterFailure: false as const, error: verified.error };
-          }
-          return { ok: true as const, assignment: verified.assignment, ownershipVerified: true as const };
-        });
+        const allocRes = await this.runInAllocationGate(activeId, () => runAllocationAttempt(this.deps, {
+          activeId, req, sessionName, effectiveMinBalanceCu, signal: taskAbort.signal, emit, attempt, maxAttempts, recordPending,
+        }));
 
         if (!allocRes.ok) {
           if (allocRes.suspendedPending) throw new Error(allocRes.error);

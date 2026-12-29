@@ -1,3 +1,5 @@
+import { z } from 'zod';
+import { registerPendingRoutes } from './pendingRoutes.js';
 import type { PluginContext } from '@stelaxis/plugin-sdk';
 import type { ColabDriver } from './driver.js';
 import { buildPoolSummary } from './driverPool.js';
@@ -7,6 +9,7 @@ import { isValidAccountId } from './validators.js';
 import type { CliInstallMethod } from './wslHost.js';
 
 export function registerCoreAndAccountRoutes(ctx: PluginContext, driver: ColabDriver): void {
+  registerPendingRoutes(ctx, driver);
   // --- Core Overview, Pool Summary & Full Workspace State ---
   ctx.registerRoute({
     method: 'GET',
@@ -91,7 +94,14 @@ export function registerCoreAndAccountRoutes(ctx: PluginContext, driver: ColabDr
   ctx.registerRoute({
     method: 'POST',
     path: '/apply-patches',
-    handler: async () => ({ body: await driver.reapplyPatches() }),
+    handler: async (req) => {
+      const input = z.object({ action: z.enum(['apply', 'rollback']).optional() }).strict().safeParse(req.body ?? {});
+      if (!input.success) return { status: 400, body: { ok: false, error: '补丁操作无效' } };
+      if (driver.listActiveProvisions().length || driver.getCliInstallState().running) {
+        return { status: 409, body: { ok: false, error: '正在安装 CLI 或申请算力，请待当前操作结束' } };
+      }
+      return { body: await driver.reapplyPatches(input.data.action) };
+    },
   });
 
   // --- Accounts, Smart Auto-Select & OAuth ---

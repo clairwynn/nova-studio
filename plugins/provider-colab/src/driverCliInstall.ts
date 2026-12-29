@@ -16,7 +16,7 @@ export interface CliInstallControllerOpts {
   getProxyUrl?: () => string;
   proxyBridge: WslProxyBridge;
   onChanged: () => void;
-  onFinished: () => Promise<void>;
+  onFinished: (installed: boolean) => Promise<void>;
 }
 
 export class CliInstallController {
@@ -77,7 +77,7 @@ export class CliInstallController {
       this.state.running = false;
       this.state.ok = res.ok;
       this.state.error = res.error;
-      await this.opts.onFinished();
+      await this.opts.onFinished(res.ok);
     });
 
     return this.getState();

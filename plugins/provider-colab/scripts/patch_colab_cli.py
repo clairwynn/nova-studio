@@ -1,216 +1,225 @@
 #!/usr/bin/env python3
-"""Stelaxis: atomic idempotent hot-fix for google-colab-cli / jupyter-kernel-client in WSL."""
+"""Inspect, apply, or roll back local CLI patches without importing the CLI."""
 
-from __future__ import annotations
-
+import argparse
+import ast
+import importlib.metadata as metadata
 import json
 import os
-import py_compile
+from pathlib import Path
+import re
 import shutil
 import sys
 import sysconfig
 import tempfile
 
-MARKER = "STELAXIS-PATCH"
+from colab_patch_templates import PATCHES
 
-WS_OLD = """        self.connection_thread = Thread(target=self._run_websocket)
-        self.connection_thread.start()
-
-        self.connection_ready.wait(timeout=self.timeout)
-"""
-
-WS_NEW = """        # STELAXIS-PATCH-V3: isolated per-attempt websocket + 120s handshake + 4x retry on transient SSL EOF
-        _stelaxis_wait = max(float(self.timeout or 0), float(os.getenv("JKC_WS_CONNECT_TIMEOUT") or "120"))
-        _stelaxis_max_attempts = 4
-        _stelaxis_last_err = None
-        for _stelaxis_attempt in range(1, _stelaxis_max_attempts + 1):
-            self.connection_ready.clear()
-            if _stelaxis_attempt > 1:
-                _prev_sock = self.kernel_socket
-                if _prev_sock is not None:
-                    try:
-                        _prev_sock.close()
-                    except Exception:
-                        pass
-                _stelaxis_sock = websocket.WebSocketApp(
-                    url,
-                    header=self._headers,
-                    subprotocols=subprotocols,
-                    on_close=lambda ws, *a, **kw: self._on_close(ws, *a, **kw) if ws is self.kernel_socket else None,
-                    on_open=lambda ws, *a, **kw: self._on_open(ws, *a, **kw) if ws is self.kernel_socket else None,
-                    on_message=self._on_message,
-                )
-                self.kernel_socket = _stelaxis_sock
-            else:
-                _stelaxis_sock = self.kernel_socket
-            self.connection_thread = Thread(
-                target=lambda _s=_stelaxis_sock: _s.run_forever() if _s is not None else self._run_websocket(),
-                daemon=True,
-            )
-            self.connection_thread.start()
-            _stelaxis_deadline = time.monotonic() + _stelaxis_wait
-            _stelaxis_connected = False
-            while True:
-                if self.connection_ready.wait(timeout=0.5):
-                    _stelaxis_connected = True
-                    break
-                _stelaxis_thread = self.connection_thread
-                _stelaxis_dead = _stelaxis_thread is None or not _stelaxis_thread.is_alive()
-                if _stelaxis_dead or time.monotonic() >= _stelaxis_deadline:
-                    try:
-                        if _stelaxis_sock is not None:
-                            _stelaxis_sock.close()
-                    except Exception:
-                        pass
-                    _stelaxis_why = "websocket thread exited" if _stelaxis_dead else f"no handshake within {_stelaxis_wait:g}s"
-                    _stelaxis_last_err = f"Kernel websocket did not connect ({_stelaxis_why}, attempt {_stelaxis_attempt}/{_stelaxis_max_attempts}): {self.kernel_ws_endpoint}"
-                    break
-            if _stelaxis_connected:
-                break
-            if _stelaxis_attempt < _stelaxis_max_attempts:
-                time.sleep(min(4.0, float(2 ** (_stelaxis_attempt - 1))))
-        else:
-            raise TimeoutError(_stelaxis_last_err or f"Kernel websocket did not connect: {self.kernel_ws_endpoint}")
-"""
-
-EXEC_OLD = """    try:
-        runtime.execute_code(
-            "import os, warnings; "
-            "warnings.filterwarnings('ignore', message='To exit: use'); "
-            "os.makedirs('/content', exist_ok=True); os.chdir('/content')"
-        )
-    except Exception as e:
-"""
-
-EXEC_NEW = """    try:
-        runtime.execute_code(
-            "import os, warnings; "
-            "warnings.filterwarnings('ignore', message='To exit: use'); "
-            "os.makedirs('/content', exist_ok=True); os.chdir('/content')",
-            timeout=timeout,  # STELAXIS-PATCH: honour --timeout for bootstrap
-        )
-    except Exception as e:
-        try:  # STELAXIS-PATCH: release kernel websocket before failing
-            runtime.stop()
-        except Exception:
-            pass
-"""
-
-DRIVE_OLD = """            typer.echo("[colab] Authorizing VM...")
-            params["dryrun"] = "false"
-            resp = creds.request(
-                "POST",
-                url,
-                params=params,
-                headers=headers,
-                files={"file_id": (None, "empty.ipynb")},
-            )
-"""
-
-DRIVE_NEW = """            typer.echo("[colab] Authorizing VM...")
-            params["dryrun"] = "false"
-            # STELAXIS-PATCH: fetch fresh XSRF token before dryrun=false
-            try:
-                _stelaxis_tok_resp = creds.request("GET", url, params=params)
-                _stelaxis_tok_data = _parse_propagation_response(_stelaxis_tok_resp)
-                _stelaxis_fresh = _stelaxis_tok_data.get("token") if get_status_code(_stelaxis_tok_resp) == 200 else None
-                if _stelaxis_fresh:
-                    headers = {"x-goog-colab-token": _stelaxis_fresh}
-            except Exception:
-                pass
-            resp = creds.request(
-                "POST",
-                url,
-                params=params,
-                headers=headers,
-                files={"file_id": (None, "empty.ipynb")},
-            )
-"""
-
-PATCHES = [
-    ("jupyter_kernel_client/wsclient.py", "wsclient_connect", WS_OLD, WS_NEW),
-    ("colab_cli/commands/execution.py", "exec_bootstrap", EXEC_OLD, EXEC_NEW),
-    ("colab_cli/commands/automation.py", "drive_fresh_xsrf", DRIVE_OLD, DRIVE_NEW),
-]
+MARKERS = re.compile(r"\b(?:NOVA|STELAXIS)-PATCH\b")
+LEGACY = re.compile(r"\bNOVA-PATCH\b")
 
 
-def site_dirs() -> list[str]:
-    seen: list[str] = []
-    for key in ("purelib", "platlib"):
-        p = sysconfig.get_paths().get(key)
-        if p and p not in seen:
-            seen.append(p)
-    for p in sys.path:
-        if p.endswith("site-packages") and p not in seen:
-            seen.append(p)
-    return seen
+def find_file(relative):
+    paths = sysconfig.get_paths()
+    roots = dict.fromkeys((paths["purelib"], paths["platlib"], *sys.path))
+    return next((Path(root, relative) for root in roots
+                 if root and Path(root).name in ("site-packages", "dist-packages")
+                 and Path(root, relative).is_file()), None)
 
 
-def find_file(rel: str) -> str | None:
-    for d in site_dirs():
-        candidate = os.path.join(d, rel)
-        if os.path.isfile(candidate):
-            return candidate
+def calls(tree, name):
+    return [node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == name]
+
+
+def semantic(tree, name):
+    if name == "wsclient_connect":
+        functions = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                     and node.name == "start_channels"]
+        return any(calls(fn, "wait") and calls(fn, "run_forever")
+                   and any(isinstance(node, ast.keyword) and node.arg == "daemon"
+                           and isinstance(node.value, ast.Constant) and node.value.value is True
+                           for node in ast.walk(fn))
+                   and any(isinstance(node, ast.For) for node in ast.walk(fn)) for fn in functions)
+    if name == "exec_bootstrap":
+        return any(any(isinstance(kw.value, ast.Name) and kw.arg == "timeout" and kw.value.id == "timeout"
+                       for kw in call.keywords)
+                   for node in ast.walk(tree) if isinstance(node, ast.Try)
+                   if any(calls(handler, "stop") for handler in node.handlers)
+                   for stmt in node.body for call in calls(stmt, "execute_code"))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Try) or not calls(node, "get"):
+            continue
+        for call in calls(node, "request"):
+            if call.args and isinstance(call.args[0], ast.Constant) and call.args[0].value == "GET":
+                if any(isinstance(value, ast.Constant) and value.value == "x-goog-colab-token"
+                       for value in ast.walk(node)):
+                    return True
+    return False
+
+
+def websocket_options(tree):
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.FunctionDef) or fn.name != "_run_websocket":
+            continue
+        for call in calls(fn, "run_forever"):
+            if {"ping_interval", "reconnect"} <= {kw.arg for kw in call.keywords}:
+                values = []
+                for kw in call.keywords:
+                    # Only expressions independent of _run_websocket's local variables are safe here.
+                    if not kw.arg or any(isinstance(n, ast.Name) and n.id not in ("self", "os", "int", "float")
+                                         for n in ast.walk(kw.value)):
+                        return None
+                    values.append(f"{kw.arg}={ast.unparse(kw.value)}")
+                return ", ".join(values)
     return None
 
 
-def apply(rel: str, name: str, old: str, new: str) -> dict:
-    path = find_file(rel)
-    if not path:
-        return {"name": name, "status": "missing", "file": rel}
-    with open(path, "r", encoding="utf-8") as f:
-        src = f.read()
-    on_disk_has_marker = MARKER in src
-    if on_disk_has_marker and new in src:
-        return {"name": name, "status": "already", "file": path}
-    backup = path + ".stelaxis-orig"
-    if old not in src:
-        if on_disk_has_marker and os.path.isfile(backup):
-            with open(backup, "r", encoding="utf-8") as bf:
-                orig_src = bf.read()
-            if old in orig_src:
-                src = orig_src
-            else:
-                return {"name": name, "status": "unrecognized", "file": path}
-        else:
-            return {"name": name, "status": "unrecognized", "file": path}
+def source_state(source, tree, name):
+    if not semantic(tree, name):
+        return "needs_patch"
+    if LEGACY.search(source):
+        return "legacy_active"
+    if ((name == "wsclient_connect" and "STELAXIS-PATCH-V4" not in source)
+            or (name == "drive_fresh_xsrf" and MARKERS.search(source)
+                and "XSRF refresh failed:" not in source)):
+        return "legacy_active"
+    return "active"
 
-    # Only save .stelaxis-orig when the file currently on disk is unpatched (never overwrite backup with patched file)
-    if not on_disk_has_marker:
-        shutil.copy2(path, backup)
 
-    patched = src.replace(old, new, 1)
-    target_dir = os.path.dirname(os.path.abspath(path))
-    fd, tmp_path = tempfile.mkstemp(prefix=".stelaxis-patch-", suffix=".py", dir=target_dir)
+def pristine_backup(path, old, name):
+    for suffix in (".stelaxis-orig", ".nova-orig"):
+        backup = Path(str(path) + suffix)
+        if backup.is_file():
+            source = backup.read_text(encoding="utf-8")
+            if not MARKERS.search(source) and (old in source or not semantic(ast.parse(source), name)):
+                return source
+    return None
+
+
+def atomic_write(path, source, template):
+    compile(source, str(path), "exec")
+    fd, temp_path = tempfile.mkstemp(prefix=".stelaxis-patch-", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(patched)
-        py_compile.compile(tmp_path, doraise=True)
-        try:
-            shutil.copymode(path, tmp_path)
-        except Exception:
-            pass
-        os.replace(tmp_path, path)
-        try:
-            py_compile.compile(path, doraise=True)
-        except Exception:
-            pass
-    except Exception as e:
-        try:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-        except Exception:
-            pass
-        return {"name": name, "status": "error", "file": path, "error": f"atomic patch failed: {e}"}
-    return {"name": name, "status": "patched", "file": path}
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as out:
+            out.write(source)
+            out.flush()
+            os.fsync(out.fileno())
+        shutil.copymode(template, temp_path)
+        os.replace(temp_path, path)
+    finally:
+        Path(temp_path).unlink(missing_ok=True)
 
 
-def main() -> int:
-    results = [apply(rel, name, old, new) for rel, name, old, new in PATCHES]
-    degraded = any(r["status"] == "unrecognized" for r in results)
-    ok = all(r["status"] in ("patched", "already") for r in results)
-    print(json.dumps({"ok": ok, "degraded": degraded, "python": sys.executable, "results": results}, ensure_ascii=False))
-    return 0 if (ok or degraded) else 1
+def migrate_ws(source, replacement):
+    # Replace only a recognized retry block, leaving upstream setup and other methods intact.
+    start = re.search(r"(?m)^        # (?:NOVA|STELAXIS)-PATCH[^\n]*\n        _(?:nova|stelaxis)_wait =", source)
+    if not start:
+        return None
+    end = re.search(r"(?m)^            raise TimeoutError\(_(?:nova|stelaxis)_last_err[^\n]*\)\n", source[start.start():])
+    if not end:
+        return None
+    return source[:start.start()] + replacement + source[start.start() + end.end():]
+
+
+def patch_source(source, tree, name, old, new, state):
+    if name == "wsclient_connect":
+        options = websocket_options(tree)
+        if options is None:
+            return None
+        new = new.replace("__STELAXIS_KEEPALIVE__", options)
+        if state == "legacy_active":
+            return migrate_ws(source, new)
+    if old in source and not MARKERS.search(source):
+        return source.replace(old, new, 1)
+    if state == "legacy_active" and name != "wsclient_connect":
+        migrated = LEGACY.sub("STELAXIS-PATCH", source)
+        if name == "drive_fresh_xsrf":
+            silent = '            except Exception:\n                pass\n            resp = creds.request('
+            if silent not in migrated:
+                return None
+            migrated = migrated.replace(silent, '            except Exception as err:\n'
+                '                typer.echo(f"[colab] XSRF refresh failed: {type(err).__name__}", err=True)\n'
+                '            resp = creds.request(', 1)
+        return migrated
+    return None
+
+
+def process(relative, name, old, new, action):
+    path = find_file(relative)
+    if not path:
+        return {"name": name, "status": "missing"}
+    result = {"name": name}
+    try:
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        state = source_state(source, tree, name)
+        result["status"] = state
+        if action == "status":
+            return result
+        backup = pristine_backup(path, old, name)
+        if action == "rollback":
+            if not MARKERS.search(source):
+                return {**result, "status": "untouched"}
+            if backup is None:
+                return {**result, "status": "rollback_unavailable"}
+            atomic_write(path, backup, path)
+            return {**result, "status": "rolled_back"}
+        if state == "active":
+            return result
+        patched = patch_source(source, tree, name, old, new, state)
+        if patched is None:
+            return {**result, "status": state if state == "legacy_active" else "unrecognized"}
+        if not semantic(ast.parse(patched), name):
+            return {**result, "status": "unrecognized"}
+        if backup is None and not MARKERS.search(source):
+            atomic_write(Path(str(path) + ".stelaxis-orig"), source, path)
+        elif backup is not None and not Path(str(path) + ".stelaxis-orig").exists():
+            atomic_write(Path(str(path) + ".stelaxis-orig"), backup, path)
+        atomic_write(path, patched, path)
+        return {**result, "status": "patched"}
+    except (OSError, SyntaxError, ValueError) as err:
+        return {**result, "status": "error", "error": type(err).__name__}
+
+
+def distribution_versions():
+    versions = {"cli": None, "kernel": None, "requiredKernel": None}
+    try:
+        cli = metadata.distribution("google-colab-cli")
+        versions["cli"] = cli.version
+        for req in cli.requires or []:
+            match = re.match(r"jupyter[-_]kernel[-_]client\s*\(?\s*==\s*([\w.+-]+)", req, re.I)
+            if match:
+                versions["requiredKernel"] = match[1]
+                break
+    except metadata.PackageNotFoundError:
+        pass
+    try:
+        versions["kernel"] = metadata.version("jupyter-kernel-client")
+    except metadata.PackageNotFoundError:
+        pass
+    return versions
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    opts = parser.add_mutually_exclusive_group()
+    opts.add_argument("--status", action="store_const", dest="action", const="status")
+    opts.add_argument("--apply", action="store_const", dest="action", const="apply")
+    opts.add_argument("--rollback", action="store_const", dest="action", const="rollback")
+    action = parser.parse_args().action or "status"
+    results = [process(*patch, action) for patch in PATCHES]
+    status = {row["status"] for row in results}
+    versions = distribution_versions()
+    mismatch = bool(versions["requiredKernel"] and versions["kernel"] != versions["requiredKernel"])
+    if status <= {"active", "patched", "legacy_active"} and not mismatch:
+        state = "legacy_active" if "legacy_active" in status else "active"
+    else:
+        state = "degraded"
+    ok = (status <= {"rolled_back", "untouched"} if action == "rollback" else state == "active")
+    print(json.dumps({"ok": ok, "state": state, "results": results, "versions": versions,
+                      "dependencyMismatch": mismatch}))
+    return int("error" in status or (action != "status" and not ok and state != "legacy_active"))
 
 
 if __name__ == "__main__":

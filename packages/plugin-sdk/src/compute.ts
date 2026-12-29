@@ -64,7 +64,21 @@ export interface PortForwardInfo {
   error?: string;
 }
 
+export interface ComputePendingAllocation {
+  id: string;
+  accountId: string;
+  sessionName: string;
+  hardware: GpuTier;
+  endpoint: string | null;
+  status: 'pending_verification';
+  reason: string;
+  detail: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
 export interface ComputeOverview {
+  pendingAllocations?: readonly ComputePendingAllocation[];
   providerId: string;
   connected: boolean;
   canMutate: boolean;
@@ -172,6 +186,7 @@ export interface ComputeProvider {
   /** This provider enforces AcquireGpuRequest.expectedAccountId at its assignment boundary. */
   readonly supportsAccountBoundAcquire?: true;
   readonly displayName: string;
+  listPendingAllocations?(): readonly ComputePendingAllocation[];
   getOverview(opts?: { bypassCache?: boolean }): Promise<ComputeOverview>;
   switchAccount?(accountId: string): Promise<{ ok: boolean; message: string }>;
   launchClient?(): Promise<{ ok: boolean; message: string }>;

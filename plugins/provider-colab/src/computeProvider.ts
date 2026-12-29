@@ -71,9 +71,11 @@ export function createColabComputeProvider(
     id: ctx.pluginId,
     displayName: 'Google Colab（Stelaxis原生引擎）',
     supportsAccountBoundAcquire: true,
+    listPendingAllocations: driver.listPendingAllocations?.bind(driver),
     getOverview: async (o) => {
       const knownEmpty = driver.getKnownEmptySessionsOverview?.();
-      return withLockOwners(ctx, knownEmpty || await driver.getOverview(Boolean(o?.bypassCache)));
+      const overview = knownEmpty || await driver.getOverview(Boolean(o?.bypassCache));
+      return withLockOwners(ctx, { ...overview, pendingAllocations: driver.listPendingAllocations?.() });
     },
     switchAccount: async (accountId) => {
       try {

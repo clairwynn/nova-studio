@@ -1,4 +1,4 @@
-import type { ComputeSession, ProvisionEvent } from '@stelaxis/plugin-sdk';
+import type { ProvisionEvent } from '@stelaxis/plugin-sdk';
 import type { AccountStore } from './accountStore.js';
 import type { ColabLedgerStore } from './ledger.js';
 import {
@@ -106,7 +106,7 @@ export async function reapProvenOrphanOnAllocFailure(opts: {
   emit: (ev: ProvisionEvent) => void; attempt: number; maxAttempts: number;
   execWsl?: typeof runWslScript; isDefinitelyRejected?: boolean;
 }): Promise<AllocFailureReconcileResult> {
-  const lookupTimeoutMs = opts.signal.aborted ? 1_000 : 10_000;
+  const lookupTimeoutMs = 10_000;
   const readStateEp = async (allowWslLookup = true): Promise<string | null> =>
     extractStateEndpoint(opts.stdout) ??
     (allowWslLookup
@@ -175,13 +175,22 @@ export async function reapProvenOrphanOnAllocFailure(opts: {
 export async function classifyAndReconcileAllocFailure(opts: {
   accounts: AccountStore; distro: string; accountId: string; sessionName: string;
   hardware: ColabAcquireRequest['hardware']; before: { ok: boolean; list: RemoteAssignment[] };
-  managedEndpoints: ReadonlySet<string>; stdout: string; stderr: string; graceMs: number;
+  managedEndpoints: ReadonlySet<string>; stdout: string; stderr: string; exitCode?: number | null; graceMs: number;
   signal: AbortSignal; emit: (ev: ProvisionEvent) => void; attempt: number; maxAttempts: number;
   execWsl?: typeof runWslScript;
   onRecordPending: (endpoint: string | null, reason: 'unknown_outcome' | 'unverified_ownership', detail: string) => void;
 }): Promise<AllocAttemptFailureResult> {
   const combined = stripAnsi(`${opts.stdout}\n${opts.stderr}`);
   const baseErr = combined.slice(-300) || (opts.signal.aborted ? '开卡已取消' : 'colab new 执行失败');
+  if (opts.exitCode === 77 || (opts.signal.aborted && /(?:^|\n)STELAXIS_COMMAND_(?:TERMINATED|CANCELLED_BEFORE_START)(?:\n|$)/.test(opts.stderr)
+      && !opts.stderr.includes('STELAXIS_ASSIGNMENT_STARTED'))) {
+    return { ok: false, is503: false, is412: false, fatalNoRetry: true, suspendedPending: false, canRetryAfterFailure: false, error: baseErr };
+  }
+  if (opts.exitCode === 78 || ((opts.signal.aborted || opts.exitCode === 124 || opts.exitCode === 130) && opts.stderr.includes('STELAXIS_ASSIGNMENT_STARTED'))) {
+    const error = '分配请求已进入云端受理阶段，结果待核对';
+    opts.onRecordPending(extractStateEndpoint(opts.stdout), 'unknown_outcome', error);
+    return { ok: false, is503: false, is412: false, fatalNoRetry: true, suspendedPending: true, canRetryAfterFailure: false, error };
+  }
   const is503 = isCapacityQueueError(combined), is412 = isHttp412LimitError(combined), nonRetryable = isNonRetryableAllocationError(combined);
   const definitelyRejected = is503 || is412 || nonRetryable || isDefiniteAllocationRejection(combined);
   const reap: AllocFailureReconcileResult = is503
@@ -270,23 +279,5 @@ export async function reconcilePendingAllocations(opts: {
   return { ok: allQueriesOk, items };
 }
 
-/** Non-destructive sync enrichment during UsageTracker refresh ticks when `cli-sessions` maps `sessionName -> endpoint`. */
-export function reconcilePendingFromLiveSessions(ledger: ColabLedgerStore, liveSessions: readonly ComputeSession[]): void {
-  const pending = listPendingAllocations(ledger);
-  if (pending.length === 0) return;
-  const managedEps = new Set(ledger.listManaged().filter((m) => !isPendingManagedSentinel(m) && Boolean(m.endpoint)).map((m) => `${m.accountId}:${m.endpoint}`));
-  const ownedPendingEps = new Set(pending.filter((p) => Boolean(p.endpoint)).map((p) => `${p.accountId}:${p.endpoint}`));
-  for (const rec of pending) {
-    if (rec.endpoint) continue;
-    const hit = liveSessions.find((s) =>
-      s.unmanaged === true && s.accountId === rec.accountId && Boolean(s.endpoint) && s.name === rec.sessionName &&
-      !managedEps.has(`${rec.accountId}:${s.endpoint}`) && !ownedPendingEps.has(`${rec.accountId}:${s.endpoint}`),
-    );
-    if (!hit?.endpoint) continue;
-    ownedPendingEps.add(`${rec.accountId}:${hit.endpoint}`);
-    recordPendingAllocation(ledger, {
-      accountId: rec.accountId, idempotencyKey: rec.idempotencyKey, sessionName: rec.sessionName,
-      hardware: rec.hardware, endpoint: hit.endpoint, reason: rec.reason, detail: rec.detail,
-    });
-  }
-}
+
+export { reconcilePendingFromLiveSessions } from './pendingLiveReconcile.js';

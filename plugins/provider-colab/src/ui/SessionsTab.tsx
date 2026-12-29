@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Clock, Copy, ExternalLink, Link2, Plus, Shield, ShieldCheck, Square, Terminal, X } from 'lucide-react';
-import type { ComputeAccount, ComputeSession, PluginClientHost, PortForwardInfo } from '@stelaxis/plugin-sdk';
+import type { ComputeAccount, ComputePendingAllocation, ComputeSession, PluginClientHost, PortForwardInfo } from '@stelaxis/plugin-sdk';
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, EmptyState, StatusDot } from '@stelaxis/ui';
 import type { ActiveProvisionView, StoppedSessionView } from './types.js';
+import { PendingAllocations } from './PendingAllocations.js';
 import { ProviderActionDialog } from './ProviderActionDialog.js';
 import { isG4Tier, protectsSession } from '../sessionProtection.js';
 
@@ -14,6 +15,7 @@ interface SessionsTabProps {
   sessions: ComputeSession[];
   forwards: PortForwardInfo[];
   activeProvisions: ActiveProvisionView[];
+  pendingAllocations?: readonly ComputePendingAllocation[];
   recentlyEnded: StoppedSessionView[];
   defaultExtendMin: number;
   onRefresh: () => void;
@@ -32,7 +34,7 @@ function formatDuration(ms: number): string {
 
 export const SessionsTab: React.FC<SessionsTabProps> = ({
   host, pluginId, setupReady, accounts, sessions, forwards,
-  activeProvisions, recentlyEnded, defaultExtendMin,
+  activeProvisions, pendingAllocations = [], recentlyEnded, defaultExtendMin,
   onRefresh, onOpenNewSession, onOpenQuickExec, onOpenForward, onSwitchAccount,
 }) => {
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -86,6 +88,7 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
 
   return (
     <div className="space-y-4">
+      <PendingAllocations host={host} pluginId={pluginId} records={pendingAllocations} onRefresh={onRefresh} />
       {activeProvisions.map((p) => (
         <Card key={p.id} elevated style={{ borderColor: 'var(--stelaxis-accent)' }}>
           <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3">

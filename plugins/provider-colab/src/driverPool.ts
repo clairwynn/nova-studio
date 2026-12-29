@@ -129,7 +129,7 @@ export function buildPoolSummary(opts: {
   const activeAcc = overview.accounts.find((a) => a.active);
   const activeAccountId = overview.activeAccountId ?? activeAcc?.id ?? null;
   const activeAccountEmail = overview.activeAccountEmail ?? activeAcc?.email ?? null;
-  const patchAcceptable = Boolean(env.patchOk || env.patchDegraded);
+  const patchAcceptable = Boolean(env.patchOk || env.patchState === 'legacy_active');
   const ready = Boolean(env.wslOk && env.shellToolsOk && env.cliOk && patchAcceptable && activeAccountId);
 
   let issueSummary: string | null = null;
@@ -149,7 +149,7 @@ export function buildPoolSummary(opts: {
     issueSummary = slotStatus?.unadoptedEmail
       ? `检测到未认领的 CLI 账号（${slotStatus.unadoptedEmail}）`
       : '尚未登录 Google 账号';
-  } else if (env.patchDegraded) {
+  } else if (env.patchState === 'legacy_active') {
     issueSummary = env.patchSummary;
   }
 
@@ -195,7 +195,7 @@ export function formatHealthChecks(
           ? `版本过低：${env.cliVersion}`
           : '未安装，可在云端算力页一键安装',
     },
-    { id: 'patch', label: 'WSL 3 项热修复补丁', ok: env.patchOk || env.patchDegraded, detail: env.patchSummary },
+    { id: 'patch', label: 'WSL 3 项热修复补丁', ok: env.patchOk, detail: env.patchSummary },
     {
       id: 'auth',
       label: 'Google 账号与 Keyring',

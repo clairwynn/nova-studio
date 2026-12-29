@@ -43,16 +43,18 @@ export function formatDriveMountError(rawOutput: string, accountEmail?: string):
   return clean.slice(-400) || 'Google Drive 挂载失败';
 }
 
+export { superviseWslCommand } from './wslCommandSupervisor.js';
+
 export function runWslScript(
   distro: string,
   script: string,
-  opts?: { timeoutMs?: number; signal?: AbortSignal },
+  opts?: { timeoutMs?: number; signal?: AbortSignal; supervise?: boolean; onOutput?: (chunk: string) => void },
 ): Promise<{ ok: boolean; exitCode: number | null; stdout: string; stderr: string }> {
   if (opts?.signal?.aborted) {
     return Promise.resolve({ ok: false, exitCode: -1, stdout: '', stderr: '操作已取消' });
   }
   const normalized = script.replace(/\r\n/g, '\n');
-  const useStdin = Buffer.byteLength(normalized, 'utf8') > 6000;
+  const useStdin = !opts?.supervise && Buffer.byteLength(normalized, 'utf8') > 6000;
   const args = useStdin
     ? ['-d', distro, '--', 'bash', '-ls']
     : ['-d', distro, '--', 'bash', '-lc', `source <(echo ${Buffer.from(normalized, 'utf8').toString('base64')} | base64 -d)`];
@@ -60,22 +62,33 @@ export function runWslScript(
   return new Promise((resolve) => {
     const child = spawn('wsl.exe', args, {
       windowsHide: true,
-      stdio: [useStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      stdio: [useStdin || opts?.supervise ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       env: { ...process.env, WSL_UTF8: '1' },
     });
     let stdout = '';
     let stderr = '';
     let settled = false;
+    let cancelFailsafe: ReturnType<typeof setTimeout> | undefined;
 
     const finish = (ok: boolean, exitCode: number | null) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      clearTimeout(cancelFailsafe);
       opts?.signal?.removeEventListener('abort', onAbort);
       resolve({ ok, exitCode, stdout: stdout.trim(), stderr: stderr.trim() });
     };
 
+    function killHost() {
+      try { child.kill(); } catch { /* Host process already exited. */ }
+      finish(false, -1);
+    }
     const onAbort = () => {
+      if (opts?.supervise) {
+        child.stdin?.end();
+        cancelFailsafe ??= setTimeout(killHost, 5_000);
+        return;
+      }
       try {
         child.kill();
       } catch {
@@ -87,21 +100,21 @@ export function runWslScript(
 
     const timer = opts?.timeoutMs
       ? setTimeout(() => {
-          try {
-            child.kill();
-          } catch {
-            // ignore
-          }
           stderr += `\nWSL command timed out after ${opts.timeoutMs}ms`;
-          finish(false, -1);
+          onAbort();
         }, opts.timeoutMs)
       : null;
 
     child.stdout?.on('data', (d: Buffer) => {
-      if (stdout.length < 256_000) stdout += d.toString('utf8');
+      const chunk = d.toString('utf8');
+      if (stdout.length < 256_000) stdout += chunk;
+      opts?.onOutput?.(chunk);
     });
     child.stderr?.on('data', (d: Buffer) => {
-      if (stderr.length < 256_000) stderr += d.toString('utf8');
+      const chunk = d.toString('utf8');
+      // Allocation phase markers are emitted before CLI output; preserve the prefix.
+      if (stderr.length < 256_000) stderr += chunk;
+      opts?.onOutput?.(chunk);
     });
     child.on('error', (err) => {
       stderr += err.message;
@@ -109,8 +122,9 @@ export function runWslScript(
     });
     child.on('close', (code) => finish(code === 0, code));
 
-    if (useStdin && child.stdin) {
-      child.stdin.on('error', () => {});
+    child.stdin?.on('error', () => {});
+    if (opts?.signal?.aborted) onAbort();
+    if (useStdin && child.stdin && !child.stdin.destroyed) {
       child.stdin.write(normalized);
       child.stdin.end();
     }

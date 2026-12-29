@@ -23,6 +23,7 @@ import type {
 } from './driverPool.js';
 import type { ColabDefaults, PendingAllocationRecord, StoppedSessionRecord } from './ledger.js';
 import type { ActiveProvisionTask, ColabAcquireRequest, PendingReconcileReport } from './provisioner.js';
+import type { PendingResolution } from './pendingResolution.js';
 import type { CliInstallMethod, EnvironmentReport } from './wslHost.js';
 
 export interface SwitchImpactPreview {
@@ -33,7 +34,7 @@ export interface SwitchImpactPreview {
 
 export interface ColabDriver {
   getEnvironment(force?: boolean): Promise<EnvironmentReport>;
-  reapplyPatches(): Promise<{ ok: boolean; degraded: boolean; summary: string }>;
+  reapplyPatches(action?: 'apply' | 'rollback'): Promise<{ ok: boolean; degraded: boolean; summary: string }>;
   onSettingsChanged(): void;
   startCliInstall(method: CliInstallMethod): Promise<CliInstallState>;
   cancelCliInstall(): void;
@@ -60,6 +61,7 @@ export interface ColabDriver {
   listActiveProvisions(): Omit<ActiveProvisionTask, 'abort'>[];
   listPendingAllocations?(): PendingAllocationRecord[];
   reconcilePendingAllocations?(accountId?: string): Promise<PendingReconcileReport>;
+  resolvePendingAllocation?(input: PendingResolution): Promise<{ ok: true } | { ok: false; error: string }>;
   cancelProvision(taskId: string): boolean;
   stopConfirmedSession?(request: ComputeConfirmedRelease): Promise<void>;
   completeStartup?(session: ComputeSession, idempotencyKey: string): Promise<void>;

@@ -80,6 +80,7 @@ def main():
         verify_slot()
         pin_credentials(sessions.get(id(client)))
         assignment_started = True
+        print("STELAXIS_ASSIGNMENT_STARTED", file=sys.stderr, flush=True)
         return original_assign(client, *args, **kwargs)
 
     verify_slot()

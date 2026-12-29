@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { defineServerPlugin, type PluginContext } from '@stelaxis/plugin-sdk';
 import { WslColabDriver, type ColabDriver } from './driver.js';
 import { inspectLocalTools } from './localTools.js';
@@ -20,24 +21,36 @@ export function registerColabRoutes(ctx: PluginContext, driver: ColabDriver): vo
       try { startReq = parseStartSessionPayload(req.body); } catch (err) {
         return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
       }
-      const pre = await driver.validateStartRequest(startReq);
-      if (!pre.ok) return { status: pre.status, body: { ok: false, error: pre.error } };
-      const claim = startReq.reuseSession
-        ? await claimManualSession(ctx, driver, { name: startReq.reuseSession, accountId: startReq.expectedAccountId }, '复用会话')
-        : { ok: true as const, lock: undefined, session: undefined };
-      if (!claim.ok) return { status: claim.status, body: claim.body };
-      const approved = claim.session ? { ...startReq, expectedAccountId: claim.session.accountId, reuseSession: claim.session.endpoint } : startReq;
-      void driver.acquire(approved, () => {})
-        .then((sess) => {
-          ctx.events.emit({
-            type: 'notification', level: 'success', title: `云卡已就绪：${sess.name}`,
-            body: `${sess.gpuName || sess.hardware}${sess.vramMib ? ` · ${(sess.vramMib / 1024).toFixed(1)} GB` : ''}`,
+      const lock = ctx.runs?.acquireGlobalGrabLock?.('manual-' + randomUUID());
+      if (lock === null) return { status: 409, body: { ok: false, error: '有其他任务正在申请算力' } };
+      let delegated = false;
+      try {
+        const pre = await driver.validateStartRequest(startReq);
+        if (!pre.ok) return { status: pre.status, body: { ok: false, error: pre.error } };
+        const claim = startReq.reuseSession
+          ? await claimManualSession(ctx, driver, { name: startReq.reuseSession, accountId: startReq.expectedAccountId }, '复用会话')
+          : { ok: true as const, lock: undefined, session: undefined };
+        if (!claim.ok) return { status: claim.status, body: claim.body };
+        const approved = claim.session
+          ? { ...startReq, expectedAccountId: claim.session.accountId, reuseSession: claim.session.endpoint }
+          : startReq;
+        void Promise.resolve().then(() => driver.acquire(approved, () => {}))
+          .then((session) => {
+            ctx.events.emit({
+              type: 'notification', level: 'success', title: '云卡已就绪：' + session.name,
+              body: session.gpuName || session.hardware,
+            });
+          })
+          .catch((error) => {
+            ctx.events.emit({ type: 'notification', level: 'error', title: '开卡未成功', body: error instanceof Error ? error.message : String(error) });
+          }).finally(async () => {
+            try { await claim.lock?.dispose(); } finally { await lock?.dispose(); }
           });
-        })
-        .catch((err) => {
-          ctx.events.emit({ type: 'notification', level: 'error', title: '开卡未成功', body: err instanceof Error ? err.message : String(err) });
-        }).finally(() => claim.lock?.dispose());
-      return { body: { ok: true, started: true } };
+        delegated = true;
+        return { body: { ok: true, started: true } };
+      } finally {
+        if (!delegated) await lock?.dispose();
+      }
     },
   });
   ctx.registerRoute({

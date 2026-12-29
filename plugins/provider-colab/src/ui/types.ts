@@ -1,4 +1,4 @@
-import type { ComputeOverview, ComputeSession, GpuTier, PortForwardInfo } from '@stelaxis/plugin-sdk';
+import type { ComputeOverview, ComputePendingAllocation, ComputeSession, GpuTier, PortForwardInfo } from '@stelaxis/plugin-sdk';
 
 export interface EnvironmentReport {
   wslOk: boolean;
@@ -14,6 +14,8 @@ export interface EnvironmentReport {
   patchOk: boolean;
   patchDegraded?: boolean;
   patchSummary: string;
+  patchState?: 'active' | 'legacy_active' | 'degraded';
+  patchVersions?: { cli: string | null; kernel: string | null; requiredKernel: string | null };
   networkOk?: boolean;
   proxyMode?: 'direct' | 'custom_proxy' | 'windows_bridge' | 'unreachable';
   networkDetail?: string;
@@ -105,6 +107,7 @@ export interface ColabWorkspaceState {
   pendingOAuth: PendingOAuthState | null;
   cliInstall: CliInstallState;
   activeProvisions: ActiveProvisionView[];
+  pendingAllocations?: readonly ComputePendingAllocation[];
   recentlyEnded: StoppedSessionView[];
   defaults: ColabDefaultsView;
 }

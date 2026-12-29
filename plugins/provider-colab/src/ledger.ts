@@ -169,25 +169,31 @@ export class ColabLedgerStore {
     return hit ? { ...hit, policy: { ...hit.policy }, guardWarnings: [...hit.guardWarnings] } : null;
   }
 
-  upsertManaged(rec: ManagedSessionRecord): void {
+  upsertManaged(rec: ManagedSessionRecord, clearPending?: PendingAllocationQuery): void {
+    const managed = [...this.data.managed];
     const byEp = rec.endpoint
-      ? this.data.managed.findIndex((m) => Boolean(m.endpoint) && m.endpoint === rec.endpoint && m.accountId === rec.accountId)
+      ? managed.findIndex((m) => Boolean(m.endpoint) && m.endpoint === rec.endpoint && m.accountId === rec.accountId)
       : -1;
     if (byEp >= 0) {
-      this.data.managed[byEp] = rec;
+      managed[byEp] = rec;
     } else {
-      const sameIdx = this.data.managed.findIndex((m) => m.name === rec.name && m.accountId === rec.accountId);
+      const sameIdx = managed.findIndex((m) => m.name === rec.name && m.accountId === rec.accountId);
       if (sameIdx >= 0) {
-        const existing = this.data.managed[sameIdx]!;
+        const existing = managed[sameIdx]!;
         if (existing.endpoint && rec.endpoint && existing.endpoint !== rec.endpoint) {
           throw new Error(`账号 ${rec.accountId} 已存在同名活跃会话 ${rec.name}（${existing.endpoint}），拒绝覆盖以免漏计费`);
         }
-        this.data.managed[sameIdx] = rec;
+        managed[sameIdx] = rec;
       } else {
-        this.data.managed.push(rec);
+        managed.push(rec);
       }
     }
-    this.saveLedger();
+    const pendingAllocations = clearPending ? this.data.pendingAllocations.filter(
+      (p) => !matchesPendingAllocationQuery(p, clearPending),
+    ) : this.data.pendingAllocations;
+    const next = { ...this.data, managed, pendingAllocations };
+    atomicWriteJson(this.ledgerFile, next);
+    this.data = next;
   }
 
   patchManaged(nameOrEndpoint: string, patch: Partial<ManagedSessionRecord>, accountId?: string): ManagedSessionRecord | null {
@@ -282,11 +288,11 @@ export class ColabLedgerStore {
 
   clearPendingAllocation(query: PendingAllocationQuery): boolean {
     const before = this.data.pendingAllocations.length;
-    this.data.pendingAllocations = this.data.pendingAllocations.filter(
-      (p) => !matchesPendingAllocationQuery(p, query),
-    );
-    if (this.data.pendingAllocations.length === before) return false;
-    this.saveLedger();
+    const pendingAllocations = this.data.pendingAllocations.filter((p) => !matchesPendingAllocationQuery(p, query));
+    if (pendingAllocations.length === before) return false;
+    const next = { ...this.data, pendingAllocations };
+    atomicWriteJson(this.ledgerFile, next);
+    this.data = next;
     return true;
   }
 }
