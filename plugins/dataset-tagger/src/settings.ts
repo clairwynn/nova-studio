@@ -85,18 +85,23 @@ export function profiles(ctx:PluginContext){
     const {apiKey,...config}=SettingsInput.parse(value),id=config.backendId;
     config.baseUrl=endpoint(id,config.baseUrl);
     if(config.python&&!/^python(?:3(?:\.\d+)?)?(?:\.exe)?$/i.test(path.basename(config.python)))throw new Error('请选择 Python 解释器');
-    const current=get(id);
-    const keep=(apiKey===undefined||apiKey==='__REDACTED__')&&current.baseUrl===config.baseUrl;
-    const sealed=id==='wd14'||!config.baseUrl?undefined:keep?current.sealed:
+    let current:ReturnType<typeof get>|undefined;
+    try{current=get(id);}catch{/* A complete replacement can repair an invalid configuration. */}
+    const keep=(apiKey===undefined||apiKey==='__REDACTED__')&&current?.baseUrl===config.baseUrl;
+    const sealed=id==='wd14'||!config.baseUrl?undefined:keep?current?.sealed:
       apiKey&&apiKey!=='__REDACTED__'?seal(ctx.dataDir,id+'@'+config.baseUrl,apiKey):undefined;
     ctx.settings.set(key(id),{...config,sealed},{secret:true});
     return show(id);
   }
   function list():TaggerBackend[]{
     return backends.map(id=>{
-      const row=show(id);
-      const ready=id==='wd14'?[row.python,row.onnx,row.csv].every(f=>f&&fs.statSync(f,{throwIfNoEntry:false})?.isFile()):
-        Boolean(row.baseUrl&&row.model);
+      let row:ReturnType<typeof show>;
+      try{row=show(id);}catch{return {id,kind:id==='api'?'api':'local',name:labels[id],
+        ready:false,detail:'配置无法读取，请重新保存'};}
+      const readable=(file:string)=>{
+        try{return Boolean(file&&fs.statSync(file).isFile());}catch{return false;}
+      };
+      const ready=id==='wd14'?[row.python,row.onnx,row.csv].every(readable):Boolean(row.baseUrl&&row.model);
       return {id,kind:id==='api'?'api':'local',name:labels[id],ready,
         detail:ready?'已配置，运行时检查连通性和依赖':id==='wd14'?'选择 Python、ONNX 和标签 CSV':'请配置接口地址与模型'};
     });
@@ -107,5 +112,10 @@ export function profiles(ctx:PluginContext){
     if(id==='api'&&profile.baseUrl!==confirmed)throw new Error('发送前请确认接收内容的外部接口地址');
     return {...profile,apiKey:sealed?open(ctx.dataDir,id+'@'+profile.baseUrl,sealed):undefined};
   }
-  return {list,save,resolve,show};
+  function editable(id:Backend){
+    try{return show(id);}catch{
+      return {...fields.parse({backendId:id,baseUrl:defaultUrls[id]}),hasApiKey:false};
+    }
+  }
+  return {list,save,resolve,show:editable};
 }

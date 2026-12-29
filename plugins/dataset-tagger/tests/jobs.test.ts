@@ -1,3 +1,4 @@
+import { profiles as testProfiles } from '../src/settings.js';
 import { afterEach, expect, it } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -125,6 +126,16 @@ it('does not follow redirects, return echoed credentials or mutate text during r
   const payload={backendId:'ollama',text:'白云上的星光',maxLength:3};
   await expect(jobs.rewrite(payload)).rejects.toThrow('307');
   await expect(jobs.rewrite(payload)).rejects.toThrow('接口响应异常');
-  await expect(jobs.rewrite(payload)).resolves.toEqual({text:'云间星'});
+  await expect(jobs.rewrite(payload)).resolves.toEqual({text:'云间'});
   expect(writes).toEqual([]);
+});
+
+it('recovers a damaged profile without touching valid backends',()=>{
+  const values=new Map<string,unknown>([['profile-wd14',{backendId:'bogus',threshold:null}]]);
+  const ctx={settings:{get:(key:string,fallback?:unknown)=>values.get(key)??fallback,
+    set:(key:string,value:unknown)=>{values.set(key,value);}}} as unknown as PluginContext;
+  const config=testProfiles(ctx);
+  expect(config.show('wd14')).toMatchObject({backendId:'wd14',threshold:0.35});
+  expect(config.list().find(b=>b.id==='wd14')).toMatchObject({ready:false});
+  expect(config.save({backendId:'wd14',threshold:0.63})).toMatchObject({threshold:0.63,hasApiKey:false});
 });

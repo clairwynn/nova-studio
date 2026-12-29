@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { DatasetMedia, DatasetProvider, PluginContext } from '@stelaxis/plugin-sdk';
 import { backends, type Profile, profiles } from './settings.js';
-import { frames, recognize } from './local.js';
+import { createLocalRuntime, frames } from './local.js';
 import { complete } from './transport.js';
 
 const file=z.string().min(1).max(2048);
@@ -11,7 +11,7 @@ export const Start=z.object({
   backendId:z.enum(backends),datasetId:file,scope:z.enum(['missing','selected','all']),
   selectedFiles:z.array(file).min(1).max(20000).optional(),mode:z.enum(['tags','natural','hybrid','video_frames']),
   overwriteMode:z.enum(['skip','append','overwrite']),triggerPrefix:z.string().trim().max(250).optional(),
-  confirmedEndpoint:endpoint,
+  confirmedEndpoint:endpoint,hybridStrategy:z.enum(['parallel','combined']).default('parallel'),
 }).strict().refine(r=>r.scope!=='selected'||!!r.selectedFiles);
 export const Rewrite=z.object({backendId:z.enum(backends),text:z.string().trim().min(1).max(24000),
   maxLength:z.number().int().min(1).max(24000).optional(),stylePrompt:z.string().trim().max(600).optional(),
@@ -20,6 +20,7 @@ export const Rewrite=z.object({backendId:z.enum(backends),text:z.string().trim()
 export interface TagProgress {
   jobId:string; datasetId:string; done:number; total:number; stage:'running'|'cancelled'|'completed'|'failed';
   failures:{file:string;reason:string}[];
+  executionProvider?:string;
 }
 
 type Task=z.infer<typeof Start>;
@@ -35,38 +36,83 @@ export function filterTags(raw:string[],profile:Profile){
     .filter(tag=>tag&&!banned.has(tag)))].join(', ');
 }
 
-async function generate(album:DatasetProvider,p:Profile,task:Task,item:DatasetMedia,signal:AbortSignal){
+async function generate(album:DatasetProvider,p:Profile,task:Task,item:DatasetMedia,signal:AbortSignal,
+  local:ReturnType<typeof createLocalRuntime>, state:TagProgress){
   if(!item.captionEditable||item.corrupted||item.unpaired)throw new Error('素材损坏、未配对或标注只读');
   const id=task.datasetId, images:string[]=[];
   signal.throwIfAborted();
   let desc=prompts[p.template];
   if(item.kind==='video'){
+    if('rangeError'in item&&item.rangeError)throw new Error('请先重新选取视频片段');
     if(!album.videoSource||!item.duration)throw new Error('缺少视频时长或未启用素材库');
     const src=await album.videoSource(id,item.filename,item.revision);
     images.push(...await frames(p,src,item.range??{start:0,end:item.duration},signal));
     desc+=' 依照帧顺序描述动作与镜头变化。';
   }else{
+    const tags:string[]=[];
     for(const name of item.peer?[item.filename,item.peer]:[item.filename]){
       if(!album.readMedia)throw new Error('请启用素材库');
       const {bytes,mime}=await album.readMedia(id,name,item.revision);
-      if(p.backendId==='wd14')return filterTags(await recognize(p,bytes,signal),p);
-      images.push('data:'+mime+';base64,'+Buffer.from(bytes).toString('base64'));
+      if(p.backendId==='wd14'){
+        const result=await local.recognize(p,bytes,signal);
+        tags.push(...result.tags);
+        state.executionProvider=result.provider;
+      }else{
+        images.push('data:'+mime+';base64,'+Buffer.from(bytes).toString('base64'));
+      }
     }
+    if(p.backendId==='wd14')return filterTags(tags,p);
     if(item.peer)desc+=' Describe how to edit the first image into the second as a direct instruction.';
   }
   if(task.mode==='natural'||task.mode==='video_frames')return complete(p,desc,images,signal);
-  const raw=await complete(p,'Return only comma-separated visual tags, without commentary.',images,signal);
-  const tags=filterTags([raw],p);
-  return task.mode==='tags'?tags:[tags,await complete(p,desc,images,signal)].filter(Boolean).join('\n');
+  const tagPrompt='Return only comma-separated visual tags, without commentary.';
+  if(task.mode==='tags')return filterTags([await complete(p,tagPrompt,images,signal)],p);
+  if(task.hybridStrategy==='combined'){
+    const text=await complete(p,'Return comma-separated tags on line one and the description on subsequent lines. '+desc,images,signal);
+    const [tags,...caption]=text.trim().split(/\r?\n/);
+    if(!caption.join('').trim())throw new Error('后端没有分别返回标签和描述');
+    return [filterTags([tags??''],p),caption.join('\n').trim()].filter(Boolean).join('\n');
+  }
+  const request=new AbortController();
+  const combined=AbortSignal.any([signal,request.signal]);
+  try{
+    const [tags,caption]=await Promise.all([complete(p,tagPrompt,images,combined),complete(p,desc,images,combined)]);
+    return [filterTags([tags],p),caption].filter(Boolean).join('\n');
+  }finally{request.abort();}
+}
+
+export function truncateCaption(text:string,max:number){
+  if([...text].length<=max)return text;
+  const segmenter=new Intl.Segmenter(undefined,{granularity:'sentence'});
+  let sentences='',length=0;
+  for(const {segment} of segmenter.segment(text)){
+    length+=[...segment].length;
+    if(length>max)break;
+    sentences+=segment;
+  }
+  if(sentences.trim())return sentences.trimEnd();
+  const words=new Intl.Segmenter(undefined,{granularity:'word'});
+  let out='',total=0;
+  for(const {segment} of words.segment(text)){
+    total+=[...segment].length;
+    if(total>max)break;
+    out+=segment;
+  }
+  return out.trimEnd();
 }
 
 export function tagJobs(ctx:PluginContext) {
-  const config=profiles(ctx), lifetime=new AbortController();
+  const config=profiles(ctx), lifetime=new AbortController(), local=createLocalRuntime();
   const history=new Map<string,TagProgress>();
   let active:{controller:AbortController; state:TagProgress; settled:Promise<void>}|undefined;
-  const announce=(s:TagProgress)=>ctx.events.emit({type:'dataset.tagger.progress',datasetId:s.datasetId,
-    jobId:s.jobId,done:s.done,total:s.total,stage:s.stage,failed:s.failures.length});
+  const announce=(s:TagProgress)=>{
+    const event={type:'dataset.tagger.progress' as const,datasetId:s.datasetId,
+      jobId:s.jobId,done:s.done,total:s.total,stage:s.stage,failed:s.failures.length,executionProvider:s.executionProvider};
+    ctx.events.emit(event);
+  };
   async function execute(album:DatasetProvider,task:Task,p:Profile,state:TagProgress,signal:AbortSignal){
+    const finish='beginDatasetWrites'in album&&typeof album.beginDatasetWrites==='function'?
+      album.beginDatasetWrites(signal) as ()=>void:undefined;
     try{
       const selection=new Set(task.selectedFiles);
       const items=(await album.listMedia!(task.datasetId))
@@ -80,11 +126,11 @@ export function tagJobs(ctx:PluginContext) {
       for(const item of items){
         signal.throwIfAborted();
         try{
-          const text=(await generate(album,p,task,item,signal)).trim();
+          const text=(await generate(album,p,task,item,signal,local,state)).trim();
           if(!text)throw new Error('后端未生成有效内容');
           signal.throwIfAborted();
           if(ctx.registry.getDatasetProvider()!==album)throw new Error('素材库已更换');
-          const caption=[task.overwriteMode==='append'?item.caption.trim():'',task.triggerPrefix,text].filter(Boolean).join(', ');
+          const caption=[task.triggerPrefix,task.overwriteMode==='append'?item.caption.trim():'',text].filter(Boolean).join(', ');
           await album.saveCaption!(state.datasetId,item.filename,caption,item.revision,signal);
         }catch(e){
           if(signal.aborted)break;
@@ -97,6 +143,8 @@ export function tagJobs(ctx:PluginContext) {
       state.stage=signal.aborted?'cancelled':'failed';
       if(!signal.aborted)state.failures.push({file:'',reason:'无法读取数据集，请检查目录和插件'});
     }finally{
+      if(signal.aborted)await local.stop();
+      finish?.();
       active=undefined;
       announce(state);
     }
@@ -128,11 +176,12 @@ export function tagJobs(ctx:PluginContext) {
     const prompt=['仅返回改写后的标注，不新增事实。',req.stylePrompt??'润色并去掉重复描述。',
       req.maxLength?'最多 '+req.maxLength+' 个字符。':'','原文',req.text].join('\n');
     const text=await complete(p,prompt,[],signal?AbortSignal.any([signal,lifetime.signal]):lifetime.signal);
-    return {text:req.maxLength?[...text].slice(0,req.maxLength).join(''):text};
+    return {text:req.maxLength?truncateCaption(text,req.maxLength):text};
   }
   ctx.subscriptions.push({async dispose(){
     lifetime.abort();
     if(active)await cancel(active.state.jobId);
+    await local.stop();
     history.clear();
   }});
   return {config,start,rewrite,cancel,get:(id:string)=>history.get(id),latest:(id:string)=>

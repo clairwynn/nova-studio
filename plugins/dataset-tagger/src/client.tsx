@@ -3,18 +3,22 @@ import { Button, Card, ErrorState, Input, ProgressBar, Select, Skeleton } from '
 import type { PluginClientHost, TaggerBackend } from '@stelaxis/plugin-sdk';
 import type { TagProgress } from './job.js';
 import { ProfileEditor, type SafeProfile } from './ProfileEditor.js';
-import { z } from 'zod';
 
-const Scope=z.object({datasetId:z.string().min(1),files:z.array(z.string())});
+function slot(value:unknown):value is {datasetId:string;files:string[]}{
+  return typeof value==='object'&&value!==null&&'datasetId'in value&&typeof value.datasetId==='string'&&
+    value.datasetId.length>0&&'files'in value&&Array.isArray(value.files)&&value.files.every(f=>typeof f==='string');
+}
 const stages={running:'正在打标',completed:'已处理',cancelled:'已取消',failed:'未完成'};
 function Page({host,pluginId,subPath}:{host:PluginClientHost;pluginId:string;subPath?:string}){
-  let context:z.output<typeof Scope>;
-  try{context=Scope.parse(JSON.parse(subPath??''));}catch{return <p>请从数据集打开打标。</p>;}
+  let context:unknown;
+  try{context=JSON.parse(subPath??'null');}catch{context=null;}
+  if(!slot(context))return <a href="/p/stelaxis.dataset-studio">返回数据集</a>;
   return <Tagging host={host} api={'/api/plugins/'+pluginId} {...context}/>;
 }
 function Tagging({host,api,datasetId,files}:{host:PluginClientHost;api:string;datasetId:string;files:string[]}){
   const [options,setOptions]=useState<TaggerBackend[]>([]),[backend,setBackend]=useState('wd14');
   const [profile,setProfile]=useState<SafeProfile>(),[confirmed,setConfirmed]=useState(false);
+  const [hybridStrategy,setHybridStrategy]=useState('parallel');
   const [mode,setMode]=useState('tags'),[scope,setScope]=useState(files.length?'selected':'missing');
   const [overwrite,setOverwrite]=useState('skip'),[prefix,setPrefix]=useState('');
   const [job,setJob]=useState<TagProgress|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false);
@@ -36,6 +40,8 @@ function Tagging({host,api,datasetId,files}:{host:PluginClientHost;api:string;da
       if(e.type!=='dataset.tagger.progress'||e.datasetId!==datasetId)return;
       if(e.stage!=='running'){void refresh().catch(report);return;}
       setJob(prev=>({jobId:e.jobId??'',stage:'running',datasetId,done:e.done,total:e.total,
+        executionProvider:'executionProvider'in e&&typeof e.executionProvider==='string'?e.executionProvider:
+          prev?.jobId===e.jobId?prev?.executionProvider:undefined,
         failures:prev?.jobId===e.jobId?prev?.failures??[]:[]}));
     });
     return ()=>{version.current++;off();};
@@ -56,7 +62,7 @@ function Tagging({host,api,datasetId,files}:{host:PluginClientHost;api:string;da
     setBusy(true);setError('');
     try{
       const retry=action==='retry';
-      const body=action==='cancel'?{}:{datasetId,mode,backendId:backend,scope:retry?'selected':scope,
+      const body=action==='cancel'?{}:{datasetId,mode,hybridStrategy:mode==='hybrid'?hybridStrategy:undefined,backendId:backend,scope:retry?'selected':scope,
         selectedFiles:retry?failed:scope==='selected'?files:undefined,overwriteMode:overwrite,triggerPrefix:prefix,
         confirmedEndpoint:remote&&confirmed?profile?.baseUrl:undefined};
       await host.fetchJson(api+'/jobs'+(action==='cancel'?'/'+job?.jobId+'/cancel':''),
@@ -80,6 +86,9 @@ function Tagging({host,api,datasetId,files}:{host:PluginClientHost;api:string;da
             {backend!=='wd14'&&<><option value="natural">自然语言</option><option value="hybrid">标签与描述</option>
               <option value="video_frames">视频抽帧</option></>}
           </Select></label>
+          {mode==='hybrid'&&<label className="block">请求方式<Select value={hybridStrategy}
+            onChange={e=>setHybridStrategy(e.target.value)}><option value="parallel">并行请求</option>
+            <option value="combined">单次请求</option></Select></label>}
           <label className="block">范围<Select value={scope} onChange={e=>setScope(e.target.value)}>
             <option value="missing">缺标注</option><option value="selected" disabled={!files.length}>当前选中（{files.length}）</option>
             <option value="all">全部</option></Select></label>
@@ -96,10 +105,12 @@ function Tagging({host,api,datasetId,files}:{host:PluginClientHost;api:string;da
     <Card className="p-4 space-y-3">
       {job&&<div className="space-y-2 text-xs" aria-live="polite">
         <p>{stages[job.stage]} · {job.done} / {job.total} · 失败 {job.failures.length} 项</p>
+        {job.executionProvider&&<p>推理后端 · {job.executionProvider}</p>}
         <ProgressBar value={job.done} max={Math.max(1,job.total)}/>
         {!running&&!job.total&&!job.failures.length&&<p>没有符合模式、范围和覆盖策略的素材。</p>}
         <div className="max-h-40 overflow-auto">{job.failures.map((f,i)=><p key={i}>{f.file} · {f.reason}</p>)}</div>
       </div>}
+      <p className="text-xs">同时运行一个打标任务。</p>
       <div className="flex gap-2">
         {running?<Button onClick={()=>void act('cancel')} disabled={busy}>取消打标</Button>:
           <Button variant="primary" disabled={!ready||busy||scope==='selected'&&!files.length} onClick={()=>void act('start')}>开始打标</Button>}

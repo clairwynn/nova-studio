@@ -15,7 +15,7 @@ export function ProfileEditor({host,api,disabled,profile,onChange,backends,backe
     setDraft(profile);setKey(undefined);setExclude(profile?.exclude.join(', ')??'');setError('');
   },[profile]);
   const choose=async(field:'python'|'onnx'|'csv')=>{
-    const file=await host.pickFile({title:'选择本机文件',extensions:[field==='python'?'exe':field]});
+    const file=await host.pickFile({title:'选择本机文件',extensions:field==='python'?(/Windows/i.test(navigator.userAgent)?['exe']:undefined):[field]});
     if(file){changed();setDraft(prev=>prev&&({...prev,[field]:file}));}
   };
   const save=async()=>{
@@ -47,7 +47,7 @@ export function ProfileEditor({host,api,disabled,profile,onChange,backends,backe
           {file('python','Python 解释器')}{file('onnx','WD14 模型')}{file('csv','标签表')}
           <p>仅使用可信本机文件，需在此 Python 中备好 onnxruntime、numpy 和 Pillow。</p>
           <label className="block">置信阈值<Input type="number" min="0" max="1" step="0.05" value={draft.threshold}
-            onChange={e=>setDraft({...draft,threshold:+e.target.value})}/></label>
+            onChange={e=>setDraft({...draft,threshold:Number.isFinite(e.target.valueAsNumber)?e.target.valueAsNumber:draft.threshold})}/></label>
         </>:<>
           <label className="block">接口根地址<Input value={draft.baseUrl} placeholder="https://…/v1"
             onChange={e=>setDraft({...draft,baseUrl:e.target.value})}/></label>
@@ -60,7 +60,7 @@ export function ProfileEditor({host,api,disabled,profile,onChange,backends,backe
             {['Qwen-VL','JoyCaption','ToriiGate'].map(t=><option key={t}>{t}</option>)}</Select></label>
           {file('python','视频抽帧用 Python（仅视频，需 OpenCV）')}
           <label className="block">抽帧间隔（秒，每段最多 12 帧）<Input type="number" min="0.25" step="0.25" max="600"
-            value={draft.interval} onChange={e=>setDraft({...draft,interval:+e.target.value})}/></label>
+            value={draft.interval} onChange={e=>setDraft({...draft,interval:Number.isFinite(e.target.valueAsNumber)?e.target.valueAsNumber:draft.interval})}/></label>
         </>}
         <label className="block">排除的标签<Input value={exclude} placeholder="用逗号分隔" onChange={e=>setExclude(e.target.value)}/></label>
         {error&&<p role="alert">{error}</p>}
