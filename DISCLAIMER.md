@@ -1,7 +1,7 @@
 # 免责声明 / Disclaimer
 
 **最后更新：2026-12-28**
-本声明适用于 **Stelaxis** 开源软件及其全部官方内置插件（仓库 `clairwynn/nova-studio`）。下载、安装、运行或基于本项目进行二次开发与分发，即表示你已阅读并理解以下条款。
+本声明适用于 **Stelaxis** 开源软件及其全部官方内置插件（仓库 `clairwynn/stelaxis`）。下载、安装、运行或基于本项目进行二次开发与分发，即表示你已阅读并理解以下条款。
 
 **简体中文** · [English](#english-disclaimer)
 
@@ -45,7 +45,7 @@ Stelaxis 项目代码基于 [MIT License](./LICENSE) 开源发布。两张侧栏
 ## 二、English Disclaimer
 
 **Last Updated: December 28, 2026**
-This disclaimer applies to **Stelaxis** and its official built-in plugins (`clairwynn/nova-studio`). By downloading, installing, running, modifying, or redistributing this software, you acknowledge and agree to the following terms.
+This disclaimer applies to **Stelaxis** and its official built-in plugins (`clairwynn/stelaxis`). By downloading, installing, running, modifying, or redistributing this software, you acknowledge and agree to the following terms.
 
 ### 1. Provided "As Is" Without Warranty
 The code is available under the [MIT License](./LICENSE). The two sidebar stickers are limited to noncommercial use and the font has its own license. See the [third-party notices](./THIRD-PARTY-NOTICES.md). The software is provided **"AS IS"**, without warranty of any kind, express or implied, including but not limited to merchantability, fitness for a particular purpose, uninterrupted availability, or freedom from defects. In no event shall the authors or contributors be liable for any direct, indirect, incidental, special, or consequential damages arising from the use of or inability to use this software.

@@ -1,45 +1,92 @@
-<p align="center"><img src="./docs/stelaxis-3x/assets/stelaxis_icon_master.svg" width="88" alt="Stelaxis"></p>
+<div align="center">
 
-# Stelaxis 3
+<img src="./docs/stelaxis-3x/assets/stelaxis_icon_master.svg" width="96" alt="Stelaxis">
 
-[English](./README_EN.md) · [系统架构与构建](./ARCHITECTURE.md) · [插件开发](./docs/PLUGIN_DEVELOPMENT.md) · [版本记录](./CHANGELOG.md)
+<h1>Stelaxis</h1>
 
-Stelaxis 是 Windows x64 桌面训练工作台。你可以在本机准备图片与标注，检查模型文件，编辑训练配置，查看以往的任务和日志。连接算力后，工作台负责提交任务、监控进度和校验交付。
+<p>插件化 Windows x64 云端 AI 算力、模型训练与 ComfyUI 桌面工作台</p>
 
-本分支是 **3.0.0 未签名候选**。桌面包包含 Node、网页、九个官方插件、训练内核源码和三组模型适配代码。请使用已安装 WebView2 Runtime 的 Windows 10 或 11。权重、第三方服务账号和 Python 训练环境需另备。离线检查文件需要可用的 Python 3.10 或更高版本。首次使用先核对分发包与配套 SHA-256。
+<p>
+  <a href="https://github.com/clairwynn/stelaxis/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/release-v3.0.0-3B82F6" alt="Release v3.0.0"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0F172A" alt="Windows x64">
+  <img src="https://img.shields.io/badge/plugins-9%20official%20(API%20v3)-0EA5E9" alt="9 Official Plugins">
+  <img src="https://img.shields.io/badge/license-MIT-10B981" alt="MIT License">
+</p>
 
-## 从一组图片开始
+<p>
+  <a href="./README_EN.md">English</a> ·
+  <a href="https://github.com/clairwynn/stelaxis/releases/latest">下载安装包</a> ·
+  <a href="./ARCHITECTURE.md">系统架构</a> ·
+  <a href="./docs/PLUGIN_DEVELOPMENT.md">插件开发</a> ·
+  <a href="./CHANGELOG.md">版本记录</a>
+</p>
 
-1. 在 **数据集** 导入图片，检查缺失标注和重复文件。单次训练也可在训练页填写本机目录。需要排队时，先把目录登记为相册。
-2. 打开 **训练 → 训练参数**，选择模型包，填写完整模型目录或各组件路径。点击 **检查文件**，核对权重版本、来源关系与来源说明。文件更新后重新核对。
-3. 在 **显卡选择** 查看账号、设备与会话占用。在 **启动** 查看硬性错误、风险项和费用估算。缺少可用算力时仍可编辑和保留草稿。确认前不要把估算当作实测费用或硬性限额。
-4. 运行期间从 **查看监控** 看曲线、显存、梯度、样图和日志。暂停后保留任务与状态。恢复前核对断点，结束后检查权重、状态和每个目标的交付结果。历史中退役引擎的记录只供查看。
+</div>
 
-| 内置家族 | 可声明的基础版本 |
-| --- | --- |
-| Krea 2 | RAW |
-| MOSS Image | Base、SFT、FP16 Healed |
-| Anima | Base、Aesthetic、Preview |
+---
 
-每个家族可登记原版、同架构特调或同架构合并。版本声明与文件检查都要通过。仅凭文件名、独立 LoRA、残缺分片或缺少配套组件的主干文件不能启动训练。[模型识别与调试](./docs/MODEL_PROFILE_DEBUGGING.md) 说明了文件布局和验证范围。
+Stelaxis 是基于 **Tauri 2 + Node.js 24 + React** 的微内核桌面工作台。核心负责插件生命周期、SQLite 本地存储、能力注册表与单条 SSE 事件通道；全部业务功能由 9 个可独立启停的 `stelaxis.*` 官方插件实现。
 
-## 哪些步骤需要联网
+当前发行版为 **3.0.0 未签名桌面包**，内置 Node.js `24.21.0` Windows x64、网页前端、9 个官方插件、Python 训练内核源码与 3 组内置模型包。权重文件、第三方服务账号与远端训练环境需另备；本机离线检查文件需 Python `3.10+`。
 
-浏览本机数据、编辑参数和回看本机历史可以离线进行。采集站点素材、拉取远端资产、连接 Colab、启动云端训练或 ComfyUI、上传交付物需要相应的连接与授权，可能产生费用。离线验证采用合成数据、缩小网络和本地服务替身。完整权重、实际 GPU、WSL、第三方账号、安装后的系统行为需分别实测。
+## 下载与校验
 
-- **数据集、打标、采集** 可以分开启停。离线打标另需相应模型和依赖。
-- **训练、训练引擎、任务队列** 共用一份已核对的配置。连续任务可区分传权重、传完整状态和独立启动。
-- **云端算力、模型与存储、ComfyUI** 管理会话、传输、产物和工作流连接。无云盘时先确认本机落盘，再处理远端副本。
+- 前往 [Releases](https://github.com/clairwynn/stelaxis/releases/tag/v3.0.0) 获取 `Stelaxis_3.0.0_x64-setup.exe` 与配套 `SHA256SUMS.txt`。
+- 运行前提：Windows 10/11 x64（系统已安装 WebView2 Runtime）。
+- 完整性核对（PowerShell）：
 
-## 数据与回退
+```powershell
+Get-FileHash .\Stelaxis_3.0.0_x64-setup.exe -Algorithm SHA256
+```
 
-桌面程序将数据放在 `%LOCALAPPDATA%\Stelaxis\data`，日志在相邻的 `logs` 目录。首次启动只从旧库读取运行历史与事件。旧凭据、设置和模板不自动导入。更换版本前先退出程序，备份完整数据目录，另存外部相册、脚本和权重。回退时使用原版本匹配的备份，保留新数据供后续核对。
+> 本安装包未进行代码签名。真实权重、WSL2、云端账号、GPU 加速及安装后的 Windows 实机行为需独立验收。
 
-第三方插件、脚本、模型包及钩子可能执行代码。导入前核对来源和变更。提交问题时移除密钥、个人路径、账号及私人素材。项目代码按 [MIT](./LICENSE) 分发。两张侧栏贴纸限非商业使用，字体另有许可。请保留[图片和字体授权说明](./THIRD-PARTY-NOTICES.md)。另见[免责声明](./DISCLAIMER.md)。
+## 官方插件（9 个 · SDK API v3）
 
-## 源码运行
+| 插件 ID | 名称 | 分类 | 职责 |
+| :--- | :--- | :--- | :--- |
+| `stelaxis.trainer-studio` | 训练 | `workload` | 4 步训练配置、监控曲线、显存/梯度记录、断点续训与历史查看 |
+| `stelaxis.training-engine` | 训练引擎 | `training-engine` | 内置模型包管理、自定义脚本模式、钩子与运行环境检查 |
+| `stelaxis.dataset-studio` | 数据集 | `dataset` | 本机图片、视频与配对素材管理，标注编辑与质量体检 |
+| `stelaxis.dataset-tagger` | 打标 | `dataset` | 本机或已确认的 OpenAI 兼容视觉接口反推标注 |
+| `stelaxis.dataset-collector` | 采集 | `dataset` | 双语标签词典与 Danbooru 素材筛选采集 |
+| `stelaxis.workload-comfyui` | ComfyUI | `workload` | 云端 ComfyUI 启动、本机端口转发、环境预设与只读工作流/LoRA 热同步 |
+| `stelaxis.storage-cloud` | 模型与存储 | `storage` | 模型来源管理、传输队列、本机缓存与产物库（支持无云盘模式） |
+| `stelaxis.workflow-automation` | 任务队列 | `automation` | 串行排队、多阶段衔接、参数对比与失败记录 |
+| `stelaxis.provider-colab` | 云端算力 | `compute-provider` | Colab 账号、会话独占锁、预算核算与计费保护 |
 
-准备 Node 24、仓库指定的 pnpm 和已有依赖缓存，从仓库根目录执行下列命令。纯 Web 开发使用本机后端和开发服务器，桌面打包另见 [Windows 构建说明](./ARCHITECTURE.md)。
+## 快速上手
+
+1. **数据集**：导入图片、视频或配对素材，检查缺失标注与重复文件。单次训练也可在训练页直填本机目录；排队任务需先登记为相册。
+2. **训练 → 训练参数**：选择内置或导入的模型包，填写模型目录或组件路径，点击 **检查文件** 核对权重版本与来源关系。文件变更后需重新核对。
+3. **显卡选择与启动**：核对账号、设备与会话占用，在 **启动** 页查看硬性错误、风险项与费用估算（估算不构成实测账单或计费上限）。
+4. **监控与交付**：通过 **查看监控** 查看曲线、显存、梯度、样图与日志；暂停保留状态，恢复前核对断点，完成后核对各目标落盘与校验结果。
+
+## 内置模型家族
+
+| 模型家族 | 可声明基础版本 |
+| :--- | :--- |
+| Krea 2 | `RAW` |
+| MOSS Image | `Base`、`SFT`、`FP16 Healed` |
+| Anima | `Base`、`Aesthetic`、`Preview` |
+
+各家族支持登记原版、同架构特调或同架构合并，版本声明与文件检查均需通过。仅凭文件名、独立 LoRA、残缺分片或缺少配套组件的文件无法启动训练，布局说明见 [模型识别与调试](./docs/MODEL_PROFILE_DEBUGGING.md)。
+
+## 离线与联网边界
+
+- **可离线使用**：浏览本机数据集、编辑标注与训练参数、离线检查文件（需 Python `3.10+`）、查看本机历史与日志。
+- **需联网并可能产生费用**：采集素材、拉取远端模型、连接 Colab、启动云端训练或 ComfyUI、上传或同步产物。
+- **模块独立启停**：**数据集 / 打标 / 采集** 可分开启停；**训练 / 训练引擎 / 任务队列** 共用同一份经核对的配置；**云端算力 / 模型与存储 / ComfyUI** 管理会话、传输与工作流连接。无云盘模式下先核对本机落盘，再处理远端副本。
+
+## 数据目录与回退
+
+- 桌面端数据位于 `%LOCALAPPDATA%\Stelaxis\data`，运行日志位于相邻 `logs` 目录。
+- 首次启动仅从旧库只读导入运行历史与事件；旧凭据、设置与模板不会自动导入。
+- 升级或回退前先退出程序，完整备份数据目录并另存外部相册、脚本与权重。回退时恢复与原版本匹配的备份，并保留新数据备查。
+
+## 从源码运行
+
+需要 Node.js `24+`、仓库锁定的 `pnpm@11.25.0` 及已填充的依赖缓存（完整桌面端构建工具链说明见 [ARCHITECTURE.md](./ARCHITECTURE.md)）：
 
 ```powershell
 pnpm install --offline --frozen-lockfile
@@ -47,4 +94,22 @@ pnpm build
 pnpm dev
 ```
 
-[贡献指南](./CONTRIBUTING.md) · [3.x 设计参考](./docs/stelaxis-3x/README.md) · [历史基线参考](./docs/roadmap/README.md)
+提交代码前运行全量门禁：
+
+```powershell
+pnpm verify
+pnpm audit:copy
+```
+
+## 许可、安全与说明
+
+- 第三方插件、钩子、自定义脚本与外部模型包可执行代码，导入前需核对来源与变更。
+- 提交 Issue 时需移除密钥、个人路径、账号标识与私人素材。
+- 项目代码采用 [MIT License](./LICENSE)。两张侧栏贴纸仅限非商业使用，字体另有许可，详见 [THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md)。
+- 计费、合规与数据责任详见 [免责声明](./DISCLAIMER.md)。
+
+<p align="center">
+  <a href="./CONTRIBUTING.md">贡献指南</a> ·
+  <a href="./docs/stelaxis-3x/README.md">3.x 规格文档</a> ·
+  <a href="./docs/roadmap/README.md">历史路线图</a>
+</p>

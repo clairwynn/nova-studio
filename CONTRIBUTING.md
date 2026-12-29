@@ -6,11 +6,11 @@
 
 1. Fork 本仓库并克隆到本地：
    ```powershell
-   git clone https://github.com/<your-name>/nova-studio.git
-   cd nova-studio
+   git clone https://github.com/<your-name>/stelaxis.git
+   cd stelaxis
    pnpm install --frozen-lockfile
    ```
-   复现 3.0.0 候选时，使用交付快照、匹配提交或已同步的 `stelaxis-v3-m4-0047` 分支。离线检出使用已备齐依赖的 pnpm store，执行 `pnpm install --offline --frozen-lockfile`。
+   复现 3.0.0 版本时，使用 `main` 分支、对应提交或 `v3.0.0` 标签。离线检出使用已备齐依赖的 pnpm store，执行 `pnpm install --offline --frozen-lockfile`。
 2. 从匹配的 V3 快照创建功能分支。
    ```powershell
    git checkout -b feat/my-improvement
