@@ -50,7 +50,7 @@ function Page({host,pluginId}:{host:PluginClientHost;pluginId:string}){
     void refresh();
     let timer:ReturnType<typeof setTimeout>|undefined;
     const release=host.subscribe(e=>{
-      if(e.type!=='dataset.changed'&&!(e.type==='dataset.collector.progress'&&e.stage!=='running'))return;
+      if(e.type!=='dataset.changed')return;
       clearTimeout(timer);
       timer=setTimeout(()=>void refresh(),260);
     });
@@ -100,7 +100,7 @@ function Page({host,pluginId}:{host:PluginClientHost;pluginId:string}){
             <button className="block w-full text-left" disabled={!!unavailable} onClick={()=>setCurrent(a.id)}>
               <div className="relative flex items-center justify-center" style={{aspectRatio:'16/10',background:'var(--stelaxis-surface-active)'}}>
                 {a.cover?<img alt={a.name} loading="lazy" decoding="async" className="object-cover absolute inset-0 w-full h-full"
-                  src={host.apiBase+api+'/datasets/'+encodeURIComponent(a.id)+'/media?file='+encodeURIComponent(a.cover)}/>:
+                  src={host.apiBase+api+'/datasets/'+encodeURIComponent(a.id)+'/thumb?size=256&key='+encodeURIComponent(a.cover)+(a.coverRevision?'&v='+a.coverRevision:'')}/>:
                   <Images size={32} style={{color:'var(--stelaxis-text-muted)'}}/>}
                 <div className="absolute left-3 top-3 flex gap-1">{a.kinds?.map(k=><Badge key={k}>{labels[k]}</Badge>)}</div>
                 <span title={caption} aria-label={caption} className="absolute right-3 top-3 h-3 w-3 rounded-full border-2 border-white"
@@ -122,7 +122,7 @@ function Page({host,pluginId}:{host:PluginClientHost;pluginId:string}){
       </div>}
     <DatasetImportModal open={dialog==='import'} host={host} pluginId={pluginId} busy={busy} setBusy={setBusy}
       onClose={()=>setDialog(null)} onImported={async name=>setCurrent(name)}/>
-    <DatasetDeleteModal target={deletion.target} onClose={deletion.close} busy={busy}
+    <DatasetDeleteModal target={deletion.target} referenceState={deletion.referenceState} onClose={deletion.close} busy={busy}
       onConfirm={()=>deletion.confirm(setBusy,()=>{},refresh)}/>
     <Modal open={dialog==='create'} title="新建相册" onClose={nameGuard.requestClose} closeDisabled={busy}>
       {nameGuard.prompt}

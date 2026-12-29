@@ -1,6 +1,10 @@
+import './imageWorkerEntry.js';
+import { stopImageWorker } from './imageWorker.js';
 import { registerAlbum, guardDatasetRoutes } from './albumRoutes.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pairInfo } from './albumIndex.js';
+import { albumOverview } from './albumOverview.js';
 import {
   defineServerPlugin,
   type DatasetProvider,
@@ -44,16 +48,17 @@ export default defineServerPlugin({
     const store = createDatasetStoreHelpers(ctx);
 
     ctx.subscriptions.push({
-      dispose: () => {
+      dispose: async () => {
         undoStore.clear();
         invalidateDatasetHealthCache();
+        await stopImageWorker();
       },
     });
 
-    const media = registerAlbum(ctx,store,undoStore);
+    const album = registerAlbum(ctx,store,undoStore);
     ctx = guardDatasetRoutes(ctx);
     const provider: DatasetStudioProvider = {
-      ...media,
+      ...album.extension,
       id: ctx.pluginId,
       listDatasets: () => store.listAll(),
       getDataset: async (idOrName) => {
@@ -82,9 +87,7 @@ export default defineServerPlugin({
         },
       ];
     });
-
     registerBaseDatasetRoutes(ctx, store, undoStore);
-
     ctx.registerRoute({
       method: 'GET',
       path: '/:name/items',
@@ -95,7 +98,6 @@ export default defineServerPlugin({
         return { body: { name: resolved.name, items } };
       },
     });
-
     ctx.registerRoute({
       method: 'GET',
       path: '/:name/health',
@@ -110,7 +112,6 @@ export default defineServerPlugin({
         };
       },
     });
-
     ctx.registerRoute({
       method: 'PUT',
       path: '/:name/caption',
@@ -120,6 +121,16 @@ export default defineServerPlugin({
         const body = (req.body ?? {}) as { filename?: unknown; caption?: unknown };
         if (typeof body.filename !== 'string' || !body.filename.trim() || typeof body.caption !== 'string') {
           return { status: 400, body: { ok: false, error: '缺少或无效的参数' } };
+        }
+        const key=body.filename.replaceAll('\\','/');
+        if(pairInfo(key)||/\.(mp4|webm|mov)$/i.test(key)){
+          const item=await album.cache.preview(album.dir(resolved.name),key);
+          if(item&&(item.kind==='pair'||item.kind==='video')){
+            if(!item.captionEditable)return {status:422,body:{ok:false,code:item.captionErrorCode,error:item.captionError}};
+            await album.saveCaption(resolved.name,item.filename,body.caption,item.revision,req.signal);
+            const hasCaption=Boolean(body.caption.trim());
+            return {body:{ok:true,hasCaptionFile:true,hasCaption,captionStatus:hasCaption?'ok':'empty',captionEditable:true}};
+          }
         }
         const imgPath = resolveSafeChildPath(resolved.dir, body.filename);
         if (!imgPath) return { status: 400, body: { ok: false, error: '非法文件名' } };
@@ -161,7 +172,6 @@ export default defineServerPlugin({
         };
       },
     });
-
     ctx.registerRoute({
       method: 'POST',
       path: '/:name/captions/batch',
@@ -173,6 +183,13 @@ export default defineServerPlugin({
           return { status: 400, body: { ok: false, error: parsed.error.message, issues: parsed.error.issues } };
         }
         try {
+          if(albumOverview(resolved.dir).kinds.some(kind=>kind!=='image')){
+            const rows=await album.list(resolved.name);
+            const result=await album.batch(resolved.name,rows,parsed.data,undefined,req.signal);
+            return {body:{ok:true,action:parsed.data.action,dryRun:parsed.data.dryRun,totalScanned:rows.length,
+              affectedCount:result.affectedCount,skippedCount:rows.length-result.affectedCount,skippedUnsafeFiles:[],
+              previews:result.previews.slice(0,5),undoAvailable:undoStore.hasUndo(resolved.dir)}};
+          }
           const result = runCaptionBatch(resolved.dir, parsed.data, undoStore);
           if (!result.dryRun && result.affectedCount > 0) ctx.events.emit({ type: 'dataset.changed' });
           return { body: result };
@@ -192,7 +209,6 @@ export default defineServerPlugin({
         }
       },
     });
-
     ctx.registerRoute({
       method: 'POST',
       path: '/:name/captions/undo',
@@ -238,7 +254,6 @@ export default defineServerPlugin({
         }
       },
     });
-
     ctx.registerRoute({
       method: 'POST',
       path: '/:name/dedupe',
@@ -257,7 +272,6 @@ export default defineServerPlugin({
         return { body: { ok: true, name: resolved.name, ...report } };
       },
     });
-
     ctx.registerRoute({
       method: 'POST',
       path: '/:name/ready-for-train',

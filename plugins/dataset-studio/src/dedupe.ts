@@ -1,15 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {
-  computeByteHistogram,
-  computePngRgbFingerprint,
-  extractJpegScanHash,
   histL1,
   rgbMad,
 } from './imageFingerprint.js';
 import type { ImageFormat } from './imageHeader.js';
 import { albumReader, type AlbumMedia } from './albumIndex.js';
-import { mediaFile } from './albumPaths.js';
+import { runImageTask } from './imageWorker.js';
+import { mediaFile,token } from './albumPaths.js';
 
 const NEAR_READ_MAX_BYTES = 16 * 1024 * 1024;
 const MAX_BUCKET_PAIRWISE = 400;
@@ -67,36 +65,65 @@ function componentFeatures(dir: string, entry: AlbumMedia): RepFeatures[] {
   });
 }
 
-function loadRepFeatures(rep: RepFeatures): void {
-  if (rep.loaded) return;
-  rep.loaded = true;
-  if (rep.file.size <= 0 || rep.file.size > NEAR_READ_MAX_BYTES) return;
-  let buf: Buffer;
-  try {
-    buf = fs.readFileSync(rep.file.fullPath);
-  } catch {
-    return;
-  }
-  if (rep.format === 'png') {
-    rep.pngRgbFp = computePngRgbFingerprint(buf);
-  } else if (rep.format === 'jpeg') {
-    rep.jpegScanHash = extractJpegScanHash(buf);
-    if (!rep.jpegScanHash) rep.byteHist = computeByteHistogram(buf);
-  } else {
-    rep.byteHist = computeByteHistogram(buf);
-  }
+async function loadRepFeatures(rep:RepFeatures){
+  if(rep.loaded)return;
+  rep.loaded=true;
+  if(rep.file.size<=0||rep.file.size>NEAR_READ_MAX_BYTES)return;
+  try{
+    const result=await runImageTask({kind:'features',file:rep.file.fullPath,format:rep.format});
+    if('features'in result){
+      rep.pngRgbFp=result.features.rgb??null;
+      rep.jpegScanHash=result.features.scan??null;
+      rep.byteHist=result.features.hist??null;
+    }
+  }catch{/* Unreadable image, skip perceptual comparison. */}
 }
 
-function areNearDuplicates(a: RepFeatures, b: RepFeatures): boolean {
-  loadRepFeatures(a);
-  loadRepFeatures(b);
-  if (a.pngRgbFp && b.pngRgbFp) return rgbMad(a.pngRgbFp, b.pngRgbFp) <= PNG_RGB_MAD_THRESHOLD;
-  if (a.jpegScanHash && b.jpegScanHash) return a.jpegScanHash === b.jpegScanHash;
-  if (a.byteHist && b.byteHist && a.file.size >= FALLBACK_MIN_BYTES && b.file.size >= FALLBACK_MIN_BYTES) {
-    const ratio = Math.abs(a.file.size - b.file.size) / Math.max(a.file.size, b.file.size);
-    return ratio <= FALLBACK_SIZE_RATIO_THRESHOLD && histL1(a.byteHist, b.byteHist) <= FALLBACK_HIST_L1_THRESHOLD;
+function areNearDuplicates(a:RepFeatures,b:RepFeatures){
+  if(a.pngRgbFp&&b.pngRgbFp)return rgbMad(a.pngRgbFp,b.pngRgbFp)<=PNG_RGB_MAD_THRESHOLD;
+  if(a.jpegScanHash&&b.jpegScanHash)return a.jpegScanHash===b.jpegScanHash;
+  if(a.byteHist&&b.byteHist&&a.file.size>=FALLBACK_MIN_BYTES&&b.file.size>=FALLBACK_MIN_BYTES){
+    const ratio=Math.abs(a.file.size-b.file.size)/Math.max(a.file.size,b.file.size);
+    return ratio<=FALLBACK_SIZE_RATIO_THRESHOLD&&histL1(a.byteHist,b.byteHist)<=FALLBACK_HIST_L1_THRESHOLD;
   }
   return false;
+}
+
+function perceptualBands(rep:RepFeatures){
+  if(rep.jpegScanHash)return ['jpeg:'+rep.jpegScanHash];
+  if(rep.pngRgbFp){
+    const rgb=rep.pngRgbFp;
+    const side=Math.round(Math.sqrt(rgb.length/3));
+    const value=(i:number)=>rgb[i]!*.299+rgb[i+1]!*.587+rgb[i+2]!*.114;
+    const bands:number[]=[];
+    for(let y=0;y<8;y++){
+      let bits=0;
+      for(let x=0;x<8;x++){
+        const row=Math.floor(y*(side-1)/7)*side;
+        const left=Math.floor(x*(side-1)/8),right=Math.ceil((x+1)*(side-1)/8);
+        bits=(bits<<1)|Number(value((row+left)*3)>value((row+right)*3));
+      }
+      bands.push(bits);
+    }
+    return bands.map((bits,i)=>'png:'+i+':'+bits);
+  }
+  if(rep.byteHist){
+    const size=Math.floor(Math.log(rep.file.size)/Math.log(1.02));
+    return [size-1,size,size+1].map(bin=>'byte:'+bin);
+  }
+  return [];
+}
+
+const digests=new Map<string,{revision:string;digest:string}>();
+async function mediaDigest(file:string){
+  const revision=token(file), prior=digests.get(file);
+  if(prior?.revision===revision)return prior.digest;
+  const digest=await computeFileSha256(file);
+  if(token(file)!==revision)throw new Error('素材在比较时变化');
+  digests.delete(file);
+  digests.set(file,{revision,digest});
+  if(digests.size>8192)digests.delete(digests.keys().next().value!);
+  return digest;
 }
 
 function ufFind(parent: number[], x: number): number {
@@ -124,7 +151,7 @@ export async function analyzeDatasetDuplicates(dirPath: string, opts: DedupeOpti
     const keys = item.peer ? [item.filename, item.peer] : [item.filename];
     try {
       const parts: string[] = [];
-      for (const key of keys) parts.push(await computeFileSha256(mediaFile(dirPath, key)));
+      for (const key of keys) parts.push(await mediaDigest(mediaFile(dirPath,key)));
       const identity = [item.kind, ...parts].join(':');
       const list = shaClusters.get(identity) ?? [];
       list.push(item);
@@ -159,18 +186,26 @@ export async function analyzeDatasetDuplicates(dirPath: string, opts: DedupeOpti
         // A disappearing component cannot be compared.
       }
     }
-    for (const bucket of buckets.values()) {
-      if (bucket.length < 2) continue;
-      const limit = Math.min(bucket.length, MAX_BUCKET_PAIRWISE);
-      for (let i = 0; i < limit; i++) {
-        const left = bucket[i];
-        if (!left) continue;
-        for (let j = i + 1; j < limit; j++) {
-          const right = bucket[j];
-          if (!right || ufFind(parent, left.idx) === ufFind(parent, right.idx)) continue;
-          if (left.reps.every((rep, at) => areNearDuplicates(rep, right.reps[at]!))) {
-            ufUnion(parent, left.idx, right.idx);
+    for(const bucket of buckets.values()){
+      if(bucket.length<2)continue;
+      const bands=new Map<string,typeof bucket>();
+      for(let i=0;i<bucket.length;i++){
+        const right=bucket[i]!;
+        for(const rep of right.reps)await loadRepFeatures(rep);
+        let candidates:typeof bucket;
+        if(bucket.length<=MAX_BUCKET_PAIRWISE)candidates=bucket.slice(0,i);
+        else{
+          const keys=perceptualBands(right.reps[0]!);
+          candidates=[...new Set(keys.flatMap(key=>bands.get(key)??[]))];
+          for(const key of keys){
+            const prior=bands.get(key)??[];
+            prior.push(right);
+            bands.set(key,prior);
           }
+        }
+        for(const left of candidates){
+          if(ufFind(parent,left.idx)===ufFind(parent,right.idx))continue;
+          if(left.reps.every((rep,at)=>areNearDuplicates(rep,right.reps[at]!)))ufUnion(parent,left.idx,right.idx);
         }
       }
     }

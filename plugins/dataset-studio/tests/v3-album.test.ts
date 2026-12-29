@@ -1,8 +1,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {afterEach,beforeEach,describe,expect,it} from 'vitest';
+import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import {PNG} from 'pngjs';
+import AdmZip from 'adm-zip';
+import { crc32, gzipSync } from 'node:zlib';
+import { extractTar } from '../src/tarExtract.js';
+import { extractZip } from '../src/zipExtract.js';
+import { stopImageWorker } from '../src/imageWorker.js';
 import {BufferTarget, EncodedPacket, EncodedVideoPacketSource, Output, WebMOutputFormat} from 'mediabunny';
 import encode from '@jsquash/webp/encode.js';
 import decode from '@jsquash/webp/decode.js';
@@ -33,7 +38,8 @@ beforeEach(()=>{
   root=path.join(home,'datasets','相册');
   fs.mkdirSync(root,{recursive:true});
 });
-afterEach(()=>{
+afterEach(async()=>{
+  await stopImageWorker();
   if(path.dirname(fs.realpathSync.native(home))!==fs.realpathSync.native(os.tmpdir()) || !path.basename(home).startsWith('stelaxis-album-'))throw new Error('unexpected root');
   fs.rmSync(home,{recursive:true,force:true,maxRetries:5});
 });
@@ -58,14 +64,14 @@ describe('offline albums',()=>{
   it('moves a complete pair with its one caption, detects conflict and restores intact',async()=>{
     write('photo_src.png');write('photo_tgt.png');write('photo.txt','exact');
     const reader=createAlbumReader(),files=await reader.list(root);
-    const op=trash(root,files,['photo_src.png']);
+    const op=await trash(root,files,['photo_src.png']);
     expect(await reader.list(root)).toEqual([]);
     expect(removed(root)).toHaveLength(1);
     write('photo.txt','new');
-    expect(()=>restore(root,op.id)).toThrow(/同名/);
+    await expect(restore(root,op.id)).rejects.toThrow(/同名/);
     expect(read('photo.txt').toString()).toBe('new');
     fs.unlinkSync(path.join(root,'photo.txt'));
-    expect(restore(root)).toEqual({count:1});
+    expect(await restore(root)).toEqual({count:1});
     expect(read('photo.txt').toString()).toBe('exact');
     expect(read('photo_tgt.png')).toEqual(png());
     expect(removed(root)).toEqual([]);
@@ -117,6 +123,8 @@ describe('offline albums',()=>{
     const rows=await createAlbumReader().list(root);
     expect(rows.find(x=>x.filename==='clip.webm')).toMatchObject({kind:'video',duration:2,width:64,height:32,corrupted:false});
     expect(rows.find(x=>x.filename==='broken.mp4')).toMatchObject({corrupted:true});
+    write('clip.webm.clip.json','invalid');
+    expect((await createAlbumReader().list(root)).find(x=>x.filename==='clip.webm')).toMatchObject({corrupted:false,rangeError:expect.any(String)});
     write('clip.txt','movement');
     write('copy.webm',Buffer.from(target.buffer!));
     write('copy.txt','movement');
@@ -169,4 +177,193 @@ describe('offline albums',()=>{
     await ctx.subscriptions[0]!.dispose();
     await expect(service.list('相册')).rejects.toThrow();
   });
+});
+
+function fixtureRoutes(){
+  const routes=new Map<string,PluginRouteDefinition>();
+  let locked=false;
+  const emitted:string[]=[];
+  const ctx={pluginId:'stelaxis.dataset-studio',appDataRoot:home,dataDir:path.join(home,'data'),
+    settings:{get:(_id:string,fallback:unknown)=>fallback},subscriptions:[],
+    events:{emit:(event:{type:string})=>{emitted.push(event.type);}},
+    registry:{listResourceRefs:async()=>locked?[{refLabel:'验证中的训练'}]:[],registerDatasetProvider:()=>{}},
+    registerRoute:(route:PluginRouteDefinition)=>routes.set(route.method+' '+route.path,route),
+    registerDiagnostic:()=>{}} as unknown as PluginContext;
+  const request=(route:string,body:unknown={},query:Record<string,string>={},headers:Record<string,string>={})=>
+    routes.get(route)!.handler({method:'GET',path:'',params:{id:'相册',name:'相册'},body,query,headers,
+      signal:new AbortController().signal});
+  return {ctx,request,emitted,lock:()=>{locked=true;}};
+}
+
+it('creates a versioned WebP, revalidates ETag, and keeps reserved data unservable',async()=>{
+  const {ctx,request}=fixtureRoutes();
+  write('thumb.png');
+  write('_原图/thumb.png');
+  await plugin.activate(ctx);
+  try{
+    const q={key:'thumb.png',size:'256'};
+    const first=await request('GET /datasets/:id/thumb',{},q);
+    expect(first.status??200).toBe(200);
+    expect(first.headers).toMatchObject({'Content-Type':'image/webp','Cache-Control':'private, max-age=31536000, immutable'});
+    expect(Buffer.from(first.body as Uint8Array).toString('ascii',8,12)).toBe('WEBP');
+    const tag=first.headers!.ETag!;
+    const cached=await request('GET /datasets/:id/thumb',{},q,{'if-none-match':tag});
+    expect(cached.status).toBe(304);
+    const image=new PNG({width:3,height:3});
+    image.data.fill(255);
+    write('thumb.png',PNG.sync.write(image));
+    const changed=await request('GET /datasets/:id/thumb',{},q,{'if-none-match':tag});
+    expect(changed.headers?.ETag).not.toBe(tag);
+    expect((await request('GET /:name/image',{}, {file:'_原图/thumb.png'})).status).toBe(404);
+  }finally{
+    for(const sub of ctx.subscriptions)await sub.dispose();
+  }
+},30_000);
+
+it('previews before writes under a training reference and preserves legacy pair captions',async()=>{
+  const {ctx,request,emitted,lock}=fixtureRoutes();
+  write('source/x.png');write('target/x.png');write('source/x.txt','old');
+  const service=createAlbumService(ctx,createDatasetStoreHelpers(ctx),createCaptionUndoStore());
+  const [item]=await service.list('相册');
+  await service.saveCaption('相册',item!.filename,'new',item!.revision);
+  expect(read('source/x.txt').toString()).toBe('old');
+  expect(read('captions/x.txt').toString()).toBe('new');
+  expect((await service.list('相册'))[0]?.caption).toBe('new');
+  await plugin.activate(ctx);
+  lock();
+  const before=emitted.length;
+  const input={action:'prepend_trigger',triggerWord:'sample'};
+  const preview=await request('POST /datasets/:id/batch-caption',{...input,dryRun:true});
+  expect(preview.body).toMatchObject({affectedCount:1});
+  const legacy=await request('POST /:name/captions/batch',{...input,dryRun:true});
+  expect(legacy.body).toMatchObject({affectedCount:1,totalScanned:1});
+  expect((await request('POST /datasets/:id/batch-caption',{...input,dryRun:false})).status).toBe(409);
+  expect((await request('GET /datasets/:id')).body).toMatchObject({references:['验证中的训练']});
+  expect(emitted).toHaveLength(before);
+  expect(read('captions/x.txt').toString()).toBe('new');
+});
+
+it('updates a 1000-item album without a directory scan per save',async()=>{
+  const {ctx,emitted}=fixtureRoutes();
+  const service=createAlbumService(ctx,createDatasetStoreHelpers(ctx),createCaptionUndoStore());
+  const sample=png();
+  for(let i=0;i<1000;i++)write('item'+i+'.png',sample);
+  const rows=await service.list('相册');
+  expect(rows).toHaveLength(1000);
+  const reader=vi.spyOn(fs,'readdirSync');
+  try{
+    const controller=new AbortController(),end=service.extension.beginDatasetWrites(controller.signal);
+    const durations:number[]=[];
+    for(const item of rows.slice(0,5)){
+      const start=performance.now();
+      await service.saveCaption('相册',item.filename,'tag',item.revision,controller.signal);
+      durations.push(performance.now()-start);
+    }
+    expect(reader).not.toHaveBeenCalled();
+    expect(emitted).toEqual([]);
+    end();
+    expect(emitted).toEqual(['dataset.changed']);
+    console.info('1000-item caption ms (5 samples)',durations.map(ms=>ms.toFixed(2)).join(', '));
+  }finally{reader.mockRestore();}
+},90_000);
+
+it('checks ZIP bytes written against the cap and rejects fake declared lengths',async()=>{
+  const zip=new AdmZip();
+  zip.addFile('_hidden/payload.txt',Buffer.alloc(8192,97));
+  const honest=zip.toBuffer();
+  await expect(extractZip(honest,root,32,10)).rejects.toThrow('体积');
+  const forged=Buffer.from(honest);
+  const header=forged.indexOf(Buffer.from([0x50,0x4b,0x01,0x02]));
+  expect(header).toBeGreaterThan(0);
+  forged.writeUInt32LE(1,header+24);
+  await expect(extractZip(forged,root,32,10)).rejects.toThrow('实际解压体积');
+});
+
+it('does not load an oversized caption into the editor',async()=>{
+  write('large.png');
+  write('large.txt',Buffer.alloc(2*1024**2+1,65));
+  const reader=createAlbumReader();
+  expect((await reader.list(root))[0]).toMatchObject({captionEditable:false,captionStatus:'read_error',
+    captionErrorCode:'CAPTION_TOO_LARGE'});
+});
+
+function tarFixture(name:string,data:Buffer,type='0'){
+  const header=Buffer.alloc(512);
+  header.write(name,0);
+  header.write('0000600',100);
+  header.write(data.length.toString(8).padStart(11,'0'),124);
+  header.write('00000000000',136);
+  header.fill(32,148,156);
+  header.write(type,156);
+  header.write('ustar',257);
+  const sum=header.reduce((total,value)=>total+value,0);
+  header.write(sum.toString(8).padStart(6,'0')+'\0 ',148);
+  return gzipSync(Buffer.concat([header,data,Buffer.alloc((512-data.length%512)%512),Buffer.alloc(1024)]));
+}
+
+it('streams TAR.GZ hidden entries with the same byte limit and rejects special links',async()=>{
+  const content=Buffer.from('hello');
+  const sample=tarFixture('_hidden/data.txt',content);
+  await expect(extractTar(sample,root,4,10)).rejects.toThrow('体积');
+  await expect(extractTar(sample,root,5,10)).resolves.toBe(1);
+  expect(read('_hidden/data.txt')).toEqual(content);
+  await expect(extractTar(tarFixture('unsafe',Buffer.alloc(0),'2'),root,5,10)).rejects.toThrow('链接');
+});
+
+it('reports restore conflicts without blocking independent receipts',async()=>{
+  write('first.png');write('second.png');
+  const reader=createAlbumReader();
+  const a=await trash(root,await reader.list(root),['first.png']);
+  await trash(root,await reader.list(root),['second.png']);
+  write('first.png','substitution');
+  expect(await restore(root)).toMatchObject({count:1,conflicts:[{id:a.id,reason:expect.stringMatching(/同名/)}]});
+  expect(read('first.png').toString()).toBe('substitution');
+  expect(read('second.png')).toEqual(png());
+});
+
+it('rejects linked children before publishing a copied dataset',async()=>{
+  const {ctx,request}=fixtureRoutes();
+  const incoming=path.join(home,'incoming'),external=path.join(home,'outside');
+  fs.mkdirSync(incoming);fs.mkdirSync(external);
+  fs.writeFileSync(path.join(external,'sentinel.txt'),'outside');
+  fs.symlinkSync(external,path.join(incoming,'link'),process.platform==='win32'?'junction':'dir');
+  await plugin.activate(ctx);
+  const result=await request('POST /datasets/import',{sourcePath:incoming,datasetName:'copied',mode:'copy'});
+  expect(result.status).toBe(400);
+  expect(fs.existsSync(path.join(home,'datasets','copied'))).toBe(false);
+  expect(fs.readdirSync(path.join(home,'datasets'))).toEqual(['相册']);
+  expect(fs.readFileSync(path.join(external,'sentinel.txt'),'utf8')).toBe('outside');
+  const clean=path.join(home,'incoming-clean');
+  fs.mkdirSync(clean);
+  fs.writeFileSync(path.join(clean,'note.txt'),'inside');
+  const success=await request('POST /datasets/import',{sourcePath:clean,datasetName:'copied',mode:'copy'});
+  expect(success.body,JSON.stringify(success.body))
+    .toMatchObject({ok:true,mode:'copy'});
+  expect(fs.readFileSync(path.join(home,'datasets','copied','note.txt'),'utf8')).toBe('inside');
+});
+
+function pngChunk(name:string,payload:Buffer){
+  const body=Buffer.concat([Buffer.from(name,'ascii'),payload]);
+  const len=Buffer.alloc(4),check=Buffer.alloc(4);
+  len.writeUInt32BE(payload.length);
+  check.writeUInt32BE(crc32(body));
+  return Buffer.concat([len,body,check]);
+}
+
+it('reads transparency and APNG flags after long metadata without matching metadata text',async()=>{
+  const image=new PNG({width:2,height:2});
+  image.data.fill(255);
+  const rgb=PNG.sync.write(image,{colorType:2,inputColorType:6,inputHasAlpha:true});
+  const metadata=pngChunk('tEXt',Buffer.from('Comment\0 acTL '+'x'.repeat(8192)));
+  const transparent=Buffer.concat([rgb.subarray(0,33),metadata,
+    pngChunk('tRNS',Buffer.from([0,255,0,255,0,255])),rgb.subarray(33)]);
+  expect(hasAlpha(write('late-trns.png',transparent))).toBe(true);
+  const alpha=png();
+  write('plain.png',Buffer.concat([alpha.subarray(0,33),metadata,alpha.subarray(33)]));
+  expect(await whiten(root,['plain.png','plain.png'],async()=>{})).toEqual({converted:1,skipped:0});
+  const animated=Buffer.concat([alpha.subarray(0,33),metadata,
+    pngChunk('acTL',Buffer.from([0,0,0,1,0,0,0,0])),alpha.subarray(33)]);
+  write('animated.png',animated);
+  await expect(whiten(root,['animated.png'],async()=>{})).rejects.toThrow('动画');
+  expect(read('animated.png')).toEqual(animated);
 });

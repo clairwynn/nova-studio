@@ -1,20 +1,23 @@
 import type {DatasetMedia,PluginClientHost} from '@stelaxis/plugin-sdk';
 import type {DatasetListEntry} from './useDatasetDeletion.js';
+export type MediaRow=DatasetMedia&{mediaRevision?:string;captionError?:string;captionErrorCode?:string;rangeError?:string};
 export type Album=DatasetListEntry&{
-  needsReview?:boolean;count?:number;cover?:string;kinds?:DatasetMedia['kind'][];unreadable?:boolean;
+  needsReview?:boolean;count?:number;cover?:string;coverRevision?:string;kinds?:DatasetMedia['kind'][];unreadable?:boolean;
 };
 export interface Stats {
   total:number;dominantResolution:string|null;missing:number;empty:number;unpaired:number;readonly:number;
   corrupted:number;small:number;transparent:number;frequencies:[string,number][];
 }
 export interface Details {
-  dataset:Album;summary:Stats;undoAvailable:boolean;removed:{id:string;titles:string[];created:number}[];
+  dataset:Album;summary:Stats;references?:string[];undoAvailable:boolean;removed:{id:string;titles:string[];created:number}[];
 }
 export interface Duplicate {id:string;kind:'exact'|'near';files:string[];keepSuggestion:string;}
 export interface Tools { tagger?:string;collector?:string;training:boolean; }
 export interface AlbumPort {
   host:PluginClientHost;api:string;datasetId:string;tools:Tools;
   media:(file:string)=>string;
+  thumb:(file:string,version?:string)=>string;
+  references:string[];
   save:<T>(route:string,data:unknown,method?:'PUT'|'POST')=>Promise<T>;
   refresh:()=>Promise<void>;
 }

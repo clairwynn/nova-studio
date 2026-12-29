@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { albumOverview } from './albumOverview.js';
+import { mediaFile } from './albumPaths.js';
 import type { DatasetRecord, PluginContext, PluginHttpResponse } from '@stelaxis/plugin-sdk';
 import { invalidateDatasetHealthCache } from './analyzer.js';
 import { extractTarArchiveSafely, extractZipArchiveSafely } from './archiveImport.js';
@@ -8,22 +10,20 @@ import { DatasetDeleteConflict, datasetDeleteTag, removeConfirmedDataset } from 
 import {
   getImageMime,
   IMAGE_EXTS,
-  isPathContainedReal,
   isSameOrNested,
   pathExistsOrSymlink,
-  resolveSafeChildPath,
   resolveSingleSegmentChild,
   sanitizeDatasetName,
   scanDatasetStats,
 } from './utils.js';
 
-export type DatasetRecordWithImages = DatasetRecord & { imageCount: number; broken?: boolean; deleteTag?: string };
+export type DatasetRecordWithImages = DatasetRecord & { imageCount: number; broken?: boolean; deleteTag?: string } & Partial<ReturnType<typeof albumOverview>>;
 
 export interface DatasetStoreHelpers {
   getRoot(): string;
-  readDatasetRecord(root: string, name: string, includeDeleteTag?: boolean): DatasetRecordWithImages | null;
+  readDatasetRecord(root: string, name: string, includeDeleteTag?: boolean, quick?: boolean): DatasetRecordWithImages | null;
   resolveExistingDir(rawName: string | undefined): { dir: string; name: string } | PluginHttpResponse;
-  listAll(root?: string, includeDeleteTag?: boolean): Promise<DatasetRecordWithImages[]>;
+  listAll(root?: string, includeDeleteTag?: boolean, quick?: boolean): Promise<DatasetRecordWithImages[]>;
 }
 
 export function createDatasetStoreHelpers(ctx: PluginContext): DatasetStoreHelpers {
@@ -34,7 +34,7 @@ export function createDatasetStoreHelpers(ctx: PluginContext): DatasetStoreHelpe
     return dir;
   };
 
-  const readDatasetRecord = (root: string, name: string, includeDeleteTag = false): DatasetRecordWithImages | null => {
+  const readDatasetRecord = (root: string, name: string, includeDeleteTag = false, quick = false): DatasetRecordWithImages | null => {
     const full = resolveSingleSegmentChild(root, name);
     if (!full) return null;
     let lst: fs.Stats;
@@ -58,7 +58,11 @@ export function createDatasetStoreHelpers(ctx: PluginContext): DatasetStoreHelpe
     }
     const importMode = isLink ? 'junction' : 'folder';
     const deleteTag = includeDeleteTag ? datasetDeleteTag(root, name, importMode) : undefined;
-    const stats = broken ? { fileCount: 0, imageCount: 0, totalBytes: 0 } : scanDatasetStats(full);
+    const emptyStats={fileCount:0,imageCount:0,totalBytes:0};
+    let stats:Partial<ReturnType<typeof albumOverview>> = emptyStats;
+    if(!broken){
+      try{stats=quick?albumOverview(full):scanDatasetStats(full);}catch{stats=emptyStats;}
+    }
     const currentTag = deleteTag && datasetDeleteTag(root, name, importMode) === deleteTag ? deleteTag : undefined;
     return {
       id: name,
@@ -66,9 +70,8 @@ export function createDatasetStoreHelpers(ctx: PluginContext): DatasetStoreHelpe
       localPath: full,
       importMode,
       sourcePath: targetPath,
-      fileCount: stats.fileCount,
-      imageCount: stats.imageCount,
-      totalBytes: stats.totalBytes,
+      ...emptyStats,
+      ...stats,
       createdAt: Math.floor(lst.birthtimeMs || lst.mtimeMs),
       ...(broken ? { broken: true } : {}),
       ...(currentTag ? { deleteTag: currentTag } : {}),
@@ -87,11 +90,11 @@ export function createDatasetStoreHelpers(ctx: PluginContext): DatasetStoreHelpe
     return { dir, name };
   };
 
-  const listAll = async (root = getRoot(), includeDeleteTag = false): Promise<DatasetRecordWithImages[]> => {
+  const listAll = async (root = getRoot(), includeDeleteTag = false, quick = false): Promise<DatasetRecordWithImages[]> => {
     const out: DatasetRecordWithImages[] = [];
     for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
       if (ent.name.startsWith('.') || ent.name.startsWith('_')) continue;
-      const rec = readDatasetRecord(root, ent.name, includeDeleteTag);
+      const rec = readDatasetRecord(root, ent.name, includeDeleteTag,quick);
       if (rec) out.push(rec);
     }
     return out.sort((a, b) => b.createdAt - a.createdAt);
@@ -130,7 +133,8 @@ export function registerBaseDatasetRoutes(
       const root = store.getRoot();
       const dst = resolveSingleSegmentChild(root, name);
       if (!dst) return { status: 400, body: { ok: false, error: '非法目标路径' } };
-      if (isSameOrNested(src, root) || isSameOrNested(src, dst)) {
+      const origin=fs.realpathSync.native(src),destinationRoot=fs.realpathSync.native(root);
+      if (isSameOrNested(origin,destinationRoot)||isSameOrNested(origin,path.join(destinationRoot,name))) {
         return { status: 400, body: { ok: false, error: '源文件夹不能与数据集根目录重叠或互相嵌套' } };
       }
       if (pathExistsOrSymlink(dst)) {
@@ -140,11 +144,22 @@ export function registerBaseDatasetRoutes(
       if (mode === 'link') {
         fs.symlinkSync(src, dst, process.platform === 'win32' ? 'junction' : 'dir');
       } else {
+        const stage=await fs.promises.mkdtemp(path.join(root,'.incoming-'));
         try {
-          await fs.promises.cp(src, dst, { recursive: true });
-        } catch (err) {
-          fs.rmSync(dst, { recursive: true, force: true });
-          return { status: 500, body: { ok: false, error: `复制文件夹失败：${err instanceof Error ? err.message : String(err)}` } };
+          const stagedDataset=path.join(stage,'dataset');
+          await fs.promises.cp(origin,stagedDataset,{recursive:true,errorOnExist:true,force:false,
+            filter:async source=>{
+              req.signal?.throwIfAborted();
+              if((await fs.promises.lstat(source)).isSymbolicLink())throw new Error('复制导入不能包含内部符号链接');
+              return true;
+            }});
+          req.signal?.throwIfAborted();
+          if(pathExistsOrSymlink(dst))return {status:409,body:{ok:false,error:'同名数据集已存在'}};
+          fs.renameSync(stagedDataset,dst);
+        } catch(err) {
+          return {status:400,body:{ok:false,error:err instanceof Error?err.message:'复制文件夹失败'}};
+        } finally{
+          await fs.promises.rm(stage,{recursive:true,force:true});
         }
       }
       invalidateDatasetHealthCache(dst);
@@ -167,17 +182,21 @@ export function registerBaseDatasetRoutes(
       const dst = resolveSingleSegmentChild(store.getRoot(), name);
       if (!dst) return { status: 400, body: { ok: false, error: '非法路径' } };
       if (pathExistsOrSymlink(dst)) return { status: 409, body: { ok: false, error: `数据集「${name}」已存在` } };
-      fs.mkdirSync(dst, { recursive: true });
+      const stage=await fs.promises.mkdtemp(path.join(path.dirname(dst),'.incoming-'));
       try {
         const extracted = /\.(tar\.gz|tgz|tar)$/i.test(filename)
-          ? await extractTarArchiveSafely(req.body, filename, dst)
-          : extractZipArchiveSafely(req.body, dst);
+          ? await extractTarArchiveSafely(req.body, filename, stage)
+          : await extractZipArchiveSafely(req.body, stage);
+        req.signal?.throwIfAborted();
+        if(pathExistsOrSymlink(dst))return {status:409,body:{ok:false,error:'同名数据集已存在'}};
+        fs.renameSync(stage,dst);
         invalidateDatasetHealthCache(dst);
         ctx.events.emit({ type: 'dataset.changed' });
         return { body: { ok: true, name, extractedFiles: extracted } };
       } catch (err) {
-        fs.rmSync(dst, { recursive: true, force: true });
         return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+      }finally{
+        await fs.promises.rm(stage,{recursive:true,force:true});
       }
     },
   });
@@ -210,24 +229,21 @@ export function registerBaseDatasetRoutes(
   });
 
   const serveImage = async (datasetName: string, relFile: string): Promise<PluginHttpResponse> => {
-    const dir = resolveSingleSegmentChild(store.getRoot(), datasetName);
-    if (!dir || !fs.existsSync(dir)) return { status: 400, body: { error: '非法数据集' } };
-    const img = resolveSafeChildPath(dir, relFile);
-    if (!img || !fs.existsSync(img)) return { status: 404, body: { error: '图片不存在' } };
-    const ext = path.extname(img).toLowerCase();
-    if (!IMAGE_EXTS.has(ext)) return { status: 403, body: { error: '仅允许访问图片文件' } };
-    try {
-      if (!fs.statSync(img).isFile() || !isPathContainedReal(dir, img)) {
-        return { status: 404, body: { error: '目标不是合法图片文件' } };
-      }
-    } catch {
-      return { status: 404, body: { error: '图片不可读取' } };
+    const resolved=store.resolveExistingDir(datasetName);
+    if(!('dir'in resolved)||/^[._]/.test(datasetName))return {status:404,body:{error:'数据集不存在'}};
+    const key=relFile.replaceAll('\\','/');
+    if(key.split('/').some((part,index,parts)=>!part||part.startsWith('.')||index<parts.length-1&&part.startsWith('_')))
+      return {status:404,body:{error:'图片不存在'}};
+    const ext=path.extname(key).toLowerCase();
+    if(!IMAGE_EXTS.has(ext))return {status:403,body:{error:'仅允许访问图片文件'}};
+    try{
+      const file=mediaFile(fs.realpathSync.native(resolved.dir),key),stat=await fs.promises.stat(file);
+      if(!stat.isFile())return {status:404,body:{error:'目标不是合法图片文件'}};
+      return {headers:{'Content-Type':getImageMime(ext),'Content-Length':String(stat.size),
+        'Cache-Control':'private, max-age=60','X-Content-Type-Options':'nosniff'},body:fs.createReadStream(file)};
+    }catch{
+      return {status:404,body:{error:'图片不可读取'}};
     }
-    return {
-      status: 200,
-      headers: { 'Content-Type': getImageMime(ext), 'Cache-Control': 'public, max-age=60' },
-      body: await fs.promises.readFile(img),
-    };
   };
 
   ctx.registerRoute({

@@ -135,7 +135,7 @@ export const DatasetImportModal: React.FC<DatasetImportModalProps> = ({
                 onChange={(v) => setFolderMode(v as 'link' | 'copy')}
                 className="[&_button]:whitespace-nowrap"
                 options={[
-                  { value: 'link', label: '零拷贝联接' },
+                  { value: 'link', label: '链接原文件夹' },
                   { value: 'copy', label: '完整复制' },
                 ]}
               />
@@ -174,12 +174,13 @@ export const DatasetImportModal: React.FC<DatasetImportModalProps> = ({
 
 interface DatasetDeleteModalProps {
   target: DatasetWithImages | null;
+  referenceState?:{references:string[];error?:string};
   busy: boolean;
   onClose: () => void;
   onConfirm: () => Promise<void>;
 }
 
-export const DatasetDeleteModal: React.FC<DatasetDeleteModalProps> = ({ target, busy, onClose, onConfirm }) => (
+export const DatasetDeleteModal: React.FC<DatasetDeleteModalProps> = ({ target, referenceState, busy, onClose, onConfirm }) => (
   <Modal dangerous open={target !== null} title="移除数据集？" onClose={onClose} closeDisabled={busy}>
     {target ? (
       <div className="space-y-4">
@@ -188,11 +189,14 @@ export const DatasetDeleteModal: React.FC<DatasetDeleteModalProps> = ({ target, 
             ? `「${target.name}」仅解除联接，不修改原文件夹。`
             : `「${target.name}」含 ${target.fileCount} 个文件，删除后不可恢复。`}
         </p>
+        {!referenceState&&<p role="status">正在检查训练引用</p>}
+        {referenceState?.error&&<p role="alert">{referenceState.error}</p>}
+        {!!referenceState?.references.length&&<p role="status">训练引用 · {referenceState.references.join('、')}</p>}
         <div className="flex justify-end gap-2">
           <Button type="button" data-stelaxis-cancel variant="secondary" disabled={busy} onClick={onClose}>
             取消
           </Button>
-          <Button type="button" data-stelaxis-confirm variant="danger" disabled={busy} onClick={() => void onConfirm()}>
+          <Button type="button" data-stelaxis-confirm variant="danger" disabled={busy||!referenceState||!!referenceState.error||!!referenceState.references.length} onClick={() => void onConfirm()}>
             {target.importMode === 'junction' ? '解除联接' : '确认删除'}
           </Button>
         </div>

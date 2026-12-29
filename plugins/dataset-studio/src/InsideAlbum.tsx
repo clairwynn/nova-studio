@@ -1,16 +1,16 @@
 import React,{ useCallback,useEffect,useMemo,useRef,useState } from 'react';
-import type { DatasetMedia,PluginClientHost } from '@stelaxis/plugin-sdk';
+import type { PluginClientHost } from '@stelaxis/plugin-sdk';
 import { Button,ErrorState,Modal,Select,Skeleton } from '@stelaxis/ui';
 import { ChevronLeft,RefreshCw } from 'lucide-react';
 import { VirtualTiles } from './VirtualTiles.js';
 import { CaptionEditor } from './CaptionEditor.js';
 import { CleanPane } from './CleanPane.js';
 import { BatchPane } from './BatchPane.js';
-import { type AlbumPort,type Details,type Duplicate,type Tools,errorText } from './albumTypes.js';
+import { type AlbumPort,type MediaRow,type Details,type Duplicate,type Tools,errorText } from './albumTypes.js';
 
 type Props={host:PluginClientHost;api:string;id:string;tools:Tools;back:()=>void;train:()=>void;starting:boolean};
 const criteria=['全部','缺标注','小图','透明底','重复','未配对','读错只读'];
-function filtered(rows:DatasetMedia[],filter:string,groups:Duplicate[]|null){
+function filtered(rows:MediaRow[],filter:string,groups:Duplicate[]|null){
   const duplicates=new Set(groups?.flatMap(g=>g.files));
   return rows.filter(i=>{
     switch(filter){
@@ -27,27 +27,38 @@ function filtered(rows:DatasetMedia[],filter:string,groups:Duplicate[]|null){
 
 export function InsideAlbum({id,api,host,back,tools,train,starting}:Props){
   const base=api+'/datasets/'+encodeURIComponent(id);
-  const [rows,setRows]=useState<DatasetMedia[]>([]),[details,setDetails]=useState<Details>();
+  const [rows,setRows]=useState<MediaRow[]>([]),[details,setDetails]=useState<Details>();
   const [error,setError]=useState(''),[tab,setTab]=useState('素材'),[filter,setFilter]=useState('全部');
-  const [chosen,setChosen]=useState(new Set<string>()),[current,setCurrent]=useState<DatasetMedia>();
+  const [chosen,setChosen]=useState(new Set<string>()),[current,setCurrent]=useState<MediaRow>();
   const [groups,setGroups]=useState<Duplicate[]|null>(null),[compareError,setCompareError]=useState('');
+  const [loadingMore,setLoadingMore]=useState(false);
   const [prompt,setPrompt]=useState(false),[busy,setBusy]=useState(false),tick=useRef(0);
   const refresh=useCallback(async()=>{
     const v=++tick.current;
     setError('');
     try{
-      const info=await host.fetchJson<Details>(base);
-      const all:DatasetMedia[]=[];
-      while(all.length<info.summary.total&&v===tick.current){
-        const page=await host.fetchJson<{items:DatasetMedia[];total:number}>(base+'/items?limit=500&offset='+all.length);
-        if(!page.items.length||page.total!==info.summary.total)throw new Error('素材发生变化，请刷新相册');
+      const [info,first]=await Promise.all([
+        host.fetchJson<Details>(base),
+        host.fetchJson<{items:MediaRow[];total:number}>(base+'/items?limit=100'),
+      ]);
+      if(v!==tick.current)return;
+      if(first.total!==info.summary.total)throw new Error('素材发生变化，请刷新相册');
+      const all=[...first.items];
+      setRows([...all]);setDetails(info);setGroups(null);setCompareError('');
+      setLoadingMore(all.length<first.total);
+      while(all.length<first.total&&v===tick.current){
+        const page=await host.fetchJson<{items:MediaRow[];total:number}>(base+'/items?limit=500&offset='+all.length);
+        if(v!==tick.current)return;
+        if(!page.items.length||page.total!==first.total)throw new Error('素材发生变化，请刷新相册');
         all.push(...page.items);
+        setRows([...all]);
       }
       if(v!==tick.current)return;
       const keys=new Set(all.map(i=>i.filename));
       setDetails(info);setRows(all);setGroups(null);setCompareError('');
       setChosen(prev=>new Set([...prev].filter(file=>keys.has(file))));
     }catch(e){if(v===tick.current)setError(errorText(e));}
+    finally{if(v===tick.current)setLoadingMore(false);}
   },[base,host]);
   useEffect(()=>{
     void refresh();
@@ -63,14 +74,16 @@ export function InsideAlbum({id,api,host,back,tools,train,starting}:Props){
   useEffect(()=>{
     if(!details||!compare||groups||compareError)return;
     const ctrl=new AbortController();
-    void host.fetchJson<{groups:Duplicate[]}>(api+'/'+encodeURIComponent(id)+'/dedupe',{
+    void host.fetchJson<{groups:Duplicate[]}>(base+'/dedupe',{
       method:'POST',body:JSON.stringify({includeNear:true}),signal:ctrl.signal,
     }).then(r=>{if(!ctrl.signal.aborted)setGroups(r.groups);})
       .catch(e=>{if(!ctrl.signal.aborted)setCompareError(errorText(e));});
     return ()=>ctrl.abort();
-  },[host,api,id,details,compare,groups,compareError]);
+  },[host,base,details,compare,groups,compareError]);
   const port:AlbumPort={
-    host,api:base,datasetId:id,tools,media:name=>host.apiBase+base+'/media?file='+encodeURIComponent(name),
+    host,api:base,datasetId:id,tools,references:details?.references??[],
+    thumb:(name,version)=>host.apiBase+base+'/thumb?size=256&key='+encodeURIComponent(name)+(version?'&v='+version:''),
+    media:name=>host.apiBase+base+'/media?file='+encodeURIComponent(name),
     save:<T,>(route:string,data:unknown,method='POST')=>host.fetchJson<T>(base+route,{method,body:JSON.stringify(data)}),
     refresh,
   };
@@ -91,6 +104,7 @@ export function InsideAlbum({id,api,host,back,tools,train,starting}:Props){
       setPrompt(false);reset();await refresh();
     }catch(e){host.toast('error','无法移除',errorText(e));}finally{setBusy(false);}
   };
+  const locked=Boolean(port.references.length);
   const pool=tab==='素材'?visible:rows;
   const index=pool.findIndex(i=>i.filename===current?.filename);
   return <div className="space-y-4">
@@ -108,14 +122,16 @@ export function InsideAlbum({id,api,host,back,tools,train,starting}:Props){
           {criteria.map(k=><option key={k}>{k}</option>)}</Select></>}
     </nav>
     {compare&&compareError&&<ErrorState description={compareError} onRetry={()=>setCompareError('')}/>}
+    {locked&&<p role="status" className="text-xs">训练引用 · {port.references.join('、')}</p>}
+    {loadingMore&&<p role="status" className="text-xs">已加载 {rows.length} / {details?.summary.total} 项</p>}
     {error?<ErrorState description={error} onRetry={()=>void refresh()}/>:!details?<Skeleton lines={6}/>:
       tab==='素材'?<>
         {filter==='重复'&&!groups?<Skeleton label="正在查重"/>:
-          <VirtualTiles key={filter} rows={visible} selected={chosen} media={port.media} toggle={toggle} onEdit={setCurrent}/>}
+          <VirtualTiles key={filter} rows={visible} selected={chosen} thumb={port.thumb} toggle={toggle} onEdit={setCurrent}/>}
         {!!selected.length&&<div className="sticky bottom-1 flex gap-2 items-center justify-center flex-wrap p-2 rounded-xl shadow-lg"
           style={{background:'var(--stelaxis-surface-elevated)'}}>
           <Button size="sm" variant="ghost" onClick={reset}>{selected.length} 项 · 取消选择</Button>
-          <Button size="sm" onClick={()=>setPrompt(true)}>移入 _已移除</Button>
+          <Button size="sm" disabled={locked} onClick={()=>setPrompt(true)}>移除</Button>
           <Button size="sm" onClick={()=>setTab('标注')}>批量加词</Button>
           {tools.tagger&&<Button size="sm" onClick={()=>setTab('打标')}>打标选中</Button>}
         </div>}
@@ -126,10 +142,10 @@ export function InsideAlbum({id,api,host,back,tools,train,starting}:Props){
         fallback:<Skeleton/>}) as React.ReactNode}
     {current&&<CaptionEditor key={current.filename} item={current} port={port} close={()=>setCurrent(undefined)}
       first={index<=0} last={index<0||index>=pool.length-1} move={step=>setCurrent(pool[index+step])}/>}
-    <Modal open={prompt} title="移出所选素材？" dangerous closeDisabled={busy} onClose={()=>setPrompt(false)}>
+    <Modal open={prompt} title="移除所选素材？" dangerous closeDisabled={busy} onClose={()=>setPrompt(false)}>
       <p className="text-sm mb-3">将 {selected.length} 项及配套标注移入 _已移除。配对图会一起移动，可在清理页恢复。</p>
       <div className="flex justify-end gap-2"><Button data-stelaxis-cancel disabled={busy} onClick={()=>setPrompt(false)}>取消</Button>
-        <Button variant="danger" disabled={busy} onClick={()=>void remove()}>确认移出</Button></div>
+        <Button variant="danger" disabled={busy||locked} onClick={()=>void remove()}>确认移除</Button></div>
     </Modal>
   </div>;
 }

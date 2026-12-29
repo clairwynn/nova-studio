@@ -8,7 +8,6 @@ import {
   resolveSingleSegmentChild,
   withTrailingSep,
 } from './pathSafety.js';
-
 export class UnsafeCaptionPathError extends Error {
   readonly unsafePaths: string[];
 
@@ -18,14 +17,12 @@ export class UnsafeCaptionPathError extends Error {
     this.unsafePaths = Array.isArray(unsafePaths) ? unsafePaths : [unsafePaths];
   }
 }
-
 export interface CaptionReadFailure {
   filename?: string;
   capPath: string;
   code: string;
   message: string;
 }
-
 export class CaptionReadError extends Error {
   readonly code: string;
   readonly failures: CaptionReadFailure[];
@@ -37,17 +34,14 @@ export class CaptionReadError extends Error {
     this.code = failures[0]?.code || 'CAPTION_READ_ERROR';
   }
 }
-
+export const MAX_CAPTION_BYTES=2*1024**2;
 export const INVALID_UTF8_ERROR_CODE = 'INVALID_UTF8';
 export const UNSAFE_SYMLINK_ERROR_CODE = 'UNSAFE_SYMLINK';
-
 export type CaptionStatus = 'ok' | 'empty' | 'missing' | 'read_error';
-
 export interface SafeCaptionReadErrorDetail {
   code: string;
   message: string;
 }
-
 export interface SafeCaptionReadResult {
   exists: boolean;
   fileExists?: boolean;
@@ -57,23 +51,18 @@ export interface SafeCaptionReadResult {
   unsafeSymlink: boolean;
   readError?: SafeCaptionReadErrorDetail;
 }
-
 export function hashCaptionBytes(bytes: Uint8Array): string {
   return crypto.createHash('sha256').update(bytes).digest('hex');
 }
-
 export function hashCaptionContent(content: string): string {
   return hashCaptionBytes(Buffer.from(content, 'utf8'));
 }
-
 function getErrCode(err: unknown): string {
   return err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
 }
-
 function formatErrMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
-
 function checkRealContainment(
   datasetDir: string,
   targetPath: string,
@@ -107,7 +96,6 @@ function checkRealContainment(
     : targetCmp.startsWith(withTrailingSep(rootCmp));
   return { contained };
 }
-
 export function readCaptionFileAtPath(datasetDir: string, rawCapPath: string): SafeCaptionReadResult {
   const parentDir = path.dirname(rawCapPath);
   const capPath = resolveSingleSegmentChild(parentDir, path.basename(rawCapPath));
@@ -137,7 +125,6 @@ export function readCaptionFileAtPath(datasetDir: string, rawCapPath: string): S
       readError: { code: code || 'STAT_ERROR', message: `检查标注文件 ${path.basename(capPath)} 状态失败（${code || 'STAT_ERROR'}）：${formatErrMessage(err)}` },
     };
   }
-
   if (lst.isSymbolicLink()) {
     return { exists: false, content: '', rawBytes: null, capPath, unsafeSymlink: true };
   }
@@ -173,9 +160,30 @@ export function readCaptionFileAtPath(datasetDir: string, rawCapPath: string): S
     return { exists: false, content: '', rawBytes: null, capPath, unsafeSymlink: true };
   }
 
+  function tooLarge():SafeCaptionReadResult{
+    return {exists:false,fileExists:true,content:'',rawBytes:null,capPath,unsafeSymlink:false,
+      readError:{code:'CAPTION_TOO_LARGE',message:'标注文件超过 2 MiB，已锁定只读'}};
+  }
+  if(lst.size>MAX_CAPTION_BYTES)return tooLarge();
   let rawBytes: Buffer;
   try {
-    rawBytes = fs.readFileSync(capPath);
+    const fd=fs.openSync(capPath,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW??0));
+    try{
+      const current=fs.fstatSync(fd);
+      if(!current.isFile()||current.dev!==lst.dev||current.ino!==lst.ino)
+        throw Object.assign(new Error('标注路径在读取期间变化'),{code:'CAPTION_CHANGED'});
+      if(current.size>MAX_CAPTION_BYTES)return tooLarge();
+      const buf=Buffer.allocUnsafe(Math.min(current.size+1,MAX_CAPTION_BYTES+1));
+      let offset=0;
+      while(offset<buf.length){
+        const read=fs.readSync(fd,buf,offset,buf.length-offset,null);
+        if(!read)break;
+        offset+=read;
+      }
+      if(offset>MAX_CAPTION_BYTES)return tooLarge();
+      if(offset!==current.size)throw Object.assign(new Error('标注长度在读取期间变化'),{code:'CAPTION_CHANGED'});
+      rawBytes=buf.subarray(0,offset);
+    }finally{fs.closeSync(fd);}
   } catch (err) {
     const code = getErrCode(err);
     if (code === 'ENOENT') {
@@ -209,7 +217,6 @@ export function readCaptionFileAtPath(datasetDir: string, rawCapPath: string): S
     };
   }
 }
-
 export function readSafeCaptionFile(datasetDir: string, imgFullPath: string): SafeCaptionReadResult {
   const ext = path.extname(imgFullPath);
   const capFileName = `${path.basename(imgFullPath, ext)}.txt`;
@@ -217,7 +224,6 @@ export function readSafeCaptionFile(datasetDir: string, imgFullPath: string): Sa
   if (!capPath) return { exists: false, content: '', rawBytes: null, capPath: null, unsafeSymlink: true };
   return readCaptionFileAtPath(datasetDir, capPath);
 }
-
 export function assertSafeCaptionTarget(datasetDir: string, capPath: string): void {
   const parentDir = path.dirname(capPath);
   if (!resolveSingleSegmentChild(parentDir, path.basename(capPath))) {
@@ -243,7 +249,6 @@ export function assertSafeCaptionTarget(datasetDir: string, capPath: string): vo
     }
   }
 }
-
 export function writeCaptionAtomically(datasetDir: string, capPath: string, content: string | Buffer): void {
   assertSafeCaptionTarget(datasetDir, capPath);
   const parentDir = path.dirname(capPath);
@@ -275,7 +280,6 @@ export function writeCaptionAtomically(datasetDir: string, capPath: string, cont
     throw err;
   }
 }
-
 export function removeCaptionSafely(datasetDir: string, capPath: string): boolean {
   assertSafeCaptionTarget(datasetDir, capPath);
   try {

@@ -6,9 +6,13 @@ export type DatasetListEntry = DatasetWithImages & { deleteTag?: string };
 
 export function useDatasetDeletion(host: PluginClientHost, pluginId: string, listRefreshing: RefObject<boolean>) {
   const [target, setTarget] = useState<DatasetListEntry | null>(null);
+  const [referenceState,setReferenceState]=useState<{references:string[];error?:string}>();
+  const checking=useRef<AbortController|null>(null);
   const targetRef = useRef<DatasetListEntry | null>(null);
   const pending = useRef(false);
   const set = useCallback((next: DatasetListEntry | null) => {
+    checking.current?.abort();
+    setReferenceState(undefined);
     targetRef.current = next;
     setTarget(next);
   }, []);
@@ -18,11 +22,21 @@ export function useDatasetDeletion(host: PluginClientHost, pluginId: string, lis
     if (current && !rows.some((row) => row.name === current.name && row.deleteTag === current.deleteTag)) close();
   }, [close]);
   const open = (row: DatasetListEntry) => {
-    if (!pending.current && !listRefreshing.current && row.deleteTag) set(row);
+    if(pending.current||listRefreshing.current||!row.deleteTag)return;
+    set(row);
+    const request=new AbortController();
+    checking.current=request;
+    void host.fetchJson<{references:string[]}>(`/api/plugins/${pluginId}/datasets/${encodeURIComponent(row.id)}/references`,{
+      signal:request.signal,
+    }).then(result=>{
+      if(!request.signal.aborted)setReferenceState(result);
+    }).catch(()=>{
+      if(!request.signal.aborted)setReferenceState({references:[],error:'暂时无法确认训练引用'});
+    });
   };
   const confirm = async (setBusy: (busy: boolean) => void, onRemoved: (name: string) => void, refresh: () => Promise<void>) => {
     const current = targetRef.current;
-    if (!current?.deleteTag || pending.current || listRefreshing.current) return;
+    if (!current?.deleteTag || pending.current || listRefreshing.current||!referenceState||referenceState.references.length||referenceState.error) return;
     const { name, deleteTag } = current;
     const expectedAction = current.importMode === 'junction' ? 'unlinked' : 'deleted';
     pending.current = true;
@@ -49,5 +63,5 @@ export function useDatasetDeletion(host: PluginClientHost, pluginId: string, lis
     }
   };
 
-  return { target, close, reconcile, open, confirm };
+  return { target, referenceState, close, reconcile, open, confirm };
 }

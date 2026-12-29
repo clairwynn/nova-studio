@@ -43,7 +43,14 @@ export function publishNew(target: string, bytes: Uint8Array) {
     try { fs.writeFileSync(fd,bytes); fs.fsyncSync(fd); }
     finally {fs.closeSync(fd);}
     if (checksum(fs.readFileSync(temp)) !== checksum(bytes)) throw new Error('文件写入校验失败');
-    fs.linkSync(temp,target);
+    try{fs.linkSync(temp,target);}
+    catch(error){
+      if(!['ENOTSUP','EOPNOTSUPP','EXDEV','EPERM','EINVAL','ENOSYS','EMLINK'].includes((error as NodeJS.ErrnoException).code??''))
+        throw error;
+      fs.copyFileSync(temp,target,fs.constants.COPYFILE_EXCL);
+      const copied=fs.openSync(target,'r+');
+      try{fs.fsyncSync(copied);}finally{fs.closeSync(copied);}
+    }
   } finally {
     fs.rmSync(temp,{force:true});
   }

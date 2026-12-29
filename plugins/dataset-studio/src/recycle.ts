@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DatasetMedia } from '@stelaxis/plugin-sdk';
+import type { AlbumMedia } from './albumIndex.js';
+import { computeFileSha256 } from './dedupe.js';
 import { z } from 'zod';
-import { mediaFile, publishNew } from './albumPaths.js';
+import { mediaFile, publishNew, token } from './albumPaths.js';
 
 const recycle='_已移除';
 const idSchema=z.string().uuid();
@@ -14,20 +15,17 @@ const entry=z.object({
 }).strict();
 type Entry=z.infer<typeof entry>;
 
-function digest(file:string){
-  const fd=fs.openSync(file,'r'), hash=crypto.createHash('sha256'), chunk=Buffer.allocUnsafe(1024*1024);
-  try {
-    let len;
-    while((len=fs.readSync(fd,chunk,0,chunk.length,null))>0)hash.update(chunk.subarray(0,len));
-    return hash.digest('hex');
-  }finally{fs.closeSync(fd);}
-}
-
+const receipts=new Map<string,{revision:string;value:Entry}>();
 function read(root:string,id:string){
   const manifest=mediaFile(root,recycle+'/'+idSchema.parse(id)+'/receipt.json',true);
+  const revision=token(manifest),cached=receipts.get(manifest);
+  if(cached?.revision===revision)return cached.value;
   if(fs.statSync(manifest).size>8*1024**2)throw new Error('移除记录过大');
   const value=entry.parse(JSON.parse(fs.readFileSync(manifest,'utf8')));
   if(value.id!==id)throw new Error('移除记录不匹配');
+  receipts.delete(manifest);
+  receipts.set(manifest,{revision,value});
+  if(receipts.size>512)receipts.delete(receipts.keys().next().value!);
   return value;
 }
 
@@ -37,26 +35,36 @@ export function removed(root:string){
   if(!st)return [];
   if(!st.isDirectory() || st.isSymbolicLink())throw new Error('移除目录无效');
   return fs.readdirSync(folder).filter(k=>idSchema.safeParse(k).success)
-    .filter(k=>fs.existsSync(path.join(folder,k,'receipt.json'))).map(k=>{
-      const {id,created,titles}=read(root,k);
-      return {id,created,titles};
+    .filter(k=>fs.existsSync(path.join(folder,k,'receipt.json'))).flatMap(k=>{
+      try{
+        const {id,created,titles}=read(root,k);
+        return [{id,created,titles}];
+      }catch{
+        return [{id:k,created:0,titles:['移除记录不可读']}];
+      }
     }).sort((a,b)=>b.created-a.created);
 }
 
-function move(root:string, rows:Entry[], restore:boolean){
+async function move(root:string, rows:Entry[], restore:boolean,
+  guard:()=>Promise<void>, known?:ReadonlyMap<string,string>){
   const destinations=new Set<string>();
   const sources=new Set<string>();
-  const plan=rows.flatMap(row=>row.files.map(({name,sha256})=>{
+  const plan:{from:string;to:string;revision:string}[]=[];
+  for(const row of rows)for(const {name,sha256} of row.files){
     const user=mediaFile(root,name);
     const saved=mediaFile(root,recycle+'/'+row.id+'/files/'+name,true);
     const [from,to]=restore?[saved,user]:[user,saved];
-    if(destinations.has(to.toLowerCase()) || sources.has(from.toLowerCase()) || fs.existsSync(to))
+    if(destinations.has(to.toLowerCase())||sources.has(from.toLowerCase())||fs.existsSync(to))
       throw new Error('存在同名文件，已保留两份内容');
-    if(!fs.existsSync(from)||digest(from)!==sha256)throw new Error('源文件已变化，操作已停止');
+    const revision=token(from);
+    if(known?known.get(from)!==revision:await computeFileSha256(from)!==sha256)
+      throw new Error('源文件已变化，操作已停止');
     sources.add(from.toLowerCase());
     destinations.add(to.toLowerCase());
-    return {from,to};
-  }));
+    plan.push({from,to,revision});
+  }
+  await guard();
+  if(plan.some(item=>token(item.from)!==item.revision))throw new Error('源文件已变化，操作已停止');
   const done:typeof plan=[];
   try {
     for(const op of plan){
@@ -69,7 +77,8 @@ function move(root:string, rows:Entry[], restore:boolean){
       const from=mediaFile(root,recycle+'/'+row.id+'/receipt.json',true);
       const to=mediaFile(root,recycle+'/'+row.id+'/restored.json',true);
       if(fs.existsSync(to))throw new Error('恢复记录已存在');
-      fs.renameSync(from,to); done.push({from,to});
+      fs.renameSync(from,to); done.push({from,to,revision:''});
+      receipts.delete(from);
     }
   }catch(error){
     for(const op of done.reverse())if(!fs.existsSync(op.from))fs.renameSync(op.to,op.from);
@@ -77,25 +86,33 @@ function move(root:string, rows:Entry[], restore:boolean){
   }
 }
 
-export function trash(root:string, all:DatasetMedia[], selection:string[]){
+export async function trash(root:string,all:AlbumMedia[],selection:string[],guard:()=>Promise<void>=async()=>{}){
   const requested=new Set(selection);
   const chosen=all.filter(x=>requested.has(x.filename));
   if(!chosen.length || chosen.length!==requested.size)throw new Error('选择已变化，请刷新相册');
-  const untouched=new Set(all.filter(i=>!requested.has(i.filename)).map(i=>i.captionFile.toLowerCase()));
+  const untouched=new Set(all.filter(i=>!requested.has(i.filename)).map(i=>i.captionReadFile.toLowerCase()));
   const files=new Set<string>();
   for(const i of chosen){
     files.add(i.filename);
     if(i.peer)files.add(i.peer);
-    if(!untouched.has(i.captionFile.toLowerCase()) && fs.existsSync(mediaFile(root,i.captionFile)))files.add(i.captionFile);
+    if(!untouched.has(i.captionReadFile.toLowerCase()) && fs.existsSync(mediaFile(root,i.captionReadFile)))files.add(i.captionReadFile);
     if(i.kind==='video' && fs.existsSync(mediaFile(root,i.filename+'.clip.json')))files.add(i.filename+'.clip.json');
   }
-  const row=entry.parse({id:crypto.randomUUID(),created:Date.now(),titles:[...requested],
-    files:[...files].map(name=>({name,sha256:digest(mediaFile(root,name))}))});
+  const versions=new Map<string,string>(),entries:{name:string;sha256:string}[]=[];
+  for(const name of files){
+    const file=mediaFile(root,name),revision=token(file);
+    const sha256=await computeFileSha256(file);
+    if(token(file)!==revision)throw new Error('源文件已变化，操作已停止');
+    versions.set(file,revision);
+    entries.push({name,sha256});
+  }
+  await guard();
+  const row=entry.parse({id:crypto.randomUUID(),created:Date.now(),titles:[...requested],files:entries});
   const file=mediaFile(root,recycle+'/'+row.id+'/receipt.json',true);
   const bytes=Buffer.from(JSON.stringify(row));
   if(bytes.length>8*1024**2)throw new Error('一次移除数量过多');
   publishNew(file,bytes);
-  try{move(root,[row],false);}
+  try{await move(root,[row],false,guard,versions);}
   catch(error){
     if(row.files.every(f=>fs.existsSync(mediaFile(root,f.name))))fs.unlinkSync(file);
     throw error;
@@ -103,8 +120,22 @@ export function trash(root:string, all:DatasetMedia[], selection:string[]){
   return {id:row.id,count:chosen.length};
 }
 
-export function restore(root:string,id?:string){
-  const rows=id?[read(root,id)]:removed(root).map(r=>read(root,r.id));
-  move(root,rows,true);
-  return {count:rows.reduce((n,r)=>n+r.titles.length,0)};
+export async function restore(root:string,id?:string,guard:()=>Promise<void>=async()=>{}){
+  if(id){
+    const row=read(root,id);
+    await move(root,[row],true,guard);
+    return {count:row.titles.length};
+  }
+  let count=0;
+  const conflicts:{id:string;reason:string}[]=[];
+  for(const {id} of removed(root)){
+    try {
+      const row=read(root,id);
+      await move(root,[row],true,guard);
+      count+=row.titles.length;
+    }catch(error){
+      conflicts.push({id,reason:error instanceof Error&&!('errno'in error)?error.message:'恢复文件失败'});
+    }
+  }
+  return {count,...(conflicts.length?{conflicts}:{})};
 }

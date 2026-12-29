@@ -1,3 +1,5 @@
+import { thumbnails } from './thumbnails.js';
+import { analyzeDatasetDuplicates } from './dedupe.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -16,6 +18,7 @@ import {CaptionBatchPayloadSchema, undoLastCaptionBatch, type CaptionUndoStore} 
 const name=z.string().trim().min(1).max(512);
 const picks=z.array(name).min(1).max(10000);
 const selection=z.object({files:picks}).strict();
+const allSelection=z.object({files:z.array(name).min(1)}).strict();
 const empty=z.object({}).strict();
 const keyFor=(s:string)=>Buffer.from(s).toString('base64url');
 const decodeKey=(s:string)=>{
@@ -29,6 +32,13 @@ const batchSchema=z.object({preview:z.string().length(64).optional(),files:picks
 
 function fail(e:unknown):PluginHttpResponse{
   if(e instanceof z.ZodError)return {status:400,body:{error:'请求参数无效',fields:e.issues.map(x=>x.path.join('.'))}};
+  const code=(e as NodeJS.ErrnoException|undefined)?.code;
+  if(code==='ENOENT'||e instanceof Error&&/源路径已失效|数据集不可用|所选素材不存在|所选图片不存在/.test(e.message))
+    return {status:404,body:{error:'数据集或素材不存在'}};
+  if(code==='INVALID_UTF8'||e instanceof Error&&/标注读取失败|片段时间超出|只读/.test(e.message))
+    return {status:422,body:{error:e instanceof Error?e.message:'无法处理素材'}};
+  if(e instanceof Error&&/路径无效|路径不可用|标识无效|链接或异常/.test(e.message))
+    return {status:400,body:{error:e.message}};
   const text=e instanceof Error && !('errno'in e)?e.message:'文件访问失败';
   return {status:409,body:{error:text}};
 }
@@ -38,7 +48,9 @@ export function guardDatasetRoutes(ctx:PluginContext){
     const protectedWrite=route.method==='DELETE'||route.path==='/:name/caption'||route.path.startsWith('/:name/captions/');
     const wrapped:PluginRouteDefinition={...route,async handler(req){
       try{
-        if(protectedWrite)await writable(ctx,name.parse(req.params.name));
+        const batch=route.path==='/:name/captions/batch'?CaptionBatchPayloadSchema.safeParse(req.body):undefined;
+        const readOnlyPreview=batch?.success&&batch.data.dryRun===true;
+        if(protectedWrite&&!readOnlyPreview)await writable(ctx,name.parse(req.params.name));
         if(route.path==='/import-folder')z.object({sourcePath:name,datasetName:z.string().optional(),
           mode:z.enum(['link','copy']).optional()}).strict().parse(req.body);
         if(route.path==='/:name/caption'){
@@ -50,7 +62,7 @@ export function guardDatasetRoutes(ctx:PluginContext){
         return await route.handler(req);
       }catch(e){return fail(e);}
     }};
-    const alias=route.path==='/import-folder'?'/datasets/import':route.path==='/:name'&&route.method==='DELETE'?'/datasets/:id':null;
+    const alias=route.path==='/import-folder'?'/datasets/import':route.path==='/import-zip'?'/datasets/import-zip':route.path==='/:name'&&route.method==='DELETE'?'/datasets/:id':null;
     if(alias)ctx.registerRoute({...wrapped,path:alias,handler:r=>wrapped.handler({...r,params:{...r.params,name:r.params.id??''}})});
     return ctx.registerRoute(wrapped);
   };
@@ -59,16 +71,16 @@ export function guardDatasetRoutes(ctx:PluginContext){
 
 export function registerAlbum(ctx:PluginContext,store:DatasetStoreHelpers,undo:CaptionUndoStore){
   const service=createAlbumService(ctx,store,undo);
+  const thumb=thumbnails(path.join(ctx.dataDir??ctx.appDataRoot,'thumbs-v1'),
+    ()=>ctx.settings.get<string>('thumbnailFfmpeg','')||undefined);
   const route=(method:PluginRouteDefinition['method'],url:string,
     fn:(req:PluginHttpRequest,id:string,root:string)=>Promise<PluginHttpResponse>)=>{
     ctx.registerRoute({method,path:url,async handler(req){
       try{
         const id=url==='/datasets'?'':name.parse(req.params.id);
         const root=id?service.dir(id):'';
-        if(method!=='GET')await service.guard(id,root);
-        const response=await fn(req,id,root);
-        if(method!=='GET')service.changed(root);
-        return response;
+        req.signal?.throwIfAborted();
+        return await fn(req,id,root);
       }catch(e){return fail(e);}
     }});
   };
@@ -86,22 +98,20 @@ export function registerAlbum(ctx:PluginContext,store:DatasetStoreHelpers,undo:C
     }catch(e){return fail(e);}
   }});
   route('GET','/datasets',async()=>{
-    const records=await store.listAll(store.getRoot(),true);
-    const result=[];
-    for(const item of records){
-      if(item.broken){result.push(item);continue;}
-      try{
-        const all=await service.list(item.id);
-        const kinds=[...new Set(all.map(r=>r.kind))];
-        const first=all.find(x=>!x.corrupted&&x.kind!=='video');
-        result.push({...item,kinds,count:all.length,cover:first?.filename,
-          needsReview:all.some(i=>i.unpaired||i.corrupted||i.captionStatus!=='ok')});
-      }catch{result.push({...item,unreadable:true});}
-    }
-    return {body:{datasets:result}};
+    const records=await store.listAll(store.getRoot(),true,true);
+    return {body:{datasets:records}};
   });
+  ctx.registerRoute({method:'GET',path:'/datasets/:id/references',async handler(req){
+    try{
+      const id=name.parse(req.params.id);
+      if(!ctx.registry.listResourceRefs)throw new Error('无法确认资源引用');
+      const refs=await ctx.registry.listResourceRefs('dataset',id);
+      return {body:{references:[...new Set(refs.map(ref=>ref.refLabel))]}};
+    }catch(error){return fail(error);}
+  }});
   route('GET','/datasets/:id',async(_,id,root)=>({body:{
-    dataset:store.readDatasetRecord(store.getRoot(),id,true),summary:summarize(await service.list(id)),
+    dataset:store.readDatasetRecord(store.getRoot(),id,true,true),summary:summarize(await service.list(id)),
+    references:ctx.registry.listResourceRefs?[...new Set((await ctx.registry.listResourceRefs('dataset',id)).map(r=>r.refLabel))]:[],
     undoAvailable:undo.hasUndo(root),removed:removed(root),
   }}));
   route('GET','/datasets/:id/items',async(req,id)=>{
@@ -115,7 +125,7 @@ export function registerAlbum(ctx:PluginContext,store:DatasetStoreHelpers,undo:C
   }}));
   route('PUT','/datasets/:id/items/:file/caption',async(req,id)=>{
     const b=z.object({caption:z.string(),revision:z.string().length(64)}).strict().parse(req.body);
-    await service.saveCaption(id,decodeKey(name.parse(req.params.file)),b.caption,b.revision);
+    await service.saveCaption(id,decodeKey(name.parse(req.params.file)),b.caption,b.revision,req.signal);
     return {body:{ok:true}};
   });
   route('POST','/datasets/:id/batch-caption',async(req,id)=>{
@@ -124,29 +134,40 @@ export function registerAlbum(ctx:PluginContext,store:DatasetStoreHelpers,undo:C
     if(!parsed.success)return {status:400,body:{error:parsed.error.message}};
     const wanted=new Set(files),rows=(await service.list(id)).filter(i=>!files||wanted.has(i.filename));
     if(files&&rows.length!==wanted.size)throw new Error('所选素材不存在');
-    return {body:await service.batch(id,rows,parsed.data,preview)};
+    return {body:await service.batch(id,rows,parsed.data,preview,req.signal)};
   });
-  route('POST','/datasets/:id/batch-caption/undo',async(req,_,root)=>{
+  route('POST','/datasets/:id/batch-caption/undo',async(req,id,root)=>{
     empty.parse(req.body??{});
+    await service.guard(id,root);
     const result=undoLastCaptionBatch(root,undo);
+    if(result)service.changed(root);
     return result?{body:result}:{status:404,body:{error:'没有可撤销的修改'}};
   });
   route('POST','/datasets/:id/trash',async(req,id,root)=>{
     const {files}=selection.parse(req.body),items=await service.list(id);
     await service.guard(id,root);
-    return {body:trash(root,items,files)};
+    const result=await trash(root,items,files,()=>service.guard(id,root));
+    if(result.count)service.changed(root);
+    return {body:result};
   });
-  route('POST','/datasets/:id/restore',async(req,_,root)=>{
+  route('POST','/datasets/:id/restore',async(req,id,root)=>{
     const data=z.union([z.object({id:z.string().uuid()}).strict(),z.object({all:z.literal(true)}).strict()]).parse(req.body);
-    return {body:restore(root,'id'in data?data.id:undefined)};
+    await service.guard(id,root);
+    const result=await restore(root,'id'in data?data.id:undefined,()=>service.guard(id,root));
+    if(result.count)service.changed(root);
+    return {body:result};
   });
   route('POST','/datasets/:id/alpha-to-white',async(req,id,root)=>{
-    const {files}=selection.parse(req.body);
+    const {files}=allSelection.parse(req.body);
     const keys=new Set(files), names=(await service.list(id)).filter(r=>keys.has(r.filename)&&r.kind!=='video');
     if(keys.size!==names.length)throw new Error('所选图片不存在');
-    return {body:await whiten(root,names.flatMap(i=>i.peer?[i.filename,i.peer]:[i.filename]),async()=>{
-      await service.guard(id,root);req.signal.throwIfAborted();
-    })};
+    await service.guard(id,root);
+    req.signal?.throwIfAborted();
+    const result=await whiten(root,names.flatMap(i=>i.peer?[i.filename,i.peer]:[i.filename]),async()=>{
+      await service.guard(id,root);req.signal?.throwIfAborted();
+    });
+    if(result.converted)service.changed(root);
+    return {body:result};
   });
   route('PUT','/datasets/:id/clip',async(req,id,root)=>{
     const {filename,start,end}=z.object({filename:name,start:z.number().finite().nonnegative(),
@@ -157,7 +178,18 @@ export function registerAlbum(ctx:PluginContext,store:DatasetStoreHelpers,undo:C
     const target=mediaFile(root,filename+'.clip.json'),stage=target+'.'+randomUUID()+'.part';
     try{fs.writeFileSync(stage,JSON.stringify({start,end}),{flag:'wx'});fs.renameSync(stage,target);}
     finally{fs.rmSync(stage,{force:true});}
+    service.changed(root);
     return {body:{ok:true,start,end}};
+  });
+  route('GET','/datasets/:id/thumb',async(req,_,root)=>{
+    const {key,size}=z.object({key:name,size:z.coerce.number().int().min(64).max(512).default(256)}).parse(req.query);
+    const item=await service.cache.preview(root,key);
+    if(!item||item.corrupted)return {status:404,body:{error:'素材不可读'}};
+    return thumb(root,key,size,req.headers?.['if-none-match']);
+  });
+  route('POST','/datasets/:id/dedupe',async(req,id,root)=>{
+    const {includeNear}=z.object({includeNear:z.boolean().optional()}).strict().parse(req.body??{});
+    return {body:await analyzeDatasetDuplicates(root,{includeNear,entries:await service.list(id)})};
   });
   route('GET','/datasets/:id/media',async(req,id,root):Promise<PluginHttpResponse>=>{
     const key=name.parse(req.query.file);
@@ -176,5 +208,5 @@ export function registerAlbum(ctx:PluginContext,store:DatasetStoreHelpers,undo:C
     headers['Content-Length']=String(end-start+1);
     return {status:206,headers,body:fs.createReadStream(file,{start,end})};
   });
-  return service.extension;
+  return service;
 }

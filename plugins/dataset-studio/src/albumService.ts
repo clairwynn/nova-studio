@@ -2,9 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { DatasetMedia, DatasetProvider, PluginContext } from '@stelaxis/plugin-sdk';
+import type { DatasetProvider, PluginContext } from '@stelaxis/plugin-sdk';
 import type { DatasetStoreHelpers } from './datasetRoutes.js';
-import { albumReader } from './albumIndex.js';
+import { invalidateOverview } from './albumOverview.js';
+import { albumReader, committedCaption, indexCollected, readEntryCaption, refreshCaption } from './albumIndex.js';
 import { invalidateDatasetHealthCache } from './analyzer.js';
 import { inspectImageBuffer } from './imageHeader.js';
 import { getImageMime, readCaptionFileAtPath, writeCaptionAtomically } from './utils.js';
@@ -18,7 +19,8 @@ export const videoMimes: Record<string,string>={'.mp4':'video/mp4','.mov':'video
 export function createAlbumService(ctx:PluginContext, store:DatasetStoreHelpers, undo:CaptionUndoStore){
   const cache=albumReader;
   let closed=false;
-  ctx.subscriptions.push({dispose(){closed=true;cache.invalidate();}});
+  const batches=new Map<AbortSignal,boolean>();
+  ctx.subscriptions.push({dispose(){closed=true;batches.clear();cache.invalidate();}});
   const dir=(id:string)=>{
     if(closed||!id||id.startsWith('_')||id.startsWith('.'))throw new Error('数据集不可用');
     const r=store.resolveExistingDir(id);
@@ -27,7 +29,19 @@ export function createAlbumService(ctx:PluginContext, store:DatasetStoreHelpers,
   };
   function changed(root:string){
     invalidateDatasetHealthCache(root);
-    ctx.events.emit({type:'dataset.changed'});
+    publish();
+  }
+  function publish(signal?:AbortSignal){
+    if(signal&&batches.has(signal))batches.set(signal,true);
+    else ctx.events.emit({type:'dataset.changed'});
+  }
+  function beginDatasetWrites(signal:AbortSignal){
+    batches.set(signal,false);
+    return ()=>{
+      const updated=batches.get(signal);
+      batches.delete(signal);
+      if(updated&&!closed)publish();
+    };
   }
   async function guard(id:string,expected:string){
     await writable(ctx,id);
@@ -35,29 +49,33 @@ export function createAlbumService(ctx:PluginContext, store:DatasetStoreHelpers,
   }
   const list=async(id:string)=>cache.list(dir(id));
   const readMedia=async(id:string,key:string,revision?:string)=>{
-    const root=dir(id), item=(await cache.list(root)).find(i=>i.filename===key||i.peer===key);
+    const root=dir(id), item=await cache.preview(root,key);
     if(!item||item.corrupted||item.kind==='video')throw new Error('只接受已检查的图片');
-    if(revision!==undefined&&revision!==item.revision)throw new Error('打标素材已变化');
+    if(revision!==undefined&&revision!==refreshCaption(root,item).revision)throw new Error('打标素材已变化');
     const file=mediaFile(root,key);
     if(fs.statSync(file).size>32*1024**2)throw new Error('打标图片超过 32 MiB');
-    return {bytes:fs.readFileSync(file),mime:getImageMime(path.extname(file))};
+    const bytes=await fs.promises.readFile(file);
+    if(revision!==undefined&&revision!==refreshCaption(root,item).revision)throw new Error('打标素材已变化');
+    return {bytes,mime:getImageMime(path.extname(file))};
   };
   async function saveCaption(id:string,key:string,text:string,revision:string,signal?:AbortSignal){
     const root=dir(id);
     captionText.parse(text);
-    cache.invalidate(root);
-    const item=(await cache.list(root)).find(i=>i.filename===key);
-    if(!item || item.revision!==revision)throw new Error('素材或标注已更改，请刷新后再保存');
-    if(!item.captionEditable)throw new Error('标注读取失败，已锁定只读');
+    const item=await cache.preview(root,key);
+    if(!item||item.filename!==key||item.revision!==revision)throw new Error('素材或标注已更改，请刷新后再保存');
     await guard(id,root);
     signal?.throwIfAborted();
+    const fresh=refreshCaption(root,item);
+    if(!fresh.captionEditable)throw new Error('标注读取失败，已锁定只读');
+    if(fresh.revision!==revision)throw new Error('素材或标注已更改，请刷新后再保存');
     const file=mediaFile(root,item.captionFile);
-    const prior=readCaptionFileAtPath(root,file);
-    if(prior.readError||prior.unsafeSymlink||prior.content!==item.caption||
-       prior.exists!==(item.captionStatus!=='missing'))throw new Error('标注已变化或不可写');
+    if(fresh.captionReadFile===item.captionFile&&fresh.caption===text&&fresh.hasCaptionFile)return;
     fs.mkdirSync(path.dirname(file),{recursive:true});
-    writeCaptionAtomically(root,file,text);
-    changed(root);
+    const bytes=Buffer.from(text);
+    writeCaptionAtomically(root,file,bytes);
+    cache.update(root,committedCaption(root,fresh,bytes));
+    invalidateOverview(root);
+    publish(signal);
   }
   async function collectMedia(id:string,key:string,image:Uint8Array,caption:string,signal?:AbortSignal,expected?:{width:number;height:number}){
     const root=dir(id);
@@ -70,22 +88,28 @@ export function createAlbumService(ctx:PluginContext, store:DatasetStoreHelpers,
     await guard(id,root);
     signal?.throwIfAborted();
     const file=mediaFile(root,key),cap=mediaFile(root,key.slice(0,-path.extname(key).length)+'.txt');
-    if(fs.existsSync(file)||fs.existsSync(cap))throw new Error('同名素材已存在');
+    if(fs.lstatSync(file,{throwIfNoEntry:false})||fs.lstatSync(cap,{throwIfNoEntry:false}))throw new Error('同名素材已存在');
     publishNew(cap,Buffer.from(caption));
     try{publishNew(file,bytes);}
     catch(e){if(checksum(fs.readFileSync(cap))===checksum(Buffer.from(caption)))fs.unlinkSync(cap);throw e;}
-    changed(root);
+    try{cache.update(root,await indexCollected(root,key));}
+    catch{cache.invalidate(root);}
+    invalidateOverview(root);
+    publish(signal);
   }
-  async function batch(id:string,items:DatasetMedia[],payload:CaptionBatchPayload,preview?:string){
+  async function batch(id:string,items:Awaited<ReturnType<typeof list>>,payload:CaptionBatchPayload,preview?:string,signal?:AbortSignal){
     const root=dir(id),planned:CaptionUndoEntry[]=[],seen=new Set<string>();
-    await guard(id,root);
+    if(!payload.dryRun)await guard(id,root);
+    signal?.throwIfAborted();
     for(const item of items){
       if(seen.has(item.captionFile.toLowerCase()))continue;
       seen.add(item.captionFile.toLowerCase());
       const capPath=mediaFile(root,item.captionFile),before=readCaptionFileAtPath(root,capPath);
-      if(!item.captionEditable||before.readError||before.unsafeSymlink||before.content!==item.caption)
+      const {prior}=readEntryCaption(root,item);
+      if(!item.captionEditable||before.readError||before.unsafeSymlink||prior.readError||prior.unsafeSymlink||
+        prior.content!==item.caption)
         throw new Error('标注已更改或只读 · '+item.filename);
-      const out=transformCaptionTokens(before.exists?before.content:null,payload);
+      const out=transformCaptionTokens(prior.exists?prior.content:null,payload);
       if(!out.changed)continue;
       const bytes=Buffer.from(captionText.parse(out.text));
       planned.push({filename:item.filename,capPath,existed:before.exists,previousContent:before.content,
@@ -106,17 +130,21 @@ export function createAlbumService(ctx:PluginContext, store:DatasetStoreHelpers,
       }catch(error){
         for(const p of applied.reverse())restoreCaptionUndoEntry(root,p);
         throw error;
-      }finally{changed(root);}
+      }
+      changed(root);
     }
     return {previewId,affectedCount:planned.length,previews:planned.slice(0,10).map(p=>({
-      filename:p.filename,before:p.previousContent,after:p.afterContent,
+      filename:p.filename,captionFile:path.relative(root,p.capPath).replaceAll('\\','/'),
+      before:p.previousContent,after:p.afterContent,hadCaptionFile:p.existed,
     }))};
   }
   async function videoSource(id:string,key:string,revision:string) {
-    const root=dir(id),item=(await cache.list(root)).find(i=>i.filename===key);
-    if(!item||item.kind!=='video'||item.corrupted||item.revision!==revision)throw new Error('视频缺失、已变化或损坏');
+    const root=dir(id),item=await cache.preview(root,key);
+    if(!item||item.kind!=='video'||item.corrupted||refreshCaption(root,item).revision!==revision)throw new Error('视频缺失、已变化或损坏');
     return mediaFile(root,key);
   }
-  const extension:Partial<DatasetProvider>={listMedia:list,readMedia,videoSource,saveCaption,collectMedia};
+  const extension:Partial<DatasetProvider>&{beginDatasetWrites:typeof beginDatasetWrites}={
+    listMedia:list,readMedia,videoSource,saveCaption,collectMedia,beginDatasetWrites,
+  };
   return {extension,cache,dir,changed,guard,list,saveCaption,batch};
 }

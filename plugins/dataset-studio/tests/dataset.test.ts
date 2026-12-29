@@ -536,12 +536,12 @@ describe('P18 dataset deletion identity', () => {
 });
 
 async function withSimulatedReadError<T>(targetPath: string, code: string, times: number, fn: () => Promise<T> | T): Promise<{ value?: T; error?: unknown; hits: number }> {
-  const orig = fs.readFileSync;
+  const orig = fs.openSync;
   const resolved = (() => {
     try { return fs.realpathSync(targetPath); } catch { return path.resolve(targetPath); }
   })();
   let hits = 0;
-  const wrapped = function (this: typeof fs, filePath: fs.PathOrFileDescriptor, options?: unknown) {
+  const wrapped = function (this: typeof fs, filePath: fs.PathLike, flags?: unknown, mode?: unknown) {
     if (typeof filePath === 'string' && path.basename(filePath) === path.basename(resolved) && hits < times) {
       let cand = path.resolve(filePath);
       try { cand = fs.realpathSync(filePath); } catch { cand = path.resolve(filePath); }
@@ -550,15 +550,15 @@ async function withSimulatedReadError<T>(targetPath: string, code: string, times
         throw Object.assign(new Error(`simulated ${code}`), { code });
       }
     }
-    return Reflect.apply(orig, this, options === undefined ? [filePath] : [filePath, options]);
+    return Reflect.apply(orig, this, [filePath, flags, mode]);
   };
-  fs.readFileSync = wrapped as unknown as typeof fs.readFileSync;
+  fs.openSync = wrapped as unknown as typeof fs.openSync;
   try {
     return { value: await fn(), hits };
   } catch (error) {
     return { error, hits };
   } finally {
-    fs.readFileSync = orig;
+    fs.openSync = orig;
   }
 }
 

@@ -43,7 +43,7 @@ export function sanitizeDatasetName(raw: string): string {
     .replace(/\.+$/g, '')
     .replace(/\s+/g, '_')
     .slice(0, 80);
-  if (!cleaned || cleaned === '.' || cleaned === '..' || WINDOWS_RESERVED.test(cleaned)) {
+  if (!cleaned || /^[._]/.test(cleaned) || WINDOWS_RESERVED.test(cleaned)) {
     return '';
   }
   return cleaned;

@@ -54,7 +54,7 @@ export function VideoPreview({item,port}:{item:DatasetMedia;port:AlbumPort}){
       <Button size="sm" onClick={()=>setStart(ref.current?.currentTime??0)}>设为起点</Button>
       <Button size="sm" onClick={()=>setEnd(ref.current?.currentTime??0)}>设为终点</Button>
     </div>
-    <Button size="sm" disabled={busy||start<0||end<=start||end>(item.duration??0)} onClick={()=>void save()}>保存片段标记</Button>
+    <Button size="sm" disabled={!!port.references.length||busy||start<0||end<=start||end>(item.duration??0)} onClick={()=>void save()}>保存片段标记</Button>
     {error&&<p role="alert">{error}</p>}
   </div>;
 }

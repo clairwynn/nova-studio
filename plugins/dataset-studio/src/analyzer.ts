@@ -1,3 +1,4 @@
+import { invalidateOverview } from './albumOverview.js';
 import { albumReader, summarize, type AlbumMedia } from './albumIndex.js';
 import { analyzeDatasetDuplicates } from './dedupe.js';
 
@@ -82,4 +83,5 @@ export async function getDatasetItemsFresh(dir: string) {
 
 export function invalidateDatasetHealthCache(dir?: string) {
   albumReader.invalidate(dir);
+  invalidateOverview(dir);
 }

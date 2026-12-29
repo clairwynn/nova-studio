@@ -1,11 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Badge, EmptyState } from '@stelaxis/ui';
-import type { DatasetMedia } from '@stelaxis/plugin-sdk';
-import { labels } from './albumTypes.js';
+import { labels,type MediaRow } from './albumTypes.js';
 
 type Props={
-  rows:DatasetMedia[]; selected:Set<string>; media:(name:string)=>string;
-  toggle:(name:string)=>void; onEdit:(row:DatasetMedia)=>void;
+  rows:MediaRow[]; selected:Set<string>; thumb:(name:string,version?:string)=>string; annotation?:(row:MediaRow)=>string|undefined;
+  toggle:(name:string)=>void; onEdit:(row:MediaRow)=>void;
 };
 const gap=12;
 export function visibleTiles(count:number,width:number,height:number,scrollTop:number){
@@ -15,21 +14,30 @@ export function visibleTiles(count:number,width:number,height:number,scrollTop:n
   const bottom=Math.min(lines,Math.ceil((scrollTop+height)/stride)+2);
   return {cols,cell,stride,height:lines*stride,start:top*cols,end:Math.min(count,bottom*cols)};
 }
-export function VirtualTiles({rows,selected,media,toggle,onEdit}:Props){
+export function VirtualTiles({rows,selected,thumb,annotation,toggle,onEdit}:Props){
   const frame=useRef<HTMLDivElement>(null);
-  const [rect,setRect]=useState({width:680,height:460,top:0});
+  const [view,setView]=useState(()=>visibleTiles(rows.length,680,460,0));
+  const frameRequest=useRef(0);
+  const schedule=()=>{
+    if(frameRequest.current)return;
+    frameRequest.current=requestAnimationFrame(()=>{
+      frameRequest.current=0;
+      const el=frame.current;
+      if(!el)return;
+      const next=visibleTiles(rows.length,el.clientWidth,el.clientHeight,el.scrollTop);
+      setView(prev=>prev.start===next.start&&prev.end===next.end&&prev.cell===next.cell&&prev.height===next.height?prev:next);
+    });
+  };
   useEffect(()=>{
     const el=frame.current;
     if(!el)return;
-    const resize=()=>setRect({width:el.clientWidth,height:el.clientHeight,top:el.scrollTop});
-    const observer=new ResizeObserver(resize);
-    observer.observe(el);resize();
-    return ()=>observer.disconnect();
-  },[!!rows.length]);
-  if(!rows.length)return <EmptyState title="没有符合条件的素材" description="换一个筛选条件，或检查素材文件夹。"/>;
-  const view=visibleTiles(rows.length,rect.width,rect.height,rect.top);
+    const observer=new ResizeObserver(schedule);
+    observer.observe(el);schedule();
+    return ()=>{observer.disconnect();cancelAnimationFrame(frameRequest.current);frameRequest.current=0;};
+  },[rows.length]);
+  if(!rows.length)return <EmptyState title="没有符合条件的素材" description="可以切换筛选条件。"/>;
   return <div ref={frame} className="relative overflow-y-auto" style={{height:'clamp(260px, calc(100vh - 256px), 1240px)'}}
-    onScroll={e=>{const top=e.currentTarget.scrollTop;setRect(s=>({...s,top}));}}>
+    onScroll={schedule}>
     <div className="relative" style={{height:view.height}}>
       {rows.slice(view.start,view.end).map((item,k)=>{
         const i=view.start+k,file=item.filename,picked=selected.has(file);
@@ -38,17 +46,16 @@ export function VirtualTiles({rows,selected,media,toggle,onEdit}:Props){
             background:'var(--stelaxis-surface)',borderColor:picked?'var(--stelaxis-accent)':'var(--stelaxis-border)'}}>
           <button type="button" className="block w-full text-left" title={file} onClick={()=>onEdit(item)}>
             <div className="relative flex items-center justify-center overflow-hidden" style={{height:Math.max(120,view.cell)}}>
-              {item.corrupted?<Badge tone="danger">无法读取</Badge>:item.kind==='video'?
-                <video muted preload="metadata" className="object-cover w-full h-full" src={media(file)+'#t=0.1'}/>:
+              {item.corrupted?<Badge tone="danger">无法读取</Badge>:
                 [file,item.peer].filter((s):s is string=>!!s).map(name=>
-                  <img key={name} loading="lazy" decoding="async" className="min-w-0 flex-1 h-full object-cover" alt={name} src={media(name)}/>)}
-              <span className="absolute right-2 top-2 flex gap-1">
+                  <Thumbnail key={name} src={thumb(name,item.mediaRevision)} name={name}/>)}
+              <span className="absolute right-2 top-2 flex gap-1 flex-wrap justify-end">
                 {item.kind!=='image'&&<Badge>{labels[item.kind]}</Badge>}
-                {item.unpaired?<Badge tone="warning">未配对</Badge>:item.captionStatus!=='ok'&&
-                  <Badge tone="warning">{item.captionEditable?'缺标注':'只读'}</Badge>}
+                {item.unpaired&&<Badge tone="warning">未配对</Badge>}
+                {!item.captionEditable?<Badge tone="warning">只读</Badge>:item.captionStatus!=='ok'&&<Badge tone="warning">缺标注</Badge>}
               </span>
             </div>
-            <div className="px-2 text-xs truncate h-8 leading-8">{file}</div>
+            <div className="px-2 text-xs truncate h-8 leading-8">{annotation?.(item) ? annotation(item) + ' · ' : ''}{file}</div>
           </button>
           <input type="checkbox" aria-label={'选择 '+file} checked={picked}
             className="absolute left-2 top-2 w-4 h-4 cursor-pointer" onChange={()=>toggle(file)}/>
@@ -56,4 +63,11 @@ export function VirtualTiles({rows,selected,media,toggle,onEdit}:Props){
       })}
     </div>
   </div>;
+}
+
+export function Thumbnail({src,name}:{src:string;name:string}){
+  const [invalid,setInvalid]=useState('');
+  if(invalid===src)return <span className="text-xs opacity-70">无缩略图</span>;
+  return <img loading="lazy" decoding="async" className="min-w-0 flex-1 h-full object-cover"
+    alt={name} src={src} onError={()=>setInvalid(src)}/>;
 }

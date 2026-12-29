@@ -16,8 +16,9 @@ export function BatchPane({port,details,selected,onClear}:Props){
     files:selected.length?selected:undefined,action:action==='remove'?'replace':action,
     ...(search||action==='remove'?{find:word,replaceWith:action==='remove'?'':replace}:{triggerWord:word}),
   };
+  const locked=Boolean(port.references.length);
   const apply=async(mode:'undo'|'preview'|'apply')=>{
-    if(busy)return;
+    if(busy||locked&&mode!=='preview')return;
     setBusy(true);
     try{
       if(mode==='undo')await port.save('/batch-caption/undo',{});
@@ -37,7 +38,7 @@ export function BatchPane({port,details,selected,onClear}:Props){
       <div className="flex items-center gap-3">
         <h2 className="font-medium text-sm">{selected.length?'选中 '+selected.length+' 项':'全部 '+details.summary.total+' 项'}</h2>
         {!!selected.length&&<Button size="sm" variant="ghost" disabled={busy} onClick={()=>{setPreview(null);onClear();}}>清空选择</Button>}
-        <Button className="ml-auto" size="sm" disabled={busy||!details.undoAvailable} onClick={()=>void apply('undo')}>撤销上次批量修改</Button>
+        <Button className="ml-auto" size="sm" disabled={busy||locked||!details.undoAvailable} onClick={()=>void apply('undo')}>撤销上次批量修改</Button>
       </div>
       <div className="flex items-center gap-2 flex-wrap">
         <Select className="max-w-44" aria-label="批量操作" value={action} disabled={busy}
@@ -57,7 +58,7 @@ export function BatchPane({port,details,selected,onClear}:Props){
           <strong>{p.filename}</strong>
           <div className="line-through opacity-70">{p.before||'无原文'}</div>
           <div>{p.after||'清空内容'}</div></article>)}
-        <Button disabled={!preview.affectedCount||busy} variant="primary" onClick={()=>void apply('apply')}>确认修改</Button>
+        <Button disabled={!preview.affectedCount||busy||locked} variant="primary" onClick={()=>void apply('apply')}>确认修改</Button>
       </div>}
     </Card>
     <Card className="p-4 space-y-3">
