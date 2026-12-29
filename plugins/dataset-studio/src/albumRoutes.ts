@@ -111,7 +111,7 @@ export function registerAlbum(ctx:PluginContext,store:DatasetStoreHelpers,undo:C
     return {body:{total:rows.length,items:rows.slice(offset,offset+limit)}};
   });
   route('GET','/datasets/:id/health',async(_,id,root)=>({body:{
-    ...getDatasetHealthCached(root).report,...summarize(await service.list(id)),removed:removed(root),undoAvailable:undo.hasUndo(root),
+    ...(await getDatasetHealthCached(root)).report,removed:removed(root),undoAvailable:undo.hasUndo(root),
   }}));
   route('PUT','/datasets/:id/items/:file/caption',async(req,id)=>{
     const b=z.object({caption:z.string(),revision:z.string().length(64)}).strict().parse(req.body);

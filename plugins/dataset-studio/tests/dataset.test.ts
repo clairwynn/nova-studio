@@ -242,7 +242,7 @@ describe('imageHeader & analyzer (PNG/JPEG/WebP, corrupt, buckets, captions, cac
     }
   });
 
-  it('classifies aspect buckets, distinguishes missing/empty/whitespace captions, walks depth-5, and caches by signature', () => {
+  it('classifies aspect buckets, distinguishes missing/empty/whitespace captions, walks depth-5, and caches by signature', async () => {
     expect(classifyAspectBucket(512, 512)).toBe('1:1');
     expect(classifyAspectBucket(768, 1024)).toBe('3:4');
     expect(classifyAspectBucket(1024, 768)).toBe('4:3');
@@ -270,7 +270,7 @@ describe('imageHeader & analyzer (PNG/JPEG/WebP, corrupt, buckets, captions, cac
     expect(walked.truncatedByDepth).toBe(false);
     expect(walked.images.some((i) => i.filename.endsWith('too_deep.png'))).toBe(true);
 
-    const first = getDatasetHealthCached(dir);
+    const first = await getDatasetHealthCached(dir);
     expect(first.cached).toBe(false);
     expect(first.report.totalImages).toBe(7);
     expect(first.report.captionedCount).toBe(4);
@@ -281,9 +281,9 @@ describe('imageHeader & analyzer (PNG/JPEG/WebP, corrupt, buckets, captions, cac
     expect(first.report.readyForTraining).toBe(false);
     expect(first.report.aspectBuckets[0]?.label).toBe('1:1');
 
-    expect(getDatasetHealthCached(dir).cached).toBe(true);
+    expect((await getDatasetHealthCached(dir)).cached).toBe(true);
     invalidateDatasetHealthCache(dir);
-    expect(getDatasetHealthCached(dir).cached).toBe(false);
+    expect((await getDatasetHealthCached(dir)).cached).toBe(false);
   });
 });
 
@@ -337,7 +337,7 @@ describe('captionBatch (validation, dedup, exact replace, dryRun, undo)', () => 
 });
 
 describe('dedupe (exact SHA-256 + near-duplicate grouping)', () => {
-  it('groups exact duplicates, metadata-variant, and 1px-tweaked PNGs without merging distinct control', () => {
+  it('groups exact duplicates, metadata-variant, and 1px-tweaked PNGs without merging distinct control', async () => {
     const dir = makeTmp();
     const grad = (x: number, y: number): [number, number, number] => [x * 4, y * 4, (x + y) * 2];
     const base = makePng(64, 64, { pixelFn: grad });
@@ -347,11 +347,11 @@ describe('dedupe (exact SHA-256 + near-duplicate grouping)', () => {
     fs.writeFileSync(path.join(dir, 'near_1px_tweaked.png'), makePng(64, 64, { pixelFn: (x, y) => (x === 10 && y === 10 ? [41, 40, 40] : grad(x, y)) }));
     fs.writeFileSync(path.join(dir, 'distinct_control.png'), makePng(64, 64, { pixelFn: (_x, y) => (y % 8 < 4 ? [250, 20, 20] : [10, 10, 250]) }));
 
-    const exactOnly = analyzeDatasetDuplicates(dir, { includeNear: false });
+    const exactOnly = await analyzeDatasetDuplicates(dir, { includeNear: false });
     expect(exactOnly.exactGroups).toEqual([['dup_exact_a.png', 'dup_exact_b.png']]);
     expect(exactOnly.nearGroups).toEqual([]);
 
-    const full = analyzeDatasetDuplicates(dir, { includeNear: true });
+    const full = await analyzeDatasetDuplicates(dir, { includeNear: true });
     expect(full.exactGroups).toEqual([['dup_exact_a.png', 'dup_exact_b.png']]);
     expect(full.nearGroups.length).toBe(1);
     expect(full.nearGroups[0]).toEqual(['dup_exact_a.png', 'dup_exact_b.png', 'near_1px_tweaked.png', 'near_meta_copy.png']);

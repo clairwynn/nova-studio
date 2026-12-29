@@ -64,7 +64,7 @@ export default defineServerPlugin({
       getDatasetHealth: async (idOrName) => {
         const rec = store.readDatasetRecord(store.getRoot(), idOrName);
         if (!rec || rec.broken) return null;
-        return getDatasetHealthCached(rec.localPath).report;
+        return (await getDatasetHealthCached(rec.localPath)).report;
       },
     };
     ctx.registry.registerDatasetProvider(provider);
@@ -91,7 +91,7 @@ export default defineServerPlugin({
       handler: async (req) => {
         const resolved = store.resolveExistingDir(req.params.name);
         if (!('dir' in resolved)) return resolved;
-        const items = getDatasetItemsFresh(resolved.dir);
+        const items = await getDatasetItemsFresh(resolved.dir);
         return { body: { name: resolved.name, items } };
       },
     });
@@ -102,7 +102,7 @@ export default defineServerPlugin({
       handler: async (req) => {
         const resolved = store.resolveExistingDir(req.params.name);
         if (!('dir' in resolved)) return resolved;
-        const { report, cached } = getDatasetHealthCached(resolved.dir);
+        const { report, cached } = await getDatasetHealthCached(resolved.dir);
         return {
           status: 200,
           headers: { 'X-Stelaxis-Cache': cached ? 'HIT' : 'MISS' },
@@ -253,7 +253,7 @@ export default defineServerPlugin({
         if (includeNear !== undefined && typeof includeNear !== 'boolean') {
           return { status: 400, body: { ok: false, error: 'includeNear 必须为布尔值' } };
         }
-        const report = analyzeDatasetDuplicates(resolved.dir, { includeNear: includeNear ?? true });
+        const report = await analyzeDatasetDuplicates(resolved.dir, { includeNear: includeNear ?? true });
         return { body: { ok: true, name: resolved.name, ...report } };
       },
     });

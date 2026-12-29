@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatasetMedia } from '@stelaxis/plugin-sdk';
-import { inspectImageFile } from './imageHeader.js';
-import { inspectCaptionReadResult, readCaptionFileAtPath, walkDatasetFiles, type WalkedImageFile } from './utils.js';
+import { inspectImageFile, type ImageHeaderResult } from './imageHeader.js';
+import { inspectCaptionReadResult, readCaptionFileAtPath, walkDatasetFiles, type WalkedImageFile, type CaptionInspection } from './utils.js';
 import { checksum, mediaFile, token } from './albumPaths.js';
 import { hasAlpha } from './whiteBackground.js';
 
@@ -18,7 +18,13 @@ function pairInfo(file:string): PairPart | null {
     caption:suffix[1]+'.txt'} : null;
 }
 
-function describe(root:string, f:WalkedImageFile, cap:string, peer?:WalkedImageFile):DatasetMedia {
+export interface AlbumMedia extends DatasetMedia, CaptionInspection {
+  format: ImageHeaderResult['format'];
+  corruptedReason?: string;
+  components: ImageHeaderResult[];
+}
+
+function describe(root:string, f:WalkedImageFile, cap:string, peer?:WalkedImageFile):AlbumMedia {
   const caption=readCaptionFileAtPath(root,path.join(root,cap));
   const info=inspectCaptionReadResult(caption);
   const meta=inspectImageFile(f.fullPath);
@@ -27,9 +33,10 @@ function describe(root:string, f:WalkedImageFile, cap:string, peer?:WalkedImageF
   const revision=checksum(Buffer.from(JSON.stringify([
     token(f.fullPath), peer && token(peer.fullPath), cap, caption.rawBytes && checksum(caption.rawBytes),
   ])));
-  return {filename:f.filename,captionFile:cap,caption:info.caption,captionStatus:info.captionStatus,
-    captionEditable:info.captionEditable,revision,kind:peer?'pair':'image',size:f.size+(peer?.size??0),
-    width:meta.width,height:meta.height,lowRes:!!(meta.width && meta.height && Math.min(meta.width,meta.height)<512),
+  return {filename:f.filename,captionFile:cap,...info,revision,kind:peer?'pair':'image',size:f.size+(peer?.size??0),
+    width:meta.width,height:meta.height,lowRes:[meta,other].some(h=>Boolean(h?.ok && h.width && h.height && Math.min(h.width,h.height)<512)),
+    format:meta.format,components:other?[meta,other]:[meta],
+    corruptedReason:!meta.ok?meta.reason:other&&!other.ok?other.reason:undefined,
     transparent:(!corrupted && (hasAlpha(f.fullPath) || !!peer && hasAlpha(peer.fullPath))),corrupted,
     ...(peer ? {peer:peer.filename} : {})};
 }
@@ -46,13 +53,12 @@ function videoDecoder() {
     });
 }
 
-async function video(root:string,f:WalkedImageFile): Promise<DatasetMedia>{
+async function video(root:string,f:WalkedImageFile): Promise<AlbumMedia>{
   const cap=stem(f.filename)+'.txt';
   const caption=readCaptionFileAtPath(root,path.join(root,cap)), info=inspectCaptionReadResult(caption);
   const revision=checksum(Buffer.from(JSON.stringify([token(f.fullPath),caption.rawBytes && checksum(caption.rawBytes)])));
-  const item:DatasetMedia={filename:f.filename,captionFile:cap,caption:info.caption,captionStatus:info.captionStatus,
-    captionEditable:info.captionEditable,revision,kind:'video',size:f.size,width:null,height:null,
-    lowRes:false,corrupted:false,transparent:false};
+  const item:AlbumMedia={filename:f.filename,captionFile:cap,...info,revision,kind:'video',size:f.size,width:null,height:null,
+    lowRes:false,corrupted:false,transparent:false,format:'unknown',components:[]};
   const { FilePathSource, Input, MP4, WEBM, QTFF } = await videoDecoder();
   const input = new Input({formats:[MP4,WEBM,QTFF],source:new FilePathSource(f.fullPath,{maxCacheSize:2**20})});
   try {
@@ -73,13 +79,14 @@ async function video(root:string,f:WalkedImageFile): Promise<DatasetMedia>{
 }
 
 export function createAlbumReader(){
-  const albums=new Map<string,{signature:string;items:DatasetMedia[];byFile:Map<string,DatasetMedia>}>();
-  const invalidate=(dir?:string)=>{if(dir)albums.delete(dir);else albums.clear();};
-  async function list(dir:string){
+  const albums=new Map<string,{signature:string;items:AlbumMedia[];byFile:Map<string,AlbumMedia>;truncatedByDepth:boolean}>();
+  const normalized=(dir:string)=>{try{return fs.realpathSync.native(dir);}catch{return path.resolve(dir);}};
+  const invalidate=(dir?:string)=>{if(dir)albums.delete(normalized(dir));else albums.clear();};
+  async function snapshot(dir:string){
+    dir=normalized(dir);
     const contents=walkDatasetFiles(dir);
-    if(contents.truncatedByDepth)throw new Error('子目录过深，无法完整检查');
     const old=albums.get(dir);
-    if(old?.signature===contents.signature)return old.items;
+    if(old?.signature===contents.signature && !old.items.some(i=>i.captionStatus==='read_error'))return old;
     const grouped=new Map<string,{left:WalkedImageFile[];right:WalkedImageFile[]}>();
     for(const f of contents.images){
       const info=pairInfo(f.filename);
@@ -88,7 +95,7 @@ export function createAlbumReader(){
       group[info.side].push(f);
       grouped.set(info.key,group);
     }
-    const items:DatasetMedia[]=[];
+    const items:AlbumMedia[]=[];
     for(const f of contents.images){
       const info=pairInfo(f.filename);
       const group=info && grouped.get(info.key);
@@ -105,21 +112,30 @@ export function createAlbumReader(){
     for(const f of contents.videos) items.push(await video(dir,f));
     items.sort((a,b)=>a.filename.localeCompare(b.filename,'zh-CN',{numeric:true}));
     if(albums.size>=6)albums.delete(albums.keys().next().value!);
-    const byFile=new Map<string,DatasetMedia>();
+    const byFile=new Map<string,AlbumMedia>();
     for(const item of items){
       byFile.set(item.filename,item);
       if(item.peer)byFile.set(item.peer,item);
     }
-    albums.set(dir,{signature:contents.signature,items,byFile});
-    return items;
+    const next={signature:contents.signature,items,byFile,truncatedByDepth:contents.truncatedByDepth};
+    albums.set(dir,next);
+    return next;
+  }
+  async function list(dir:string){
+    const current=await snapshot(dir);
+    if(current.truncatedByDepth)throw new Error('子目录过深，无法完整检查');
+    return current.items;
   }
   // Preview streaming rechecks the concrete file path, never rescan a whole album per visible tile.
   async function preview(dir:string,key:string){
+    dir=normalized(dir);
     if(!albums.has(dir))await list(dir);
     return albums.get(dir)?.byFile.get(key);
   }
-  return {list,invalidate,preview};
+  return {list,invalidate,preview,snapshot};
 }
+
+export const albumReader = createAlbumReader();
 
 export function summarize(items:DatasetMedia[]){
   const sizes=new Map<string,number>(), tags=new Map<string,number>();

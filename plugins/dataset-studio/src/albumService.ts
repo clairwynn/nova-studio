@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { DatasetMedia, DatasetProvider, PluginContext } from '@stelaxis/plugin-sdk';
 import type { DatasetStoreHelpers } from './datasetRoutes.js';
-import { createAlbumReader } from './albumIndex.js';
+import { albumReader } from './albumIndex.js';
 import { invalidateDatasetHealthCache } from './analyzer.js';
 import { inspectImageBuffer } from './imageHeader.js';
 import { getImageMime, readCaptionFileAtPath, writeCaptionAtomically } from './utils.js';
@@ -16,7 +16,7 @@ const captionText=z.string().max(500_000).refine(s=>!s.includes('\0'));
 export const videoMimes: Record<string,string>={'.mp4':'video/mp4','.mov':'video/quicktime','.webm':'video/webm'};
 
 export function createAlbumService(ctx:PluginContext, store:DatasetStoreHelpers, undo:CaptionUndoStore){
-  const cache=createAlbumReader();
+  const cache=albumReader;
   let closed=false;
   ctx.subscriptions.push({dispose(){closed=true;cache.invalidate();}});
   const dir=(id:string)=>{
@@ -26,7 +26,6 @@ export function createAlbumService(ctx:PluginContext, store:DatasetStoreHelpers,
     return fs.realpathSync.native(r.dir);
   };
   function changed(root:string){
-    cache.invalidate(root);
     invalidateDatasetHealthCache(root);
     ctx.events.emit({type:'dataset.changed'});
   }

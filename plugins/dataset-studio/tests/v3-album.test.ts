@@ -13,7 +13,9 @@ import {whiten,readyWebp,hasAlpha} from '../src/whiteBackground.js';
 import {createAlbumService} from '../src/albumService.js';
 import {createCaptionUndoStore} from '../src/captionUndo.js';
 import {createDatasetStoreHelpers} from '../src/datasetRoutes.js';
-import type {PluginContext} from '@stelaxis/plugin-sdk';
+import plugin from '../src/server.js';
+import type {DatasetStudioProvider} from '../src/server.js';
+import type {PluginContext, PluginRouteDefinition} from '@stelaxis/plugin-sdk';
 
 let root:string,home:string;
 const raw=Buffer.from([255,0,0,0, 0,0,255,128, 0,200,0,255, 72,82,92,255]);
@@ -115,6 +117,42 @@ describe('offline albums',()=>{
     const rows=await createAlbumReader().list(root);
     expect(rows.find(x=>x.filename==='clip.webm')).toMatchObject({kind:'video',duration:2,width:64,height:32,corrupted:false});
     expect(rows.find(x=>x.filename==='broken.mp4')).toMatchObject({corrupted:true});
+    write('clip.txt','movement');
+    write('copy.webm',Buffer.from(target.buffer!));
+    write('copy.txt','movement');
+    write('source/x.png');write('target/x.png');write('captions/x.txt','layout A');
+    write('equal_src.png');write('equal_tgt.png');write('equal.txt','layout B');
+    const different=new PNG({width:2,height:2});
+    different.data.fill(255);
+    write('unique_src.png');write('unique_tgt.png',PNG.sync.write(different));write('unique.txt','layout C');
+    write('lonely_src.png');write('lonely_src.txt','incomplete');
+    write('broken.txt','metadata test');
+
+    const routes=new Map<string,PluginRouteDefinition>();
+    let provider:DatasetStudioProvider|undefined;
+    const ctx={appDataRoot:home,settings:{get:(_key:string,fallback:unknown)=>fallback},
+      subscriptions:[],registry:{listResourceRefs:async()=>[],registerDatasetProvider:(p:DatasetStudioProvider)=>{provider=p;}},
+      registerRoute:(r:PluginRouteDefinition)=>routes.set(r.method+' '+r.path,r),
+      registerDiagnostic:()=>{}} as unknown as PluginContext;
+    await plugin.activate(ctx);
+    try{
+      const signal=new AbortController().signal;
+      const req={method:'GET',path:'',query:{},params:{id:'相册',name:'相册'},body:{},headers:{},signal};
+      const report=await provider!.getDatasetHealth('相册');
+      const current=await routes.get('GET /datasets/:id/health')!.handler(req);
+      const legacy=await routes.get('GET /:name/health')!.handler(req);
+      expect(current.body).toMatchObject(report!);
+      expect(legacy.body).toMatchObject(report!);
+      expect(report).toMatchObject({total:7,totalImages:7,captionCoverage:1,unpairedFiles:['lonely_src.png'],
+        corruptedFiles:['broken.mp4'],readyForTraining:false,duplicateGroups:[['clip.webm','copy.webm'],['equal_src.png','source/x.png']]});
+      const dedupe=await routes.get('POST /:name/dedupe')!.handler(req);
+      expect(dedupe.body).toMatchObject({totalImages:7,duplicateGroups:report!.duplicateGroups});
+      fs.unlinkSync(path.join(root,'broken.mp4'));
+      fs.unlinkSync(path.join(root,'lonely_src.png'));
+      expect(await provider!.getDatasetHealth('相册')).toMatchObject({total:5,captionCoverage:1,readyForTraining:true});
+    }finally{
+      for(const sub of ctx.subscriptions)await sub.dispose();
+    }
   });
   it('rechecks resource references, a stale caption and stopped providers',async()=>{
     let busy=true;

@@ -7,10 +7,10 @@ import {
   histL1,
   rgbMad,
 } from './imageFingerprint.js';
-import { inspectImageFile, type ImageFormat, type ImageHeaderResult } from './imageHeader.js';
-import { readSafeCaptionFile, walkDatasetFiles, type WalkedImageFile } from './utils.js';
+import type { ImageFormat } from './imageHeader.js';
+import { albumReader, type AlbumMedia } from './albumIndex.js';
+import { mediaFile } from './albumPaths.js';
 
-const HASH_CHUNK_BYTES = 64 * 1024;
 const NEAR_READ_MAX_BYTES = 16 * 1024 * 1024;
 const MAX_BUCKET_PAIRWISE = 400;
 const PNG_RGB_MAD_THRESHOLD = 5.0;
@@ -38,19 +38,13 @@ export interface DatasetDedupeReport {
   reclaimableBytes: number;
 }
 
-export interface PreScannedImageForDedupe {
-  file: WalkedImageFile;
-  header: ImageHeaderResult;
-  hasCaption: boolean;
-}
-
-export interface DedupeOptions {
+interface DedupeOptions {
   includeNear?: boolean;
-  preScanned?: PreScannedImageForDedupe[];
+  entries?: AlbumMedia[];
 }
 
 interface RepFeatures {
-  file: WalkedImageFile;
+  file: { fullPath: string; size: number };
   format: ImageFormat;
   pngRgbFp: Uint8Array | null;
   jpegScanHash: string | null;
@@ -58,27 +52,19 @@ interface RepFeatures {
   loaded: boolean;
 }
 
-export function computeFileSha256(filePath: string): string {
+export async function computeFileSha256(filePath: string): Promise<string> {
   const hash = crypto.createHash('sha256');
-  let fd: number | null = null;
-  try {
-    fd = fs.openSync(filePath, 'r');
-    const chunk = Buffer.allocUnsafe(HASH_CHUNK_BYTES);
-    for (;;) {
-      const n = fs.readSync(fd, chunk, 0, HASH_CHUNK_BYTES, null);
-      if (n <= 0) break;
-      hash.update(n === HASH_CHUNK_BYTES ? chunk : chunk.subarray(0, n));
-    }
-    return hash.digest('hex');
-  } finally {
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // ignore
-      }
-    }
-  }
+  for await (const chunk of fs.createReadStream(filePath)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+function componentFeatures(dir: string, entry: AlbumMedia): RepFeatures[] {
+  const keys = entry.peer ? [entry.filename, entry.peer] : [entry.filename];
+  return entry.components.map((header, i) => {
+    const fullPath = mediaFile(dir, keys[i]!);
+    return { file: { fullPath, size: fs.statSync(fullPath).size }, format: header.format,
+      pngRgbFp: null, jpegScanHash: null, byteHist: null, loaded: false };
+  });
 }
 
 function loadRepFeatures(rep: RepFeatures): void {
@@ -129,30 +115,23 @@ function ufUnion(parent: number[], a: number, b: number): void {
   if (ra !== rb) parent[rb] = ra;
 }
 
-export function analyzeDatasetDuplicates(dirPath: string, opts: DedupeOptions = {}): DatasetDedupeReport {
-  const includeNear = opts.includeNear !== false;
-  const scanned: PreScannedImageForDedupe[] =
-    opts.preScanned ??
-    walkDatasetFiles(dirPath).images.map((file) => {
-      const header = inspectImageFile(file.fullPath);
-      const cap = readSafeCaptionFile(dirPath, file.fullPath);
-      return { file, header, hasCaption: cap.exists && cap.content.trim().length > 0 };
-    });
-
-  const byFile = new Map<string, PreScannedImageForDedupe>();
-  const shaClusters = new Map<string, PreScannedImageForDedupe[]>();
+export async function analyzeDatasetDuplicates(dirPath: string, opts: DedupeOptions = {}): Promise<DatasetDedupeReport> {
+  const scanned = opts.entries ?? (await albumReader.snapshot(dirPath)).items;
+  const byFile = new Map(scanned.map(item => [item.filename, item]));
+  const shaClusters = new Map<string, AlbumMedia[]>();
   for (const item of scanned) {
-    byFile.set(item.file.filename, item);
-    if (item.file.size <= 0) continue;
-    let sha: string;
+    if (item.size <= 0 || item.unpaired) continue;
+    const keys = item.peer ? [item.filename, item.peer] : [item.filename];
     try {
-      sha = computeFileSha256(item.file.fullPath);
+      const parts: string[] = [];
+      for (const key of keys) parts.push(await computeFileSha256(mediaFile(dirPath, key)));
+      const identity = [item.kind, ...parts].join(':');
+      const list = shaClusters.get(identity) ?? [];
+      list.push(item);
+      shaClusters.set(identity, list);
     } catch {
-      continue;
+      // The file was unreadable or removed while comparing; it cannot be proposed for removal.
     }
-    const list = shaClusters.get(sha);
-    if (list) list.push(item);
-    else shaClusters.set(sha, [item]);
   }
 
   const shaKeys = Array.from(shaClusters.keys()).sort();
@@ -160,29 +139,25 @@ export function analyzeDatasetDuplicates(dirPath: string, opts: DedupeOptions = 
   for (const sha of shaKeys) {
     const members = shaClusters.get(sha) ?? [];
     if (members.length >= 2) {
-      exactGroups.push(members.map((m) => m.file.filename).sort((a, b) => a.localeCompare(b)));
+      exactGroups.push(members.map((m) => m.filename).sort((a, b) => a.localeCompare(b)));
     }
   }
   exactGroups.sort((a, b) => (a[0] ?? '').localeCompare(b[0] ?? ''));
 
   const parent = Array.from({ length: shaKeys.length }, (_, i) => i);
-  if (includeNear) {
-    const buckets = new Map<string, { idx: number; rep: RepFeatures }[]>();
+  if (opts.includeNear !== false) {
+    const buckets = new Map<string, { idx: number; reps: RepFeatures[] }[]>();
     for (let idx = 0; idx < shaKeys.length; idx++) {
-      const first = (shaClusters.get(shaKeys[idx] ?? '') ?? [])[0];
-      if (!first || !first.header.ok || first.header.width === null || first.header.height === null) continue;
-      const key = `${first.header.format}:${first.header.width}x${first.header.height}`;
-      const rep: RepFeatures = {
-        file: first.file,
-        format: first.header.format,
-        pngRgbFp: null,
-        jpegScanHash: null,
-        byteHist: null,
-        loaded: false,
-      };
-      const list = buckets.get(key);
-      if (list) list.push({ idx, rep });
-      else buckets.set(key, [{ idx, rep }]);
+      const first = shaClusters.get(shaKeys[idx]!)?.[0];
+      if (!first || first.corrupted || first.kind === 'video') continue;
+      try {
+        const key = [first.kind, ...first.components.map(h => `${h.format}:${h.width}x${h.height}`)].join('/');
+        const group = buckets.get(key) ?? [];
+        group.push({ idx, reps: componentFeatures(dirPath, first) });
+        buckets.set(key, group);
+      } catch {
+        // A disappearing component cannot be compared.
+      }
     }
     for (const bucket of buckets.values()) {
       if (bucket.length < 2) continue;
@@ -193,7 +168,9 @@ export function analyzeDatasetDuplicates(dirPath: string, opts: DedupeOptions = 
         for (let j = i + 1; j < limit; j++) {
           const right = bucket[j];
           if (!right || ufFind(parent, left.idx) === ufFind(parent, right.idx)) continue;
-          if (areNearDuplicates(left.rep, right.rep)) ufUnion(parent, left.idx, right.idx);
+          if (left.reps.every((rep, at) => areNearDuplicates(rep, right.reps[at]!))) {
+            ufUnion(parent, left.idx, right.idx);
+          }
         }
       }
     }
@@ -205,7 +182,7 @@ export function analyzeDatasetDuplicates(dirPath: string, opts: DedupeOptions = 
     const members = shaClusters.get(shaKeys[idx] ?? '') ?? [];
     const comp = components.get(root) ?? { shaCount: 0, files: [] };
     comp.shaCount += 1;
-    for (const m of members) comp.files.push(m.file.filename);
+    for (const m of members) comp.files.push(m.filename);
     components.set(root, comp);
   }
 
@@ -227,20 +204,20 @@ export function analyzeDatasetDuplicates(dirPath: string, opts: DedupeOptions = 
     const sortedForKeep = [...g.files].sort((a, b) => {
       const ia = byFile.get(a);
       const ib = byFile.get(b);
-      const capDiff = Number(Boolean(ib?.hasCaption)) - Number(Boolean(ia?.hasCaption));
+      const capDiff = Number((ib?.captionStatus === 'ok')) - Number((ia?.captionStatus === 'ok'));
       if (capDiff !== 0) return capDiff;
-      const sizeDiff = (ib?.file.size ?? 0) - (ia?.file.size ?? 0);
+      const sizeDiff = (ib?.size ?? 0) - (ia?.size ?? 0);
       return sizeDiff !== 0 ? sizeDiff : a.localeCompare(b);
     });
     const keepSuggestion = sortedForKeep[0] ?? g.files[0] ?? '';
     const removableFiles = g.files.filter((f) => f !== keepSuggestion);
-    const wastedBytes = removableFiles.reduce((sum, f) => sum + (byFile.get(f)?.file.size ?? 0), 0);
+    const wastedBytes = removableFiles.reduce((sum, f) => sum + (byFile.get(f)?.size ?? 0), 0);
     duplicateFileCount += removableFiles.length;
     reclaimableBytes += wastedBytes;
     return {
       id: `${g.kind}-${i + 1}`,
       kind: g.kind,
-      reason: g.kind === 'exact' ? 'SHA-256 完全一致' : '同尺寸像素/内容高度近似',
+      reason: g.kind === 'exact' ? 'SHA-256 完全一致' : '对应素材的尺寸与像素内容近似',
       files: g.files,
       keepSuggestion,
       removableFiles,
