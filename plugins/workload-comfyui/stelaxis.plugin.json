@@ -1,7 +1,7 @@
 {
   "id": "stelaxis.workload-comfyui",
   "name": "ComfyUI",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "apiVersion": "3",
   "category": "workload",
   "description": "云端 ComfyUI 一键启动、端口转发、环境预设与本地只读工作流/LoRA 热同步",

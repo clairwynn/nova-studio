@@ -50,6 +50,7 @@ mod native {
         Foundation::*,
         Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
+        UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
         UI::WindowsAndMessaging::*,
     };
 

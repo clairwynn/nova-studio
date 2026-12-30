@@ -7,7 +7,7 @@
 <p>插件化 Windows x64 云端 AI 算力、模型训练与 ComfyUI 桌面工作台</p>
 
 <p>
-  <a href="https://github.com/clairwynn/stelaxis/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/release-v3.0.0-3B82F6" alt="Release v3.0.0"></a>
+  <a href="https://github.com/clairwynn/stelaxis/releases/tag/v3.1.0"><img src="https://img.shields.io/badge/release-v3.1.0-3B82F6" alt="Release v3.1.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0F172A" alt="Windows x64">
   <img src="https://img.shields.io/badge/plugins-9%20official%20(API%20v3)-0EA5E9" alt="9 Official Plugins">
   <img src="https://img.shields.io/badge/license-MIT-10B981" alt="MIT License">
@@ -27,16 +27,16 @@
 
 Stelaxis 是基于 **Tauri 2 + Node.js 24 + React** 的微内核桌面工作台。核心负责插件生命周期、SQLite 本地存储、能力注册表与单条 SSE 事件通道；全部业务功能由 9 个可独立启停的 `stelaxis.*` 官方插件实现。
 
-当前发行版为 **3.0.0 未签名桌面包**，内置 Node.js `24.21.0` Windows x64、网页前端、9 个官方插件、Python 训练内核源码与 3 组内置模型包。权重文件、第三方服务账号与远端训练环境需另备；本机离线检查文件需 Python `3.10+`。
+当前发行版为 **3.1.0 未签名桌面包**，内置 Node.js `24.21.0` Windows x64、网页前端、9 个官方插件、Python 训练内核源码与 3 组内置模型包。权重文件、第三方服务账号与远端训练环境需另备；本机离线检查文件需 Python `3.10+`。
 
 ## 下载与校验
 
-- 前往 [Releases](https://github.com/clairwynn/stelaxis/releases/tag/v3.0.0) 获取 `Stelaxis_3.0.0_x64-setup.exe` 与配套 `SHA256SUMS.txt`。
+- 前往 [Releases](https://github.com/clairwynn/stelaxis/releases/tag/v3.1.0) 获取 `Stelaxis_3.1.0_x64-setup.exe` 与配套 `SHA256SUMS.txt`。
 - 运行前提：Windows 10/11 x64（系统已安装 WebView2 Runtime）。
 - 完整性核对（PowerShell）：
 
 ```powershell
-Get-FileHash .\Stelaxis_3.0.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Stelaxis_3.1.0_x64-setup.exe -Algorithm SHA256
 ```
 
 > 本安装包未进行代码签名。真实权重、WSL2、云端账号、GPU 加速及安装后的 Windows 实机行为需独立验收。

@@ -1,7 +1,7 @@
 {
   "id": "stelaxis.storage-cloud",
   "name": "模型与存储",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "apiVersion": "3",
   "category": "storage",
   "description": "管理模型来源、传输与本机缓存",

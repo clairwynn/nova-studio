@@ -38,7 +38,7 @@ describe('P20 local runtime ownership', () => {
         ctx.publishControlToken(18765);
         const health = await ctx.app.inject({ url: '/api/core/health', headers: { host } });
         expect(health.statusCode).toBe(200);
-        expect(health.json()).toMatchObject({ ok: true, product: 'Stelaxis', version: '3.0.0', instance: ctx.instance });
+        expect(health.json()).toMatchObject({ ok: true, product: 'Stelaxis', version: '3.1.0', instance: ctx.instance });
         expect(ctx.instance).toEqual({ protocol: 1, pid: process.pid, launchId: expect.stringMatching(/^[0-9a-f]{32}$/) });
         expect(health.payload).not.toContain(ctx.controlToken);
         const published = JSON.parse(fs.readFileSync(ctx.controlTokenFile, 'utf8'));
