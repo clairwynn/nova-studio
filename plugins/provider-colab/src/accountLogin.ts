@@ -8,6 +8,7 @@ import { shellQuote, stripAnsi, winPathToWsl } from './wslTransport.js';
 /** The child process and login state live here. The store owns all saved identities and the shared slot lock. */
 export class AccountLogin {
   private oauthProc: ChildProcess | null = null;
+  private expectedEmail?: string;
   private oauthInProgress = false;
   private oauthState: PendingOAuthState | null = null;
   private oauthDonePromise: Promise<{ ok: boolean; error?: string }> | null = null;
@@ -21,6 +22,7 @@ export class AccountLogin {
   dispose(): void {
     if (this.oauthProc) {
       try {
+        this.oauthProc.stdin?.end();
         this.oauthProc.kill();
       } catch {
         // ignore
@@ -40,7 +42,7 @@ export class AccountLogin {
 
   async startOAuthLogin(
     onCloseTunnels: () => Promise<void>,
-    opts?: { forceReplaceUnadopted?: boolean },
+    opts?: { forceReplaceUnadopted?: boolean; expectedEmail?: string },
   ): Promise<PendingOAuthState> {
     if (this.oauthProc && this.oauthState) {
       return this.getPendingOAuth()!;
@@ -49,6 +51,7 @@ export class AccountLogin {
       if (this.oauthProc && this.oauthState) {
         return this.getPendingOAuth()!;
       }
+      this.expectedEmail = opts?.expectedEmail;
       this.oauthInProgress = true;
       try {
         await onCloseTunnels();
@@ -116,41 +119,45 @@ exec "$STELAXIS_PY" -u ${shellQuote(helperWsl)} oauth-login`;
           }
         }, 30_000);
 
-        // Keep draining stdout/stderr for the ENTIRE child lifetime so buffers never stall and post-submit errors are captured
-        const onChunk = (buf: Buffer) => {
-          const text = stripAnsi(buf.toString('utf8'));
-          combined = (combined + text).slice(-32_768);
-          for (const rawLine of combined.split(/\r?\n/)) {
-            const line = rawLine.trim();
-            if (!authUrlResolved && line.startsWith('__STELAXIS_AUTH_URL__ ')) {
-              const url = line.slice('__STELAXIS_AUTH_URL__ '.length).trim();
-              if (url.startsWith('https://accounts.google.com/')) {
-                authUrlResolved = true;
-                clearTimeout(urlTimer);
-                resolveUrl?.(url);
-              }
-            }
-            if (line.startsWith('__STELAXIS_RESULT__ ')) {
-              try {
-                const parsed = JSON.parse(line.slice('__STELAXIS_RESULT__ '.length).trim()) as {
-                  ok?: boolean;
-                  error?: { detail?: string };
-                };
-                if (!parsed.ok && parsed.error?.detail) {
-                  resultError = parsed.error.detail;
-                }
-              } catch {
-                // ignore
-              }
+        const buffers = { stdout: '', stderr: '' };
+        const parseLine = (rawLine: string) => {
+          const line = rawLine.trim();
+          if (!line) return;
+          if (!authUrlResolved && line.startsWith('__STELAXIS_AUTH_URL__ ')) {
+            const url = line.slice('__STELAXIS_AUTH_URL__ '.length).trim();
+            if (url.startsWith('https://accounts.google.com/')) {
+              authUrlResolved = true;
+              clearTimeout(urlTimer);
+              resolveUrl?.(url);
             }
           }
+          if (line.startsWith('__STELAXIS_RESULT__ ')) {
+            try {
+              const parsed = JSON.parse(line.slice('__STELAXIS_RESULT__ '.length)) as { ok?: boolean; error?: { detail?: string } };
+              if (!parsed.ok && parsed.error?.detail) resultError = parsed.error.detail;
+            } catch { /* Ignore unrelated CLI output. */ }
+          }
         };
-        child.stdout?.on('data', onChunk);
-        child.stderr?.on('data', onChunk);
+        const onChunk = (channel: keyof typeof buffers, buf: Buffer) => {
+          const text = stripAnsi(buf.toString('utf8'));
+          combined = (combined + text).slice(-2_048);
+          const lines = (buffers[channel] + text).split(/\r?\n/);
+          buffers[channel] = (lines.pop() ?? '').slice(-32_768);
+          for (const rawLine of lines) parseLine(rawLine);
+        };
+        child.stdout?.on('data', (buf: Buffer) => onChunk('stdout', buf));
+        child.stderr?.on('data', (buf: Buffer) => onChunk('stderr', buf));
 
         this.oauthDonePromise = new Promise((resolve) => {
+          let completed = false;
           const finishDone = (ok: boolean, error?: string) => {
+            if (completed) return;
+            completed = true;
             clearTimeout(urlTimer);
+            parseLine(buffers.stdout);
+            parseLine(buffers.stderr);
+            buffers.stdout = '';
+            buffers.stderr = '';
             if (!authUrlResolved) {
               rejectUrl?.(new Error(error || resultError || `colab 登录进程提前退出：${combined.slice(-240)}`));
             }
@@ -164,7 +171,7 @@ exec "$STELAXIS_PY" -u ${shellQuote(helperWsl)} oauth-login`;
             resolve({ ok, error: error || resultError || undefined });
           };
           child.once('error', (err) => finishDone(false, err.message));
-          child.once('exit', (code) =>
+          child.once('close', (code) =>
             finishDone(code === 0, code === 0 ? undefined : resultError || combined.slice(-260)),
           );
         });
@@ -199,6 +206,7 @@ exec "$STELAXIS_PY" -u ${shellQuote(helperWsl)} oauth-login`;
       this.oauthState = { phase: 'verifying', authUrl: this.oauthState?.authUrl ?? null };
       const proc = this.oauthProc;
       const donePromise = this.oauthDonePromise;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         if (proc.stdin && !proc.stdin.destroyed && proc.stdin.writable) {
           proc.stdin.write(`${trimmed}\n`);
@@ -206,8 +214,9 @@ exec "$STELAXIS_PY" -u ${shellQuote(helperWsl)} oauth-login`;
         const done = await Promise.race([
           donePromise,
           new Promise<{ ok: boolean; error?: string }>((resolve) =>
-            setTimeout(() => {
+            timer = setTimeout(() => {
               try {
+                proc.stdin?.end();
                 proc.kill();
               } catch {
                 // ignore
@@ -217,7 +226,6 @@ exec "$STELAXIS_PY" -u ${shellQuote(helperWsl)} oauth-login`;
           ),
         ]);
         if (!done.ok) {
-          await this.host.callHelper('rollback-add', []).catch(() => {});
           this.oauthState = { phase: 'failed', authUrl: null, error: done.error || '授权码验证失败' };
           throw new Error(done.error || 'Google 授权码验证失败，已自动回滚原账号');
         }
@@ -225,15 +233,23 @@ exec "$STELAXIS_PY" -u ${shellQuote(helperWsl)} oauth-login`;
         const tempId = `a${crypto.randomBytes(5).toString('hex')}`;
         const fin = await this.host.callHelper<{ email?: string }>('finish-add', [tempId]);
         if (!fin.ok || !fin.data?.email) {
-          await this.host.callHelper('rollback-add', []).catch(() => {});
           this.oauthState = { phase: 'failed', authUrl: null, error: fin.error?.detail || '验证新登录凭据失败' };
           throw new Error(fin.error?.detail || '验证新登录凭据失败');
         }
 
+        if (this.expectedEmail && this.expectedEmail.toLowerCase() !== fin.data.email.toLowerCase()) {
+          throw new Error('授权的账号与选择的账号不一致');
+        }
         const verified = await this.remember(tempId, fin.data.email, 'login');
         this.oauthState = null;
         return verified;
+      } catch (error) {
+        await this.host.callHelper('rollback-add', []).catch(() => {});
+        this.oauthState = { phase: 'failed', authUrl: null, error: error instanceof Error ? error.message : String(error) };
+        throw error;
       } finally {
+        clearTimeout(timer);
+        this.expectedEmail = undefined;
         this.oauthInProgress = false;
         this.oauthDonePromise = null;
       }
@@ -243,6 +259,7 @@ exec "$STELAXIS_PY" -u ${shellQuote(helperWsl)} oauth-login`;
   private async cancelOAuthLoginInternal(): Promise<void> {
     if (this.oauthProc) {
       try {
+        this.oauthProc.stdin?.end();
         this.oauthProc.kill();
       } catch {
         // ignore

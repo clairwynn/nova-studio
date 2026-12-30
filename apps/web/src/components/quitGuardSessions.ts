@@ -38,7 +38,11 @@ const exactString = (value: unknown): value is string =>
 export function getQuitSessionProtection(session: ComputeSession): string | null {
   const hardware = `${session.hardware ?? ''} ${session.gpuName ?? ''}`;
   if (/(?:^|[^a-z0-9])(?:g4|rtx[\s_-]*pro[\s_-]*6000)(?:$|[^a-z0-9])/i.test(hardware)) return 'G4 保持连接';
-  if (session.unmanaged || session.reused) return '会话将保留';
+  if (session.unmanaged || session.reused || session.releaseHold === 'reused') return '会话将保留';
+  if (session.releaseHold === 'paused') return '训练已暂停，保留会话';
+  if (session.releaseHold === 'unarchived') return '训练产物尚未归档';
+  if (session.releaseHold === 'pending') return '会话身份待核实';
+  if (session.lockOwner || session.releaseHold) return '任务正在使用此会话';
   const validStart = exactString(session.startedAt)
     && /^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/i.test(session.startedAt)
     && Number.isFinite(Date.parse(session.startedAt));

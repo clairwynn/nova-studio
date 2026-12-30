@@ -1,11 +1,11 @@
-import React, {useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import { Button, Card, CardContent, CardHeader, CardTitle, Skeleton, StatusDot } from '@stelaxis/ui';
-import { apiFetch } from '../lib/api.js';
+import { ApiError, apiFetch } from '../lib/api.js';
 import { resolveSidebarGroups, type PluginsApiResponse } from '../lib/hostDiscovery.js';
 import { getApiBase, openExternalUrl } from '../lib/desktopBridge.js';
-import { ReleaseCheck } from './ReleaseCheck.js';
+const ReleaseCheck = React.lazy(() => import('./ReleaseCheck.js').then(({ ReleaseCheck }) => ({ default: ReleaseCheck })));
 
 type Environment = {
   version:string; node:string; dataWritable:boolean; freeBytes:number|null;
@@ -18,9 +18,20 @@ async function saveArchive() {
   const response=await fetch(getApiBase()+api+'/diagnostics',{
     method:'POST',headers:{'Content-Type':'application/json'},body:'{}',signal:AbortSignal.timeout(30_000),
   });
-  if (!response.ok||!response.headers.get('content-type')?.startsWith('application/zip')) throw new Error('没有收到诊断包');
+  if (!response.ok) {
+    const body: unknown = await response.json().catch(() => undefined);
+    const problem = body && typeof body === 'object' ? body as { message?: unknown; error?: unknown } : undefined;
+    const nested = problem?.error && typeof problem.error === 'object' && 'message' in problem.error
+      ? problem.error.message : undefined;
+    const detail = [problem?.message, problem?.error, nested]
+      .find((value): value is string => typeof value === 'string' && Boolean(value.trim()));
+    throw new ApiError(detail?.trim() || `导出失败（HTTP ${response.status}）`, response.status);
+  }
+  if (!response.headers.get('content-type')?.startsWith('application/zip')) {
+    throw new ApiError('没有收到诊断包', response.status);
+  }
   const blob=await response.blob();
-  if (!blob.size) throw new Error('诊断包为空');
+  if (!blob.size) throw new ApiError('诊断包为空', response.status);
   const href=URL.createObjectURL(blob);
   const anchor=document.createElement('a');
   anchor.href=href;
@@ -54,6 +65,13 @@ export default function LocalPanel({compact=false,plugins=[],navigation}:PanelPr
   const [exporting,busy]=useState(false);
   const [notice,notify]=useState('');
   const env=query.data;
+  const details = useRef<HTMLDetailsElement>(null);
+  const disclosureChosen = useRef(false);
+  useEffect(() => {
+    if (!details.current || !env || disclosureChosen.current) return;
+    disclosureChosen.current = true;
+    details.current.open = !env.dataWritable || env.wsl2 === false || env.colabCli === false;
+  }, [compact, env]);
   const providerNav=env?.providerActive&&env.providerPluginId
     ? resolveSidebarGroups(plugins,navigation).flatMap(group=>group.items)
         .find(item=>item.category==='compute-provider'&&item.pluginId===env.providerPluginId)
@@ -62,9 +80,10 @@ export default function LocalPanel({compact=false,plugins=[],navigation}:PanelPr
     onClick={()=>void query.refetch()}>{query.isError?'重试':'重新检查'}</Button>;
   const contents=env?<Tools env={env} compact={compact}/>:query.isError?
     <span className="text-xs" role="alert">暂时无法确认本机环境</span>:<Skeleton lines={1} label="检查本机环境"/>;
-  if(compact)return <details className="rounded-xl border py-2 px-4" style={{borderColor:'var(--stelaxis-border)'}}
-    open={!!env&&(!env.dataWritable||env.wsl2===false||env.colabCli===false)}>
-    <summary className="cursor-pointer text-xs" style={muted}>本机环境</summary>
+  if(compact)return <details ref={details} className="rounded-xl border py-2 px-4"
+    style={{borderColor:'var(--stelaxis-border)'}} onToggle={() => { disclosureChosen.current = true; }}>
+    <summary className="cursor-pointer text-xs" style={muted}
+      onClick={() => { disclosureChosen.current = true; }}>本机环境</summary>
     <div className="flex justify-between gap-3 flex-wrap mt-3 items-center">
       {contents}
       {query.isError?refresh:<Button size="sm" variant="ghost" onClick={()=>void navigate('/settings')}>查看配置</Button>}
@@ -74,7 +93,7 @@ export default function LocalPanel({compact=false,plugins=[],navigation}:PanelPr
     if(exporting)return;
     busy(true);notify('');
     try { await saveArchive();notify('已请求保存诊断包'); }
-    catch { notify('导出未完成，请检查本机服务'); }
+    catch (error) { notify(error instanceof ApiError ? error.message : '导出未完成，请检查本机服务'); }
     finally { busy(false); }
   };
   return <Card elevated>
@@ -96,10 +115,10 @@ export default function LocalPanel({compact=false,plugins=[],navigation}:PanelPr
       </div>}
       <div className="flex gap-3 flex-wrap items-center">
         <Button size="sm" disabled={exporting} onClick={()=>void download()}>{exporting?'生成中…':'导出诊断包'}</Button>
-        <span className="text-xs flex-1 min-w-40" style={muted}>包含系统版本、环境、插件状态和最近 100 条脱敏事件。不含账号、路径与日志原文。</span>
+        <span className="text-xs flex-1 min-w-40" style={muted}>包含系统环境、插件状态、脱敏事件和可用的日志摘要。</span>
       </div>
       {notice&&<p role="status" className="text-xs" style={muted}>{notice}</p>}
-      <ReleaseCheck/>
+      <React.Suspense fallback={null}><ReleaseCheck /></React.Suspense>
     </CardContent>
   </Card>;
 }

@@ -58,7 +58,7 @@ export async function runExternalTargets(targets: readonly DeliveryTargetId[], e
       else { failed.push({ target, error: 'cloud_drive 子目录未配置' }); continue; }
       try {
         if (!env.manifestSha256) throw new Error('缺少冻结清单摘要，无法归档');
-        externalStage ??= createFrozenArchiveCopy(env.localOutputDir, env.run.id, env.manifestSha256, env.verifiedFiles);
+        externalStage ??= await createFrozenArchiveCopy(env.localOutputDir, env.run.id, env.manifestSha256, env.verifiedFiles);
         const res = await env.storageProvider.archiveArtifacts({
           localArtifactDir: externalStage, runId: env.run.id, jobName: env.jobName, targets: reqTargets,
         });

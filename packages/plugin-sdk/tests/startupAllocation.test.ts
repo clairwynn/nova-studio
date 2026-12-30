@@ -6,11 +6,12 @@ const session: ComputeSession = {
   hardware: 'L4', status: 'running', reused: false,
 };
 
-async function attempt(patch: Partial<ComputeSession> = {}, locked = false, reuse = false, fresh = true) {
+async function attempt(patch: Partial<ComputeSession> = {}, locked = false, reuse = false, fresh = true, pending = false) {
   const release = vi.fn(), releaseConfirmedSession = vi.fn(async () => {});
   const ctx = {runs: { appendLog: vi.fn(), getSessionLockOwner: () => locked ? { ownerRunId: 'other' } : null },
     events: {emit: vi.fn()}} as unknown as PluginContext;
   const provider = {id:'local', release, releaseConfirmedSession, getOverview: async () => ({
+    pendingAllocations: pending ? [{ accountId: session.accountId, sessionName: session.name, endpoint: null }] : [],
     connected:true, canMutate:true, sessionsFresh:fresh, activeAccountId:'owner', sessions:[{...session,...patch}],
   })} as unknown as ComputeProvider;
   const ok = await rollbackStartup(ctx, {provider, session, runId:'r', accountId:'owner', hardware:'L4', requestedReuse:reuse});
@@ -29,4 +30,5 @@ it('rolls back a confirmed fresh session only and never falls back to release by
   expect(await attempt({}, true)).toBe(false);
   expect(await attempt({}, false, true)).toBe(false);
   expect(await attempt({}, false, false, false)).toBe(false);
+  expect(await attempt({}, false, false, true, true)).toBe(false);
 });

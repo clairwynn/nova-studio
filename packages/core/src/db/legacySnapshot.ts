@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import fileIO from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -88,26 +89,61 @@ function checkWalLayout(file: string): void {
   }
 }
 
-export function withLegacySnapshot<T>(source: string, consume: (snapshot: SourceDatabase) => T): T {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-history-'));
-  const copy = path.join(scratch, 'snapshot.db');
-  try {
-    copySnapshot(source, copy);
+export class LegacySchemaError extends Error {}
+
+function readSnapshot<T>(copy: string, consume: (snapshot: SourceDatabase) => T): T {
     const db = new DatabaseSync(copy, { readOnly: true, allowExtension: false });
     try {
       db.exec('PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY;');
       const tables = db.prepare(
         "SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' AND name IN ('runs', 'run_events')",
       ).all();
-      if (tables.length !== 2 || db.prepare('PRAGMA quick_check(1)').get()?.quick_check !== 'ok') {
-        throw new Error('旧版历史记录不可用');
+      if (tables.length !== 2) throw new LegacySchemaError('旧版历史记录版本不受支持');
+      if (db.prepare('PRAGMA quick_check(1)').get()?.quick_check !== 'ok') throw new Error('旧版历史记录不可用');
+      try { return consume(db); }
+      catch (error) {
+        if (error instanceof Error && /no such (?:table|column)/i.test(error.message)) {
+          throw new LegacySchemaError('旧版历史记录版本不受支持', { cause: error });
+        }
+        throw error;
       }
-      return consume(db);
     } finally {
       db.close();
     }
+}
+
+export function withLegacySnapshot<T>(source: string, consume: (snapshot: SourceDatabase) => T): T {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-history-'));
+  const copy = path.join(scratch, 'snapshot.db');
+  try {
+    copySnapshot(source, copy);
+    return readSnapshot(copy, consume);
   } finally {
-    for (const suffix of suffixes) fs.rmSync(copy + suffix, { force: true });
-    fs.rmdirSync(scratch);
+    try { fs.rmSync(scratch, { recursive: true, force: true }); }
+    catch { console.warn('[legacy-history] temporary snapshot cleanup failed'); }
+  }
+}
+
+export async function withLegacySnapshotAsync<T>(source: string, consume: (snapshot: SourceDatabase) => T): Promise<T> {
+  const scratch = await fileIO.mkdtemp(path.join(os.tmpdir(), 'stelaxis-history-'));
+  const copy = path.join(scratch, 'snapshot.db');
+  try {
+    assertStableSource(source);
+    const before = snapshotFiles.map(suffix => fileStamp(source + suffix));
+    if (!before[0]) throw new Error('未找到旧库');
+    for (const [index, suffix] of snapshotFiles.entries()) {
+      if (!before[index]) continue;
+      await fileIO.copyFile(source + suffix, copy + suffix, fs.constants.COPYFILE_EXCL);
+      await fileIO.chmod(copy + suffix, 0o600);
+    }
+    if (snapshotFiles.some((suffix, index) => before[index] !== fileStamp(source + suffix))) {
+      throw new Error('旧库正在变化');
+    }
+    assertStableSource(source);
+    if (before[1]) checkWalLayout(copy + '-wal');
+    return readSnapshot(copy, consume);
+  } finally {
+    try { await fileIO.rm(scratch, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 }); }
+    catch { console.warn('[legacy-history] temporary snapshot cleanup failed'); }
   }
 }

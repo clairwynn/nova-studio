@@ -1,3 +1,4 @@
+import { pendingSwitchJournal } from './pendingSwitch.js';
 import type { PluginContext, RunRecord, TrainingWorkloadPort } from '@stelaxis/plugin-sdk';
 import { inspectProviderOverview, type ComputeGateResult } from './computeAccountGate.js';
 import { listAvailableDatasets, validateDatasetAvailability } from './queueSchema.js';
@@ -21,18 +22,28 @@ export {
 
 export type { ComputeGateResult } from './computeAccountGate.js';
 
+export function exceedsCuBudget(total: number, limit: number): boolean {
+  if (!Number.isFinite(total) || !Number.isFinite(limit)) return true;
+  return total - limit > Math.max(Math.abs(total), Math.abs(limit)) * Number.EPSILON;
+}
+
 export function findBudgetExceededReason(
   store: WorkflowQueueStore,
   batchId: string | null,
   settings: WorkflowSettings,
+  proposedCu = 0,
 ): string | null {
   if (!Number.isFinite(settings.maxTotalCuBudget) || settings.maxTotalCuBudget < 0) {
     return '累计 CU 预算配置不明，禁止盲目发车';
   }
+  if (!Number.isFinite(proposedCu) || proposedCu < 0) return '任务预计 CU 无法核实，禁止发车';
   const state = store.getState();
   const used=state.totalSpentCu+store.heldCu();
   if (used >= settings.maxTotalCuBudget) {
     return `已达累计 CU 预算上限（${used.toFixed(1)} / ${settings.maxTotalCuBudget} CU），已自动暂停剩余队列`;
+  }
+  if (exceedsCuBudget(used + proposedCu, settings.maxTotalCuBudget)) {
+    return '任务预计超出队列剩余预算，已暂停发车';
   }
   if (batchId) {
     const batch = store.getBatch(batchId);
@@ -40,6 +51,9 @@ export function findBudgetExceededReason(
       const spent = store.getBatchSpentCu(batchId)+store.heldCu(batchId);
       if (spent >= batch.maxTotalCuBudget) {
         return `批次「${batch.name}」已达 CU 预算上限（${spent.toFixed(1)} / ${batch.maxTotalCuBudget} CU），已自动暂停剩余队列`;
+      }
+      if (exceedsCuBudget(spent + proposedCu, batch.maxTotalCuBudget)) {
+        return '任务预计超出批次「' + batch.name + '」剩余预算，已暂停发车';
       }
     }
   }
@@ -63,7 +77,7 @@ export async function evaluateComputeGate(
       blockReason: providerId ? `未找到指定的算力提供器：${providerId}` : '未启用算力池插件，禁止盲目发车',
     };
   }
-  return inspectProviderOverview(provider, notifier, item, settings, signal);
+  return inspectProviderOverview(provider, notifier, item, settings, signal, pendingSwitchJournal(ctx.dataDir));
 }
 
 export type DispatchLookupResult =

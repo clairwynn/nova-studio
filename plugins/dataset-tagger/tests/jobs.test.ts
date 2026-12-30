@@ -6,7 +6,7 @@ import os from 'node:os';
 import { createServer, type RequestListener } from 'node:http';
 import { once } from 'node:events';
 import type { DatasetMedia, PluginContext, StelaxisEvent } from '@stelaxis/plugin-sdk';
-import { tagJobs } from '../src/job.js';
+import { composeCaption, tagJobs, truncateCaption } from '../src/job.js';
 import { endpoint } from '../src/settings.js';
 import { publicAddress } from '../src/transport.js';
 
@@ -138,4 +138,42 @@ it('recovers a damaged profile without touching valid backends',()=>{
   expect(config.show('wd14')).toMatchObject({backendId:'wd14',threshold:0.35});
   expect(config.list().find(b=>b.id==='wd14')).toMatchObject({ready:false});
   expect(config.save({backendId:'wd14',threshold:0.63})).toMatchObject({threshold:0.63,hasApiKey:false});
+});
+
+it('prepends triggerPrefix on append without duplication and truncates rewrite at sentence/word boundaries',()=>{
+  expect(composeCaption('iris','old_tag, dress','blue_hair','append')).toBe('iris, old_tag, dress, blue_hair');
+  expect(composeCaption('iris','iris, old_tag','blue_hair','append')).toBe('iris, old_tag, blue_hair');
+  expect(composeCaption('iris','irises, old_tag','blue_hair','append')).toBe('iris, irises, old_tag, blue_hair');
+  expect(truncateCaption('First sentence. Second sentence.',20)).toBe('First sentence.');
+  expect(truncateCaption('第一句很完整。第二句太长会被截掉。',10)).toBe('第一句很完整。');
+  expect(truncateCaption('short words keep intact',12)).toBe('short words');
+  expect(truncateCaption('supercalifragilistic',5)).toBe('super');
+});
+
+it('supports combined and parallel hybrid tagging and tags both sides of a pair',async()=>{
+  let calls=0;
+  const base=await host((req,res)=>{
+    let body='';
+    req.on('data',(c:Buffer)=>{body+=c.toString('utf8');});
+    req.on('end',()=>{
+      calls++;
+      const parsed=JSON.parse(body) as {messages:{content:{type:string}[]}[]};
+      const imageParts=parsed.messages[0]!.content.filter(x=>x.type==='image_url');
+      expect(imageParts).toHaveLength(2);
+      res.end(reply('1girl, solo\nA bright portrait edit.'));
+    });
+  });
+  const {rows,jobs,done,writes}=rig(base);
+  rows.splice(0,rows.length,{
+    filename:'source/p.png',peer:'target/p.png',captionFile:'captions/p.txt',
+    captionStatus:'ok',caption:'existing_tag',revision:'rp',captionEditable:true,kind:'pair',
+    size:10,width:512,height:512,lowRes:false,corrupted:false,transparent:false,
+  });
+  await jobs.start({
+    backendId:'ollama',datasetId:'set',scope:'all',mode:'hybrid',hybridStrategy:'combined',
+    overwriteMode:'append',triggerPrefix:'iris',
+  });
+  await done;
+  expect(calls).toBe(1);
+  expect(writes).toEqual([['source/p.png','iris, existing_tag, 1girl, solo\nA bright portrait edit.']]);
 });

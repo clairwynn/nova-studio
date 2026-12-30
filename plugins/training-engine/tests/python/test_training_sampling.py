@@ -110,6 +110,58 @@ class Sampling(unittest.TestCase):
         self.assertTrue(report.add_validation(1, 0.4))
         self.assertFalse(report.add_validation(0.5, 0.2))
 
+    def test_flowmatch_heun_sampler_and_automagic2_offload(self):
+        from types import SimpleNamespace
+        from stelaxis_train.model_packs.base import BaseModelPack, Components, TrainModules
+        from stelaxis_train.model_packs.conditioning import TextCond
+
+        class ToyPack(BaseModelPack):
+            pack_id = "toy"
+            channels = 16
+            downsample = 8
+
+            def encode_text(self, captions, components):
+                return TextCond(torch.zeros(len(captions), 1, 1))
+
+            def predict(self, latents, times, cond, modules):
+                return torch.full_like(latents, float(2.0 * times.item()))
+
+            def eligible(self, name):
+                return False
+
+        class FakeVae(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.zeros(1))
+                self.config = SimpleNamespace(latents_mean=[0.0] * 16, latents_std=[1.0] * 16)
+                self.seen = []
+
+            def decode(self, raw, return_dict=False):
+                self.seen.append(raw.detach().clone())
+                return (torch.zeros(1, 3, 1, 64, 64),)
+
+        vae = FakeVae()
+        pack = ToyPack()
+        modules = Components(TrainModules(torch.nn.Linear(1, 1), torch.nn.Linear(1, 1)), None, vae, {},
+                             compute_device=torch.device("cpu"), compute_dtype=torch.float32)
+        base_opts = {"steps": 4, "guidanceScale": 1.0, "width": 64, "height": 64, "seed": 7}
+        pack.generate_sample("p", modules, {**base_opts, "sampler": "euler"})
+        pack.generate_sample("p", modules, {**base_opts, "sampler": "flowmatch_euler"})
+        pack.generate_sample("p", modules, {**base_opts, "sampler": "flowmatch"})
+        self.assertTrue(torch.equal(vae.seen[0], vae.seen[1]))
+        self.assertFalse(torch.allclose(vae.seen[0], vae.seen[2]))
+        # Exact integral of 2t from t=1..0 is -1.0; Heun (t>0) is strictly closer than 1st-order Euler.
+        gen = torch.Generator(device="cpu").manual_seed(7)
+        z0 = torch.randn(1, 16, 8, 8, generator=gen, dtype=torch.float32).unsqueeze(2)
+        exact = z0 - 1.0
+        self.assertLess((vae.seen[2] - exact).abs().mean().item(), (vae.seen[0] - exact).abs().mean().item())
+        with self.assertRaisesRegex(ValueError, "Euler|FlowMatch"):
+            pack.generate_sample("p", modules, {**base_opts, "sampler": "unknown"})
+        offload_cfg = config(2)
+        offload_cfg["optimizer"]["type"] = "automagic2"
+        offload_cfg["runtime"]["cpuOffload"] = True
+        self.assertEqual(prepare(offload_cfg, Batches())["optimizer"]["type"], "automagic2")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,46 +1,17 @@
 import fs from 'node:fs';
+import files from 'node:fs/promises';
 import path from 'node:path';
 import { crc32, inflateRawSync } from 'node:zlib';
 import AdmZip from 'adm-zip';
-import { PluginManifestSchema, type PluginManifest } from '@stelaxis/plugin-sdk';
+import type { PluginManifest } from '@stelaxis/plugin-sdk';
+import { validatePluginDir, validatePluginDirAsync } from './pluginValidation.js';
+export { validatePluginDir } from './pluginValidation.js';
+import { extractPluginArchive } from './pluginArchive.js';
 import { assertExternalRelease } from './pluginRelease.js';
 
 const MAX_ZIP_ENTRIES = 2000;
 const MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024; // 100 MiB safety ceiling
 const ZIP_SYMLINK_MODE = 0o120000;
-
-function assertEntryFileExists(dirPath: string, relativeEntry: string, label: string): void {
-  const candidate = path.resolve(dirPath, relativeEntry);
-  if (!fs.existsSync(candidate)) {
-    throw new Error(`插件缺少声明的${label}入口文件：${relativeEntry}`);
-  }
-  const realRoot = fs.realpathSync(dirPath);
-  const realTarget = fs.realpathSync(candidate);
-  const prefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
-  if (!realTarget.toLowerCase().startsWith(prefix.toLowerCase()) || !fs.statSync(realTarget).isFile()) {
-    throw new Error(`插件${label}入口越界或不是有效文件：${relativeEntry}`);
-  }
-}
-
-export function validatePluginDir(dirPath: string): PluginManifest {
-  const manifestPath = path.join(dirPath, 'stelaxis.plugin.json');
-  if (!fs.existsSync(manifestPath)) {
-    throw new Error('目标目录缺少 stelaxis.plugin.json 清单文件');
-  }
-  const raw = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as unknown;
-  const parsed = PluginManifestSchema.safeParse(raw);
-  if (!parsed.success) {
-    const first = parsed.error.issues[0];
-    throw new Error(`插件清单校验失败：${first?.path.join('.') || 'manifest'} ${first?.message || ''}`);
-  }
-  if (parsed.data.entry.server) {
-    assertEntryFileExists(dirPath, parsed.data.entry.server, '后端');
-  }
-  if (parsed.data.entry.client) {
-    assertEntryFileExists(dirPath, parsed.data.entry.client, '前端');
-  }
-  return parsed.data;
-}
 
 function assertExternalPluginIdAllowed(manifestId: string, builtinIds?: ReadonlySet<string>): void {
   if (builtinIds?.has(manifestId)) {
@@ -72,7 +43,7 @@ export interface StagedUserPlugin {
   manifest: PluginManifest;
   stagedDir: string;
   installDir: string;
-  dispose(): void;
+  dispose(): void | Promise<void>;
 }
 
 function makeStaging(root: string, prefix: string): string {
@@ -204,6 +175,68 @@ export function stagePluginFromZip(
     fs.rmSync(stagingDir, { recursive: true, force: true });
     throw err;
   }
+}
+
+async function asyncStage(
+  userPluginsRoot: string, prefix: string, fill: (directory: string) => Promise<PluginManifest | undefined>,
+  builtinIds?: ReadonlySet<string>,
+): Promise<StagedUserPlugin> {
+  await files.mkdir(userPluginsRoot, { recursive: true });
+  const directory = await files.mkdtemp(path.join(await files.realpath(userPluginsRoot), prefix));
+  const dispose = () => files.rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 });
+  try {
+    const previousManifest = await fill(directory);
+    const children = await files.readdir(directory, { withFileTypes: true });
+    const nested = !previousManifest && children.length === 1 && children[0]?.isDirectory();
+    const root = nested ? path.join(directory, children[0]!.name) : directory;
+    await checkFolder(root);
+    const manifest = await validatePluginDirAsync(root);
+    if (previousManifest && JSON.stringify(manifest) !== JSON.stringify(previousManifest)) {
+      throw new Error('插件文件夹在暂存时发生变更');
+    }
+    assertExternalPluginIdAllowed(manifest.id, builtinIds);
+    assertExternalRelease(manifest.version);
+    return { ...buildStagedPlugin(directory, root, manifest), dispose };
+  } catch (error) {
+    await dispose().catch(() => undefined);
+    throw error;
+  }
+}
+
+async function checkFolder(current: string, depth = 0): Promise<void> {
+  if (depth > 20) throw new Error('插件目录层级过深（超过 20 层）');
+  for (const child of await files.readdir(current, { withFileTypes: true })) {
+    const full = path.join(current, child.name);
+    const stat = await files.lstat(full);
+    if (stat.isDirectory()) await checkFolder(full, depth + 1);
+    else if (!stat.isFile()) throw new Error('安全拒绝：插件目录不允许包含符号链接或特殊文件');
+  }
+}
+
+export async function stagePluginFolderAsync(source: string, root: string, builtinIds: ReadonlySet<string>) {
+  const absolute = path.resolve(source);
+  if (!(await files.lstat(absolute).catch(() => undefined))?.isDirectory()) throw new Error('找不到有效的本地插件目录');
+  await checkFolder(absolute);
+  const before = await validatePluginDirAsync(absolute);
+  assertExternalPluginIdAllowed(before.id, builtinIds);
+  assertExternalRelease(before.version);
+  return asyncStage(root, '.folder-stage-', async (directory) => {
+    await files.cp(absolute, directory, { recursive: true, verbatimSymlinks: true });
+    return before;
+  }, builtinIds);
+}
+
+export function stagePluginZipFile(filename: string, root: string, builtinIds: ReadonlySet<string>) {
+  return asyncStage(root, '.zip-stage-', async (directory) => {
+    const paths = new Map<string, ArchivePath>();
+    await extractPluginArchive(filename, (name, isDirectory) => {
+      const segments = archiveSegments(name);
+      if (!segments.length) return;
+      registerArchivePath(paths, segments, isDirectory);
+      return path.join(directory, ...segments);
+    });
+    return undefined;
+  }, builtinIds);
 }
 
 function finishFreshInstallation(staged: StagedUserPlugin): { manifest: PluginManifest; installDir: string } {

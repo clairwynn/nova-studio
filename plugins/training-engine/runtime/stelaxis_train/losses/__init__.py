@@ -18,6 +18,7 @@ class NoisyBatch:
     target: torch.Tensor
     snr: torch.Tensor
     sigma: torch.Tensor
+    schedule: str = "flowmatch"
 
 
 def _expanded(vector: torch.Tensor, latents: torch.Tensor) -> torch.Tensor:
@@ -31,8 +32,6 @@ def _random_noise(clean: torch.Tensor, cfg: dict, generator) -> torch.Tensor:
     offset = cfg.get("noiseOffset", 0)
     if type(offset) not in (int, float) or not math.isfinite(offset):
         raise ValueError("invalid noiseOffset")
-    if offset:
-        noise += offset * rand((*clean.shape[:2], *([1] * (clean.ndim - 2))))
     n = positive_int(cfg.get("multiresNoiseIterations", 0), "multiresNoiseIterations", 0)
     if n:
         if clean.ndim != 4 or n > 16:
@@ -42,8 +41,28 @@ def _random_noise(clean: torch.Tensor, cfg: dict, generator) -> torch.Tensor:
         for i in range(1, n + 1):
             shape = (*clean.shape[:2], max(h >> i, 1), max(w >> i, 1))
             noise += F.interpolate(rand(shape), (h, w), mode="bilinear", align_corners=False) * discount ** i
-        noise /= noise.flatten(1).std(dim=1, correction=0).clamp_min(1e-6)[:, None, None, None]
+        flat = noise.flatten(1)
+        std = flat.std(dim=1, correction=0)
+        rms = flat.square().mean(1).sqrt()
+        divisor = torch.where(std >= 1e-6, std, rms.clamp_min(1e-6))
+        noise /= divisor[:, None, None, None]
+    if offset:
+        noise += offset * rand((*clean.shape[:2], *([1] * (clean.ndim - 2))))
     return noise
+
+
+# These caps operate on the actual per-example multiplier, not on the loss value.
+_MIN_DEBIAS_DENOMINATOR = 0.1
+_MIN_SIGMA = 0.1
+
+
+def _validate_objective(cfg: dict, schedule: str) -> None:
+    if schedule == "flowmatch" and cfg.get("minSnrGamma") is not None:
+        raise ValueError("minSnrGamma requires DDPM epsilon or v-prediction")
+    if schedule == "flowmatch" and cfg.get("debiasedEstimation"):
+        raise ValueError("debiasedEstimation requires DDPM epsilon or v-prediction")
+    if cfg.get("weightingScheme") == "sigma_sqrt" and schedule != "flowmatch":
+        raise ValueError("sigma_sqrt weighting requires flow matching")
 
 
 def add_noise(clean: torch.Tensor, cfg: dict, *, noise: torch.Tensor | None = None,
@@ -54,6 +73,8 @@ def add_noise(clean: torch.Tensor, cfg: dict, *, noise: torch.Tensor | None = No
     if not clean.is_floating_point() or clean.ndim < 2 or not clean.shape[0]:
         raise ValueError("expected non-empty floating point latents")
     device = clean.device
+    kind = cfg.get("noiseScheduler", "flowmatch")
+    _validate_objective(cfg, kind)
     eps = _random_noise(clean, cfg, generator) if noise is None else noise.to(device=device, dtype=torch.float32)
     if eps.shape != clean.shape:
         raise ValueError("noise shape differs from latents")
@@ -66,7 +87,6 @@ def add_noise(clean: torch.Tensor, cfg: dict, *, noise: torch.Tensor | None = No
     if gamma:
         perturbed = eps + gamma * torch.randn(eps.shape, generator=generator, device=device)
     clean32 = clean.float()
-    kind = cfg.get("noiseScheduler", "flowmatch")
     if kind == "flowmatch":
         if cfg.get("zeroTerminalSnr") or cfg.get("vParameterization"):
             raise ValueError("DDPM target options cannot be mixed with flow matching")
@@ -81,26 +101,29 @@ def add_noise(clean: torch.Tensor, cfg: dict, *, noise: torch.Tensor | None = No
                 or not bool((values[1:] <= values[:-1]).all())):
             raise ValueError("invalid cumulative alpha schedule")
         sq = values.sqrt()
+        power = values
         if cfg.get("zeroTerminalSnr"):
             if not bool(sq[0] > sq[-1]):
                 raise ValueError("a constant schedule cannot be rescaled")
             sq = (sq - sq[-1]) * sq[0] / (sq[0] - sq[-1])
+            power = sq.square()
         t = (t * len(sq)).long().clamp_max(len(sq) - 1)
         a = sq[t]
-        sigma = (1 - a.square()).clamp_min(0).sqrt()
+        sigma = (1 - power[t]).clamp_min(0).sqrt()
         v = _expanded(a, clean) * eps - _expanded(sigma, clean) * clean32
         target = v if cfg.get("vParameterization") else eps
     else:
         raise ValueError("unsupported diffusion noise schedule")
     noisy = _expanded(a, clean) * clean32 + _expanded(sigma, clean) * perturbed
     snr = (a / sigma.clamp_min(1e-6)).square()
-    return NoisyBatch(noisy.to(clean.dtype), t, target, snr, sigma)
+    return NoisyBatch(noisy.to(clean.dtype), t, target, snr, sigma, kind)
 
 
 def prediction_loss(prediction: torch.Tensor, batch: NoisyBatch, cfg: dict, *,
                     weights: torch.Tensor | None = None, mask: torch.Tensor | None = None) -> torch.Tensor:
     if prediction.shape != batch.target.shape:
         raise ValueError("prediction and target shapes differ")
+    _validate_objective(cfg, batch.schedule)
     delta = prediction.float() - batch.target.float()
     kind = cfg.get("lossType", "l2")
     if kind in ("l2", "l1"):
@@ -142,7 +165,7 @@ def prediction_loss(prediction: torch.Tensor, batch: NoisyBatch, cfg: dict, *,
         gamma = number(cfg["minSnrGamma"], "minSnrGamma")
         per_sample = per_sample * snr.clamp(max=gamma) / denom
     if cfg.get("debiasedEstimation"):
-        denominator = denom if cfg.get("vParameterization") else denom.clamp(min=1e-5, max=1e3).sqrt()
+        denominator = denom if cfg.get("vParameterization") else denom.clamp_min(_MIN_DEBIAS_DENOMINATOR ** 2).sqrt()
         per_sample = per_sample / denominator
     if cfg.get("scaleVPredLoss"):
         if not cfg.get("vParameterization"):
@@ -152,7 +175,7 @@ def prediction_loss(prediction: torch.Tensor, batch: NoisyBatch, cfg: dict, *,
         per_sample = per_sample * (snr + 1) / snr.clamp_min(1e-3)
     weighting = cfg.get("weightingScheme", "none")
     if weighting == "sigma_sqrt":
-        per_sample = per_sample * batch.sigma.clamp_min(1e-4).pow(-2)
+        per_sample = per_sample * batch.sigma.clamp_min(_MIN_SIGMA).reciprocal().square()
     elif weighting == "cosmap":
         per_sample = per_sample * (2 / math.pi) / (1 - 2 * batch.sigma + 2 * batch.sigma.square())
     elif weighting not in ("none", "mode", "logit_normal"):

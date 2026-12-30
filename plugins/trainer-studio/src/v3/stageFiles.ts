@@ -5,6 +5,9 @@ import type {
 import { shQuote } from '../policy.js';
 import { checkRemoteDiskPreflight } from '../preflightDisk.js';
 import type { ActiveRunControl } from '../monitor.js';
+import { verifyPublishedCloudLayout } from './cloudLayout.js';
+import { cloudInventory, deployCloudModels } from './cloudModels.js';
+import { normalizeModelRoles } from './modelRoles.js';
 import { fromFavorite } from './favorite.js';
 import { mountDriveIfNeeded } from '../trainLaunchHelpers.js';
 import { nativeId, remoteBase, type Job } from './prepare.js';
@@ -31,7 +34,7 @@ export function specification(stage: Stage, probeId: string): TrainJobSpec {
   const { job, remote, id } = stage;
   const { plan, sources, model, resume } = job;
   const primary = sources.find(s => !s.isReg)!;
-  const roles = Object.fromEntries(Object.entries(model?.roots ?? {}).map(
+  const roles = Object.fromEntries(Object.entries(normalizeModelRoles(model?.roots ?? {})).map(
     ([role, relative]) => [role, modelPath(remote.remoteRunDir, relative)]));
   return { runId: id, engineId: nativeId, recipeId: plan.modelPackId, jobName: plan.jobName,
     datasetId: primary.id, datasetName: primary.name, datasetRemotePath: remote.remoteDatasetDir,
@@ -41,7 +44,7 @@ export function specification(stage: Stage, probeId: string): TrainJobSpec {
     cacheTextEmbeddings: plan.cacheTextEmbeddings,
     resumeCheckpointPath: resume && remote.remoteRunDir + (resume.mode === 'resumeStatePath' ? '/resume' : '/resume/init.safetensors'),
     extraConfig: { stelaxisV3: plan.config, stelaxisProofId: job.proofId, stelaxisAssets: roles, __stelaxisSmokeProbeId: probeId,
-      __stelaxisHardware: stage.session.hardware, __stelaxisPrepareEnv: job.prepareEnv },
+      __stelaxisHardware: stage.session.hardware, __stelaxisPrepareEnv: job.prepareEnv, __stelaxisSmokeRequested:job.smoke },
   };
 }
 
@@ -104,10 +107,11 @@ export async function stageInputs(stage: Stage, beforeUpload?: () => Promise<voi
   const run = ctx.runs.getRun(id)!;
   const root = remote.remoteRunDir;
   const assets = transfers(root, job.model);
+  const cloud = job.model ? cloudInventory(job.model,job.pack) : [];
   const resume = job.resume;
   const inputs = resume?.files.map(f => ({ localPath: f.path, sha256: f.sha256, bytes: f.size,
     target: root + '/resume/' + (resume.mode === 'resumeStatePath' ? path.basename(f.path) : 'init.safetensors') })) ?? [];
-  const bytes = [...assets, ...inputs, ...job.sources].reduce((sum, f) => sum + f.bytes, 0);
+  const bytes = [...assets, ...cloud, ...inputs, ...job.sources].reduce((sum, f) => sum + f.bytes, 0);
   const disk = await checkRemoteDiskPreflight({ provider, session, remoteDir: '/content', signal, assets: [{ approxBytes: bytes }] });
   if (!disk.ok || disk.code === 'REMOTE_DISK_CHECK_FAILED') throw new Error(disk.detail);
   await mountDriveIfNeeded({ ctx, run, ctrl, provider, effectiveUseDrive: job.useDrive, driveSubdir: job.driveSubdir }, session, []);
@@ -127,6 +131,8 @@ export async function stageInputs(stage: Stage, beforeUpload?: () => Promise<voi
     ctx.runs.updateRun(id, { metrics: { message: '正在核对模型文件 ' + (i + 1) + ' / ' + assets.length } });
     if (!await fromFavorite(stage, file)) await push(stage, file, job.cache);
   }
+  await deployCloudModels(stage,cloud);
+  if(cloud.length)await verifyPublishedCloudLayout(stage,[...assets,...cloud]);
   for (const file of inputs) await push(stage, file, false);
   signal.throwIfAborted();
 }

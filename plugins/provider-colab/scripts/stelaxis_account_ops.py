@@ -7,7 +7,7 @@ import os
 from stelaxis_account_vault import (
     CLI_HISTORY_DIR, CLI_STATE_PATH, COLAB_SERVICE, COLAB_USER, ENDPOINT_RE, Fail,
     LEGACY_TOKEN_PATH, NO_TOKEN_SENTINEL, PENDING_USER, VAULT_SERVICE, account_user,
-    inspect_token, kr_delete, kr_set, kr_set_verified, match_known, pending_backup,
+    inspect_token, kr_delete, kr_get, kr_set, kr_set_verified, match_known, pending_backup,
     read_account, read_slot, same_identity,
 )
 
@@ -206,18 +206,49 @@ def op_begin_add(args):
     return {"had_token": bool(original)}
 
 
+PENDING_CANDIDATE_USER = "pending-add-candidate"
+
+
 def op_finish_add(args):
     if len(args) != 1:
         raise Fail("invalid_input", "finish-add <id>", field="account")
     user = account_user(args[0])
-    if pending_backup() is None:
-        raise Fail("invalid_input", "no add-account flow is pending", field="state")
+    if pending_backup() is None or read_account(args[0]) is not None:
+        raise Fail("invalid_input", "no valid pending add candidate", field="state")
     raw = read_slot()
     if not raw:
         raise Fail("login_cancelled", "login did not create a credential")
-    email = _save_slot(user, raw)
-    kr_delete(VAULT_SERVICE, PENDING_USER)
-    return {"email": email}
+    kr_set_verified(VAULT_SERVICE, PENDING_CANDIDATE_USER, args[0])
+    return {"email": _save_slot(user, raw)}
+
+
+def op_commit_add(args):
+    if len(args) != 2 or pending_backup() is None:
+        raise Fail("invalid_input", "commit-add <candidate> <account>", field="state")
+    candidate, target = args
+    candidate_user, target_user = account_user(candidate), account_user(target)
+    staged_id = kr_get(VAULT_SERVICE, PENDING_CANDIDATE_USER)
+    raw = read_account(candidate)
+    if staged_id != candidate or not raw or not same_identity(raw, read_slot()):
+        raise Fail("auth_required", "pending login identity changed")
+    previous = read_account(target)
+    if candidate != target and previous is None:
+        raise Fail("account_not_found", "original account not found", field="account")
+    try:
+        if candidate != target:
+            kr_set_verified(VAULT_SERVICE, target_user, raw)
+        kr_delete(VAULT_SERVICE, PENDING_USER)
+    except BaseException:
+        if previous and candidate != target:
+            kr_set_verified(VAULT_SERVICE, target_user, previous)
+        raise
+    try:
+        if candidate != target:
+            kr_delete(VAULT_SERVICE, candidate_user)
+        kr_delete(VAULT_SERVICE, PENDING_CANDIDATE_USER)
+    except Fail:
+        pass
+    return {"committed": True}
 
 
 def op_rollback_add(_args):
@@ -230,5 +261,9 @@ def op_rollback_add(_args):
             raise Fail("keyring_unavailable", "could not clear the CLI credential")
     else:
         kr_set_verified(COLAB_SERVICE, COLAB_USER, backup)
+    candidate = kr_get(VAULT_SERVICE, PENDING_CANDIDATE_USER)
+    if candidate:
+        kr_delete(VAULT_SERVICE, account_user(candidate))
+        kr_delete(VAULT_SERVICE, PENDING_CANDIDATE_USER)
     kr_delete(VAULT_SERVICE, PENDING_USER)
-    return {"restored": True}
+    return {"restored": True, "removed_account_id": candidate}

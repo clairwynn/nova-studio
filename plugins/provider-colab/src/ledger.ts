@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { GpuTier } from '@stelaxis/plugin-sdk';
+import type { LedgerDiskShape, ManagedSessionRecord, MeasuredHardwareRate, StoppedSessionRecord } from './ledgerTypes.js';
+import type { AccountCooldownEntry } from './accountCooldown.js';
 import { atomicWriteJson } from './atomicFs.js';
 import { DEFAULT_COLAB_SETTINGS, parseColabDefaults, type ColabDefaults } from './ledgerDefaults.js';
 import {
@@ -15,64 +16,7 @@ import {
 export { DEFAULT_COLAB_SETTINGS, parseColabDefaults, type ColabDefaults } from './ledgerDefaults.js';
 export type { PendingAllocationQuery, PendingAllocationReason, PendingAllocationRecord } from './pendingAllocStore.js';
 
-export interface SessionPolicy {
-  maxRuntimeSec: number | null;
-  idleTimeoutSec: number | null;
-  maxSpendCu: number | null;
-  minBalanceCu: number | null;
-  winddownGraceSec: number;
-}
-
-export interface ManagedSessionRecord {
-  name: string;
-  accountId: string;
-  endpoint: string;
-  hardware: GpuTier;
-  gpuName?: string;
-  vramMib?: number;
-  region?: string;
-  highMem: boolean;
-  startedAtMs: number;
-  policy: SessionPolicy;
-  autoStopAtMs: number | null;
-  watchdogArmed: boolean;
-  /** Set durably before handing this session to a second workload. */
-  reused?: boolean;
-  driveMounted: boolean;
-  estimatedSpendCu: number;
-  lastSpendTickMs: number;
-  guardWarnings: string[];
-  guardStopError?: string;
-  idempotencyKey?: string;
-  /** Only populated by minimal-mock fallback sentinels; never stored inside real ColabLedgerStore.managed. */
-  pendingAllocation?: PendingAllocationRecord;
-}
-
-export interface StoppedSessionRecord {
-  name: string;
-  accountId: string;
-  endpoint: string;
-  hardware: string;
-  gpuName?: string;
-  startedAtMs: number;
-  stoppedAtMs: number;
-  reason: 'user' | 'cli' | 'cost_guard' | 'automatic' | 'vanished';
-  estimatedSpendCu: number;
-}
-
-export interface MeasuredHardwareRate {
-  key: string;
-  rateCuPerHour: number;
-  measuredAtMs: number;
-}
-
-interface LedgerDiskShape {
-  version: 1;
-  managed: ManagedSessionRecord[];
-  recentlyEnded: StoppedSessionRecord[];
-  measuredRates: MeasuredHardwareRate[];
-  pendingAllocations: PendingAllocationRecord[];
-}
+export type { SessionPolicy, ManagedSessionRecord, StoppedSessionRecord, MeasuredHardwareRate } from './ledgerTypes.js';
 
 export function hardwareRateKey(hardware: string, highMem: boolean, vramMib?: number): string {
   const hw = hardware.toUpperCase();
@@ -110,6 +54,7 @@ export class ColabLedgerStore {
         recentlyEnded: Array.isArray(raw.recentlyEnded) ? raw.recentlyEnded.slice(0, 30) : [],
         measuredRates: Array.isArray(raw.measuredRates) ? raw.measuredRates : [],
         pendingAllocations: Array.isArray(raw.pendingAllocations) ? raw.pendingAllocations : [],
+        accountCooldowns: raw.accountCooldowns,
       };
     } catch {
       return empty;
@@ -128,6 +73,14 @@ export class ColabLedgerStore {
 
   private saveLedger(): void {
     atomicWriteJson(this.ledgerFile, this.data);
+  }
+
+  getAccountCooldowns(): unknown { return this.data.accountCooldowns; }
+
+  saveAccountCooldowns(entries: AccountCooldownEntry[]): void {
+    const next = { ...this.data, accountCooldowns: entries };
+    atomicWriteJson(this.ledgerFile, next);
+    this.data = next;
   }
 
   getDefaults(): ColabDefaults {

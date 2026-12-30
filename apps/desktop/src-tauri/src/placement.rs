@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex, OnceLock};
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -23,7 +23,16 @@ struct Saved {
 }
 
 #[derive(Default)]
-pub struct Cache(Mutex<Option<Saved>>);
+pub struct Cache {
+    saved: Mutex<Option<Saved>>,
+    writer: OnceLock<mpsc::Sender<Save>>,
+}
+
+struct Save {
+    path: PathBuf,
+    value: Saved,
+    done: mpsc::SyncSender<()>,
+}
 
 impl Bounds {
     fn valid(self) -> bool {
@@ -76,7 +85,7 @@ pub fn restore(window: &WebviewWindow) {
     let Some(bounds) = saved.normal.visible(&areas) else { return; };
     if window.set_position(PhysicalPosition::new(bounds.x,bounds.y)).is_err() ||
        window.set_size(PhysicalSize::new(bounds.width,bounds.height)).is_err() { return; }
-    if let Ok(mut state) = app.state::<Cache>().0.lock() {
+    if let Ok(mut state) = app.state::<Cache>().saved.lock() {
         *state = Some(Saved { normal: bounds, maximized: saved.maximized });
     }
     if saved.maximized { let _ = window.maximize(); }
@@ -91,25 +100,43 @@ pub fn observe(app: &AppHandle) {
     let current = Bounds { x: pos.x, y: pos.y, width: size.width, height: size.height };
     if !current.valid() { return; }
     let cache = app.state::<Cache>();
-    let Ok(mut state) = cache.0.lock() else { return; };
+    let Ok(mut state) = cache.saved.lock() else { return; };
     let normal = if maximized { state.as_ref().map_or(current, |s| s.normal) } else { current };
     *state = Some(Saved { normal, maximized });
 }
 
 // Drag and resize events touch memory only. Write on tray close or ordinary exit.
-pub fn persist(app: &AppHandle) {
+pub fn persist(app: &AppHandle) -> Option<mpsc::Receiver<()>> {
     observe(app);
-    let Some(path) = file(app) else { return; };
+    let path = file(app)?;
     let cache = app.state::<Cache>();
-    let Some(saved) = cache.0.lock().ok().and_then(|s| *s) else { return; };
+    let value = cache.saved.lock().ok().and_then(|saved| *saved)?;
+    let writer = cache.writer.get_or_init(|| {
+        let (send, receive) = mpsc::channel::<Save>();
+        let _ = std::thread::Builder::new().name("stelaxis-window-placement".into()).spawn(move || {
+            for save in receive {
+                write(&save.path, save.value);
+                let _ = save.done.try_send(());
+            }
+        });
+        send
+    });
+    let (done, wait) = mpsc::sync_channel(1);
+    writer.send(Save { path, value, done }).ok()?;
+    Some(wait)
+}
+
+fn write(path: &std::path::Path, saved: Saved) {
     let Ok(data) = serde_json::to_vec(&saved) else { return; };
     let Some(folder) = path.parent() else { return; };
     if fs::create_dir_all(folder).is_err() { return; }
-    let pending = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut nonce = [0u8; 16];
+    if getrandom::fill(&mut nonce).is_err() { return; }
+    let pending = path.with_extension(format!("{:032x}.tmp", u128::from_ne_bytes(nonce)));
     let Ok(mut stream) = fs::OpenOptions::new().write(true).create_new(true).open(&pending) else { return; };
-    let saved = stream.write_all(&data).and_then(|_| stream.sync_data());
+    let result = stream.write_all(&data).and_then(|_| stream.sync_data());
     drop(stream);
-    if saved.is_err() || fs::rename(&pending,&path).is_err() {
+    if result.is_err() || fs::rename(&pending, path).is_err() {
         let _ = fs::remove_file(pending);
     }
 }

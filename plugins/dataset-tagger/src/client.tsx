@@ -12,7 +12,7 @@ const stages={running:'正在打标',completed:'已处理',cancelled:'已取消'
 function Page({host,pluginId,subPath}:{host:PluginClientHost;pluginId:string;subPath?:string}){
   let context:unknown;
   try{context=JSON.parse(subPath??'null');}catch{context=null;}
-  if(!slot(context))return <a href="/p/stelaxis.dataset-studio">返回数据集</a>;
+  if(!slot(context))return <a href="/p/stelaxis.dataset-studio" onClick={e=>{e.preventDefault();host.navigate('/p/stelaxis.dataset-studio');}}>返回数据集</a>;
   return <Tagging host={host} api={'/api/plugins/'+pluginId} {...context}/>;
 }
 function Tagging({host,api,datasetId,files}:{host:PluginClientHost;api:string;datasetId:string;files:string[]}){

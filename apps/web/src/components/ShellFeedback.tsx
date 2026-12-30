@@ -18,7 +18,7 @@ export function ShellFeedback({ connected }: { connected: boolean }) {
       if (!source || (control && control !== source) || source.closest('input,textarea,[contenteditable=true],[inert]')) return;
       if (event instanceof KeyboardEvent) {
         if (event.key !== 'Enter' && event.key !== ' ') return;
-        if (event.repeat || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+        if (event.repeat || event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey) return;
       } else if (event.button !== 0 || window.getSelection()?.toString()) return;
       const text = source.dataset.stelaxisCopy;
       if (!text || !text.trim()) return;

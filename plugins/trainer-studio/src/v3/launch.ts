@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import type { ExecResult } from '@stelaxis/plugin-sdk';
-import { buildDetachedLaunchScript, uploadRemoteFile } from '../trainLaunchHelpers.js';
+import { VALID_GPU_TIERS, type ExecResult } from '@stelaxis/plugin-sdk';
+import { resolveGpuVramGb } from '../requestSchemas.js';
+import { uploadRemoteFile } from '../trainLaunchHelpers.js';
 import { parseAndVerifySmokeCompletion } from '../smokeRecordParser.js';
-import { shQuote } from '../policy.js';
+import { dispatchLaunch, LaunchOwnershipLost, ownedAttempt } from './launchHandshake.js';
 import { nativeId } from './prepare.js';
 import { record, text } from './compute.js';
 import { runScript, specification, stageInputs, type Stage } from './stageFiles.js';
@@ -36,18 +37,33 @@ export function verifyProbe(result: ExecResult, input: {
   return { seconds: r.stepDurationSec, peakGb: !cpu && positive(r.peakVramGb) ? r.peakVramGb : null };
 }
 
+export async function buildLaunchAttempt(stage:Stage,probeId:string){
+  const {job,remote}=stage;
+  const spec=specification(stage,probeId);
+  const {engine}=job;
+  const bundle=engine.buildLaunchBundle?await engine.buildLaunchBundle(spec,remote):undefined;
+  const files=bundle?.files??engine.buildJobFiles(spec,remote);
+  const install=bundle?.install??engine.buildInstallScript(remote,spec);
+  const probe=job.smoke?(bundle?bundle.probe:engine.buildSmokeTestScript?.(spec,remote)):undefined;
+  if(job.smoke&&!probe)throw new Error('训练器无法执行受控单步试跑');
+  const start=bundle?.start??engine.buildLaunchScript(spec,remote);
+  const revalidate=async()=>{
+    if(stage.ctx.registry.getTrainingEngine(nativeId)!==engine||!bundle&&engine.buildLaunchScript(spec,remote)!==start){
+      throw new Error('插件状态、训练计划或模型包已变更');
+    }
+    await bundle?.revalidate();
+    if(stage.ctx.registry.getTrainingEngine(nativeId)!==engine)throw new Error('训练引擎已变化');
+  };
+  return {files,install,probe,start,revalidate};
+}
+
 export async function launch(stage: Stage, startupKey?: string) {
   const { job, id, ctx, ctrl, session, remote } = stage;
   const provider = job.target.provider;
   const signal = ctrl.abort.signal;
+  if (!ownedAttempt(stage)) throw new LaunchOwnershipLost();
   const probeId = randomUUID();
-  const spec = specification(stage, probeId);
-  const { engine } = job;
-  const files = engine.buildJobFiles(spec, remote);
-  const install = engine.buildInstallScript(remote, spec);
-  const probe = job.smoke ? engine.buildSmokeTestScript?.(spec, remote) : undefined;
-  if (job.smoke && !probe) throw new Error('训练器无法执行受控单步试跑');
-  const start = engine.buildLaunchScript(spec, remote);
+  const {files,install,probe,start,revalidate}=await buildLaunchAttempt(stage,probeId);
   const installEnvironment = async () => {
     ctx.runs.updateRun(id, { status: 'installing', metrics: { message: '正在核对运行环境和训练器文件' } });
     for (const f of files) {
@@ -64,31 +80,20 @@ export async function launch(stage: Stage, startupKey?: string) {
   if (probe) {
     ctx.runs.updateRun(id, { metrics: { message: '正在隔离目录执行单步试跑' } });
     const result = await runScript(stage, probe, '单步试跑未通过，未启动正式训练', 600000);
+    const actualTier = VALID_GPU_TIERS.find(t => t === session.hardware);
+    const probeVram = session.vramMib ? session.vramMib / 1024 : (actualTier ? resolveGpuVramGb(actualTier) : job.target.availableVramGb);
     const proof = verifyProbe(result, { id, probeId, cpu: session.hardware === 'CPU',
-      output: remote.remoteOutputDir, drive: remote.driveOutputDir, vram: job.target.availableVramGb,
+      output: remote.remoteOutputDir, drive: remote.driveOutputDir, vram: probeVram,
       accumulation: job.plan.gradAccum });
     ctx.runs.appendLog(id, 'info', '单步试跑通过 · ' + proof.seconds.toFixed(2) + ' 秒' +
       (proof.peakGb ? ' · 显存峰值 ' + proof.peakGb.toFixed(2) + ' GB' : ' · CPU'));
     ctx.runs.updateRun(id, { config: { probeResult: proof } });
   }
   const root = remote.remoteRunDir;
-  // Rebuild after uploads and the probe to catch revocation and pack changes.
-  if (ctx.registry.getTrainingEngine(nativeId) !== engine || engine.buildLaunchScript(spec, remote) !== start) {
-    throw new Error('插件状态、训练计划或模型包已变更');
-  }
-  await uploadRemoteFile(provider, session, { remotePath: root + '/_run_train.sh', content: start, mode: '0600' }, signal);
+  // The bundle must still be bound to the installed engine, pack and execution approval.
+  await revalidate();
   signal.throwIfAborted();
-  // A setup deadline must never kill a running or paused trainer, or interrupt delivery.
-  if (startupKey && !job.target.reuse && session.reused === false && session.autoStopAt && provider.completeStartup) {
-    await provider.completeStartup(session, startupKey);
-    session.autoStopAt = null;
-    session.watchdogArmed = false;
-    signal.throwIfAborted();
-  }
-  ctx.runs.updateRun(id, { session, config: { launchPending: true }, metrics: { message: '正在启动训练进程' } });
-  const quoted = shQuote(root);
-  const script = 'set -eu\numask 077\ntest ! -e ' + quoted + '/train.pid\ntest ! -e ' + quoted + '/train.exit\n' +
-    buildDetachedLaunchScript(root, '') + '\ntest -s ' + quoted + '/train.pid';
-  await runScript(stage, script, '无法确认训练进程是否启动，请核对原会话');
-  ctx.runs.updateRun(id, { status: 'running', config: { launchPending: false }, metrics: { message: '训练中', preflightOk: true } });
+  if (!ownedAttempt(stage)) throw new LaunchOwnershipLost();
+  await uploadRemoteFile(provider, session, { remotePath: root + '/_run_train.sh', content: start, mode: '0600' }, signal);
+  await dispatchLaunch(stage,startupKey);
 }

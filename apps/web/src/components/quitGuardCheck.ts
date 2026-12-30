@@ -214,6 +214,7 @@ export function createQuitGuardController(deps: QuitGuardControllerDeps): QuitGu
     try {
       deps.onCheckStart?.();
       if (!isCurrent()) return null;
+      // Health must be sampled after the cloud refresh: a run can start while that refresh is pending.
       const sessionsRes = await settleFetch<AggregatedSessionsResponse>(deps.fetchJson, SESSIONS_PATH);
       if (!isCurrent()) return null;
       const healthRes = await settleFetch<CoreHealthResponse>(deps.fetchJson, HEALTH_PATH);

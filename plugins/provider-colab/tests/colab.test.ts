@@ -769,7 +769,7 @@ describe('P04 WslProxyBridge single-flight forceProbe, 10s self-healing & redact
     expect(b4.getCachedEffectiveProxyUrl()).toBe('');
   });
 
-  it('merges concurrent regular AND forceProbe calls into a single bridge launch (single-flight)', async () => {
+  it('coalesces regular checks and runs queued explicit rechecks', async () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => { release = r; });
     const fakeBridged = 'http://127.0.0.1:41235';
@@ -787,8 +787,8 @@ describe('P04 WslProxyBridge single-flight forceProbe, 10s self-healing & redact
     release();
     const results = await Promise.all([p1, p2, p3]);
     for (const r of results) expect(r).toMatchObject({ mode: 'windows_bridge', effectiveProxyUrl: fakeBridged });
-    expect(log.bridges).toHaveLength(1);
-    expect(log.detectCount).toBe(1);
+    expect(log.bridges).toHaveLength(2);
+    expect(log.detectCount).toBe(2);
   });
 
   it('self-heals once on port change (7890 -> 7891) within 10s window, respects isBridgeAlive, and cleans up on stop()', async () => {
@@ -853,6 +853,58 @@ describe('P04 WslProxyBridge single-flight forceProbe, 10s self-healing & redact
 });
 
 describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
+  it('returns the committed receipt despite throwing or rejecting observers and replays without buying again', async () => {
+    const notifyFailure = new Error('observer failure');
+    const onChange = vi.fn(() => { throw notifyFailure; });
+    const onEvent = vi.fn(async ({ stage }: { stage: string }) => {
+      if (stage === 'allocated') throw notifyFailure;
+    });
+    const onReady = vi.fn((event: { stage: string }) => {
+      if (event.stage === 'ready') throw notifyFailure;
+      return onEvent(event);
+    });
+    const allocate = vi.fn(async () => ({
+      ok:true, exitCode:0, stdout:'STELAXIS_STATE_EP:observer-vm\n', stderr:'',
+    }));
+    const h = createProvisionerHarness({
+      prefix: 'observer-ready-',
+      assignmentsByRound: (_owner, round) => round > 1
+        ? [{endpoint:'observer-vm', accelerator:'', variant:'unknown', shape:'STD', proxyHost:null}] : [],
+      extraDeps: {
+        onChange,
+        runWslScript: allocate,
+      },
+    });
+    const req: ColabAcquireRequest = {hardware:'L4', sessionName:'observer-vm', idempotencyKey:'key-observer', autoRetry:false};
+    await expect(h.provisioner.acquire(req, onReady)).resolves.toMatchObject({
+      endpoint:'observer-vm', accountId:ACCT_ALPHA.id, hardware:'L4', reused:false,
+    });
+    expect(onReady.mock.calls.some(([event]) => event.stage === 'ready')).toBe(true);
+    expect(onEvent.mock.calls.some(([event]) => event.stage === 'allocated')).toBe(true);
+    expect(onChange.mock.calls.length).toBeGreaterThan(1);
+    expect(h.provisioner.listActiveTasks()).toEqual([]);
+    expect(h.ledger.getManaged('observer-vm', ACCT_ALPHA.id)?.idempotencyKey).toBe('key-observer');
+    await expect(h.provisioner.acquire(req, onReady)).resolves.toMatchObject({endpoint:'observer-vm', reused:true});
+    expect(allocate).toHaveBeenCalledTimes(1);
+    expect(h.getPatchCalls()).toBe(1);
+    expect(h.stopped).toEqual([]);
+  });
+
+  it('returns the original allocation error and removes the task even when change observers throw', async () => {
+    const failure = new Error('fixture patch failure');
+    const h = createProvisionerHarness({
+      prefix:'observer-failure-',
+      extraDeps:{
+        onChange:() => { throw new Error('observer must not replace failure'); },
+        runPatchScript:async () => { throw failure; },
+      },
+    });
+    await expect(h.provisioner.acquire({hardware:'L4',autoRetry:false}, () => {})).rejects.toBe(failure);
+    expect(h.provisioner.listActiveTasks()).toEqual([]);
+    expect(h.wslLog).toEqual([]);
+    expect(h.ledger.listManaged()).toEqual([]);
+  });
+
   it('reuses same-account managed session at cap with zero colab new; rejects cross-account reuse (404)', async () => {
     const h = createProvisionerHarness({ prefix: 'p04-reuse-' });
     h.ledger.updateDefaults({ maxConcurrentSessions: 1 });
@@ -1073,16 +1125,22 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
     });
     await expect(retryH.provisioner.acquire({ hardware: 'L4', maxAttempts: 4 }, () => {})).rejects.toThrow(/TooManyAssignmentsError/);
     expect(calls).toBe(1);
-    expect(cooldowns.getCooldown(ACCT_ALPHA.id)?.kind).toBe('412_limit');
+    expect(cooldowns.getCooldown(ACCT_ALPHA.id, Date.now(), 'L4')?.kind).toBe('412_limit');
 
+    const until = cooldowns.getCooldown(ACCT_ALPHA.id, Date.now(), 'L4')!.untilMs;
+    await vi.advanceTimersByTimeAsync(until - Date.now() - 1);
+    await expect(retryH.provisioner.acquire({ hardware: 'L4', maxAttempts: 4 }, () => {})).rejects.toThrow(/冷却/);
+    expect(calls).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cooldowns.getCooldown(ACCT_ALPHA.id, Date.now(), 'L4')).toBeNull();
     mode = '503';
     assign503 = 0;
     const events: string[] = [];
-    const p503 = retryH.provisioner.acquire({ hardware: 'L4', sessionName: 'queue-ok', maxAttempts: 1, retryIntervalSec: 5 }, (e) => events.push(e.stage));
-    await vi.advanceTimersByTimeAsync(6000);
+    const p503 = retryH.provisioner.acquire({ hardware: 'L4', sessionName: 'queue-ok', maxAttempts: 2, retryIntervalSec: 5 }, (e) => events.push(e.stage));
+    await vi.advanceTimersByTimeAsync(7500);
     const s503 = await p503;
     expect(s503.endpoint).toBe('m-s-503-ok');
-    expect(seenNames.slice(1)).toEqual(['queue-ok', 'queue-ok']);
+    expect(seenNames.slice(1)).toEqual(['queue-ok', 'queue-ok-r2']);
     expect(events).toContain('queued');
     vi.useRealTimers();
 
@@ -1161,7 +1219,7 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
     expect(i3.endpoint).toBe('m-s-idem-1');
   });
 
-  it('auto-switches cleanly without tunnels on low balance / 412, and blocks silent switch when tunnel is active', async () => {
+  it('uses preflight account selection and preserves a provider-imposed 412 limit', async () => {
     const switchedTo: string[] = [];
     let tunnels = [{ localPort: 8188, remotePort: 8188, url: 'http://127.0.0.1:8188', sessionName: 's1', state: 'up' as const }];
     const blocked = createProvisionerHarness({
@@ -1213,7 +1271,7 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
     expect(sLow.endpoint).toBe('m-s-beta-ok');
     expect(switchedTo).toEqual([ACCT_BETA.id]);
 
-    // 412 mid-allocation switches once to acct-beta (and cooldowns acct-alpha) without looping
+    // 412 marks (accountId, tier) cooldown and rotates to the next healthy eligible account when autoSwitchAccount is enabled
     const cd = new AccountCooldownTracker({ now: () => Date.now() });
     const sw412List: string[] = [];
     let ref412!: { state: { activeAccountId: string | null } };
@@ -1227,6 +1285,7 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
           ? [{ endpoint: 'm-s-412-beta', accelerator: 'L4', variant: 'GPU', shape: 'STD', proxyHost: null }]
           : [],
       extraDeps: {
+        orphanReapGraceMs: 0,
         cooldowns: cd,
         listActiveTunnels: () => [],
         switchAccount: async (id) => {
@@ -1247,8 +1306,16 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
     ref412 = h412.accounts;
     const s412 = await h412.provisioner.acquire({ hardware: 'L4', autoSwitchAccount: true, autoRetry: false }, () => {});
     expect(s412.accountId).toBe(ACCT_BETA.id);
+    expect(s412.endpoint).toBe('m-s-412-beta');
+    expect(s412.hardware).toBe('L4');
+    expect(attemptNum).toBe(2);
     expect(sw412List).toEqual([ACCT_BETA.id]);
-    expect(cd.getCooldown(ACCT_ALPHA.id)?.kind).toBe('412_limit');
+    expect(cd.getCooldown(ACCT_ALPHA.id, Date.now(), 'L4')?.kind).toBe('412_limit');
+    ref412.state.activeAccountId = ACCT_ALPHA.id;
+    await expect(h412.provisioner.acquire({ hardware: 'L4', autoSwitchAccount: false }, () => {}))
+      .rejects.toThrow(/冷却期/);
+    expect(attemptNum).toBe(2);
+    expect(sw412List).toEqual([ACCT_BETA.id]);
 
     // User cancel MUST never trigger autoSwitchAccount
     const cancelCtrl = new AbortController();
@@ -1309,7 +1376,7 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
     const s503Sw = await h503.provisioner.acquire({ hardware: 'L4', autoSwitchAccount: true, retryIntervalSec: 5 }, () => {});
     expect(s503Sw.accountId).toBe(ACCT_BETA.id);
     expect(sw503).toEqual([ACCT_BETA.id]);
-    expect(cd503.getCooldown(ACCT_ALPHA.id)?.kind).toBe('503_exhausted');
+    expect(cd503.getCooldown(ACCT_ALPHA.id, Date.now(), 'L4')?.kind).toBe('503_exhausted');
 
     // All accounts ineligible / cooling with autoSwitchAccount fails closed
     const cdAll = new AccountCooldownTracker({ now: () => Date.now() });
@@ -1623,6 +1690,37 @@ describe('P04 0022 regressions: ownership, G4 probe safety, 503 autoRetry=false,
     expect(abortCalls).toBe(1);
   });
 
+  it('counts every capacity rejection and never schedules a fourth attempt', async () => {
+    vi.useFakeTimers();
+    try {
+      const starts: number[] = [];
+      const h = createProvisionerHarness({
+        prefix: 'capacity-budget-',
+        assignmentsByRound: () => [],
+        extraDeps: {
+          runWslScript: async (_d, script) => {
+            if (script.includes('STELAXIS_STATE_EP:')) return { ok: true, exitCode: 0, stdout: '', stderr: '' };
+            starts.push(Date.now());
+            return { ok: false, exitCode: 1, stdout: '', stderr: 'HTTP 503 Service Unavailable' };
+          },
+        },
+      });
+      const outcome = h.provisioner.acquire({ hardware:'L4', autoRetry:true, maxAttempts:3, retryIntervalSec:5 },
+        () => {}).then(() => 'unexpected success', (error:unknown) => String(error));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(starts).toHaveLength(3);
+      expect(await outcome).toMatch(/503/);
+      const gaps = starts.slice(1).map((time, index) => time - starts[index]!);
+      expect(gaps[0]).toBeGreaterThanOrEqual(6_000);
+      expect(gaps[0]).toBeLessThanOrEqual(6_500);
+      expect(gaps[1]).toBeGreaterThanOrEqual(12_000);
+      expect(gaps[1]).toBeLessThanOrEqual(13_000);
+      expect(h.provisioner.listPendingAllocations()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('issues exactly 1 allocation call on HTTP 503 when autoRetry is false', async () => {
     vi.useFakeTimers();
     try {
@@ -1657,7 +1755,7 @@ describe('P04 0022 regressions: ownership, G4 probe safety, 503 autoRetry=false,
       );
       await vi.advanceTimersByTimeAsync(100);
       if (!settled) {
-        await vi.advanceTimersByTimeAsync(6000);
+        await vi.advanceTimersByTimeAsync(7500);
       }
       const result = await outcome;
       expect(result).not.toBe('resolved');
@@ -2221,8 +2319,8 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
     expect(h503.stopped).toEqual([]);
   });
 
-  it('keeps 412 auto-switch, balance protection, cancel handling, and other-device concurrent endpoint isolation intact', async () => {
-    // 1) 412 auto-switch must not poison idempotencyKey as stuck pending on failed acct-alpha
+  it('keeps 412 cooldown, balance protection, cancel handling, and other-device concurrent endpoint isolation intact', async () => {
+    // 1) 412 records cooldown without turning the request into a pending claim
     const cd = new AccountCooldownTracker({ now: () => Date.now() });
     let swRef!: { state: { activeAccountId: string | null } };
     let swCalls = 0;
@@ -2252,18 +2350,15 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
       },
     });
     swRef = h412.accounts;
-    const s412 = await h412.provisioner.acquire(
-      { hardware: 'L4', idempotencyKey: 'k-412', autoSwitchAccount: true, autoRetry: false },
-      () => {},
+    const s412Res = await h412.provisioner.acquire(
+      { hardware: 'L4', idempotencyKey: 'k-412', autoSwitchAccount: true, autoRetry: false }, () => {},
     );
-    expect(s412).toMatchObject({ accountId: ACCT_BETA.id, endpoint: 'beta-l4-412', reused: false });
-    const s412Replay = await h412.provisioner.acquire(
-      { hardware: 'L4', idempotencyKey: 'k-412', autoSwitchAccount: true, autoRetry: false },
-      () => {},
-    );
-    expect(s412Replay).toMatchObject({ accountId: ACCT_BETA.id, endpoint: 'beta-l4-412', reused: true });
+    expect(s412Res.accountId).toBe(ACCT_BETA.id);
+    expect(s412Res.endpoint).toBe('beta-l4-412');
+    expect(swRef.state.activeAccountId).toBe(ACCT_BETA.id);
     expect(swCalls).toBe(2);
-    expect(cd.getCooldown(ACCT_ALPHA.id)?.kind).toBe('412_limit');
+    expect(cd.getCooldown(ACCT_ALPHA.id, Date.now(), 'L4')?.kind).toBe('412_limit');
+    expect(h412.provisioner.listPendingAllocations()).toEqual([]);
 
     // 2) Balance protection blocks G4 before any allocation call
     const bal = createProvisionerHarness({
@@ -2813,7 +2908,7 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
     expect(stopped).toEqual([]);
   }, 25_000);
 
-  it('clearly distinguishes definite rejections (503 autoRetry true/false, 412 cooldown+autoSwitch, cancel, non-G4 cost protection) from unknown timeout without false pending locks', async () => {
+  it('clearly distinguishes definite rejections (503 autoRetry true/false, 412 cooldown, cancel, non-G4 cost protection) from unknown timeout without false pending locks', async () => {
     // 1) 503 with autoRetry: true still queues and retries cleanly without leaving pending lock
     vi.useFakeTimers();
     try {
@@ -2843,7 +2938,7 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
         { hardware: 'L4', idempotencyKey: 'k-503-retry', autoRetry: true, maxAttempts: 2, retryIntervalSec: 5, sessionName: 's-503-retry' },
         (e) => events503.push(e.stage),
       );
-      await vi.advanceTimersByTimeAsync(6000);
+      await vi.advanceTimersByTimeAsync(7500);
       const s503 = await p503;
       expect(s503.endpoint).toBe('l4-503-retry');
       expect(calls503Retry).toBe(2);
@@ -2889,7 +2984,7 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
     expect(after503.endpoint).toBe('l4-503-after');
     expect(calls503Once).toBe(2);
 
-    // 3) 412 definite rejection cools down acct-alpha and switches cleanly to acct-beta without pending lock
+    // 3) 412 definite rejection cools down the selected tier without a pending lock
     const cd412 = new AccountCooldownTracker({ now: () => Date.now() });
     let swRef412!: { state: { activeAccountId: string | null } };
     let calls412 = 0;
@@ -2919,12 +3014,14 @@ describe('P04 0024 regressions: delayed empty-list unknown outcome, refresh reco
       },
     });
     swRef412 = h412.accounts;
-    const s412 = await h412.provisioner.acquire(
-      { hardware: 'L4', idempotencyKey: 'k-412-24', autoSwitchAccount: true, autoRetry: false },
-      () => {},
+    const s412Ok = await h412.provisioner.acquire(
+      { hardware: 'L4', idempotencyKey: 'k-412-24', autoSwitchAccount: true, autoRetry: false }, () => {},
     );
-    expect(s412).toMatchObject({ accountId: ACCT_BETA.id, endpoint: 'beta-l4-412-ok' });
-    expect(cd412.getCooldown(ACCT_ALPHA.id)?.kind).toBe('412_limit');
+    expect(s412Ok.accountId).toBe(ACCT_BETA.id);
+    expect(s412Ok.endpoint).toBe('beta-l4-412-ok');
+    expect(swRef412.state.activeAccountId).toBe(ACCT_BETA.id);
+    expect(calls412).toBe(2);
+    expect(cd412.getCooldown(ACCT_ALPHA.id, Date.now(), 'L4')?.kind).toBe('412_limit');
     expect(h412.provisioner.listPendingAllocations()).toEqual([]);
 
     // 4) Pre-alloc cancel does 0 calls, creates no pending lock, and allows clean retry
@@ -4205,7 +4302,7 @@ describe('P16 verified account-bound Colab allocation', () => {
         if (event.stage === 'queued') h.accounts.state.activeAccountId = ACCT_BETA.id;
       });
       const checked = expect(result).rejects.toThrow(/活跃 Google 账号已切换/);
-      await vi.advanceTimersByTimeAsync(6_000);
+      await vi.advanceTimersByTimeAsync(7_500);
       await checked;
       expect(attempted).toHaveLength(1);
       expect(attempted[0]).toContain('/acct-alpha/sessions.json');

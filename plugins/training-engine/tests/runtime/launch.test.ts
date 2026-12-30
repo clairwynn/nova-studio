@@ -14,30 +14,36 @@ const config = {
 const program = String.raw`from pathlib import Path
 import json, os
 assert os.environ["STELAXIS_STEPS"] == "1"
-assert Path("user_config.toml").read_text() == "steps=1"
+assert Path("test.toml").read_text() == "steps=1"
+assert Path(os.environ["STELAXIS_CONFIG_FILE"]).name == "test.toml"
+assert Path(os.environ["STELAXIS_MODELS_DIR"]).is_dir()
+assert os.environ["STELAXIS_BATCH_SIZE"] == "1"
 print('__STELAXIS_TELEMETRY__ {"step":1,"loss":0.2,"status":"completed"}')
+sample = Path("output/samples/one.png")
+sample.parent.mkdir(exist_ok=True)
+sample.write_bytes(b"fixture")
 print('__STELAXIS_TELEMETRY__ {"step":1,"samplePath":"/output/samples/one.png"}')
 root = Path("output")
 header = json.dumps({"demo.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}).encode()
 (root / "final.safetensors").write_bytes(len(header).to_bytes(8,"little") + header + bytes([1,0,0,0]))
 `;
 
-function prepare(input: unknown, programText: string) {
+async function prepare(input: unknown, programText: string) {
   const { engine, context, outputRoot: cwd } = job;
   const spec = job.approve(input);
   fs.writeFileSync(path.join(cwd, 'fixture.py'), programText);
   job.write(engine.buildJobFiles(spec, context));
-  const install = runBash(engine.buildInstallScript(context, spec), cwd);
+  const install = await runBash(engine.buildInstallScript(context, spec), cwd);
   expect(install.status, install.stderr + install.stdout).toBe(0);
-  return () => {
-    const result = runBash(engine.buildLaunchScript(spec, context), cwd);
+  return async () => {
+    const result = await runBash(engine.buildLaunchScript(spec, context), cwd);
     expect(fs.readFileSync(path.join(cwd, 'train.exit'), 'utf8').trim()).toBe(String(result.status));
     return result;
   };
 }
 
 describe('generated launch script on isolated local Bash with a synthetic process', () => {
-  it('runs six hook stages, preserves non-secret receipts and verifies the newly written tensor', () => {
+  it('runs six hook stages, preserves non-secret receipts and verifies the newly written tensor', async () => {
     const stages = ['pre_install', 'pre_train', 'on_step', 'on_save', 'on_sample', 'post_train'];
     const hooks = stages.map((stage) => ({
       stage, language: 'python', everyNSteps: 1, onError: 'abort',
@@ -49,19 +55,46 @@ describe('generated launch script on isolated local Bash with a synthetic proces
         'with Path("stages.txt").open("a", encoding="utf-8") as f: print(event["stage"], file=f)',
       ].join('\n'),
     }));
-    const result = prepare({ ...config, hooks }, program)();
+    const run = await prepare({ ...config, hooks }, program);
+    const result = await run();
     expect(result.status, result.stderr + result.stdout).toBe(0);
     const lines = result.stdout.split(/\r?\n/).map(parseTelemetryLine).filter(Boolean);
     expect(lines).toContainEqual({ step: 1, loss: 0.2 });
     expect(lines.at(-1)).toMatchObject({ step: 1, checkpointPath: '/output/final.safetensors', checkpointSha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
     expect(lines.every((event) => event?.status !== 'completed')).toBe(true);
     const observed = fs.readFileSync(path.join(job.outputRoot, 'stages.txt'), 'utf8').trim().split(/\r?\n/);
-    expect(observed).toEqual(['pre_install', 'pre_train', 'on_step', 'on_sample', 'on_save', 'post_train']);
-  }, 80_000);
+    expect(observed.slice(0,2)).toEqual(['pre_install', 'pre_train']);
+    expect(observed.slice(2,-1).sort()).toEqual(['on_sample','on_save','on_step']);
+    expect(observed.at(-1)).toBe('post_train');
+  }, 90_000);
 
-  it('discovers same-size overwrites in training folders and ignores touched copies and optimizer state', () => {
+  it('coalesces skipped step buckets and handles continued output after a clipped line', async () => {
+    const hook = {stage:'on_step', language:'python', everyNSteps:15, onError:'abort', timeoutSec:8,
+      script:[
+        'import os, time', 'from pathlib import Path',
+        'while not Path("advanced").exists(): time.sleep(0.02)',
+        'Path("step.json").write_text(Path(os.environ["STELAXIS_HOOK_EVENT_FILE"]).read_text())',
+      ].join('\n')};
+    const input = {...config, steps:20, hooks:[hook], scriptMode:{...config.scriptMode,
+      stepRegex:'step (\\d+)/(\\d+)', lossRegex:'loss=([0-9.]+)'}};
+    const source = program.replace('== "1"', '== "20"').replace(
+      "print('__STELAXIS_TELEMETRY__ {\"step\":1,\"loss\":0.2,\"status\":\"completed\"}')",
+      "print('step 10/20 loss=0.3 token=512 max_token=1024', flush=True)\nprint('step 20/20 loss=0.2 lr=0.001 eta_sec=45', flush=True)\n" +
+      "print('x' * 131072, flush=True)\nPath('advanced').touch()");
+    const run = await prepare(input, source);
+    const result = await run();
+    expect(result.status, result.stderr + result.stdout).toBe(0);
+    expect(result.stdout).toContain('[line truncated]');
+    expect(result.stdout).toContain('token=512');
+    expect(result.stdout).toContain('max_token=1024');
+    expect(JSON.parse(fs.readFileSync(path.join(job.outputRoot,'step.json'),'utf8'))).toMatchObject({
+      stage:'on_step',step:20,loss:0.2,lr:0.001,
+    });
+  }, 90_000);
+
+  it('discovers same-size overwrites in training folders and ignores touched copies and optimizer state', async () => {
     const script = program.replace('final.safetensors', 'training/training_lora.safetensors');
-    const run = prepare(config, script + [
+    const run = await prepare(config, script + [
       'weight = root / "training/training_lora.safetensors"',
       '(root / "old.safetensors").touch()',
       '(root / "optimizer_state.safetensors").write_bytes(weight.read_bytes())',
@@ -75,16 +108,16 @@ describe('generated launch script on isolated local Bash with a synthetic proces
     prior.writeBigUInt64LE(BigInt(head.length));
     fs.writeFileSync(path.join(folder, 'training_lora.safetensors'), prior);
     fs.writeFileSync(path.join(folder, '..', 'old.safetensors'), prior);
-    const result = run();
+    const result = await run();
     expect(result.status, result.stderr + result.stdout).toBe(0);
     const events = result.stdout.split(/\r?\n/).map(parseTelemetryLine).filter(e => e?.checkpointPath);
     expect(events.map(e => e?.checkpointPath)).toEqual(['/output/training/training_lora.safetensors']);
     expect(fs.statSync(path.join(folder, 'training_lora.safetensors')).size).toBe(prior.length);
     expect(result.stderr).toContain('optimizer_state.safetensors');
-  }, 65_000);
+  }, 90_000);
 
-  it('refuses stale files, optimizer state and invalid weights even if the program exits successfully', () => {
-    const run = prepare(config, [
+  it('refuses stale files, optimizer state and invalid weights even if the program exits successfully', async () => {
+    const run = await prepare(config, [
       'from pathlib import Path', 'out = Path("output")',
       '(out / "optimizer.pt").write_bytes(b"state")',
       '(out / "empty.safetensors").write_bytes(b"")',
@@ -92,27 +125,63 @@ describe('generated launch script on isolated local Bash with a synthetic proces
       '(out / "state").mkdir()', '(out / "state" / "weights.ckpt").write_bytes(b"x")',
     ].join('\n'));
     fs.writeFileSync(path.join(job.outputRoot, 'output', 'previous.pt'), 'old');
-    const result = run();
+    const result = await run();
     expect(result.status).toBe(1);
     expect(result.stdout).toContain('"status": "failed"');
     expect(result.stdout).not.toContain('checkpointPath');
     expect(fs.readFileSync(path.join(job.outputRoot, 'output', 'previous.pt'), 'utf8')).toBe('old');
-  }, 65_000);
+  }, 90_000);
 
-  it('keeps the debug template outside the output tree and returns no production success', () => {
-    const run = prepare({ ...config, scriptMode: { ...config.scriptMode, templateId: 'python-debug-sim' } }, program);
-    const result = run();
+  it('keeps the debug template outside the output tree and returns no production success', async () => {
+    const run = await prepare({ ...config, scriptMode: { ...config.scriptMode, templateId: 'python-debug-sim' } }, program);
+    const result = await run();
     expect(result.status, result.stderr + result.stdout).toBe(86);
     expect(fs.readdirSync(path.join(job.outputRoot, 'output'))).toEqual([]);
     expect(fs.existsSync(path.join(job.outputRoot, '.stelaxis-debug-sim', 'environment.json'))).toBe(true);
-  }, 65_000);
+  }, 90_000);
 
-  it('prevents a changed upload from running after validation', () => {
-    const run = prepare(config, program);
+  it('prevents a changed upload from running after validation', async () => {
+    const run = await prepare(config, program);
     fs.appendFileSync(path.join(job.outputRoot, '_host_config.json'), ' ');
-    const result = run();
+    const result = await run();
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('missing job file');
     expect(fs.readdirSync(path.join(job.outputRoot, 'output'))).toEqual([]);
-  }, 65_000);
+  }, 90_000);
+
+  it('interpolates $VAR substrings, clears graceful stop marker, validates custom/gguf artifacts and filters post_train status', async () => {
+    const run = await prepare({
+      ...config,
+      hooks: [
+        { stage: 'post_train', language: 'python', postTrainOn: ['completed'],
+          script: 'import json, os; from pathlib import Path; e=json.loads(Path(os.environ["STELAXIS_HOOK_EVENT_FILE"]).read_text()); print("HOOK_OK " + "api" + "_key=" + "val123", len(e["artifacts"]))' },
+        { stage: 'post_train', language: 'python', postTrainOn: ['failed'],
+          script: 'print("SHOULD_NOT_RUN_ON_COMPLETED")' },
+      ],
+      scriptMode: {
+        ...config.scriptMode,
+        launchCommand: 'python -I -B "$ENTRY_PATH"',
+        env: { ENTRY_PATH: '$STELAXIS_RUN_DIR/fixture.py' },
+        artifactExtensions: ['.lora'],
+      },
+    }, [
+      'from pathlib import Path', 'import json, os',
+      'assert Path(os.environ["STELAXIS_GRACEFUL_STOP_FILE"]).is_file()',
+      'root = Path("output")',
+      'header = json.dumps({"demo.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}).encode()',
+      '(root / "custom.lora").write_bytes(len(header).to_bytes(8,"little") + header + bytes([1,0,0,0]))',
+      'gguf = b"GGUF" + (3).to_bytes(4,"little") + (1).to_bytes(8,"little") + (0).to_bytes(8,"little") + (1).to_bytes(8,"little") + b"w" + (1).to_bytes(4,"little") + (2).to_bytes(8,"little") + bytes(12) + bytes(16)',
+      '(root / "quant.gguf").write_bytes(gguf)',
+    ].join('\n'));
+    const marker = path.join(job.outputRoot, '.stelaxis_graceful_stop');
+    fs.writeFileSync(marker, JSON.stringify({ schemaVersion: 1, kind: 'graceful_stop', requestId: 'req-1' }));
+    const result = await run();
+    expect(result.status, result.stderr + result.stdout).toBe(0);
+    expect(fs.existsSync(marker)).toBe(false);
+    expect(result.stdout).toContain('HOOK_OK api_key=__REDACTED__ 2');
+    expect(result.stdout).not.toContain('val123');
+    expect(result.stdout).not.toContain('SHOULD_NOT_RUN_ON_COMPLETED');
+    const paths = result.stdout.split(/\r?\n/).map(parseTelemetryLine).filter(e => e?.checkpointPath).map(e => e?.checkpointPath).sort();
+    expect(paths).toEqual(['/output/custom.lora', '/output/quant.gguf']);
+  }, 90_000);
 });

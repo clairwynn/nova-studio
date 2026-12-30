@@ -12,7 +12,7 @@ function remembered(path: string, plugins: PluginDescriptor[]) {
   if (basic.has(path)) return path;
   const id = /^\/p\/([a-z0-9.-]+)(?:\/|$)/.exec(path)?.[1];
   // Retain the plugin page only. A query or a subpath can carry a one-time action or local file.
-  return id && plugins.some(p => p.manifest.id === id && p.status === 'active' && p.manifest.entry.client)
+  return id && plugins.some(p => p.manifest.id === id && p.enabled && p.status === 'active' && p.manifest.entry.client)
     ? '/p/' + id : '/';
 }
 
@@ -20,9 +20,12 @@ export function RouteMemory({ ready, plugins }: { ready:boolean; plugins:PluginD
   const navigate = useNavigate();
   const { pathname, search, hash, key } = useLocation();
   const first = useRef(true);
+  const catalog = useRef(plugins);
+  useEffect(() => { catalog.current = plugins; }, [plugins]);
   const [exit, setExit] = useState<{ resume: () => void }>();
   const block = useBlocker(({currentLocation, nextLocation}) =>
-    currentLocation.pathname !== nextLocation.pathname && isDirty());
+    (currentLocation.pathname !== nextLocation.pathname || currentLocation.search !== nextLocation.search ||
+      currentLocation.hash !== nextLocation.hash) && isDirty());
 
   useEffect(() => {
     if (!ready) return;
@@ -30,13 +33,14 @@ export function RouteMemory({ ready, plugins }: { ready:boolean; plugins:PluginD
       if (first.current) {
         first.current = false;
         if (pathname === '/' && !search && !hash && key === 'default') {
-          const target = remembered(localStorage.getItem(preference) ?? '/', plugins);
+          const target = remembered(localStorage.getItem(preference) ?? '/', catalog.current);
           if (target !== '/') { void navigate(target, {replace:true}); return; }
         }
       }
-      localStorage.setItem(preference, remembered(pathname, plugins));
+      const target = remembered(pathname, catalog.current);
+      if (localStorage.getItem(preference) !== target) localStorage.setItem(preference, target);
     } catch { /* Storage can be disabled. Navigation must still work. */ }
-  }, [ready,pathname,search,hash,key,plugins,navigate]);
+  }, [ready, pathname, search, hash, key, navigate]);
 
   useEffect(() => {
     const remove = registerQuitPrompt(resume => {

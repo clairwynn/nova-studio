@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 export const VALID_GPU_TIERS = ['T4', 'L4', 'G4', 'A100', 'H100', 'V5E1', 'V6E1', 'CPU'] as const;
 export type GpuTier = (typeof VALID_GPU_TIERS)[number];
 
@@ -10,6 +12,8 @@ export interface ComputeAccount {
   burnRateCuPerHour?: number | null;
   etaHours?: number | null;
   assignmentsCount?: number;
+  cooldownUntilMs?: number;
+  authInvalid?: boolean;
   usageStale?: boolean;
   /** Mirrors usageStale for v3 consumers. Stale and unreported balances are null. */
   stale?: boolean;
@@ -39,6 +43,8 @@ export interface ComputeSession {
   autoStopAt?: number | null;
   watchdogArmed?: boolean;
   guardWarnings?: string[];
+  /** Host-side holds survive a restart even after the live owner has left. */
+  releaseHold?: 'busy' | 'paused' | 'unarchived' | 'reused' | 'pending';
   /** Absent when the provider has no ownership information. */
   lockOwner?: { ownerRunId: string; label: string } | null;
 }
@@ -102,6 +108,9 @@ export interface AcquireGpuRequest {
   expectedAccountId?: string;
   highMem?: boolean;
   minVramMib?: number;
+  /** Ordered, explicitly approved lower-cost GPU alternatives. */
+  fallbackTiers?: readonly GpuTier[];
+  estimatedCu?: number;
   reuseSession?: string;
   sessionName?: string;
   autoRetry?: boolean;
@@ -120,6 +129,8 @@ export interface ProvisionEvent {
   stage: 'patching' | 'allocating' | 'queued' | 'allocated' | 'probing' | 'ready' | 'retrying' | 'info' | 'warning';
   message: string;
   attempt?: number;
+  nextRetryAtMs?: number;
+  cooldownUntilMs?: number;
   maxAttempts?: number;
   gpuName?: string;
   vramMib?: number;
@@ -173,6 +184,11 @@ export interface ComputeConfirmedRelease {
   deadlineMs: number;
   signal: AbortSignal;
 }
+
+export const ComputeStopRequestSchema = z.object({
+  providerId: z.string().min(1),
+  session: z.unknown().refine((v) => v !== undefined),
+});
 
 export interface LocalComputeTools {
   wsl2: boolean | null;

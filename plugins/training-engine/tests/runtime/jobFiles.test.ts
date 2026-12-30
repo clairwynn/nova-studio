@@ -40,8 +40,9 @@ describe('V3 remote training job compiler', () => {
     const entries: { path: string; content: string }[] = JSON.parse(gunzipSync(Buffer.from(readFile(files, 'runtime.pack'), 'base64')).toString());
     const names = entries.map((x) => x.path);
     expect(names).toContain('stelaxis_train/model_packs/builtin/moss_image/lib/分词.py');
+    expect(names).toContain('stelaxis_train/model_packs/builtin/moss_image/README.md');
     expect(names).toContain('stelaxis_train/cli.py');
-    expect(names.join(' ')).not.toMatch(/\.env|\.pyc|README|anima|__pycache__/);
+    expect(names.join(' ')).not.toMatch(/\.env|\.pyc|anima|__pycache__/);
     expect(()=>engine.buildLaunchScript(spec, context)).toThrow(/来源/);
     expect(()=>engine.buildSmokeTestScript!(spec, context)).toThrow(/来源/);
     spec.extraConfig.stelaxisProofId = await trustedJob(job);
@@ -122,5 +123,52 @@ describe('V3 remote training job compiler', () => {
     expect(() => engine.buildJobFiles(job.make(example), context)).toThrow(/缺少/);
     fs.writeFileSync(path.join(sourceRoot, 'cli.py'), 'key = "hf_' + 'a'.repeat(25) + '"');
     expect(() => engine.buildJobFiles(job.make(example), context)).toThrow(/非公开/);
+  });
+
+  it('caches runtime bundles by (mtime, size) across async launches and invalidates on runtime edits', async () => {
+    const { context, engine, sourceRoot } = job;
+    const spec = job.make(example);
+    spec.extraConfig.stelaxisProofId = await trustedJob(job);
+    const first = await engine.buildLaunchBundle!(spec, context);
+    const second = await engine.buildLaunchBundle!(spec, context);
+    expect(readFile(first.files, 'runtime.pack')).toBe(readFile(second.files, 'runtime.pack'));
+    fs.writeFileSync(path.join(sourceRoot, 'extra_module.py'), 'VALUE = 1\n');
+    const third = await engine.buildLaunchBundle!(spec, context);
+    expect(readFile(third.files, 'runtime.pack')).not.toBe(readFile(first.files, 'runtime.pack'));
+    const entries: { path: string }[] = JSON.parse(
+      gunzipSync(Buffer.from(readFile(third.files, 'runtime.pack'), 'base64')).toString(),
+    );
+    expect(entries.map((entry) => entry.path)).toContain('stelaxis_train/extra_module.py');
+  });
+
+  it('preserves script config filename, writes up to 5 auxiliary files and falls back to template default regexes', () => {
+    const aux = Array.from({ length: 5 }, (_, i) => ({ filename: `extra_${i}.cfg`, content: `idx=${i}\n` }));
+    const cfg = {
+      mode: 'script', horizonMode: 'epochs', epochs: 3, batchSize: 2, gradAccum: 8, seed: 42,
+      datasets: [{ id: 'a', resolution: [512, 768] }, { id: 'b', resolution: [768, 1024] }],
+      scriptMode: {
+        templateId: 'diffusers-entrypoint', launchCommand: 'python "$TRAIN_ENTRYPOINT"',
+        env: { TRAIN_ENTRYPOINT: '$STELAXIS_RUN_DIR/train.py', BASE_MODEL: '/models/base' },
+        configFile: { filename: 'custom_train.yaml', format: 'yaml', content: 'rank: 16\n' },
+        auxiliaryConfigFiles: aux, artifactExtensions: ['.lora', '.lora'],
+        stepRegex: '', lossRegex: '',
+      },
+    };
+    const files = job.engine.buildJobFiles(job.approve(cfg), job.context);
+    expect(readFile(files, 'custom_train.yaml')).toBe('rank: 16\n');
+    for (let i = 0; i < 5; i++) expect(readFile(files, `extra_${i}.cfg`)).toBe(`idx=${i}\n`);
+    const host = JSON.parse(readFile(files, '_host_config.json'));
+    expect(host.artifactExtensions).toEqual(['.lora']);
+    expect(host.logRegex.stepRegex).toContain('step');
+    expect(host.logRegex.lossRegex).toContain('loss');
+    expect(host.env).toMatchObject({
+      STELAXIS_STEPS: '0', STELAXIS_EPOCHS: '3', STELAXIS_HORIZON_MODE: 'epochs',
+      STELAXIS_LIMIT_FLAG: '--num_train_epochs', STELAXIS_LIMIT_VALUE: '3',
+      STELAXIS_BATCH_SIZE: '2', STELAXIS_GRAD_ACCUM: '8', STELAXIS_SEED: '42',
+      STELAXIS_RESOLUTION: '512', STELAXIS_RESOLUTIONS: '512,768,1024',
+      STELAXIS_CONFIG_FILE: job.context.remoteRunDir + '/custom_train.yaml',
+      STELAXIS_MODELS_DIR: job.context.remoteRunDir + '/models',
+      STELAXIS_GRACEFUL_STOP_FILE: job.context.remoteRunDir + '/.stelaxis_graceful_stop',
+    });
   });
 });

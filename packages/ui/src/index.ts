@@ -1,4 +1,5 @@
 export * from './components.js';
+export { TerminalLog } from './TerminalLog.js';
 export * from './schemaForm.js';
 export * from './MetricSparkline.js';
 export * from './VramBudgetBar.js';

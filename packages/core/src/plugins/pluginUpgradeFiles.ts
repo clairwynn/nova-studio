@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fileIO from 'node:fs/promises';
 import path from 'node:path';
 import type { StelaxisDatabase } from '../db/database.js';
 import type { StagedUserPlugin } from './pluginInstaller.js';
@@ -104,7 +105,7 @@ export function startUpgradeDirectory(params: {
   userPluginsDir: string; appDataRoot: string; oldDir: string; previousEnabled: boolean;
   previousVersion: string; previousSchemaVersion: number; previousSettingsCount: number; incoming: StagedUserPlugin;
 }): {
-  id: string; installDir: string; swap(): void; restore(): void; finish(outcome: UpgradeOutcome): void;
+  id: string; installDir: string; swap(): void; restore(): void; finish(outcome: UpgradeOutcome): Promise<void>;
 } {
   const { appDataRoot, previousEnabled, previousVersion, previousSchemaVersion, previousSettingsCount, incoming } = params;
   const root = fs.realpathSync(params.userPluginsDir);
@@ -152,7 +153,7 @@ export function startUpgradeDirectory(params: {
 export interface PendingDisabledUpgrade {
   previousVersion: string;
   restore(): { manifest: ReturnType<typeof validatePluginDir>; sourcePath: string };
-  finish(outcome: Exclude<UpgradeOutcome, 'pending'>): void;
+  finish(outcome: Exclude<UpgradeOutcome, 'pending'>): Promise<void>;
 }
 
 function assertRecordVersion(p: string, id: string, version: string): ReturnType<typeof validatePluginDir> {
@@ -175,13 +176,13 @@ function restorePreviousDirectory(root: string, record: UpgradeRecord) {
   return { manifest, sourcePath: live };
 }
 
-function finishPendingRecord(root: string, appDataRoot: string, record: UpgradeRecord, outcome: UpgradeOutcome): void {
+async function finishPendingRecord(root: string, appDataRoot: string, record: UpgradeRecord, outcome: UpgradeOutcome): Promise<void> {
   writeHistory(appDataRoot, { ...record, outcome });
   if (outcome === 'committed' || outcome === 'discarded') {
-    fs.rmSync(path.join(root, '.upgrade-bak-' + record.backupId), { recursive: true, force: true });
+    await fileIO.rm(path.join(root, '.upgrade-bak-' + record.backupId), { recursive: true, force: true, maxRetries: 3 });
   }
   if (outcome !== 'pending' && outcome !== 'rollback_failed') {
-    fs.rmSync(path.join(root, '.upgrade-discard-' + record.backupId), { recursive: true, force: true });
+    await fileIO.rm(path.join(root, '.upgrade-discard-' + record.backupId), { recursive: true, force: true, maxRetries: 3 });
     fs.rmSync(path.join(root, journalPrefix + record.backupId + '.json'), { force: true });
   }
   trimHistory(appDataRoot, record);
@@ -207,11 +208,11 @@ export function findPendingDisabledUpgrade(
 }
 
 /** SQLite's committed descriptor version disambiguates a process interruption during a directory swap. */
-export function recoverPendingUpgrades(userPluginsDir: string, appDataRoot: string, storage: StelaxisDatabase): Set<string> {
+export async function recoverPendingUpgrades(userPluginsDir: string, appDataRoot: string, storage: StelaxisDatabase): Promise<Set<string>> {
   const blocked = new Set<string>();
-  if (!fs.existsSync(userPluginsDir)) return blocked;
-  const root = fs.realpathSync(userPluginsDir);
-  for (const name of fs.readdirSync(root)) {
+  const root = await fileIO.realpath(userPluginsDir).catch(() => undefined);
+  if (!root) return blocked;
+  for (const name of await fileIO.readdir(root)) {
     if (!name.startsWith(journalPrefix) || !name.endsWith('.json')) continue;
     const file = path.join(root, name);
     const record = readRecord(file);
@@ -237,12 +238,12 @@ export function recoverPendingUpgrades(userPluginsDir: string, appDataRoot: stri
         assertRecordVersion(live, pluginId, previousVersion);
         storage.upsertPluginState({ id: pluginId, enabled: 0, source_type: 'user', source_path: live,
           version: previousVersion, status: 'disabled', last_error: null });
-        finishPendingRecord(root, appDataRoot, record, 'rolled_back');
+        await finishPendingRecord(root, appDataRoot, record, 'rolled_back');
         continue;
       }
       if (!committed && fs.existsSync(backup)) restorePreviousDirectory(root, record);
       assertRecordVersion(live, pluginId, committed ? targetVersion : previousVersion);
-      finishPendingRecord(root, appDataRoot, record, committed ? 'committed' : 'rolled_back');
+      await finishPendingRecord(root, appDataRoot, record, committed ? 'committed' : 'rolled_back');
     } catch {
       blocked.add(pluginId);
     }

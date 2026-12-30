@@ -3,6 +3,7 @@ import {
   configTree, count, filename, formatSchema, identifier, launch, localPath, modelSource, nonnegative,
   pathOrEmpty, pattern, plainText, positive, probability, required, seed,
 } from './fields.js';
+import { scriptInputFilename, scriptModeExtras } from '../scriptMode/configInputs.js';
 import { parseRawConfig } from './rawCodec.js';
 import { compileSafeRegex } from '../telemetry/safeRegex.js';
 import {
@@ -42,9 +43,11 @@ const bucketing = z.object({
 }).strict();
 
 const caching = z.object({
+  ramCacheMb: z.number().int().min(0).max(65536).default(512),
   cacheLatents: z.boolean().default(true),
   cacheLatentsToDisk: z.boolean().default(true),
   cacheTextEmbeddings: z.boolean().default(false),
+  cacheTextEmbeddingsToDisk: z.boolean().default(false),
   cacheDirOverride: pathOrEmpty.default(''),
 }).strict();
 
@@ -78,12 +81,15 @@ const saving = z.object({
 
 export const HookSchema = z.object({
   stage: z.enum(['pre_install', 'pre_train', 'on_step', 'on_save', 'on_sample', 'post_train']),
-  language: z.enum(['bash', 'python']),
+  language: z.enum(['bash', 'python', 'powershell']),
+  cwd: z.enum(['run','output','isolated']).optional(),
+  postTrainOn: z.array(z.enum(['completed','paused','failed'])).min(1).max(3).optional(),
   script: z.string().refine((v) => !!v.trim(), '钩子内容为空'),
   timeoutSec: count.min(1).max(600).default(120),
   onError: z.enum(['warn', 'abort']).default('warn'),
   everyNSteps: count.min(1).optional(),
-}).strict().transform((hook) => hook.stage === 'on_step' ? { ...hook, everyNSteps: hook.everyNSteps ?? 100 } : hook);
+}).strict().refine(h=> !h.postTrainOn || h.stage === 'post_train',
+  '仅训练结束钩子可指定结束状态').transform((hook) => hook.stage === 'on_step' ? { ...hook, everyNSteps: hook.everyNSteps ?? 100 } : hook);
 
 export const RawOverrideSchema = z.object({
   locked: z.boolean().default(false),
@@ -92,7 +98,7 @@ export const RawOverrideSchema = z.object({
 }).strict();
 
 const configFile = z.object({
-  filename, format: formatSchema, content: z.string(),
+  filename: scriptInputFilename, format: formatSchema, content: z.string(),
 }).strict().superRefine((file, ctx) => {
   try { parseRawConfig(file.content, file.format); }
   catch (error) {
@@ -104,6 +110,7 @@ const envKey = required.regex(/^[a-zA-Z_]\w*$/u).refine((v) =>
   !/^(?:STELAXIS_|LD_|DYLD_|BASH_ENV$|ENV$|PATH$|PYTHONPATH$|NODE_OPTIONS$)/i.test(v), '不能覆盖宿主环境变量');
 const customRegex = z.union([z.literal(''), pattern.refine((p) => !!compileSafeRegex(p), '进度正则超出安全范围')]).optional();
 export const ScriptModeSchema = z.object({
+  ...scriptModeExtras,
   templateId: identifier.optional(),
   installScript: z.string().default(''),
   launchCommand: launch,
@@ -111,12 +118,22 @@ export const ScriptModeSchema = z.object({
   configFile: configFile.optional(),
   stepRegex: customRegex,
   lossRegex: customRegex,
-}).strict();
+}).strict().superRefine((mode, ctx) => {
+  const seen = new Set<string>();
+  if (mode.configFile) seen.add(mode.configFile.filename.toLowerCase());
+  mode.auxiliaryConfigFiles?.forEach((file, index) => {
+    const key = file.filename.toLowerCase();
+    if (seen.has(key)) {
+      ctx.addIssue({ code: 'custom', path: ['auxiliaryConfigFiles', index, 'filename'], message: '脚本配置文件名重复' });
+    }
+    seen.add(key);
+  });
+});
 
 const shared = {
   schemaVersion: z.literal(3).default(3),
   jobName: filename.default('train_job'),
-  outputFormat: z.enum(['safetensors', 'diffusers']).default('safetensors'),
+  outputFormat: z.enum(['safetensors', 'diffusers', 'kohya']).default('safetensors'),
   seed: seed.default(null),
   deterministic: z.boolean().default(false),
   triggerWord: plainText.default(''),
@@ -137,6 +154,8 @@ export const EngineFields = z.object({
   ...shared,
   mode: z.literal('engine'),
   modelPackId: identifier,
+  validationDataset: z.union([z.literal(''), albumId]).default(''),
+  resolution: count.min(64).max(16384).optional(),
   modelOverridePath: z.union([z.literal(''), modelSource]).default(''),
   assets: z.array(AssetOverrideSchema).default([]),
   packOptions: z.record(z.unknown()).default({}),
@@ -157,7 +176,7 @@ export const ScriptFields = z.object({
   scriptMode: ScriptModeSchema,
   // Only fields that drive the exported LR and RANK variables carry across to script mode.
   network: NetworkSchema.pick({ linearDim: true }).default({}),
-  optimizer: OptimizerSchema.pick({ lr: true }).default({}),
+  optimizer: OptimizerSchema.innerType().pick({ lr: true }).default({}),
 }).strict();
 
 function resolveLocked(input: unknown, ctx: z.RefinementCtx): unknown {
@@ -174,7 +193,10 @@ function resolveLocked(input: unknown, ctx: z.RefinementCtx): unknown {
     const source = parseRawConfig(content, format);
     if (form.mode === 'script') {
       if (!form.scriptMode || typeof form.scriptMode !== 'object' || Array.isArray(form.scriptMode)) return form;
-      const configFile = { filename: 'user_config.' + format, content, format };
+      const previous = 'configFile' in form.scriptMode ? form.scriptMode.configFile : undefined;
+      const original = previous && typeof previous === 'object' && 'filename' in previous
+        ? scriptInputFilename.safeParse(previous.filename) : undefined;
+      const configFile = { filename: original?.success ? original.data : 'user_config.' + format, content, format };
       return { ...form, scriptMode: { ...form.scriptMode, configFile } };
     }
     if (form.mode !== 'engine' || ('mode' in source && source.mode !== 'engine') || 'rawOverride' in source) {
@@ -187,7 +209,23 @@ function resolveLocked(input: unknown, ctx: z.RefinementCtx): unknown {
   }
 }
 
-export const StelaxisTrainConfigSchema = configTree.pipe(z.preprocess(resolveLocked,
+function prepareConfig(input: unknown, ctx: z.RefinementCtx) {
+  let form = resolveLocked(input, ctx);
+  // Older forms carried an unused null placeholder. Reject non-null legacy values.
+  if (form && typeof form === 'object' && 'diffusion' in form && form.diffusion &&
+      typeof form.diffusion === 'object' && 'distilledGuidanceScale' in form.diffusion &&
+      form.diffusion.distilledGuidanceScale === null) {
+    const {distilledGuidanceScale: _unused, ...diffusion} = form.diffusion;
+    form = {...form, diffusion};
+  }
+  if (!form || typeof form !== 'object' || !('resolution' in form) || !('datasets' in form) ||
+      !Array.isArray(form.datasets) || typeof form.resolution !== 'number') return form;
+  const resolution = [form.resolution];
+  return { ...form, datasets: form.datasets.map((s: unknown) =>
+    s && typeof s === 'object' && !Array.isArray(s) && !('resolution' in s) ? { ...s, resolution } : s) };
+}
+
+export const StelaxisTrainConfigSchema = configTree.pipe(z.preprocess(prepareConfig,
   z.discriminatedUnion('mode', [EngineFields, ScriptFields])));
 export type StelaxisTrainConfig = z.infer<typeof StelaxisTrainConfigSchema>;
 export type EngineConfig = z.infer<typeof EngineFields>;

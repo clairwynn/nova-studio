@@ -1,7 +1,7 @@
 import {hubLocation} from './hubLocation.js';
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import type { CachedModelEntry, ModelAssetSource } from '@stelaxis/plugin-sdk';
+import { ModelAssetRoleSchema, type CachedModelEntry, type ModelAssetSource } from '@stelaxis/plugin-sdk';
 import { CloudSourceTypeSchema, DEFAULT_REMOTE_CACHE_DIR, type CloudSourceType } from './types.js';
 import {
   SourceValidationError,
@@ -54,6 +54,7 @@ const CacheMetaBaseFields = {
   revision: z.string().trim().min(1).max(128),
   filename: nullishToEmpty,
   mode: CacheEntryModeSchema,
+  role:ModelAssetRoleSchema.optional(),targetSubdir:z.string().max(256).optional(),requiresAuth:z.boolean().optional(),
   name: nullToUndefined(z.string().trim().min(1).max(120).optional()),
   sha256: nullToUndefined(CacheSha256Schema.optional()),
   updatedAt: z.number().int().nonnegative(),
@@ -66,6 +67,7 @@ export const CacheCompleteMarkerSchema = z.object({
   ...CacheMetaBaseFields,
   bytes: z.number().int().positive(),
   files: z.array(CacheFileRecordSchema).min(1),
+  sourceStamp: nullToUndefined(z.string().max(128).optional()),
   ts: z.number().int().nonnegative(),
 });
 export type CacheCompleteMarker = z.infer<typeof CacheCompleteMarkerSchema>;
@@ -94,6 +96,7 @@ export interface NormalizedModelCacheKeyInput {
 }
 export interface CachedModelDetail extends CachedModelEntry {
   sourceType: CloudSourceType; revision: string; filename: string; mode: CacheEntryMode;
+  role?:ModelAssetSource['role']; targetSubdir?:string; requiresAuth?:boolean;
   name: string; fileCount: number; valid: boolean; totalBytes: number;
   sha256?: string; lastHitAt?: number; error?: string;
 }
@@ -108,7 +111,8 @@ export interface CacheVerificationResult {
 }
 export interface WriteCacheEntryInput {
   cacheRoot: string; keyInput: ModelCacheKeyInput; cacheKey?: string; mode: CacheEntryMode;
-  sourcePath: string; entryFileRelPath?: string; name?: string; expectedSha256?: string; nowMs?: number;
+  sourcePath: string; entryFileRelPath?: string; name?: string; expectedSha256?: string; nowMs?: number; replaceExisting?: boolean;
+  metadata?:Pick<ModelAssetSource,'role'|'targetSubdir'|'requiresAuth'>;
 }
 export interface WriteCacheEntryResult {
   written: boolean; preservedExisting: boolean; cacheKey: string; entryDir: string; marker: CacheCompleteMarker;
@@ -249,6 +253,7 @@ export function toCacheIndexRecord(marker: CacheCompleteMarker, entryDir: string
   return {
     key: marker.cacheKey, sourceType: marker.sourceType, repoOrUrl: marker.repoOrUrl,
     revision: marker.revision, filename: marker.filename, mode: marker.mode,
+    role:marker.role,targetSubdir:marker.targetSubdir,requiresAuth:marker.requiresAuth,
     ...(marker.name ? { name: marker.name } : {}), sizeBytes: marker.bytes, location: entryDir,
     fileCount: marker.files.length, ...(marker.sha256 ? { sha256: marker.sha256 } : {}),
     updatedAt: marker.updatedAt, ...(marker.lastHitAt !== undefined ? { lastHitAt: marker.lastHitAt } : {}),
@@ -263,7 +268,8 @@ export function buildCachedModelDetail(
   return {
     key: marker.cacheKey, repoOrUrl: marker.repoOrUrl, sizeBytes: totalBytes, location: entryDir,
     updatedAt: Math.max(marker.updatedAt, idxRec?.updatedAt ?? 0), sourceType: marker.sourceType,
-    revision: marker.revision, filename: marker.filename, mode: marker.mode, name, fileCount,
+    revision: marker.revision, filename: marker.filename, mode: marker.mode,
+    role:marker.role,targetSubdir:marker.targetSubdir,requiresAuth:marker.requiresAuth, name, fileCount,
     valid: true, totalBytes, ...(marker.sha256 ? { sha256: marker.sha256 } : {}), ...(hitAt > 0 ? { lastHitAt: hitAt } : {}),
   };
 }

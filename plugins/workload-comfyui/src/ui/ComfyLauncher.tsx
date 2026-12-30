@@ -3,12 +3,15 @@ import { AlertTriangle, CheckCircle2, Loader2, Play } from 'lucide-react';
 import type { GpuTier, ModelAssetSource, RunRecord } from '@stelaxis/plugin-sdk';
 import { Badge, Button, Card, CardContent, InfoTooltip, Input, Select } from '@stelaxis/ui';
 import { ComfyCustomNodesEditor } from './ComfyCustomNodesEditor.js';
+import { ComfyCatalogPicker } from './ComfyCatalogPicker.js';
+import { ComfyFallbackTiers } from './ComfyFallbackTiers.js';
+import { assetTargetKey, type CatalogHost } from '../catalogContract.js';
 import { ComfyPresetPicker } from './ComfyPresetPicker.js';
 import { ComfyLocalAssetsDrawer } from './ComfyLocalAssetsDrawer.js';
 import { collectMetaPendingCount, isPendingOutcomeMessage } from './comfyPayload.js';
 import {
   buildCloudModelOptions, GPU_TIER_OPTIONS, validateLocalPortInput,
-  type ComfyCustomNodeSpec, type ComfyMetaResponse, type ComfyPreset, type PortCheckResponse,
+  type CloudModelOption, type ComfyCustomNodeSpec, type ComfyMetaResponse, type ComfyPreset, type PortCheckResponse,
 } from './comfyTypes.js';
 
 export interface ComfyLauncherProps {
@@ -21,28 +24,20 @@ export interface ComfyLauncherProps {
   onSavePreset: (input: { id: string; name: string; customNodes: ComfyCustomNodeSpec[] }) => Promise<boolean>;
   onDeletePreset: (id: string) => Promise<void | boolean>;
   savingPreset: boolean;
-  providerId: string;
-  onChangeProviderId: (id: string) => void;
-  hardware: GpuTier;
-  onChangeHardware: (hw: GpuTier) => void;
-  reuseSession: string;
-  onChangeReuseSession: (name: string) => void;
-  localPort: string;
-  onChangeLocalPort: (val: string) => void;
-  onBlurLocalPort: () => void;
-  portCheck: PortCheckResponse | null;
-  checkingPort: boolean;
-  onUseSuggestedPort: (port: number) => void;
-  selectedWorkflows: string[];
-  onChangeSelectedWorkflows: (next: string[]) => void;
-  selectedLoras: string[];
-  onChangeSelectedLoras: (next: string[]) => void;
-  useDrive: boolean;
-  onChangeUseDrive: (next: boolean) => void;
-  driveSubdir: string;
-  onChangeDriveSubdir: (val: string) => void;
+  providerId: string; onChangeProviderId: (id: string) => void;
+  hardware: GpuTier; onChangeHardware: (hw: GpuTier) => void;
+  fallbackTiers?: GpuTier[]; onChangeFallbackTiers?: (next: GpuTier[]) => void;
+  reuseSession: string; onChangeReuseSession: (name: string) => void;
+  localPort: string; onChangeLocalPort: (val: string) => void; onBlurLocalPort: () => void;
+  portCheck: PortCheckResponse | null; checkingPort: boolean; onUseSuggestedPort: (port: number) => void;
+  selectedWorkflows: string[]; onChangeSelectedWorkflows: (next: string[]) => void;
+  selectedLoras: string[]; onChangeSelectedLoras: (next: string[]) => void;
+  useDrive: boolean; onChangeUseDrive: (next: boolean) => void;
+  driveSubdir: string; onChangeDriveSubdir: (val: string) => void;
   selectedCloudAssetIds: string[];
   storageAvailable?: boolean;
+  catalogHost?: CatalogHost;
+  assetShelf?: React.ReactNode;
   onChangeSelectedCloudAssetIds: (next: string[]) => void;
   inspection?: React.ReactNode;
   environmentInfo?: React.ReactNode;
@@ -67,10 +62,12 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
   const localPortCheck = validateLocalPortInput(p.localPort);
 
   const hasStorage = p.storageAvailable !== false && Boolean(p.meta?.hasStorageCloud);
-  const cloudOptions = useMemo(
+  const [catalog, setCatalog] = useState<CloudModelOption[]>([]);
+  const listed = useMemo(
     () => hasStorage ? buildCloudModelOptions(activePreset, p.meta?.cachedCloudModels ?? []) : [],
     [hasStorage, p.meta?.cachedCloudModels, activePreset],
   );
+  const cloudOptions = hasStorage ? [...listed, ...catalog] : [];
   for (const option of cloudOptions) cloudLabels.current.set(option.id, option.label);
   const missingCloud = p.selectedCloudAssetIds.filter((id) => !cloudOptions.some((option) => option.id === id));
   const missingLoras = p.selectedLoras.filter((file) => !p.meta?.loras.some((item) => item.relPath === file));
@@ -86,6 +83,15 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
   const disabledHint = !hasCompute ? '请先启用算力插件' : portInvalid ? '请填写有效本地端口' : p.presetId === 'custom' && !customJsonValid ? '自定义节点 JSON 有误' : null;
   const canStart = !missingAssets && !missingReuseSession && !p.linkedSelectionBlocked && !p.starting && !p.checkingPort && !disabledHint && Boolean(p.meta);
 
+  const addCatalogAsset = (option: CloudModelOption) => {
+    const ids = p.selectedCloudAssetIds;
+    if (ids.includes(option.id)) return '该文件已在启动资产中';
+    if (ids.length >= 16) return '一次启动最多添加 16 个云端权重';
+    if (cloudOptions.some(row => ids.includes(row.id) && assetTargetKey(row.asset) === assetTargetKey(option.asset)))
+      return '目标位置已有同名权重，请先移除原文件';
+    setCatalog(rows => rows.some(row => row.id === option.id) ? rows : [...rows, option]);
+    p.onChangeSelectedCloudAssetIds([...ids, option.id]);
+  };
   const handleLaunch = () => {
     if (!canStart) return;
     const picked = cloudOptions.filter((o) => p.selectedCloudAssetIds.includes(o.id)).map((o) => o.asset);
@@ -122,7 +128,6 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
 
       <Card elevated>
         <CardContent className="space-y-5">
-          {/* 1. Environment Preset */}
           <div className="space-y-2.5">
             <div className="flex items-center gap-1.5">
               <span className="text-[14px] font-semibold">环境预设</span>
@@ -164,6 +169,9 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
             onChangeSelectedCloudAssetIds={p.onChangeSelectedCloudAssetIds}
           />
 
+          {p.assetShelf}
+          {hasStorage && p.catalogHost && <ComfyCatalogPicker host={p.catalogHost} add={addCatalogAsset} shardPreflight={p.meta?.catalogShardPreflight} />}
+
           {missingAssets ? (
             <div className="space-y-1.5 text-xs" data-testid="comfy-missing-assets" style={{ color: 'var(--stelaxis-amber)' }}>
               <p>已选资产当前不可用，请恢复后刷新，或移除后重新选择。</p>
@@ -188,7 +196,6 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
       <Card elevated>
         <CardContent className="space-y-4">
           <h2 className="text-[14px] font-semibold">算力与端口</h2>
-          {/* 2. Compute, Reuse Session & Local Port */}
           <div className="space-y-3">
             {providers.length > 1 ? (
               <div className="space-y-1.5">
@@ -230,6 +237,10 @@ export const ComfyLauncher: React.FC<ComfyLauncherProps> = (p) => {
                 <Input value={p.localPort} onChange={(e) => p.onChangeLocalPort(e.target.value)} onBlur={p.onBlurLocalPort} placeholder="8188" className="font-mono tabular-nums" />
               </div>
             </div>
+
+            {p.onChangeFallbackTiers ? (
+              <ComfyFallbackTiers hardware={p.hardware} selected={p.fallbackTiers ?? []} disabled={Boolean(p.reuseSession)} onChange={p.onChangeFallbackTiers} />
+            ) : null}
 
             {missingReuseSession ? (
               <p className="text-xs" data-testid="comfy-missing-reuse-session" style={{ color: 'var(--stelaxis-amber)' }}>已选会话「{p.reuseSession}」不可用，请重新选择云端会话。</p>

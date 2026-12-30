@@ -1,7 +1,11 @@
 import { checkExternalControlPermission, createControlAccess } from './controlAccess.js';
 export { checkExternalControlPermission } from './controlAccess.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { PluginActionOptionsSchema } from '@stelaxis/plugin-sdk';
+import { rejectLegacyWrite, writesLegacyPayload } from './runRoutes.js';
 import type { CoreCapabilityRegistry, StelaxisDatabase, PluginManager } from '@stelaxis/core';
+
+const controlBodySchema = PluginActionOptionsSchema.pick({}).passthrough().optional().default({});
 
 export interface ControlApiDeps {
   app: FastifyInstance;
@@ -35,18 +39,23 @@ export function registerControlApi(
     return null;
   };
 
-  const extractRequestedProviderId = (req: FastifyRequest): string | undefined => {
+  const extractRequestedProviderId = (req: FastifyRequest, body?: Record<string, unknown>): string | undefined => {
     const q = req.query as { providerId?: string } | undefined;
     if (q?.providerId && typeof q.providerId === 'string') return q.providerId;
-    const b = req.body as { providerId?: string } | undefined;
-    if (b?.providerId && typeof b.providerId === 'string') return b.providerId;
+    if (typeof body?.providerId === 'string' && body.providerId) return body.providerId;
     return undefined;
   };
 
-  const resolveProvider = (req: FastifyRequest) => {
-    const reqId = extractRequestedProviderId(req);
+  const resolveProvider = (req: FastifyRequest, body?: Record<string, unknown>) => {
+    const reqId = extractRequestedProviderId(req, body);
     return { reqId, provider: deps.registry.getComputeProvider(reqId) };
   };
+
+  const providerUnavailable = (reply: FastifyReply, reqId?: string) =>
+    reply.code(503).send({
+      ok: false,
+      error: { code: 'provider_unavailable', message: reqId ? `算力插件未启用：${reqId}` : '未启用任何算力插件' },
+    });
 
   const dispatchProviderRoute = async (
     pluginId: string,
@@ -58,27 +67,43 @@ export function registerControlApi(
     query: Record<string, string | undefined> = {},
   ) => {
     const matched = deps.plugins.matchRoute(pluginId, method, subPath);
-    if (!matched) return null;
+    if (!matched) {
+      return deps.plugins.isRetiredRoute(pluginId, undefined, method, subPath)
+        ? { status: 409, body: { ok: false, code: 'PLUGIN_LIFECYCLE_CHANGED', message: '插件状态已变更' } }
+        : null;
+    }
+    if (writesLegacyPayload(method, matched.params, query, body)) {
+      rejectLegacyWrite(reply);
+      return { handled: true };
+    }
+    const contentType = req.headers['content-type'];
     const abortCtrl = new AbortController();
     const onClose = () => {
       if (!reply.raw.writableEnded) abortCtrl.abort();
     };
     reply.raw.on('close', onClose);
     try {
-      return await matched.route.handler({
+      const result = await matched.route.handler({
         method,
         path: subPath,
         query,
         params: matched.params,
         body,
-        headers: {},
+        headers: typeof contentType === 'string' ? { 'content-type': contentType } : {},
         rawRequest: req,
         rawReply: reply,
-        signal: abortCtrl.signal,
+        signal: AbortSignal.any([abortCtrl.signal, matched.signal]),
       });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return { status: 500, body: { ok: false, error: { code: 'internal_error', message } } };
+      if (result.handled || reply.sent) return { handled: true };
+      if (!matched.signal.aborted) return result;
+      return { status: 409, body: { ok: false, code: 'PLUGIN_LIFECYCLE_CHANGED', message: '插件状态已变更' } };
+    } catch {
+      if (reply.sent) return { handled: true };
+      req.log.error({ code: 'CONTROL_HANDLER_FAILED' });
+      if (matched.signal.aborted) {
+        return { status: 409, body: { ok: false, code: 'PLUGIN_LIFECYCLE_CHANGED', message: '插件状态已变更' } };
+      }
+      return { status: 500, body: { ok: false, error: { code: 'internal_error', message: '算力插件处理请求失败' } } };
     } finally {
       reply.raw.off('close', onClose);
     }
@@ -94,6 +119,8 @@ export function registerControlApi(
     let providerData: unknown = null;
     if (provider) {
       const routeRes = await dispatchProviderRoute(provider.id, req, reply, 'GET', '/state');
+      if (routeRes?.handled || reply.sent) return;
+      if (routeRes?.status === 409) return reply.code(409).send(routeRes.body);
       if (routeRes && (routeRes.status ?? 200) < 400) {
         providerData = routeRes.body;
       } else {
@@ -125,12 +152,7 @@ export function registerControlApi(
     const denied = guard(req, reply, false);
     if (denied) return denied;
     const { reqId, provider } = resolveProvider(req);
-    if (!provider) {
-      return reply.code(503).send({
-        ok: false,
-        error: { code: 'provider_unavailable', message: reqId ? `算力插件未启用：${reqId}` : '未启用任何算力插件' },
-      });
-    }
+    if (!provider) return providerUnavailable(reply, reqId);
     try {
       const ov = await provider.getOverview();
       return { ok: true, providerId: provider.id, data: { accounts: ov.accounts ?? [], active: ov.activeAccountId ?? null } };
@@ -143,12 +165,7 @@ export function registerControlApi(
     const denied = guard(req, reply, false);
     if (denied) return denied;
     const { reqId, provider } = resolveProvider(req);
-    if (!provider) {
-      return reply.code(503).send({
-        ok: false,
-        error: { code: 'provider_unavailable', message: reqId ? `算力插件未启用：${reqId}` : '未启用任何算力插件' },
-      });
-    }
+    if (!provider) return providerUnavailable(reply, reqId);
     try {
       const ov = await provider.getOverview();
       return { ok: true, providerId: provider.id, data: { sessions: ov.sessions ?? [], forwards: ov.forwards ?? [] } };
@@ -161,12 +178,7 @@ export function registerControlApi(
     const denied = guard(req, reply, false);
     if (denied) return denied;
     const { reqId, provider } = resolveProvider(req);
-    if (!provider) {
-      return reply.code(503).send({
-        ok: false,
-        error: { code: 'provider_unavailable', message: reqId ? `算力插件未启用：${reqId}` : '未启用任何算力插件' },
-      });
-    }
+    if (!provider) return providerUnavailable(reply, reqId);
     try {
       const ov = await provider.getOverview({ bypassCache: true });
       return {
@@ -186,13 +198,12 @@ export function registerControlApi(
   deps.app.post('/api/control/refresh', async (req, reply) => {
     const denied = guard(req, reply, false);
     if (denied) return denied;
-    const { reqId, provider } = resolveProvider(req);
-    if (!provider) {
-      return reply.code(503).send({
-        ok: false,
-        error: { code: 'provider_unavailable', message: reqId ? `算力插件未启用：${reqId}` : '未启用任何算力插件' },
-      });
+    const parsed = controlBodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ ok: false, error: { code: 'invalid_body', message: '请求载荷必须是 JSON 对象' } });
     }
+    const { reqId, provider } = resolveProvider(req, parsed.data);
+    if (!provider) return providerUnavailable(reply, reqId);
     try {
       const ov = await provider.getOverview({ bypassCache: true });
       return { ...ov, ok: true, providerId: provider.id };
@@ -218,19 +229,20 @@ export function registerControlApi(
     deps.app.post(item.route, async (req, reply) => {
       const denied = guard(req, reply, true);
       if (denied) return denied;
-      const { reqId, provider } = resolveProvider(req);
-      if (!provider) {
-        return reply.code(503).send({
-          ok: false,
-          error: { code: 'provider_unavailable', message: reqId ? `算力插件未启用：${reqId}` : '未启用任何算力插件' },
-        });
+      const parsed = controlBodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        return reply.code(400).send({ ok: false, error: { code: 'invalid_body', message: '请求载荷必须是 JSON 对象' } });
       }
-      const routeRes = await dispatchProviderRoute(provider.id, req, reply, item.method ?? 'POST', item.target, req.body, {});
+      const body = parsed.data;
+      if (writesLegacyPayload(req.method, {}, req.query, body)) return rejectLegacyWrite(reply);
+      const { reqId, provider } = resolveProvider(req, body);
+      if (!provider) return providerUnavailable(reply, reqId);
+      const routeRes = await dispatchProviderRoute(provider.id, req, reply, item.method ?? 'POST', item.target, body, {});
+      if (routeRes?.handled || reply.sent) return;
       if (routeRes) {
         return reply.code(routeRes.status ?? 200).send(routeRes.body);
       }
       // Generic ComputeProvider SDK fallback for non-Colab compute plugins
-      const body = (req.body ?? {}) as Record<string, unknown>;
       try {
         if (item.route === '/api/control/stop') {
           const ov = await provider.getOverview();

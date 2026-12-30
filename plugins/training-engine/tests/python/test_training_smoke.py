@@ -59,7 +59,7 @@ class Smoke(unittest.TestCase):
             cfg["sampling"].update(enabled=True, every=1, prompts=["test"])
             cfg["saving"].update(saveEverySteps=1, postExportCommand="never")
             cfg["hooks"] = [{"stage": "on_step", "script": "never"}]
-            cfg["caching"] = {"cacheLatentsToDisk": True}
+            cfg["caching"] = {"cacheLatentsToDisk": True, "cacheTextEmbeddings": True, "cacheTextEmbeddingsToDisk": True}
             target = self.root / "no-side-effects"
             result = self.check(cfg, target)
             self.assertEqual([result[k] for k in ("forwardSteps", "backwardSteps", "optimizerSteps")], [2, 2, 1])

@@ -37,6 +37,11 @@ export function QueueSettings({state,close,busy,act}:{state:State;close:()=>void
         placeholder={state.webhookConfigured?'已加密保存，留空保留':'输入接收通知的地址'} onChange={e=>setUrl(e.target.value)}/></label>
       <label className="block">签名密钥<Input type="password" autoComplete="new-password" placeholder="选填，留空保留"
         value={secret} disabled={reset} onChange={e=>setSecret(e.target.value)}/></label>
+      <Button variant="secondary" size="sm" disabled={busy||reset||(!desktop&&(!enabled||(!url.trim()&&!state.webhookConfigured)))}
+        onClick={()=>void act('/notify-test',{desktopNotify:desktop,webhookEnabled:enabled,webhookFormat:format,
+          ...(url.trim()?{webhookUrl:url.trim()}:{}),...(secret?{webhookSecret:secret}:{})},'测试通知已送出')}>
+        发送测试通知
+      </Button>
       {state.webhookConfigured&&<Switch checked={reset} onChange={v=>{clear(v);if(v)setEnabled(false);}} label="清除已保存的地址与密钥"/>}
     </section>
     <div className="flex gap-2 justify-end">

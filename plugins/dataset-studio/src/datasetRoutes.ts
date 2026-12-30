@@ -2,7 +2,9 @@ import { commitZip,registerZipPreviewRoutes } from './zipPreviewRoutes.js';
 import { includesNestedZip,prepareZip } from './zipPreview.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { albumOverview } from './albumOverview.js';
+import { z } from 'zod';
+import { albumOverview, albumOverviewAsync } from './albumOverview.js';
+import { walkDatasetFilesAsync } from './captionIoAsync.js';
 import { mediaFile } from './albumPaths.js';
 import type { DatasetRecord, PluginContext, PluginHttpResponse } from '@stelaxis/plugin-sdk';
 import { invalidateDatasetHealthCache } from './analyzer.js';
@@ -16,32 +18,34 @@ import {
   pathExistsOrSymlink,
   resolveSingleSegmentChild,
   sanitizeDatasetName,
-  scanDatasetStats,
 } from './utils.js';
 
 export type DatasetRecordWithImages = DatasetRecord & { imageCount: number; broken?: boolean; deleteTag?: string } & Partial<ReturnType<typeof albumOverview>>;
 
 export interface DatasetStoreHelpers {
   getRoot(): string;
-  readDatasetRecord(root: string, name: string, includeDeleteTag?: boolean, quick?: boolean): DatasetRecordWithImages | null;
+  readDatasetRecord(root: string, name: string, includeDeleteTag?: boolean, quick?: boolean): Promise<DatasetRecordWithImages | null>;
   resolveExistingDir(rawName: string | undefined): { dir: string; name: string } | PluginHttpResponse;
   listAll(root?: string, includeDeleteTag?: boolean, quick?: boolean): Promise<DatasetRecordWithImages[]>;
 }
 
 export function createDatasetStoreHelpers(ctx: PluginContext): DatasetStoreHelpers {
-  const getRoot = (): string => {
+  const rootPath = (): string => {
     const custom = ctx.settings.get<string>('datasetsDir', '').trim();
-    const dir = custom ? path.resolve(custom) : path.join(ctx.appDataRoot, 'datasets');
-    fs.mkdirSync(dir, { recursive: true });
+    return custom ? path.resolve(custom) : path.join(ctx.appDataRoot, 'datasets');
+  };
+  const getRoot = (): string => {
+    const dir = rootPath();
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     return dir;
   };
 
-  const readDatasetRecord = (root: string, name: string, includeDeleteTag = false, quick = false): DatasetRecordWithImages | null => {
+  const readDatasetRecord = async (root: string, name: string, includeDeleteTag = false, quick = false): Promise<DatasetRecordWithImages | null> => {
     const full = resolveSingleSegmentChild(root, name);
     if (!full) return null;
     let lst: fs.Stats;
     try {
-      lst = fs.lstatSync(full);
+      lst = await fs.promises.lstat(full);
     } catch {
       return null;
     }
@@ -50,7 +54,7 @@ export function createDatasetStoreHelpers(ctx: PluginContext): DatasetStoreHelpe
     let broken = false;
     if (isLink) {
       try {
-        targetPath = fs.realpathSync(full);
+        targetPath = await fs.promises.realpath(full);
       } catch {
         targetPath = null;
         broken = true;
@@ -63,7 +67,10 @@ export function createDatasetStoreHelpers(ctx: PluginContext): DatasetStoreHelpe
     const emptyStats={fileCount:0,imageCount:0,totalBytes:0};
     let stats:Partial<ReturnType<typeof albumOverview>> = emptyStats;
     if(!broken){
-      try{stats=quick?albumOverview(full):scanDatasetStats(full);}catch{stats=emptyStats;}
+      try{
+        if(quick)stats=await albumOverviewAsync(full);
+        else{const w=await walkDatasetFilesAsync(full);stats={fileCount:w.totalFiles,imageCount:w.images.length,totalBytes:w.totalBytes};}
+      }catch{stats=emptyStats;}
     }
     const currentTag = deleteTag && datasetDeleteTag(root, name, importMode) === deleteTag ? deleteTag : undefined;
     return {
@@ -82,11 +89,11 @@ export function createDatasetStoreHelpers(ctx: PluginContext): DatasetStoreHelpe
 
   const resolveExistingDir = (rawName: string | undefined): { dir: string; name: string } | PluginHttpResponse => {
     const name = rawName || '';
-    const dir = resolveSingleSegmentChild(getRoot(), name);
-    if (!dir || !pathExistsOrSymlink(dir)) {
-      return { status: 404, body: { ok: false, error: '数据集不存在' } };
-    }
-    if (!fs.existsSync(dir)) {
+    const dir = resolveSingleSegmentChild(rootPath(), name);
+    if (!dir) return { status: 404, body: { ok: false, error: '数据集不存在' } };
+    const lst = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (!lst) return { status: 404, body: { ok: false, error: '数据集不存在' } };
+    if (lst.isSymbolicLink() && !fs.existsSync(dir)) {
       return { status: 404, body: { ok: false, error: '数据集链接目标已失效（源文件夹不存在）' } };
     }
     return { dir, name };
@@ -94,9 +101,9 @@ export function createDatasetStoreHelpers(ctx: PluginContext): DatasetStoreHelpe
 
   const listAll = async (root = getRoot(), includeDeleteTag = false, quick = false): Promise<DatasetRecordWithImages[]> => {
     const out: DatasetRecordWithImages[] = [];
-    for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+    for (const ent of await fs.promises.readdir(root, { withFileTypes: true })) {
       if (ent.name.startsWith('.') || ent.name.startsWith('_')) continue;
-      const rec = readDatasetRecord(root, ent.name, includeDeleteTag,quick);
+      const rec = await readDatasetRecord(root, ent.name, includeDeleteTag,quick);
       if (rec) out.push(rec);
     }
     return out.sort((a, b) => b.createdAt - a.createdAt);
@@ -119,11 +126,24 @@ export function registerBaseDatasetRoutes(
     },
   });
 
+  const importFolderBodySchema = z.object({
+    sourcePath: z.string().optional(),
+    datasetName: z.string().optional(),
+    mode: z.enum(['link', 'copy']).optional(),
+  }).strict();
+  const archiveBufferSchema = z.instanceof(Buffer).refine((buf) => buf.length > 0, {
+    message: '请上传有效的 .zip / .tar / .tar.gz 压缩包',
+  });
+
   ctx.registerRoute({
     method: 'POST',
     path: '/import-folder',
     handler: async (req) => {
-      const body = (req.body ?? {}) as { sourcePath?: string; datasetName?: string; mode?: 'link' | 'copy' };
+      const parsedBody = importFolderBodySchema.safeParse(req.body ?? {});
+      if (!parsedBody.success) {
+        return { status: 400, body: { ok: false, error: '请求参数无效' } };
+      }
+      const body = parsedBody.data;
       const rawSrc = (body.sourcePath || '').trim().replace(/^["']|["']$/g, '');
       if (!rawSrc) return { status: 400, body: { ok: false, error: '请选择本机文件夹路径' } };
       const src = path.resolve(rawSrc);
@@ -175,9 +195,11 @@ export function registerBaseDatasetRoutes(
     method: 'POST',
     path: '/import-zip',
     handler: async (req) => {
-      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      const parsedBody = archiveBufferSchema.safeParse(req.body);
+      if (!parsedBody.success) {
         return { status: 400, body: { ok: false, error: '请上传有效的 .zip / .tar / .tar.gz 压缩包' } };
       }
+      const archiveBuffer = parsedBody.data;
       const filename = req.query.filename || 'dataset.zip';
       const rawName = req.query.datasetName || filename.replace(/\.(zip|tar\.gz|tgz|tar)$/i, '');
       const name = sanitizeDatasetName(rawName);
@@ -187,9 +209,9 @@ export function registerBaseDatasetRoutes(
       if (pathExistsOrSymlink(dst)) return { status: 409, body: { ok: false, error: `数据集「${name}」已存在` } };
       if(/\.zip$/i.test(filename)){
         try{
-          if(includesNestedZip(req.body)){
+          if(await includesNestedZip(archiveBuffer,req.signal)){
             const root=fs.realpathSync.native(store.getRoot());
-            const staged=await prepareZip(root,'legacy',req.body,filename,name,req.signal);
+            const staged=await prepareZip(root,'legacy',archiveBuffer,filename,name,req.signal);
             try{
               const result=await commitZip(ctx,staged,{mode:'single',name},root,req.signal);
               return {body:{ok:true,name,extractedFiles:result.extractedFiles}};
@@ -202,8 +224,8 @@ export function registerBaseDatasetRoutes(
       const stage=await fs.promises.mkdtemp(path.join(path.dirname(dst),'.incoming-'));
       try {
         const extracted = /\.(tar\.gz|tgz|tar)$/i.test(filename)
-          ? await extractTarArchiveSafely(req.body, filename, stage)
-          : await extractZipArchiveSafely(req.body, stage);
+          ? await extractTarArchiveSafely(archiveBuffer, filename, stage)
+          : await extractZipArchiveSafely(archiveBuffer, stage);
         req.signal?.throwIfAborted();
         if(pathExistsOrSymlink(dst))return {status:409,body:{ok:false,error:'同名数据集已存在'}};
         fs.renameSync(stage,dst);

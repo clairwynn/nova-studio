@@ -27,7 +27,7 @@ function rig(){
       const call=script.split('\n')[0]!;
       log.push(call);
       let result:unknown;
-      if(call==='# stelaxis-comfy inspect')result={available:state.available,vram:1,alive:true,nodes:[],files:[]};
+      if(call==='# stelaxis-comfy inspect')result={available:state.available,vram:1,vramTotal:2,alive:true,outputRoot:'/content/fixture/output',nodes:[],files:[]};
       else if(call==='# stelaxis-comfy backup-scan')result={workflows:[],nodes:[],outputs:[]};
       else throw new Error('unexpected deploy or network');
       return {ok:true,stdout:'STELAXIS_COMFY:'+JSON.stringify(result),stderr:'',exitCode:0};

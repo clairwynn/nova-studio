@@ -111,7 +111,7 @@ export class SessionUsage {
       const snap = this.getAccountUsage(a.id);
       return {
         id: a.id,
-        label: a.email,
+        label: a.alias || a.email,
         email: a.email,
         active: a.id === activeId,
         balanceCu: snap?.balanceCu ?? null,

@@ -1,15 +1,18 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { ComputeProvider, ComputeSession, PluginContext, PluginHttpRequest, PluginRouteDefinition, RunRecord, TrainingEngine } from '@stelaxis/plugin-sdk';
+import { fileURLToPath } from 'node:url';
+import type { ComputeProvider, ComputeSession, Disposable, PluginContext, PluginRouteDefinition, RunRecord, TrainingEngine } from '@stelaxis/plugin-sdk';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parseTelemetryLine as parseCustomTelemetry } from '../../../plugins/training-engine/tests/compatibility/custom/src/protocol.js';
 import { analyzeTrainingDiagnostic } from '../../../plugins/training-engine/tests/compatibility/headless/src/diagnostics.js';
 import { BUILTIN_PROFILES } from '../../../plugins/training-engine/tests/compatibility/headless/src/profileStore.js';
 import { parseHeadlessTelemetryLine } from '../../../plugins/training-engine/tests/compatibility/headless/src/telemetryParser.js';
-import { registerDiagnosticFixRoute } from '../../../plugins/trainer-studio/src/diagnosticFixRoute.js';
+import trainerStudioPlugin from '../../../plugins/trainer-studio/src/server.js';
 import { monitorRemoteAndFinish, type ActiveRunControl } from '../../../plugins/trainer-studio/src/monitor.js';
 import { createReattachHandler } from '../../../plugins/trainer-studio/src/trainReattach.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
 
 const tempDirs: string[] = [];
 const injectedSecret = 'test_only_credential_1401';
@@ -48,16 +51,29 @@ function createRig() {
     metrics: {}, autoStop: false, startedAt: 1, updatedAt: 1, finishedAt: null,
   };
   let reattachProvider: ComputeProvider | undefined;
+  const subscriptions: Disposable[] = [];
   const context = {
     pluginId: run.pluginId,
+    dataDir: dir,
+    appDataRoot: dir,
+    manifest: { id: run.pluginId, name: '训练' },
+    subscriptions,
+    logger: { info: () => {}, warn: () => {}, error: () => {} },
     settings: { getCore: (key: string, fallback: unknown) => key === 'hfToken' ? injectedSecret : fallback },
     registry: {
       getTrainingEngine: (id: string) => id === engine.id ? engine : null,
+      listTrainingEngines: () => [engine],
       getComputeProvider: (id: string) => id === session.providerId ? reattachProvider : null,
+      listComputeProviders: () => [],
+      listDatasetProviders: () => [],
+      listStorageProviders: () => [],
       getWorkflowPort: () => null,
+      registerTrainingWorkload: () => ({ dispose: () => {} }),
+      registerResourceRefProvider: () => ({ dispose: () => {} }),
     },
     runs: {
       getRun: (id: string) => id === run.id ? structuredClone(run) : null,
+      listRuns: () => [structuredClone(run)],
       updateRun: (_id: string, patch: Partial<RunRecord>) => {
         run = JSON.parse(JSON.stringify({ ...run, ...patch, updatedAt: run.updatedAt + 1, metrics: { ...run.metrics, ...patch.metrics } })) as RunRecord;
         if (patch.metrics) metricsWrites.push(structuredClone(patch.metrics));
@@ -65,9 +81,11 @@ function createRig() {
       },
       appendLog: (_id: string, _level: string, message: string) => { logs.push(message); },
       listLogs: () => logs.map((message) => ({ message })),
+      registerReattachHandler: () => ({ dispose: () => {} }),
     },
-    events: { emit: () => {} },
-    registerRoute: (route: PluginRouteDefinition) => { routes.set(route.path, route); },
+    events: { emit: () => {}, on: () => ({ dispose: () => {} }) },
+    registerRoute: (route: PluginRouteDefinition) => { routes.set(`${route.method} ${route.path}`, route); return { dispose: () => {} }; },
+    registerDiagnostic: () => ({ dispose: () => {} }),
   } as unknown as PluginContext;
   let releaseCount = 0;
   async function monitor(parts: readonly string[], finish = false) {
@@ -119,16 +137,8 @@ function createRig() {
     expect(controls.size).toBe(0);
   }
 
-  async function callFix(body?: unknown) {
-    const request: PluginHttpRequest = {
-      method: 'POST', path: '/runs/:id/diagnostic-fix', body, params: { id: run.id },
-      query: {}, headers: {}, signal: new AbortController().signal,
-    };
-    return await routes.get('/runs/:id/diagnostic-fix')!.handler(request);
-  }
-  registerDiagnosticFixRoute(context);
   return {
-    context, monitor, reattachTerminal, callFix, metricsWrites, logs, getRun: () => run,
+    context, routes, subscriptions, monitor, reattachTerminal, metricsWrites, logs, getRun: () => run,
     getReleaseCount: () => releaseCount,
   };
 }
@@ -232,44 +242,18 @@ describe('P16 trainer runtime diagnosis from actual engine telemetry', () => {
     expect(parseHeadlessTelemetryLine('step=11 validation loss: 0.75')).toEqual({ step: 11, validationLoss: 0.75 });
   });
 
-  it('rechecks the current model at the fix route and restores the unmodified input safely', async () => {
+  it('keeps retired diagnosticFixRoute source removed and leaves /runs/:id/diagnostic-fix unmounted', async () => {
+    const retiredFile = path.resolve(here, '../../../plugins/trainer-studio/src/diagnosticFixRoute.ts');
+    expect(fs.existsSync(retiredFile)).toBe(false);
+
     const rig = createRig();
-    await expect(rig.monitor(['step=1 loss:nan\nstep=2 loss:nan\nstep=3 loss:inf'], true)).rejects.toThrow('退出码 1');
-    expect((await rig.callFix()).status).toBe(409);
-    rig.context.runs.updateRun(rig.getRun().id, { status: 'failed' });
-    const valid = await rig.callFix();
-    expect(valid).toMatchObject({
-      status: 200, body: {
-        ok: true, wizardPatch: {
-          datasetId: 'same-dataset', steps: 500, seed: 0, resumeCheckpointPath: '/prior/source.safetensors',
-          enableSmokeTest: false, autoRetry: false, expectedAccountId: 'same-account',
-          minVramGb: 22133 / 1024, autoStopOnFinish: false, extraConfig: { guidanceScale: 1.5 },
-        },
-        autoFixPatch: { learningRate: selectedProfile.defaults.learningRate / 2 },
-      },
-    });
-    expect(JSON.stringify(valid).includes(injectedSecret)).toBe(false);
-    expect((await rig.callFix({ learningRate: 1 })).status).toBe(400);
-    const current = rig.getRun().metrics.trainingDiagnostic!;
-    rig.context.runs.updateRun(rig.getRun().id, { metrics: { trainingDiagnostic: { ...current, autoFixPatch: { learningRate: selectedProfile.defaults.learningRate } } } });
-    expect((await rig.callFix()).status).toBe(409);
-    for (const autoFixPatch of [{ optimizer: 'made_up_optim' }, { scheduler: 'made_up_schedule' }, { optimizer: 'hf_test_secret_4444' }]) {
-      rig.context.runs.updateRun(rig.getRun().id, { metrics: { trainingDiagnostic: { ...current, autoFixPatch } } });
-      const rejected = await rig.callFix();
-      expect(rejected.status).toBe(409);
-      expect(JSON.stringify(rejected).includes('hf_test_secret_4444')).toBe(false);
-    }
-    const originalConfig = rig.getRun().config;
-    for (const sensitiveConfig of [
-      { modelNameOrPath: 'https://model.invalid/public?token=' + injectedSecret },
-      { extraConfig: { nested: { apiKey: injectedSecret } } },
-    ]) {
-      rig.context.runs.updateRun(rig.getRun().id, {
-        config: { ...originalConfig, ...sensitiveConfig }, metrics: { trainingDiagnostic: current },
-      });
-      const rejected = await rig.callFix();
-      expect(rejected.status).toBe(409);
-      expect(JSON.stringify(rejected).includes(injectedSecret)).toBe(false);
+    try {
+      await trainerStudioPlugin.activate(rig.context);
+      const registered = [...rig.routes.keys()];
+      expect(registered.length).toBeGreaterThan(0);
+      expect(registered.some((route) => route.includes('diagnostic-fix'))).toBe(false);
+    } finally {
+      for (const item of rig.subscriptions.splice(0)) await item.dispose();
     }
     expect(rig.getReleaseCount()).toBe(0);
   });

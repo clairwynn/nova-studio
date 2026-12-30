@@ -54,6 +54,7 @@ export async function setCloseToTray(enabled: boolean): Promise<void> {
   }
 }
 
+let quitListener: symbol | undefined;
 let pendingQuitRequest: string | null = null;
 type QuitPrompt = (resume: () => void) => boolean;
 let quitPrompt: QuitPrompt | undefined;
@@ -101,17 +102,27 @@ export async function cancelDesktopQuit(): Promise<void> {
 
 export async function onDesktopQuitRequested(handler: () => void): Promise<() => void> {
   if (!isTauriDesktop()) return () => {};
+  const owner = Symbol();
+  quitListener = owner;
+  const dispatch = (payload: string) => {
+    if (quitListener !== owner) return;
+    if (!quitPrompt?.(() => {
+      if (quitListener === owner && pendingQuitRequest === payload) handler();
+    })) handler();
+  };
   const { listen } = await import('@tauri-apps/api/event');
   const unlisten = await listen<string>('stelaxis://request-quit', ({ payload }) => {
-    if (typeof payload !== 'string' || !/^[0-9a-f]{32}$/.test(payload)) return;
+    if (quitListener !== owner || typeof payload !== 'string' || !/^[0-9a-f]{32}$/.test(payload)) return;
     pendingQuitRequest = payload;
-    if (!quitPrompt?.(() => {
-      if (pendingQuitRequest === payload) handler();
-    })) handler();
+    dispatch(payload);
   }, { target: { kind: 'WebviewWindow', label: 'main' } });
+  // A remount can resume an already issued native request. Native authorization
+  // still gates confirmation, and explicit cancel or expiry clears the request.
+  const pending = pendingQuitRequest;
+  if (pending && await validateDesktopQuitRequest(pending) && quitListener === owner) dispatch(pending);
   return () => {
     unlisten();
-    void cancelDesktopQuit();
+    if (quitListener === owner) quitListener = undefined;
   };
 }
 
@@ -168,12 +179,13 @@ export async function setBackgroundNotifications(enabled: boolean) {
     const mod = await import('@tauri-apps/plugin-notification');
     if (!await mod.isPermissionGranted() && await mod.requestPermission() !== 'granted') return false;
   }
-  window.localStorage.setItem(noticeKey, enabled ? 'on' : 'off');
+  try { window.localStorage.setItem(noticeKey, enabled ? 'on' : 'off'); }
+  catch { return false; }
   return true;
 }
 
 export async function sendDesktopNotification(title: string, body?: string): Promise<void> {
-  const background = () => document.hidden || !document.hasFocus();
+  const background = () => typeof document !== 'undefined' && (document.hidden || !document.hasFocus());
   if (!backgroundNotificationsEnabled() || !background()) return;
   try {
     const mod = await import('@tauri-apps/plugin-notification');

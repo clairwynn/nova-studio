@@ -9,9 +9,9 @@ export default defineConfig({
       external: [/\/stelaxis-p17-real-linkage-[^/]+\/[^/]+\/plugins\/[a-z0-9-]+\/dist\/server\.mjs(?:\?.*)?$/],
     } },
     include: [
-      'packages/**/tests/**/*.test.ts',
-      'apps/**/tests/**/*.test.ts',
-      'plugins/**/tests/**/*.test.ts',
+      'packages/**/tests/**/*.test.{ts,tsx}',
+      'apps/**/tests/**/*.test.{ts,tsx}',
+      'plugins/**/tests/**/*.test.{ts,tsx}',
     ],
     globals: false,
     testTimeout: 15_000,

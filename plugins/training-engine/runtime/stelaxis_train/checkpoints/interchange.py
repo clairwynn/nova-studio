@@ -1,6 +1,6 @@
-"""PEFT component directories and a Diffusers state dict for linear LoRA.
+"""PEFT, Diffusers and Kohya interchange for low-rank residuals.
 
-Scale is folded into B exactly once. The two public formats have unit alpha/rank;
+Scale is folded into B exactly once. PEFT and Diffusers use unit alpha/rank;
 native checkpoints keep unfused factors for exact continuation.
 """
 from __future__ import annotations
@@ -32,17 +32,20 @@ def _split(layer):
     return prefix, name
 
 
-def _checked(path: Path, state):
+def _checked(path: Path, state, metadata):
     if not state or not all(torch.isfinite(v.float()).all() for v in state.values()):
         raise ValueError("empty or nonfinite adapter export")
-    save_file(state, native(path), metadata={"format":"pt"})
+    tags = {**(metadata or {}), "format": "pt"}
+    save_file(state, native(path), metadata=tags)
     flush(path)
     with safe_open(native(path), framework="pt", device="cpu") as reader:
+        if reader.metadata() != tags:
+            raise ValueError("export metadata did not survive serialization")
         if set(reader.keys()) != state.keys() or any(not torch.equal(v.float(),reader.get_tensor(k).float()) for k,v in state.items()):
             raise ValueError("adapter export verification failed")
 
 
-def export_lora(path: Path, network, dtype, step: int):
+def export_lora(path: Path, network, dtype, step: int, metadata=None):
     if path.exists() or path.is_symlink() or not network.adapters:
         raise ValueError("a new export directory and LoRA layers are required")
     groups, merged = {}, {}
@@ -72,8 +75,8 @@ def export_lora(path: Path, network, dtype, step: int):
             "lora_dropout":0., "target_modules":sorted(ranks), "rank_pattern":pattern, "alpha_pattern":pattern,
             "use_rslora":False, "use_dora":False,
         })
-        _checked(folder/"adapter_model.safetensors", state)
-    _checked(stage/"pytorch_lora_weights.safetensors", merged)
+        _checked(folder/"adapter_model.safetensors", state, metadata)
+    _checked(stage/"pytorch_lora_weights.safetensors", merged, metadata)
     files = {p.relative_to(stage).as_posix():{"size":p.stat().st_size, "sha256":digest_file(p)}
              for p in sorted(stage.rglob("*")) if p.is_file()}
     write_json(stage/"adapter_manifest.json",{"step":step, "components":sorted(groups), "files":files})
@@ -101,3 +104,57 @@ def restore_lora(path: Path, network):
         if names:
             raise ValueError("unexpected LoRA layer")
     network.restore(state)
+
+
+def _kohya_modules(network):
+    """Resolve names from the selected model; never guess where underscores represent dots."""
+    if not network.adapters:
+        raise ValueError("missing adapter targets")
+    multi = any(layer.startswith("text_encoder_2.") for layer in network.adapters)
+    prefixes = {"transformer": "lora_unet_", "text_encoder": "lora_te1_" if multi else "lora_te_",
+                "text_encoder_2": "lora_te2_"}
+    used = set()
+    for layer, mod in network.adapters.items():
+        if not isinstance(mod, LoRA) or not math.isfinite(mod.scale) or not mod.scale:
+            raise ValueError("Kohya export requires scaled LoRA or LoCon")
+        prefix, name = _split(layer)
+        key = prefixes[prefix] + name.replace(".", "_")
+        if key in used:
+            raise ValueError("ambiguous Kohya layer name")
+        used.add(key)
+        yield key, layer, mod
+
+
+def kohya_state(network, source, dtype):
+    result = {}
+    for key, layer, mod in _kohya_modules(network):
+        down, up = source[layer + _A], source[layer + _B]
+        alpha = float(mod.alpha)
+        if not math.isfinite(alpha) or alpha <= 0:
+            raise ValueError("invalid network alpha")
+        # Preserve the declared alpha while folding any independent block strength into up.
+        gain = mod.scale * down.shape[0] / alpha
+        result[key + ".lora_down.weight"] = down.detach().to(device="cpu", dtype=dtype, copy=True).contiguous()
+        result[key + ".lora_up.weight"] = (up.detach().float() * gain).to(device="cpu", dtype=dtype).contiguous()
+        result[key + ".alpha"] = torch.tensor(alpha, dtype=torch.float32)
+    if len(result) * 2 != len(source) * 3:
+        raise ValueError("unexpected adapter parameters")
+    return result
+
+
+def restore_kohya(state, network):
+    native_state, consumed = {}, set()
+    for key, layer, mod in _kohya_modules(network):
+        a, b, alpha = (key + suffix for suffix in (".lora_down.weight", ".lora_up.weight", ".alpha"))
+        if not {a, b, alpha} <= state.keys() or state[alpha].numel() != 1:
+            raise ValueError("incomplete Kohya adapter")
+        rank = mod.lora_A.weight.shape[0]
+        scale = float(state[alpha].item()) / rank
+        if not math.isfinite(scale) or scale <= 0 or not state[b].is_floating_point():
+            raise ValueError("invalid Kohya alpha or weight")
+        native_state[layer + _A] = state[a]
+        native_state[layer + _B] = state[b].float() * (scale / mod.scale)
+        consumed.update((a, b, alpha))
+    if consumed != state.keys():
+        raise ValueError("unexpected Kohya parameters")
+    network.restore(native_state)

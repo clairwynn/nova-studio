@@ -2,6 +2,7 @@ import type { ComputeSession, ProvisionEvent } from '@stelaxis/plugin-sdk';
 import type { SavedAccountMeta } from './accountStore.js';
 import type { ColabLedgerStore, ManagedSessionRecord } from './ledger.js';
 import type { ProvisionerDeps } from './provisionerGuards.js';
+import { notifyProvisionObserver } from './provisionObserver.js';
 import { toReusedComputeSession } from './provisionerOps.js';
 
 const changes = new WeakMap<ColabLedgerStore, Set<string>>();
@@ -55,7 +56,7 @@ export async function protectReusedSession(
         const message = '未能确认旧自动停卡任务已经取消，已暂停复用。原定时任务可能仍在运行。';
         const latest = validate();
         deps.ledger.upsertManaged({ ...latest, guardWarnings: [...new Set([...latest.guardWarnings, message])] });
-        deps.onChange();
+        notifyProvisionObserver(() => deps.onChange());
         throw new Error(message);
       }
     }
@@ -66,9 +67,9 @@ export async function protectReusedSession(
       guardWarnings: ['复用会话不自动停卡，使用期间持续计费'],
     };
     deps.ledger.upsertManaged(safe);
-    deps.onChange();
+    notifyProvisionObserver(() => deps.onChange());
     if (signal?.aborted) throw new Error('复用已取消，原会话保留');
-    onEvent({ stage: 'ready', gpuName: safe.gpuName, vramMib: safe.vramMib, message: '已复用云端会话 ' + safe.name });
+    notifyProvisionObserver(onEvent, { stage: 'ready', gpuName: safe.gpuName, vramMib: safe.vramMib, message: '已复用云端会话 ' + safe.name });
     return toReusedComputeSession(deps.providerId, safe, owner);
   });
 }

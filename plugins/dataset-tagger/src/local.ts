@@ -4,6 +4,10 @@ import { z } from 'zod';
 import type { Profile } from './settings.js';
 import { worker } from './pythonWorker.js';
 
+function assertActive(signal: AbortSignal) {
+  if (signal.aborted) throw new Error('本地推理已取消');
+}
+
 const output = z.union([
   z.object({ provider: z.enum(['DmlExecutionProvider', 'CUDAExecutionProvider', 'CPUExecutionProvider']) }),
   z.object({ result: z.array(z.string()).max(50000) }),
@@ -12,7 +16,7 @@ const output = z.union([
 type Reply = z.infer<typeof output>;
 type Pending = { resolve: (output: Reply) => void; reject: (error: Error) => void; cleanup: () => void };
 
-function startWorker(python: string) {
+function startWorker(python: string, idleMs = 120_000) {
   if (!python) throw new Error('请选择配好依赖的 Python 环境');
   const env: NodeJS.ProcessEnv = {};
   for (const key of ['SystemRoot','WINDIR','TEMP','TMP','PATH','LOCALAPPDATA','USERPROFILE','LD_LIBRARY_PATH']) {
@@ -23,15 +27,24 @@ function startWorker(python: string) {
   const diagnostics: string[] = [];
   let idle: ReturnType<typeof setTimeout> | undefined;
   const settled = new Promise<void>(resolve => child.once('close', () => resolve()));
+  function captureStderrLine(line: string) {
+    // Preserve the last exception classes, omitting paths, environment variables, and payloads.
+    const category = /^([A-Za-z]{1,80}(?:Error|Exception))\b/.exec(line.trim())?.[1];
+    if (category && diagnostics.at(-1) !== category) diagnostics.push(category);
+    if (diagnostics.length > 4) diagnostics.shift();
+  }
   function close(message = '本地推理进程已结束') {
     if (stopped) return;
     stopped = true;
     clearTimeout(idle);
+    if (stderr) { captureStderrLine(stderr); stderr = ''; }
     pending?.cleanup();
     pending?.reject(new Error([message, ...diagnostics].join(' · ')));
     pending = undefined;
     child.kill();
     child.stdin.destroy();
+    child.stdout.destroy();
+    child.stderr.destroy();
   }
   child.once('close', () => close());
   child.on('error', () => close('无法启动 Python'));
@@ -40,12 +53,7 @@ function startWorker(python: string) {
     stderr = (stderr + chunk).slice(-4096);
     const lines = stderr.split('\n');
     stderr = lines.pop() ?? '';
-    for (const line of lines) {
-      // Preserve the last exception classes, omitting paths, environment variables, and payloads.
-      const category = /^([A-Za-z]{1,80}(?:Error|Exception))\b/.exec(line.trim())?.[1];
-      if (category && diagnostics.at(-1) !== category) diagnostics.push(category);
-      if (diagnostics.length > 4) diagnostics.shift();
-    }
+    for (const line of lines) captureStderrLine(line);
   });
   child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
     stdout += chunk;
@@ -76,12 +84,12 @@ function startWorker(python: string) {
     idle() {
       clearTimeout(idle);
       if (!stopped) {
-        idle = setTimeout(close, 120_000);
+        idle = setTimeout(close, idleMs);
         idle.unref();
       }
     },
     async request(input: Record<string, unknown>, signal: AbortSignal) {
-      signal.throwIfAborted();
+      assertActive(signal);
       if (stopped || pending) throw new Error('本地推理进程不可用');
       clearTimeout(idle);
       return new Promise<Reply>((resolve, reject) => {
@@ -97,25 +105,25 @@ function startWorker(python: string) {
 }
 
 function fileIdentity(file: string) {
-  const stat = statSync(file, { bigint:true });
-  if (!stat.isFile()) throw new Error('WD14 配置需要普通文件');
-  return [file, String(stat.ino), String(stat.size), String(stat.mtimeNs), String(stat.ctimeNs)];
+  const info = statSync(file, { bigint:true });
+  if (!info.isFile()) throw new Error('WD14 配置需要普通文件');
+  return [file, String(info.ino), String(info.size), String(info.mtimeNs), String(info.ctimeNs)];
 }
 
-export function createLocalRuntime() {
+export function createLocalRuntime(idleMs = 120_000) {
   let current: { key: string; child: ReturnType<typeof startWorker>; provider: string } | undefined;
   let serial: Promise<unknown> = Promise.resolve();
   let stopping = false;
   async function recognize(p: Profile, bytes: Uint8Array, signal: AbortSignal) {
-    signal.throwIfAborted();
+    assertActive(signal);
     if (stopping) throw new Error('本地推理已停止');
     const key = JSON.stringify([p.python, p.onnx, p.csv].map(fileIdentity));
     if (current?.key !== key || current.child.stopped) {
       const old = current;
       current = undefined;
       if (old) { old.child.close(); await old.child.settled; }
-      signal.throwIfAborted();
-      const child = startWorker(p.python);
+      assertActive(signal);
+      const child = startWorker(p.python, idleMs);
       try {
         const reply = await child.request({ mode:'load', onnx:p.onnx, csv:p.csv }, signal);
         if (!('provider' in reply)) throw new Error('WD14 未返回推理后端');
@@ -155,7 +163,7 @@ export function createLocalRuntime() {
 }
 
 export async function frames(p:Profile,file:string,range:{start:number;end:number},signal:AbortSignal){
-  signal.throwIfAborted();
+  assertActive(signal);
   const child = startWorker(p.python);
   try {
     const reply = await child.request({mode:'frames',file,...range,interval:p.interval},signal);

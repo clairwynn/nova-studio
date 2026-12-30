@@ -12,9 +12,17 @@ it('indexes the actual installed source of the three requested families, with no
     expect(catalog.map((meta) => meta.id)).toEqual(['anima', 'krea2', 'moss_image']);
     for (const meta of catalog) {
       expect(meta).toMatchObject({
-        family: meta.id, modality: 'image', entryModule: 'adapter.py', isBuiltin: true,
-        assets: [{ sourceType: 'huggingface', role: 'repo' }],
+        family: meta.id, modality: 'image', alignment: 16, entryModule: 'adapter.py', isBuiltin: true,
       });
+      expect(meta.estimatedSecPerStepL4).toBeGreaterThan(0);
+      expect(meta.variants?.length).toBeGreaterThan(0);
+      expect(meta.assets.map((asset) => asset.role)).toEqual(['repo', 'transformer', 'text_encoder', 'vae']);
+      for (const asset of meta.assets) {
+        expect(asset.sourceType).toBe('huggingface');
+        expect(asset.precision).toBe('bf16');
+        expect(asset.approxBytes).toBeGreaterThan(0);
+        if (asset.role !== 'repo') expect(asset.expectedFilename).toMatch(/\.safetensors$/);
+      }
       const snapshot = store.resolveForTrainingSync(meta.id);
       const adapter = snapshot.contents.get('adapter.py')?.toString('utf8');
       expect(adapter).toContain('class Pack(BaseModelPack)');

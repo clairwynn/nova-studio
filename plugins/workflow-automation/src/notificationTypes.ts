@@ -38,7 +38,7 @@ export interface WorkflowNotifierOptions {
 export interface WorkflowNotifierPort {
   notify(
     event: WorkflowNotificationEvent,
-    override?: Partial<Pick<WorkflowSettings, 'webhookUrl' | 'webhookSecret' | 'webhookFormat'>>,
+    override?: Partial<Pick<WorkflowSettings, 'webhookUrl' | 'webhookSecret' | 'webhookFormat' | 'webhookEnabled' | 'desktopNotify'>>,
   ): Promise<NotifySendResult>;
   validateWebhookUrl(rawUrl: string): WebhookValidationResult;
   redactSensitiveText(text: string, extraSecrets?: readonly string[]): string;

@@ -4,6 +4,7 @@ import {DEFAULT_MAX_TOTAL_CU_BUDGET,DEFAULT_MIN_BALANCE_CU,WebhookFormatSchema,
  NotifyTestRequestSchema,type WorkflowSettings,type WorkflowNotifierPort} from './types.js';
 import type {WorkflowScheduler} from './scheduler.js';
 import {guardQueueData} from './queuePolicy.js';
+import {NewPipeline,Stage} from './pipelineSchema.js';
 const formatZodError=(issues:readonly {message:string}[])=>issues[0]?.message||'请求参数校验失败';
 
 function readBudgetSetting(val: unknown, fallback: number): number {
@@ -39,6 +40,10 @@ const options=z.object({
   minBalanceCu:z.number().finite().nonnegative(),maxTotalCuBudget:z.number().finite().nonnegative(),
   defaultAutoRelay:z.boolean(),
 }).strict();
+const guardedQueueInput=z.unknown().transform(raw=>{guardQueueData(raw);return raw;});
+const changeBody=guardedQueueInput.pipe(z.object({op:z.enum(['up','down','pause','resume','retry','delete'])}).strict());
+const pipelineBody=guardedQueueInput.pipe(NewPipeline);
+const stageBody=guardedQueueInput.pipe(Stage);
 export function registerWorkflowOptions(ctx:PluginContext,scheduler:WorkflowScheduler,notifier:WorkflowNotifierPort,
   registerQueueMutation:(r:PluginRouteDefinition)=>void,now:()=>number){
   registerQueueMutation({method:'POST',path:'/options',handler:r=>{
@@ -52,17 +57,17 @@ export function registerWorkflowOptions(ctx:PluginContext,scheduler:WorkflowSche
     return {body:{ok:true}};
   }});
   registerQueueMutation({method:'POST',path:'/queue/:id/change',handler:async r=>{
-    const {op}=z.object({op:z.enum(['up','down','pause','resume','retry','delete'])}).strict().parse(r.body);
-    await scheduler.edit(r.params.id||'',op);
+    const parsed=changeBody.parse(r.body);
+    await scheduler.edit(r.params.id||'',parsed.op);
     return {body:{ok:true}};
   }});
   registerQueueMutation({method:'POST',path:'/pipelines',handler:async r=>{
-    guardQueueData(r.body);
-    return {body:{ok:true,...await scheduler.pipeline(r.body)}};
+    const body=pipelineBody.parse(r.body);
+    return {body:{ok:true,...await scheduler.pipeline(body)}};
   }});
   registerQueueMutation({method:'POST',path:'/pipelines/:id/stages',handler:async r=>{
-    guardQueueData(r.body);
-    return {body:{ok:true,...await scheduler.pipeline(r.body,z.string().min(1).parse(r.params.id))}};
+    const body=stageBody.parse(r.body);
+    return {body:{ok:true,...await scheduler.pipeline(body,z.string().min(1).parse(r.params.id))}};
   }});
   registerQueueMutation({
     method: 'POST',
@@ -91,10 +96,13 @@ export function registerWorkflowOptions(ctx:PluginContext,scheduler:WorkflowSche
           ...(parsed.data.webhookUrl !== undefined ? { webhookUrl: parsed.data.webhookUrl } : {}),
           ...(parsed.data.webhookSecret !== undefined ? { webhookSecret: parsed.data.webhookSecret } : {}),
           ...(parsed.data.webhookFormat !== undefined ? { webhookFormat: parsed.data.webhookFormat } : {}),
+          ...(parsed.data.webhookEnabled !== undefined ? { webhookEnabled: parsed.data.webhookEnabled } : {}),
+          ...(parsed.data.desktopNotify !== undefined ? { desktopNotify: parsed.data.desktopNotify } : {}),
         },
       );
       const ok = result.webhookAttempted ? result.webhookOk : result.desktopEmitted;
-      return { body: { ok, result, ...(result.error ? { error: result.error } : {}) } };
+      const fallbackError = ok ? undefined : '桌面通知与 Webhook 均未开启';
+      return { body: { ok, result, ...(result.error || fallbackError ? { error: result.error ?? fallbackError } : {}) } };
     },
   });
 

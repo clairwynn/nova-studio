@@ -44,6 +44,16 @@ for p,before in paths.items():
     if not os.path.samestat(before,now) or before.st_size!=now.st_size or before.st_mtime_ns!=now.st_mtime_ns:raise ValueError()
 for p in paths:p.unlink()
 if payload.get("state"):state.rmdir()
+control=root.parent/"control"
+if control.is_dir() and control.resolve()==control:
+    retired=control/"retired"
+    retired.mkdir(mode=0o700,exist_ok=True)
+    if retired.resolve()!=retired:raise ValueError()
+    receipt=retired/(payload["sha"]+".json")
+    tmp=receipt.with_suffix(".part")
+    with tmp.open("x",encoding="utf-8") as out:
+        json.dump({"name":key,"sha":payload["sha"],"state":payload.get("state")},out)
+    os.replace(tmp,receipt)
 print("STELAXIS_RETIRED")
 `;
 
@@ -76,7 +86,7 @@ export async function retireOld(w: Watch, event: TrainTelemetryEventV3, saved: V
   const { ctx, id, ctrl, session, provider } = w;
   const config = record(record(ctx.runs.getRun(id)?.config.extraConfig).stelaxisV3);
   const max = record(config.saving).maxSavesToKeep;
-  if (record(record(config.saving).ema).enabled || !Number.isSafeInteger(max) || Number(max) <= 0 || w.script ||
+  if (config.outputFormat === 'diffusers' || record(record(config.saving).ema).enabled || !Number.isSafeInteger(max) || Number(max) <= 0 || w.script ||
       event.saveReason !== 'periodic' || !event.checkpointPath || event.status) return;
   const items = ring.get(ctrl) ?? [];
   if (items.some(i => i.remote === event.checkpointPath)) return;

@@ -44,10 +44,15 @@ with tempfile.TemporaryDirectory() as tmp:
     paths[1].write_text(legacy_exec, encoding="utf-8")
     paths[1].with_suffix(".py.nova-orig").write_text(originals[1], encoding="utf-8")
     paths[1].with_suffix(".py.stelaxis-orig").unlink()
+    patch4 = paths[0].read_text(encoding="utf-8")
+    old_ws = patch4.replace("STELAXIS-PATCH-V4", "NOVA-PATCH-V3").replace("_stelaxis_", "_nova_")
+    paths[0].write_text(old_ws, encoding="utf-8")
+    paths[0].with_suffix(".py.nova-orig").write_text(old_ws.replace("V3", "V2"), encoding="utf-8")
     snapshot = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
     assert run("--status", 0)["state"] == "legacy_active"
     assert snapshot == {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
     assert run("--apply", 0)["state"] == "active"
+    assert paths[0].read_text(encoding="utf-8") == patch4
     versions["kernel"] = "0.8.0"
     mismatch = run("--status", 0)
     assert mismatch["state"] == "degraded" and mismatch["dependencyMismatch"]

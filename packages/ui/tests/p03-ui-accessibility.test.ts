@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { SettingsField } from '@stelaxis/plugin-sdk';
 
 const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src');
@@ -92,7 +92,7 @@ function createRuntime() {
     const mod: Record<string, unknown> = {};
     cache.set(file, mod);
     const req = (id: string): unknown => {
-      if (id === 'react') return { __esModule: true, default: react, ...react };
+      if (id === 'react') return { __esModule: true, default: react, ...react, useLayoutEffect: react.useEffect };
       if (id === 'react-dom') return { createPortal: (node: unknown) => node };
       if (id === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'Fragment' };
       if (id === 'lucide-react') return { X: 'X', FolderOpen: 'FolderOpen' };
@@ -245,10 +245,12 @@ describe('StepWizard, MetricSparkline & SchemaForm interactive state flows', () 
   it('updates MetricSparkline readings via keyboard navigation, mouse hover, and handles shrinking series', () => {
     const rt = createRuntime();
     const { MetricSparkline } = rt.load('MetricSparkline.tsx') as { MetricSparkline: (p: Record<string, unknown>) => VNode };
-    let pts = [{ x: 1, y: 1.5 }, { x: 2, y: 0.75 }, { x: 3, y: 0.25 }];
+    const firstX = vi.fn(() => 1);
+    let pts = [{ get x() { return firstX(); }, y: 1.5 }, { x: 2, y: 0.75 }, { x: 3, y: 0.25 }];
     const renderSpark = () => rt.render(() => MetricSparkline({ points: pts, valueFormatter: (y: number) => `v=${y}` })) as VNode;
 
     expect(renderSpark().props?.['aria-label']).toContain('最新值 v=0.25');
+    const geometryReads = firstX.mock.calls.length;
     (renderSpark().props?.onFocus as () => void)();
     expect(renderSpark().props?.['aria-label']).toContain('第 3 点 v=0.25');
     (renderSpark().props?.onKeyDown as (e: MockEvent) => void)(makeEvent({ key: 'ArrowLeft' }));
@@ -261,6 +263,7 @@ describe('StepWizard, MetricSparkline & SchemaForm interactive state flows', () 
       clientX: 230, currentTarget: { getBoundingClientRect: () => ({ left: 0, width: 240 }) },
     });
     expect(renderSpark().props?.['aria-label']).toContain('第 3 点 v=0.25');
+    expect(firstX).toHaveBeenCalledTimes(geometryReads);
     pts = [{ x: 1, y: 1.5 }];
     expect(renderSpark().props?.['aria-label']).toContain('最新值 v=1.5');
     (renderSpark().props?.onKeyDown as (e: MockEvent) => void)(makeEvent({ key: 'ArrowLeft' }));
@@ -273,6 +276,7 @@ describe('StepWizard, MetricSparkline & SchemaForm interactive state flows', () 
     const fields: SettingsField[] = [
       { key: 'token', label: 'HF Token', type: 'password', secret: true },
       { key: 'limit', label: '超时（秒）', type: 'number', defaultValue: 30 },
+      { key: 'enabled', label: '启用定时', type: 'boolean', defaultValue: false },
     ];
     let values: Record<string, unknown> = { token: '__REDACTED__', limit: 30 };
     const changes: unknown[] = [];
@@ -287,9 +291,63 @@ describe('StepWizard, MetricSparkline & SchemaForm interactive state flows', () 
     expect(changes.at(-1)).toEqual(['token', '']);
     (findNodes(renderForm(), (n) => typeof n.props?.onClick === 'function' && textOf(n) === '撤销清除')[0]!.props?.onClick as () => void)();
     expect(changes.at(-1)).toEqual(['token', '__REDACTED__']);
-    const numInput = findNodes(renderForm(), (n) => n.props?.type === 'number')[0]!;
-    (numInput.props?.onChange as (e: { target: { value: string } }) => void)({ target: { value: '120' } });
-    (numInput.props?.onChange as (e: { target: { value: string } }) => void)({ target: { value: '' } });
+    const number = () => findNodes(renderForm(), (n) => n.props?.inputMode === 'decimal')[0]!;
+    const type = (value: string) =>
+      (number().props?.onChange as (e: { target: { value: string } }) => void)({ target: { value } });
+    type('-');
+    expect(number().props?.value).toBe('-');
+    expect(values.limit).toBe(30);
+    type('-.');
+    expect(number().props?.value).toBe('-.');
+    type('-.5');
+    expect(values.limit).toBe(-0.5);
+    expect(number().props?.value).toBe('-.5');
+    (number().props?.onBlur as () => void)();
+    expect(number().props?.value).toBe('-0.5');
+    type('120.');
+    expect(number().props?.value).toBe('120.');
+    type('');
     expect(changes.slice(-2)).toEqual([['limit', 120], ['limit', null]]);
+
+    const toggle = findNodes(renderForm(), (n) => n.props?.ariaLabel === '启用定时')[0]!;
+    const label = findNodes(renderForm(), (n) => n.type === 'label' && textOf(n) === '启用定时')[0]!;
+    expect(toggle.props?.id).toBe(label.props?.htmlFor);
+    expect(toggle.props?.id).toBeTruthy();
   });
+});
+
+it('keeps terminal rows bounded and preserves the visible log while older rows are trimmed', () => {
+  const rt = createRuntime();
+  const { TerminalLog } = rt.load('TerminalLog.tsx') as { TerminalLog: (props: Record<string, unknown>) => VNode };
+  let lines = Array.from({ length: 10_000 }, (_, i) => ({ seq: i + 1, message: `log-${i + 1}` }));
+  const render = () => rt.render(() => TerminalLog({ lines })) as VNode;
+  const visible = (tree: VNode) => findNodes(tree, n => n.props?.role === 'listitem');
+  let tree = render();
+  expect(visible(tree).length).toBeLessThanOrEqual(26);
+  expect(textOf(visible(tree).at(-1))).toBe('log-10000');
+
+  let position = 0;
+  const element = {
+    clientHeight: 360,
+    scrollHeight: 200_000,
+    get scrollTop() { return position; },
+    set scrollTop(next: number) { position = Math.min(next, this.scrollHeight - this.clientHeight); },
+  };
+  (tree.props?.ref as { current: unknown }).current = element;
+  const scroll = (top: number) => {
+    element.scrollTop = top;
+    (tree.props?.onScroll as (e: unknown) => void)({ currentTarget: element });
+  };
+  scroll(2005);
+  lines = [...lines.slice(2), { seq: 10_001, message: 'final\ncontinuation' }];
+  tree = render();
+  expect(element.scrollTop).toBe(1965);
+  expect(visible(render()).some(row => textOf(row) === 'log-101')).toBe(true);
+
+  scroll(element.scrollHeight - element.clientHeight - 35);
+  element.scrollHeight += 20;
+  lines = [...lines, { seq: 10_002, message: 'newest' }];
+  render();
+  expect(element.scrollTop).toBe(element.scrollHeight - element.clientHeight);
+  expect(textOf(visible(render()).at(-1))).toBe('newest');
 });

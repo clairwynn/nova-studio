@@ -1,3 +1,4 @@
+import { verifyCloudAsset, verifyLaunchAssets } from './assetPreflight.js';
 import crypto from 'node:crypto';
 import {acquireForDeploy,claim,prepareEnvironment,type Lifecycle} from './deployment.js';
 import {checkedForward,protectedSession,sameSession} from './monitor.js';
@@ -15,7 +16,7 @@ import {
 } from './comfyProviderInspect.js';
 import {
   buildStartComfyScript, defaultProbeComfyLocal, ensureCloudModelAssets,
-  sleepAbortable, syncAssetsToSession, uploadComfySecrets, verifyAndReattachSession,
+  sleepAbortable, syncAssetsToSession, verifyAndReattachSession,
 } from './comfyScripts.js';
 import { validateGitRef } from './helpers.js';
 import { checkPortAvailability, DEFAULT_COMFY_PORT, type PortOccupiedChecker } from './portProbe.js';
@@ -102,9 +103,15 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
     const runId = `comfy-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
     const effectiveIdempotencyKey = req.idempotencyKey ?? runId;
     let ovBefore: Awaited<ReturnType<ComputeProvider['getOverview']>> | null = null;
+    let transferAssets = hooks?.transferAssets ?? req.cloudModelAssets, favoriteAsset = hooks?.favoriteAsset;
     try {
       verifyManualAssets();
       links = await prepareComfyLinks(ctx, getOutputRoot(), req, signal);
+      if (!hooks) {
+        transferAssets = await verifyLaunchAssets(ctx.registry.getStorageProvider(), req.cloudModelAssets ?? [],
+          {preferMirror: req.preferMirror, signal});
+        if (links.favorite) favoriteAsset = (await verifyCloudAsset(links.favorite.provider, links.favorite.asset, {preferMirror: req.preferMirror, signal})).asset;
+      }
       ovBefore = await provider.getOverview({bypassCache:!!req.reuseSession}).catch(() => null);
       if (epochAtEntry !== opEpoch || stoppingSyncLock) return STALE_START_409;
       const managedPorts = new Set<number>((ovBefore?.forwards ?? []).filter((f) => f.remotePort === 8188).map((f) => f.localPort));
@@ -156,7 +163,7 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
     const heldLock = grabLock;
     void (async () => {
       let session: ComputeSession | null = null;
-      let forwardOpened = false; let secretsUploaded = false; let comfyStarted = false;
+      let forwardOpened = false; let comfyStarted = false;
       const isDeployStale = () => Boolean(ctrl.stopped || ctrl.abort.signal.aborted || ctrl.epoch !== opEpoch);
       const checkAborted = () => { if (isDeployStale()) throw new Error('已取消'); };
       try {
@@ -170,20 +177,19 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
         const io={provider,session,signal:ctrl.abort.signal};
         const {driveOutDir,reuse}=await prepareEnvironment(ctx,io,runId,ctrl,req,preset,comfyRef,hooks);
         checkAborted();
-        const hfToken = ctx.settings.getCore<string>('hfToken', '').trim();
         verifyManualAssets();
-        if (req.cloudModelAssets?.length) {
-          await ensureCloudModelAssets(ctx, { runId, session, assets: req.cloudModelAssets, hfToken, signal: ctrl.abort.signal });
+        if (transferAssets?.length) {
+          await ensureCloudModelAssets(ctx, { runId, session, assets: transferAssets, preferMirror: req.preferMirror, useRemoteCache: req.useRemoteCache, signal: ctrl.abort.signal });
           checkAborted();
         }
         ensureLinksActive(ctx, links);
         if (links.favorite) {
           const favorite = await refreshFavoriteSelection(ctx, links.favorite);
           checkAborted();
-          await ensureCloudModelAssets(ctx, { runId, session, assets: [favorite.asset], hfToken, signal: ctrl.abort.signal, favorite });
+          await ensureCloudModelAssets(ctx, { runId, session, assets: [favoriteAsset ?? favorite.asset], preferMirror: req.preferMirror, useRemoteCache: req.useRemoteCache, signal: ctrl.abort.signal, favorite });
           checkAborted();
         }
-        if (req.syncWorkflows || mergedLoras.length > 0 || links.delivery) {
+        if (req.syncWorkflows || mergedLoras.length > 0 || links.delivery || hooks?.syncLocalModels) {
           ctx.runs.updateRun(runId, { status: 'uploading', metrics: { message: '正在同步工作流与本地 LoRA...' } });
           if(hooks)await hooks.sync(io,links.delivery);
           else await syncAssets({ runId, provider, session, syncWorkflows: req.syncWorkflows, syncLoras: mergedLoras, strictMissing: true, signal: ctrl.abort.signal });
@@ -191,19 +197,18 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
           if (!hooks&&links.delivery) await uploadDeliveredLora(provider, session, links.delivery, ctrl.abort.signal);
           checkAborted();
         }
+        comfyStarted = reuse;
         if(!reuse){
-          if(!hooks)secretsUploaded=await uploadComfySecrets(provider,session,hfToken,ctrl.abort.signal);
           checkAborted();
+          comfyStarted=true;
           const startRes=await provider.exec(session,buildStartComfyScript(driveOutDir,!!hooks||protectedSession(session)),{timeoutMs:180000,signal:ctrl.abort.signal});
           checkAborted();
           if(!startRes.ok)throw new Error(startRes.error||startRes.stderr||'云端 ComfyUI 启动超时');
-          comfyStarted=true;
         }
-        if(!hooks)await provider.closePortForward(req.localPort).catch(()=>{});
         checkAborted();
         const fwd=await provider.openPortForward(session,8188,req.localPort,'/system_stats');
         forwardOpened = true;
-        if(hooks)checkedForward(fwd,session,req.localPort);
+        checkedForward(fwd,session,req.localPort);
         checkAborted();
         if (!(await waitForLocalStats(req.localPort, ctrl.abort.signal))) throw new Error(`ComfyUI 本地隧道 :${req.localPort} /system_stats 探活失败`);
         checkAborted();
@@ -217,7 +222,7 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
       } catch (err) {
         heldLock.dispose();
         if (ctrl.pluginDisposing) { if (activeCtrl === ctrl) clearActive(); return; }
-        await handleDeployFailure({ ctx, runId, ctrl, provider, localPort: req.localPort, session, secretsUploaded, comfyStarted, forwardOpened,
+        await handleDeployFailure({ ctx, runId, ctrl, provider, localPort: req.localPort, session, comfyStarted:comfyStarted||Boolean(ctrl.serviceObserved), forwardOpened,
           accountId: hooks?.accountId ?? ovBefore?.activeAccountId, req, isStale: isDeployStale, canRollbackForward: () => canRollbackForward(runId, req.localPort), err });
         hooks?.failed(runId);
         if (activeCtrl === ctrl) clearActive();

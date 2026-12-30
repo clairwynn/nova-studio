@@ -12,7 +12,7 @@ describe('strict pack source validation', () => {
     for (const patch of [
       { id: './../other' }, { id: 'CON' }, { id: 'nul.txt' }, { id: 'moss_image.' },
       { version: 'vlatest' }, { defaultHardware: 'unlisted' }, { dominantResolution: 0 },
-      { family: 'postponed_model' }, { modality: 'video' }, { assets: [] },
+      { family: '../outside' }, { modality: 'audio' }, { assets: [] },
       { isBuiltin: true }, { entryModule: '../unsafe.py' }, { approved: true },
       { vram: { ...meta.vram, targetVramGb: 1 } }, { defaults: { token: 'not-a-secret' } },
       { assets: [{ ...meta.assets[0], filename: '../file' }] },
@@ -22,7 +22,12 @@ describe('strict pack source validation', () => {
     const json = JSON.stringify(meta);
     expect(() => parsePackManifest('{"id":"different",' + json.slice(1))).toThrow(PackError);
     expect(() => parsePackManifest('{"__proto__":{},' + json.slice(1))).toThrow(PackError);
-    expect(parsePackManifest(json)).toEqual(meta);
+    expect(parsePackManifest(json)).toMatchObject(meta);
+    expect(parsePackManifest({...meta,family:'outside_video',modality:'video'})).toMatchObject({
+      family:'outside_video',modality:'video',assets:[{required:true}],
+    });
+    expect(()=>parsePackManifest({...meta,optionsSchema:{type:'object',properties:{rank:{type:'integer',minimum:1,default:0}}}}))
+      .toThrow(PackError);
   });
 
   it('does not invoke a Git adapter on unverified URLs or unsafe refs', async () => {
@@ -99,26 +104,28 @@ describe('strict pack source validation', () => {
     } finally { env.dispose(); }
   });
 
-  it('checks local and central ZIP names, symbolic links, integrity, and a single root before extraction', () => {
+  it('checks local and central ZIP names, symbolic links, integrity, zip bombs, and a single root before extraction', async () => {
     const regular = zipFixture();
+    const ok = await readPackZip(regular);
+    expect(ok.has('pack.json')).toBe(true);
     const damaged = Buffer.from(regular);
     damaged.write('other', 30, 'utf8');
-    expect(() => readPackZip(damaged)).toThrow(PackError);
+    await expect(readPackZip(damaged)).rejects.toBeInstanceOf(PackError);
     const symbolic = Buffer.from(regular);
     const center = symbolic.indexOf(Buffer.from([0x50, 0x4b, 1, 2]));
     expect(center).toBeGreaterThan(0);
     symbolic.writeUInt32LE(0o120777 * 65536, center + 38);
-    expect(() => readPackZip(symbolic)).toThrow(PackError);
+    await expect(readPackZip(symbolic)).rejects.toBeInstanceOf(PackError);
     const corrupt = Buffer.from(regular);
     const payload = 30 + corrupt.readUInt16LE(26) + corrupt.readUInt16LE(28);
     corrupt[payload] = corrupt[payload]! ^ 1;
-    expect(() => readPackZip(corrupt)).toThrow(PackError);
+    await expect(readPackZip(corrupt)).rejects.toBeInstanceOf(PackError);
     const duplicate = contents();
     duplicate.set('ADAPTER.py', Buffer.from('# alias'));
-    expect(() => readPackZip(zipFixture(duplicate))).toThrow(PackError);
+    await expect(readPackZip(zipFixture(duplicate))).rejects.toBeInstanceOf(PackError);
     const multi = contents();
     multi.set('unrelated/pack.json', Buffer.from('{}'));
-    expect(() => readPackZip(zipFixture(multi))).toThrow(PackError);
+    await expect(readPackZip(zipFixture(multi))).rejects.toBeInstanceOf(PackError);
     const dir = contents();
     dir.set('lib/a.py', Buffer.from('a'));
     const traversal = zipFixture(dir);
@@ -126,6 +133,15 @@ describe('strict pack source validation', () => {
     for (let i = traversal.indexOf(pattern); i >= 0; i = traversal.indexOf(pattern, i + 8)) {
       traversal.write('../xx.py', i, 'utf8');
     }
-    expect(() => readPackZip(traversal)).toThrow(PackError);
+    await expect(readPackZip(traversal)).rejects.toBeInstanceOf(PackError);
+    const bloated = contents();
+    bloated.set('lib/large.py', Buffer.from('# ' + 'a'.repeat(16384)));
+    const bomb = Buffer.from(zipFixture(bloated));
+    const entryName = Buffer.from('lib/large.py');
+    const localHeader = bomb.indexOf(entryName) - 30;
+    const centralHeader = bomb.lastIndexOf(entryName) - 46;
+    bomb.writeUInt32LE(16, localHeader + 22);
+    bomb.writeUInt32LE(16, centralHeader + 24);
+    await expect(readPackZip(bomb)).rejects.toMatchObject({ code: 'PACK_SIZE_LIMIT' });
   });
 });

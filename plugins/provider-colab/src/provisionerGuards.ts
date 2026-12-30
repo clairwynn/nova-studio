@@ -31,6 +31,7 @@ export interface ProvisionerDeps {
   switchAccount?: (targetId: string) => Promise<SavedAccountMeta>;
   orphanReapGraceMs?: number;
   maxConsecutive503?: number;
+  probeRetryDelaysMs?: readonly number[];
   runWslScript?: typeof runWslScript;
   runPatchScript?: typeof runPatchScript;
 }
@@ -53,6 +54,12 @@ export interface ActiveProvisionTask {
   attempt: number;
   maxAttempts: number;
   startedAt: number;
+  accountEmail?: string;
+  lastError?: string;
+  nextRetryAtMs?: number;
+  cooldownUntilMs?: number;
+  attemptedAccounts?: string[];
+  fallbackFrom?: GpuTier;
   abort: AbortController;
 }
 
@@ -200,6 +207,7 @@ export function evaluateAccountPreAlloc(opts: {
 }
 
 export function buildRoutingInputForAccounts(opts: {
+  tier?: GpuTier;
   savedAccountIds: readonly string[];
   getAccountUsage?: (accountId: string) => AccountUsageSnapshot | null;
   getRemoteAssignments?: (accountId: string) => RemoteAssignment[];
@@ -216,6 +224,7 @@ export function buildRoutingInputForAccounts(opts: {
   return {
     accounts: opts.savedAccountIds.map((id) => {
       const snap = opts.getAccountUsage?.(id) ?? null;
+      const cooldown = opts.cooldowns?.getCooldown(id, undefined, opts.tier);
       return {
         id,
         balanceCu: snap ? snap.balanceCu : null,
@@ -227,7 +236,8 @@ export function buildRoutingInputForAccounts(opts: {
           opts.activeTasks,
           opts.excludeTaskId,
         ),
-        cooldownUntilMs: opts.cooldowns?.getCooldownUntilMs(id),
+        cooldownUntilMs: cooldown?.untilMs,
+        authInvalid: cooldown?.kind === 'auth_invalid',
       };
     }),
     minBalanceCu: opts.minBalanceCu,

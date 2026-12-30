@@ -56,7 +56,14 @@ fn classify(response: &[u8], ready: &Ready) -> Probe {
     if !matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1")) || status.next() != Some("200") {
         return Probe::Timeout;
     }
-    if serde_json::from_slice::<Health>(&response[delimiter + 4..])
+    let body = &response[delimiter + 4..];
+    if headers.lines().skip(1).filter_map(|line| line.split_once(':'))
+        .any(|(name, value)| name.eq_ignore_ascii_case("content-length")
+            && value.trim().parse::<usize>().map_or(true, |length| length != body.len()))
+    {
+        return Probe::Timeout;
+    }
+    if serde_json::from_slice::<Health>(body)
         .is_ok_and(|health| health.product == "Stelaxis" && health.instance == ready.identity)
     {
         Probe::Match
@@ -91,7 +98,8 @@ pub fn matches_own_health(ready: &Ready, startup_deadline: Instant) -> io::Resul
     match health(ready, deadline) {
         Err(error) if matches!(error.kind(),
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionRefused |
-            io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) => Ok(Probe::Timeout),
+            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe |
+            io::ErrorKind::Interrupted) => Ok(Probe::Timeout),
         result => result,
     }
 }

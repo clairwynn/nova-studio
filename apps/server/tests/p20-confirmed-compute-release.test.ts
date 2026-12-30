@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { ComputeOverview, ComputeProvider, ComputeSession } from '@stelaxis/plugin-sdk';
+import { computeSessionKey, type ComputeOverview, type ComputeProvider, type ComputeSession } from '@stelaxis/plugin-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import { createStelaxisServer } from '../src/app.js';
 
@@ -116,6 +116,74 @@ describe('P20 confirmed compute release', () => {
       expect((await read()).json()).toMatchObject({ complete: true, sessions: [], errors: [] });
       delete overview.sessionsFresh;
       expect((await read()).json()).toMatchObject({ complete: false, sessions: [], errors: [{ providerId: id }] });
+    });
+  });
+
+  it('protects pending, paused, active and unarchived sessions independently of the history page', async () => {
+    await withProvider(async ({ctx,submitted,overview,provider})=>{
+      const blocked=async (reason:string) => {
+        const visible=await ctx.app.inject({url:'/api/core/compute/sessions?fresh=1'});
+        expect(visible.json()).toMatchObject({sessions:[{releaseHold:reason}]});
+        expect((await submitted(approved)).statusCode).toBe(409);
+        expect(provider.releaseConfirmedSession).not.toHaveBeenCalled();
+      };
+      overview.pendingAllocations=[{id:'pending-1',accountId:'account-a',endpoint:null,sessionName:approved.name,
+        hardware:'L4',status:'pending_verification',reason:'fixture',detail:'fixture',createdAtMs:1,updatedAtMs:2}];
+      await blocked('pending');
+      overview.pendingAllocations=[];
+      provider.listPendingAllocations = () => [{id:'pending-2',accountId:'account-a',endpoint:null,sessionName:approved.name,
+        hardware:'L4',status:'pending_verification',reason:'fixture',detail:'fixture',createdAtMs:1,updatedAtMs:2}];
+      await blocked('pending');
+      provider.listPendingAllocations = undefined;
+      const key=computeSessionKey(approved);
+      const lock=ctx.runs.acquireSessionLock(key,'owner-1','fixture')!;
+      await blocked('busy');
+      await lock.dispose();
+      const train={kind:'train' as const,providerId:id,pluginId:'offline.trainer',title:'Offline job',
+        session:{...approved,reused:false},config:{},metrics:{},autoStop:false};
+      ctx.runs.createRun({...train,id:'paused-old',status:'paused'});
+      for(let n=0;n<55;n++){
+        ctx.runs.createRun({...train,id:'other-'+n,status:'completed',session:{...approved,endpoint:'different-'+n}});
+      }
+      await blocked('paused');
+      ctx.runs.updateRun('paused-old',{status:'running',config:{launchPending:true}});
+      await blocked('pending');
+      ctx.runs.updateRun('paused-old',{config:{launchPending:false}});
+      await blocked('busy');
+      ctx.runs.updateRun('paused-old',{status:'completed',metrics:{delivered:true,archivedAllRequiredTargets:false}});
+      await blocked('unarchived');
+      // Stale top-level booleans must not override failed status or failed deliveryState.
+      ctx.runs.updateRun('paused-old',{status:'failed',metrics:{
+        delivered:true,archivedAllRequiredTargets:true,
+        deliveryState:{deliveryVerified:false,archivedAllRequiredTargets:false,retryable:true,failedTargets:[{target:'local',error:'corrupt'}]},
+      } as Record<string,unknown>});
+      await blocked('unarchived');
+      // Successful retry-delivery updates deliveryState without needing top-level flags.
+      ctx.runs.updateRun('paused-old',{status:'completed',metrics:{
+        delivered:undefined,archivedAllRequiredTargets:undefined,
+        deliveryState:{deliveryVerified:true,archivedAllRequiredTargets:true,retryable:false,failedTargets:[]},
+      } as Record<string,unknown>});
+      vi.mocked(provider.releaseConfirmedSession!).mockImplementationOnce(async()=>{
+        expect(ctx.runs.acquireSessionLock(key,'racer','fixture')).toBeNull();
+      });
+      expect((await submitted(approved)).statusCode).toBe(200);
+      expect(provider.releaseConfirmedSession).toHaveBeenCalledOnce();
+      expect(ctx.runs.getSessionLockOwner(key)).toBeNull();
+    });
+  });
+
+  it('preserves both reused flag and stronger releaseHold on a reused session with a paused run', async () => {
+    await withProvider(async ({ ctx, submitted, overview, provider }) => {
+      overview.sessions = [{ ...approved, reused: true }];
+      ctx.runs.createRun({
+        id: 'reused-paused', pluginId: 'offline.trainer', kind: 'train', title: 'Reused paused',
+        providerId: id, status: 'paused', session: { ...approved, reused: true }, config: {}, metrics: {}, autoStop: false,
+      });
+      const visible = await ctx.app.inject({ url: '/api/core/compute/sessions?fresh=1' });
+      expect(visible.json()).toMatchObject({ sessions: [{ reused: true, releaseHold: 'paused' }] });
+      expect(ctx.runs.getSessionReleaseHold({ ...approved, reused: true })).toBe('paused');
+      expect((await submitted(approved)).statusCode).toBe(409);
+      expect(provider.releaseConfirmedSession).not.toHaveBeenCalled();
     });
   });
 

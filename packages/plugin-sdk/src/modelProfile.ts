@@ -67,7 +67,7 @@ export const ModelProfileCapabilitiesSchema = z.object({
 
 export const ModelProfileDtypeSchema = z.enum(['bf16', 'fp16', 'fp32']);
 
-export const ModelProfileOutputFormatSchema = z.enum(['safetensors', 'diffusers']);
+export const ModelProfileOutputFormatSchema = z.enum(['safetensors', 'diffusers', 'kohya']);
 
 export const ModelProfileDefaultsSchema = z.object({
   steps: z.number().int().min(50).max(50_000).default(2000),

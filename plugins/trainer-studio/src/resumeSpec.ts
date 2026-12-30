@@ -4,7 +4,8 @@ import {
   type RelayCheckpointValidation, type RunRecord, type TrainJobSpec, type WorkflowAutomationPort,
 } from '@stelaxis/plugin-sdk';
 import { classifyArtifactPath, INTERNAL_RESUME_FINGERPRINT_KEY } from './artifactPolicy.js';
-import { verifySyncedCheckpointFile, type SyncedCheckpointRecord } from './checkpointSync.js';
+import { verifyCheckpointFileSync } from './checkpointDiskSync.js';
+import { isSafeCkptName, verifySyncedCheckpointFile, type SyncedCheckpointRecord } from './checkpointSync.js';
 import { redactSecretText } from './preflightAuth.js';
 import { INTERNAL_SMOKE_PROBE_ID_KEY } from './preflightTypes.js';
 import { buildWizardPatchFromRunConfig } from './runHistory.js';
@@ -12,27 +13,11 @@ import { buildWizardPatchFromRunConfig } from './runHistory.js';
 export type { SyncedCheckpointRecord };
 export const MAX_AUTO_RELAYS = 3;
 export type RunFailureKind = 'disconnect' | 'oom' | 'cancelled' | 'delivery_failed' | 'other';
-export interface RunFailureClassifyInput {
-  cancelled?: boolean; oomDetected?: boolean; deliveryFailed?: boolean; disconnected?: boolean;
-  exitCode?: number | null; error?: unknown; message?: string;
-  consecutivePollErrs?: number; maxPollErrs?: number; runStatus?: RunRecord['status'] | string;
-}
+export interface RunFailureClassifyInput { cancelled?: boolean; oomDetected?: boolean; deliveryFailed?: boolean; disconnected?: boolean; exitCode?: number | null; error?: unknown; message?: string; consecutivePollErrs?: number; maxPollErrs?: number; runStatus?: RunRecord['status'] | string; }
 export interface VerifiedCheckpointDiskCheck { ok: boolean; record?: SyncedCheckpointRecord; reason?: string; }
-export interface DisconnectRecoveryOptions {
-  ctx: Pick<PluginContext, 'runs' | 'registry'>; run: RunRecord; failureKind: RunFailureKind;
-  lastSyncedCheckpoint?: SyncedCheckpointRecord | null; workflowPort?: WorkflowAutomationPort | null;
-  autoRelayOnDisconnect?: boolean; relayCount?: number; maxAutoRelays?: number; nextRunId?: string; persistMetrics?: boolean;
-}
-export interface DisconnectRecoveryResult {
-  triggered: boolean; deduplicated: boolean;
-  mode: 'queue_managed' | 'standalone_enqueued' | 'manual_only' | 'skipped';
-  recoveryKey?: string; queueId?: string; resumeSpec?: TrainJobSpec; reason?: string;
-}
-type RecoveryMetricsPatch = RunRecord['metrics'] & {
-  failureKind?: RunFailureKind; relayEligible?: boolean; oomDetected?: boolean;
-  lastSyncedCheckpoint?: SyncedCheckpointRecord; latestCheckpointPath?: string;
-  latestCheckpoint?: string; recoveryTriggeredKey?: string; recoveryQueueId?: string;
-};
+export interface DisconnectRecoveryOptions { ctx: Pick<PluginContext, 'runs' | 'registry'>; run: RunRecord; failureKind: RunFailureKind; lastSyncedCheckpoint?: SyncedCheckpointRecord | null; workflowPort?: WorkflowAutomationPort | null; autoRelayOnDisconnect?: boolean; relayCount?: number; maxAutoRelays?: number; nextRunId?: string; persistMetrics?: boolean; }
+export interface DisconnectRecoveryResult { triggered: boolean; deduplicated: boolean; mode: 'queue_managed' | 'standalone_enqueued' | 'manual_only' | 'skipped'; recoveryKey?: string; queueId?: string; resumeSpec?: TrainJobSpec; reason?: string; }
+type RecoveryMetricsPatch = RunRecord['metrics'] & { failureKind?: RunFailureKind; relayEligible?: boolean; oomDetected?: boolean; lastSyncedCheckpoint?: SyncedCheckpointRecord; latestCheckpointPath?: string; latestCheckpoint?: string; recoveryTriggeredKey?: string; recoveryQueueId?: string; };
 interface RecoveryLockScope { inFlight: Map<string, Promise<DisconnectRecoveryResult>>; completed: Map<string, DisconnectRecoveryResult>; }
 
 const [SHA256_HEX_RE, RELAY_TITLE_SUFFIX_RE, EXTRA_SECRET_SCRUB_RE, COOKIE_SCRUB_RE, SAFE_ML_KEY_RE] = [
@@ -114,59 +99,62 @@ export function classifyRunFailure(input: RunFailureClassifyInput): RunFailureKi
   return 'other';
 }
 
-export function verifyLastSyncedCheckpointOnDisk(record: unknown): VerifiedCheckpointDiskCheck {
+function parseVerifiedCandidate(record: unknown): { ok: true; candidate: SyncedCheckpointRecord } | { ok: false; reason: string } {
   if (!isPlainRecord(record)) return { ok: false, reason: '缺失已同步的检查点记录' };
   if (record.verified !== true) return { ok: false, reason: '检查点尚未通过同步校验（verified !== true）' };
   const [step, bytes, syncedAt] = [record.step, record.bytes, record.syncedAt];
   const [remotePath, localPathRaw, fileName, shaRaw] = [pickStr(record.remotePath), pickStr(record.localPath), pickStr(record.fileName), pickStr(record.sha256)];
-  if (typeof step !== 'number' || !Number.isSafeInteger(step) || step < 0 || typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes <= 0 || typeof syncedAt !== 'number' || !Number.isFinite(syncedAt) || syncedAt < 0 || !remotePath || !localPathRaw || !fileName || !shaRaw || !SHA256_HEX_RE.test(shaRaw)) {
-    return { ok: false, reason: '检查点元数据不完整或格式非法' };
+  if (typeof step !== 'number' || !Number.isSafeInteger(step) || step < 0 || typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes <= 0 || typeof syncedAt !== 'number' || !Number.isFinite(syncedAt) || syncedAt < 0 || !remotePath || !localPathRaw || !fileName || !isSafeCkptName(fileName) || !shaRaw || !SHA256_HEX_RE.test(shaRaw)) {
+    return { ok: false, reason: '检查点元数据不完整或文件名非法' };
   }
   const resolvedPath = path.resolve(localPathRaw);
   const pathCls = classifyArtifactPath(resolvedPath, { isAbsoluteInput: true });
   if (!pathCls.ok) return { ok: false, reason: `检查点路径非法或为临时文件：${pathCls.reason || pathCls.kind}` };
+  const nameCls = classifyArtifactPath(fileName);
+  if (!nameCls.ok) return { ok: false, reason: `检查点文件名非合法模型权重：${nameCls.reason || nameCls.kind}` };
   const runId = pickStr(record.runId), remoteSig = pickStr(record.remoteSignature);
-  const candidate: SyncedCheckpointRecord = {
+  return { ok: true, candidate: {
     step, remotePath, localPath: resolvedPath, fileName, sha256: shaRaw.toLowerCase(), bytes, syncedAt, verified: true,
     ...(runId ? { runId } : {}), ...(remoteSig ? { remoteSignature: remoteSig } : {}),
-  };
-  const check = verifySyncedCheckpointFile(candidate);
-  return check.ok ? { ok: true, record: candidate } : { ok: false, reason: check.reason };
+  } };
 }
 
-export function verifyApprovedRelayCheckpoint(
-  ctx: Pick<PluginContext, 'runs' | 'pluginId'>, raw: AutoRelayCheckpoint,
-): RelayCheckpointValidation {
-  const invalid = (reason: string): RelayCheckpointValidation => ({ state: 'invalid', reason });
+export function verifyLastSyncedCheckpointOnDisk(record: unknown): VerifiedCheckpointDiskCheck {
+  const parsed = parseVerifiedCandidate(record);
+  if (!parsed.ok) return parsed;
+  return verifyCheckpointFileSync(parsed.candidate);
+}
+
+export async function verifyLastSyncedCheckpointOnDiskAsync(record: unknown): Promise<VerifiedCheckpointDiskCheck> {
+  const parsed = parseVerifiedCandidate(record);
+  if (!parsed.ok) return parsed;
+  const check = await verifySyncedCheckpointFile(parsed.candidate);
+  return check.ok ? { ok: true, record: parsed.candidate } : { ok: false, reason: check.reason };
+}
+function checkApprovedRelayMeta(ctx: Pick<PluginContext, 'runs' | 'pluginId'>, raw: AutoRelayCheckpoint): { ok: true; recorded: Record<string, unknown> } | { ok: false; res: Exclude<RelayCheckpointValidation, { state: 'ready' }> } {
+  const invalid = (reason: string): { ok: false; res: Exclude<RelayCheckpointValidation, { state: 'ready' }> } => ({ ok: false, res: { state: 'invalid', reason } });
   const parsed = AutoRelayCheckpointSchema.safeParse(raw);
   if (!parsed.success) return invalid('接力检查点绑定记录不完整，请手动恢复');
-  const checkpoint = parsed.data;
-  const source = ctx.runs.getRun(checkpoint.runId);
-  const metrics = asRecord(source?.metrics);
-  if (!source || source.kind !== 'train' || source.pluginId !== ctx.pluginId
-    || metrics.failureKind !== 'disconnect' || metrics.relayEligible !== true || metrics.oomDetected === true) {
-    return invalid('来源训练未确认断卡或未获准自动接力，请手动恢复');
-  }
-  if (isActiveRunStatus(source.status)) return { state: 'pending', reason: '等待来源训练确认断卡终态' };
+  const checkpoint = parsed.data, source = ctx.runs.getRun(checkpoint.runId), metrics = asRecord(source?.metrics);
+  if (!source || source.kind !== 'train' || source.pluginId !== ctx.pluginId || metrics.failureKind !== 'disconnect' || metrics.relayEligible !== true || metrics.oomDetected === true) return invalid('来源训练未确认断卡或未获准自动接力，请手动恢复');
+  if (isActiveRunStatus(source.status)) return { ok: false, res: { state: 'pending', reason: '等待来源训练确认断卡终态' } };
   if (source.status !== 'failed') return invalid('来源训练终态不允许自动接力');
-  const recorded = asRecord(metrics.lastSyncedCheckpoint);
-  const recordedHash = pickStr(recorded.sha256)?.toLowerCase();
-  if (recorded.runId !== source.id || recorded.localPath !== checkpoint.localPath
-    || recorded.bytes !== checkpoint.bytes || recordedHash !== checkpoint.sha256) {
-    return invalid('检查点与批准时的路径、大小或摘要不一致，请手动恢复');
-  }
-  const disk = verifyLastSyncedCheckpointOnDisk(recorded);
-  return disk.ok ? { state: 'ready' } : invalid(disk.reason || '接力检查点内容无法核验');
+  const recorded = asRecord(metrics.lastSyncedCheckpoint), recordedHash = pickStr(recorded.sha256)?.toLowerCase();
+  if (recorded.runId !== source.id || recorded.localPath !== checkpoint.localPath || recorded.bytes !== checkpoint.bytes || recordedHash !== checkpoint.sha256) return invalid('检查点与批准时的路径、大小或摘要不一致，请手动恢复');
+  return { ok: true, recorded };
 }
-
-export function checkApprovedResumeInput(
-  ctx: Pick<PluginContext, 'runs' | 'pluginId'>, checkpoint: AutoRelayCheckpoint | undefined,
-  resumePath: string | undefined, requiresEvidence: boolean,
-): string | null {
+export function verifyApprovedRelayCheckpoint(ctx: Pick<PluginContext, 'runs' | 'pluginId'>, raw: AutoRelayCheckpoint): RelayCheckpointValidation {
+  const meta = checkApprovedRelayMeta(ctx, raw);
+  if (!meta.ok) return meta.res;
+  const disk = verifyLastSyncedCheckpointOnDisk(meta.recorded);
+  return disk.ok ? { state: 'ready' } : { state: 'invalid', reason: disk.reason || '接力检查点内容无法核验' };
+}
+export async function checkApprovedResumeInput(ctx: Pick<PluginContext, 'runs' | 'pluginId'>, checkpoint: AutoRelayCheckpoint | undefined, resumePath: string | undefined, requiresEvidence: boolean): Promise<string | null> {
   if (!checkpoint) return requiresEvidence ? '自动接力启动缺少来源轮次的已核验检查点，请手动恢复' : null;
-  const check = verifyApprovedRelayCheckpoint(ctx, checkpoint);
-  if (check.state !== 'ready') return check.reason;
-  return resumePath === checkpoint.localPath ? null : '接力输入与批准的检查点路径不一致';
+  const meta = checkApprovedRelayMeta(ctx, checkpoint);
+  if (!meta.ok) return meta.res.reason;
+  const disk = await verifyLastSyncedCheckpointOnDiskAsync(meta.recorded);
+  return !disk.ok ? (disk.reason || '接力检查点内容无法核验') : resumePath === checkpoint.localPath ? null : '接力输入与批准的检查点路径不一致';
 }
 
 export function buildResumeTrainJobSpec(run: RunRecord, verified: SyncedCheckpointRecord | VerifiedCheckpointDiskCheck, opts?: { nextRunId?: string }): TrainJobSpec {
@@ -233,7 +221,7 @@ export async function triggerDisconnectRecovery(opts: DisconnectRecoveryOptions)
   if (asRecord(sourceRecord).runId !== latestRun.id) {
     return skip({ failureKind: 'disconnect', relayEligible: false }, '缺失本轮训练已同步的检查点，禁止触发断卡接力');
   }
-  const diskCheck = verifyLastSyncedCheckpointOnDisk(sourceRecord);
+  const diskCheck = await verifyLastSyncedCheckpointOnDiskAsync(sourceRecord);
   if (!diskCheck.ok || !diskCheck.record) return skip({ failureKind: 'disconnect', relayEligible: false }, diskCheck.reason || '无已核验的本机检查点，禁止触发断卡接力');
 
   const verified = diskCheck.record;

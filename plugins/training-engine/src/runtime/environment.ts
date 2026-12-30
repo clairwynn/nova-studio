@@ -3,7 +3,9 @@ import type { EngineConfig } from '../config/schema.js';
 const extraPackages: Record<string, [string, string]> = {
   prodigy: ['prodigyopt', '1.1.2'], prodigy8bit: ['prodigyopt', '1.1.2'],
   prodigy_schedulefree: ['prodigy-plus-schedule-free', '2.0.1'],
-  dadapt_adam: ['dadaptation', '3.2'], dadapt_lion: ['dadaptation', '3.2'],
+  muon: ['pytorch-optimizer','4.1.1'], adopt: ['pytorch-optimizer','4.1.1'],
+  soap: ['pytorch-optimizer','4.1.1'], ranger: ['pytorch-optimizer','4.1.1'],
+  dadapt_adagrad: ['dadaptation','3.2'], dadapt_adam: ['dadaptation', '3.2'], dadapt_lion: ['dadaptation', '3.2'],
   adam8bit: ['bitsandbytes', '0.44'], adamw8bit: ['bitsandbytes', '0.44'],
   lion8bit: ['bitsandbytes', '0.44'], ademamix8bit: ['bitsandbytes', '0.45'],
 };
@@ -11,23 +13,23 @@ const modelClasses: Record<string, string[]> = {
   krea2: ['transformers.Qwen3VLModel', 'diffusers.AutoencoderKLQwenImage', 'diffusers.Krea2Transformer2DModel'],
   anima: ['transformers.Qwen3Model', 'diffusers.AutoencoderKLQwenImage', 'diffusers.CosmosTransformer3DModel',
     'diffusers.AnimaTextConditioner'],
-  moss_image: ['transformers.Qwen3_5Model', 'diffusers.AutoencoderKLFlux2'],
+  moss_image: ['transformers.Qwen3_5Model', 'transformers.Qwen3_5TextModel', 'transformers.Qwen3_5TextConfig', 'diffusers.AutoencoderKLFlux2'],
 };
 const preferred: Record<string, string> = {
   transformers: '5.27.1', diffusers: '0.43.0', safetensors: '0.8.0', pillow: '13.0.0', pydantic: '2.14.4',
   numpy: '2.5.5', einops: '0.8.2', accelerate: '1.16.0', sentencepiece: '0.2.3',
-  prodigyopt: '1.1.2', 'prodigy-plus-schedule-free': '2.0.1', dadaptation: '3.2',
+  'pytorch-optimizer':'4.1.1', prodigyopt: '1.1.2', 'prodigy-plus-schedule-free': '2.0.1', dadaptation: '3.2',
 };
 
-export function dependencyRequirements(config: EngineConfig): Record<string, string> {
+export function dependencyRequirements(config: EngineConfig, family=config.modelPackId): Record<string, string> {
   const requirements: Record<string, string> = {
     torch: '2.6', safetensors: '0.5', pillow: '9', pydantic: '2', numpy: '1.24', einops: '0.7',
   };
-  if (Object.hasOwn(modelClasses, config.modelPackId)) {
-    requirements.transformers = config.modelPackId === 'moss_image' ? '5.3' : '4.57';
+  if (Object.hasOwn(modelClasses, family)) {
+    requirements.transformers = family === 'moss_image' ? '5.3' : '4.57';
     requirements.diffusers = '0.36';
     requirements.accelerate = '1';
-    if (config.modelPackId === 'anima') requirements.sentencepiece = '0.2';
+    if (family === 'anima') requirements.sentencepiece = '0.2';
   }
   if (config.runtime.distributedMode === 'deepspeed') requirements.deepspeed = '0.15';
   if (config.runtime.attentionBackend === 'sage') requirements.sageattention = '2.1';
@@ -37,10 +39,10 @@ export function dependencyRequirements(config: EngineConfig): Record<string, str
   return requirements;
 }
 
-export function environmentPlan(config: EngineConfig, hardware: unknown) {
+export function environmentPlan(config: EngineConfig, hardware: unknown, family=config.modelPackId) {
   return {
-    packages: dependencyRequirements(config),
-    classes: Object.hasOwn(modelClasses, config.modelPackId) ? modelClasses[config.modelPackId] : [],
+    packages: dependencyRequirements(config,family),
+    classes: Object.hasOwn(modelClasses, family) ? modelClasses[family] : [],
     preferred,
     gpu: typeof hardware === 'string' && hardware !== 'CPU',
     count: config.runtime.numProcesses,

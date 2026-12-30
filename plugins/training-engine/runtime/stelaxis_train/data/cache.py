@@ -1,5 +1,6 @@
 """Optional content-addressed caches. Only frozen, repeatable transforms can enter the cache."""
 from collections import OrderedDict
+import threading
 from pathlib import Path
 from ..tensor_paths import native
 import os
@@ -12,8 +13,11 @@ from .index import digest, is_link
 
 
 class TensorCache:
-    def __init__(self, model_binding: str, root: Path | None, limit_bytes=128 * 1024**2):
-        self.namespace = digest(["features-v1", model_binding])
+    def __init__(self, model_binding: str, root: Path | None, limit_bytes=512 * 1024**2, *, disk_kinds=None):
+        self.namespace = digest(["features-v2", model_binding])
+        self.disk_kinds = disk_kinds
+        self._lock = threading.RLock()
+        self.hits = self.misses = self.evictions = 0
         # The key already binds the full namespace. Keep Windows paths short.
         self.root = Path(root) / "stelaxis-features" if root else None
         if self.root is not None:
@@ -31,19 +35,31 @@ class TensorCache:
             while self.memory and self.size + total > self.limit:
                 _, (_, n) = self.memory.popitem(last=False)
                 self.size -= n
+                self.evictions += 1
             self.memory[key] = values, total
             self.size += total
+        else:
+            self.evictions += 1
 
-    def get(self, kind, source, encode):
+    def disk_enabled(self, kind):
+        return self.root is not None and (self.disk_kinds is None or kind in self.disk_kinds)
+
+    def get(self, kind, source, encode=None):
+        with self._lock:
+            return self._get(kind, source, encode)
+
+    def _get(self, kind, source, encode):
         key = digest([self.namespace, kind, source])
         if key in self.memory:
+            self.hits += 1
             self.memory.move_to_end(key)
             values = self.memory[key][0]
         else:
-            file = Path(native(self.root / (key + ".safetensors"))) if self.root else None
+            file = Path(native(self.root / (key + ".safetensors"))) if self.disk_enabled(kind) else None
             if file and is_link(file):
                 raise ValueError("linked feature cache")
             if file and file.is_file():
+                self.hits += 1
                 with safe_open(native(file), framework="pt", device="cpu") as data:
                     if (data.metadata() or {}).get("key") != key:
                         raise ValueError("feature cache identity changed")
@@ -51,6 +67,9 @@ class TensorCache:
                     if not values or not all(torch.isfinite(v).all() for v in values.values()):
                         raise ValueError("invalid cached tensor")
             else:
+                if encode is None:
+                    return None
+                self.misses += 1
                 with torch.no_grad():
                     values = {k: t.detach().cpu().contiguous().clone() for k, t in encode().items()}
                 if not values or not all(torch.isfinite(t).all() for t in values.values()):
@@ -70,10 +89,23 @@ def check_caching(cfg):
     datasets = cfg["datasets"]
     cache = cfg.get("caching", {})
     network = cfg.get("network", {})
-    if cache.get("cacheLatents", True) and any(s.get("colorAug") or s.get("randomCrop") for s in datasets):
-        raise ValueError("latent caching requires fixed crops and colors")
-    if cache.get("cacheTextEmbeddings"):
-        if network.get("trainTextEncoder") or network.get("trainTextEncoder2"):
-            raise ValueError("cannot cache while training a text encoder")
-        if any(s.get("shuffleTokens") or s.get("tokenDropout") or s.get("captionDropout") for s in datasets):
-            raise ValueError("text caching requires fixed captions")
+    if cache.get("cacheTextEmbeddings") and (network.get("trainTextEncoder") or network.get("trainTextEncoder2")):
+        raise ValueError("cannot cache while training a text encoder")
+    budget = cache.get("ramCacheMb", 512)
+    if type(budget) is not int or not 0 <= budget <= 65536:
+        raise ValueError("invalid feature cache memory budget")
+    for i, spec in enumerate(datasets):
+        if cache.get("cacheLatents", True) and dynamic_image(spec):
+            import warnings
+            warnings.warn(f"dataset {i+1}: random crop or color adjustment bypasses latent cache", RuntimeWarning)
+        if cache.get("cacheTextEmbeddings") and dynamic_caption(spec):
+            import warnings
+            warnings.warn(f"dataset {i+1}: variable captions bypass text cache", RuntimeWarning)
+
+
+def dynamic_image(spec):
+    return bool(spec.get("colorAug") or spec.get("randomCrop"))
+
+
+def dynamic_caption(spec):
+    return bool(spec.get("shuffleTokens") or spec.get("tokenDropout") or spec.get("captionDropout"))

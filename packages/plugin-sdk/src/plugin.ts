@@ -202,6 +202,7 @@ export interface CapabilityRegistry {
 
 export interface RunOrchestratorPort {
   acquireSessionLock?(sessionKey: string, ownerRunId: string, label: string): Disposable | null;
+  getSessionReleaseHold?(session: ComputeSession): ComputeSession['releaseHold'];
   getSessionLockOwner?(sessionKey: string): SessionLockOwner | null;
   createRun(input: Omit<RunRecord, 'startedAt' | 'updatedAt' | 'finishedAt' | 'logOffset' | 'legacyReadOnly'>): RunRecord;
   getRun(id: string): RunRecord | null;

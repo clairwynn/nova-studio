@@ -92,3 +92,54 @@ class FrozenLayerTests(unittest.TestCase):
             fresh = TensorCache("one",path).get("text",["caption"],lambda:self.fail("no encoder expected"))
             self.assertTrue(torch.equal(fresh["z"],first["z"]))
             self.assertFalse(torch.equal(fresh["z"],other["z"]))
+
+
+class RemediationTests(unittest.TestCase):
+    def test_only_aligned_block_projections_are_quantized(self):
+        model = nn.Module()
+        model.layers = nn.ModuleList([nn.Module()])
+        block = model.layers[0]
+        block.q = nn.Linear(32, 32)
+        block.time_embedding = nn.Linear(32, 32)
+        block.short = nn.Linear(17, 32)
+        model.final_linear_video = nn.Linear(32, 32)
+        with self.assertWarnsRegex(RuntimeWarning, "emulated"):
+            stage_linear_layers(model, {"quantizeMode":"fp8", "quantizeBackend":"auto"}, "cpu")
+        self.assertIsInstance(block.q, FrozenLinear)
+        for layer in (block.time_embedding, block.short, model.final_linear_video):
+            self.assertNotIsInstance(layer, FrozenLinear)
+        self.assertEqual(model.stelaxis_quantization, ("emulated",))
+        x = torch.ones(3,32,requires_grad=True)
+        block.q(x).sum().backward()
+        self.assertTrue(torch.isfinite(x.grad).all())
+
+    def test_paged_adam_matches_full_step_and_preserves_group_identity(self):
+        from copy import deepcopy
+        from stelaxis_train.memory import step_offloaded
+        model = nn.Sequential(nn.Linear(8,8),nn.Linear(8,4))
+        other = deepcopy(model)
+        original, paged = (torch.optim.AdamW(m.parameters(), lr=1e-3) for m in (model,other))
+        groups = paged.param_groups
+        for _ in range(3):
+            for m in (model,other):
+                m.zero_grad()
+                m(torch.ones(2,8)).sum().backward()
+            original.step()
+            step_offloaded(paged, limit=4)
+            self.assertIs(paged.param_groups, groups)
+            for a,b in zip(model.parameters(),other.parameters()):
+                torch.testing.assert_close(a,b)
+                torch.testing.assert_close(original.state[a]["exp_avg"],paged.state[b]["exp_avg"])
+
+    def test_persistent_compile_cache_and_isolation(self):
+        import os
+        from unittest.mock import patch
+        from stelaxis_train.cli import isolation
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path,"home",return_value=Path(tmp).resolve()):
+            with isolation({"torchCompile":True}):
+                target = Path(os.environ["TORCHINDUCTOR_CACHE_DIR"])
+                self.assertTrue(target.is_dir())
+            with isolation({"torchCompile":True}):
+                self.assertEqual(target, Path(os.environ["TORCHINDUCTOR_CACHE_DIR"]))
+            with isolation({"torchCompile":True,"persistCompileCache":False}) as root:
+                self.assertEqual(root, Path(os.environ["TORCHINDUCTOR_CACHE_DIR"]))

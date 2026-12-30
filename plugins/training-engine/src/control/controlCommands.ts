@@ -1,3 +1,4 @@
+import { SCRIPT_GRACEFUL_MARKER } from '../scriptMode/gracefulStop.js';
 import { randomUUID } from 'node:crypto';
 import {
   MAX_TRAIN_TELEMETRY_BYTES, TrainControlCommandSchema,
@@ -9,6 +10,7 @@ import { PYTHON, checkedContext, shQuote } from '../runtime/security.js';
 const submit = String.raw`import base64, hashlib, json, os, sys
 from pathlib import Path
 
+${SCRIPT_GRACEFUL_MARKER}
 root, kind, body = Path(sys.argv[1]), sys.argv[2], base64.b64decode(sys.argv[3], validate=True)
 command = json.loads(body)
 if root.is_symlink() or not root.is_dir() or (root / "train.exit").exists():
@@ -55,6 +57,8 @@ with lock.open("a+b") as handle:
             f.flush()
             os.fsync(f.fileno())
         result = "queued"
+    if kind == "graceful_stop":
+        publish_script_graceful_marker(root, body)
     print("__STELAXIS_CONTROL__", json.dumps({"requestId": command["requestId"], "delivery": result}))`;
 
 export function buildControlCommandScript(ctx: RemoteTrainContext, command: TrainControlCommand): string {
@@ -79,6 +83,7 @@ export function buildGracefulStopScript(ctx: RemoteTrainContext): string {
 
 export function buildSampleScript(ctx: RemoteTrainContext, prompt: string): string {
   return buildControlCommandScript(ctx, {
-    kind: 'sample_now', requestId: randomUUID(), prompt, steps: 20, guidanceScale: 4, width: 1024, height: 1024,
+    kind: 'sample_now', requestId: randomUUID(), prompt, steps: ctx.sampling?.steps ?? 20,
+    guidanceScale: ctx.sampling?.guidanceScale ?? 4, width: ctx.sampling?.width ?? 1024, height: ctx.sampling?.height ?? 1024,
   });
 }

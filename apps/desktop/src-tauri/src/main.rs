@@ -12,7 +12,6 @@ mod tray;
 use quit_authorization::QuitAuthorization;
 use sidecar::{OwnedKernel, StartupPhase};
 use desktop_window::FirstPaint;
-use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -46,12 +45,13 @@ fn focus_main_window(app: &AppHandle) {
     }
 }
 
-fn destroy_main_window(app: &AppHandle) {
-    if interactive() { placement::persist(app); }
+fn destroy_main_window(app: &AppHandle) -> Option<std::sync::mpsc::Receiver<()>> {
+    let saved = if interactive() { placement::persist(app) } else { None };
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
         let _ = win.destroy();
     }
+    saved
 }
 
 fn request_app_quit(app: &AppHandle) {
@@ -80,30 +80,13 @@ fn show_or_check_startup(app: &AppHandle) {
     }
 }
 
-fn startup_failure(error: io::ErrorKind) -> &'static str {
-    match error {
-        io::ErrorKind::AddrInUse => "本机后端无法绑定环回端口。请查看本机日志，再重新打开 Stelaxis。",
-        io::ErrorKind::NotFound => "随包 Node 或后端文件未找到。请核对安装内容，再重新打开 Stelaxis。",
-        io::ErrorKind::PermissionDenied => "Stelaxis 无法读取安装文件或写入本机数据。请核对目录权限，再重新打开 Stelaxis。",
-        io::ErrorKind::InvalidData => "本机后端身份校验失败。请查看本机日志，再重新打开 Stelaxis。",
-        io::ErrorKind::TimedOut => "Stelaxis 未能在等待时间内确认本机后端。请查看本机日志，再重新打开 Stelaxis。",
-        _ => "本机后端启动失败。请查看本机应用日志，再重新打开 Stelaxis。",
-    }
-}
 
 fn report_failure(app: &AppHandle, reason: &'static str) {
     eprintln!("{reason}");
-    let log_dir = std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("Stelaxis/logs"))
-        .or_else(|| app.path().app_local_data_dir().ok().map(|dir| dir.join("logs")));
-    if let Some(dir) = log_dir {
-        if let Ok(log) = kernel_log::KernelLog::open(dir.join("shell-error.log")) {
-            log.record("error", reason);
-        }
-    }
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         splash::dismiss(&handle, false);
-        destroy_main_window(&handle);
+        let _ = destroy_main_window(&handle);
         if !interactive() {
             handle.exit(1);
             return;
@@ -112,6 +95,15 @@ fn report_failure(app: &AppHandle, reason: &'static str) {
         handle.dialog().message(reason).title("Stelaxis").kind(MessageDialogKind::Error)
             .show(move |_| on_close.exit(1));
     });
+    let log_dir = std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("Stelaxis/logs"))
+        .or_else(|| app.path().app_local_data_dir().ok().map(|dir| dir.join("logs")));
+    if let Some(dir) = log_dir {
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Ok(log) = kernel_log::KernelLog::open(dir.join("shell-error.log")) {
+                log.record("error", reason);
+            }
+        });
+    }
 }
 
 fn supervise_kernel(app: AppHandle) {
@@ -124,7 +116,7 @@ fn supervise_kernel(app: AppHandle) {
     }) {
         Ok(port) => port,
         Err(error) => {
-            report_failure(&app, startup_failure(error.kind()));
+            report_failure(&app, desktop_window::startup_failure(error.kind()));
             drop(child);
             return;
         }
@@ -221,8 +213,14 @@ async fn confirm_quit(
     };
     let app = window.app_handle().clone();
     let handle = app.clone();
-    let _ = app.run_on_main_thread(move || destroy_main_window(&handle));
-    let _ = tauri::async_runtime::spawn_blocking(move || drop(owned)).await;
+    let (save, receive) = std::sync::mpsc::sync_channel(1);
+    let _ = app.run_on_main_thread(move || { let _ = save.try_send(destroy_main_window(&handle)); });
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        if let Ok(Some(writer)) = receive.recv_timeout(Duration::from_secs(1)) {
+            let _ = writer.recv_timeout(Duration::from_secs(1));
+        }
+        drop(owned);
+    }).await;
     app.exit(0);
     Ok(())
 }
@@ -264,7 +262,7 @@ fn main() {
                     WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                         placement::observe(window.app_handle());
                     }
-                    WindowEvent::CloseRequested { .. } => placement::persist(window.app_handle()),
+                    WindowEvent::CloseRequested { .. } => { let _ = placement::persist(window.app_handle()); }
                     _ => {}
                 }
             }

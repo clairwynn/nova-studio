@@ -1,5 +1,6 @@
 import type { GpuTier, ModelAssetSource, RunRecord } from '@stelaxis/plugin-sdk';
 import { parseDeliverySelection, type ComfyLinkedSelection } from '../comfySelectionTypes.js';
+import { normalizeComfyFallbacks } from '../fallbackTiers.js';
 import {
   makeIdempotencyKey,
   type ComfyCustomNodeSpec,
@@ -84,6 +85,8 @@ export function extractLaunchPayloadFromConfig(opts: {
   const cfg = opts.config && typeof opts.config === 'object' ? opts.config : {};
   const rawHw = readNonEmptyString(cfg, 'hardware') ?? opts.sessionHardware;
   const hardware: GpuTier = rawHw && VALID_GPU_TIER_SET.has(rawHw) ? (rawHw as GpuTier) : 'L4';
+  const rawFallbacks = readStringArray(cfg.fallbackTiers)?.filter((t): t is GpuTier => VALID_GPU_TIER_SET.has(t));
+  const fallbackTiers = normalizeComfyFallbacks(hardware, rawFallbacks);
   const rawPort = typeof cfg.localPort === 'number' ? cfg.localPort : opts.localPort;
   const localPort =
     typeof rawPort === 'number' && Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535
@@ -101,12 +104,17 @@ export function extractLaunchPayloadFromConfig(opts: {
   const deliverySelection = parseDeliverySelection(cfg.deliverySelection);
   const storageFavorite = readNonEmptyString(cfg, 'storageFavorite');
   const storageFavoriteIdentity = readNonEmptyString(cfg, 'storageFavoriteIdentity');
+  const options = cfg.__comfyOptions;
+  const localModelIds = options && typeof options === 'object' && 'localModelIds' in options
+    ? readStringArray(options.localModelIds) : undefined;
   return {
     ...(deliverySelection ? { deliverySelection } : {}),
     ...(storageFavorite ? { storageFavorite } : {}),
     ...(storageFavoriteIdentity ? { storageFavoriteIdentity } : {}),
+    ...(localModelIds?.length ? {localModelIds} : {}),
     providerId: readNonEmptyString(cfg, 'providerId') ?? (opts.providerId || undefined),
     hardware,
+    ...(fallbackTiers.length ? { fallbackTiers } : {}),
     reuseSession,
     ...(cfg.requireVisibleSession === true ? { requireVisibleSession: true } : {}),
     presetId: readNonEmptyString(cfg, 'presetId') ?? 'standard-image',
@@ -149,6 +157,7 @@ export function buildStartLaunchPayload(opts: {
   meta: ComfyMetaResponse | null;
   providerId: string;
   hardware: GpuTier;
+  fallbackTiers?: GpuTier[];
   reuseSession: string;
   presetId: string;
   localPort: number;
@@ -162,12 +171,15 @@ export function buildStartLaunchPayload(opts: {
   links?: ComfyLinkedSelection;
 }): ComfyLaunchPayload {
   const curProv = (opts.meta?.providers ?? []).find((p) => p.id === opts.providerId) ?? opts.meta?.providers?.[0];
+  const reuse = opts.reuseSession.trim();
+  const fallbackTiers = reuse ? [] : normalizeComfyFallbacks(opts.hardware, opts.fallbackTiers);
   return {
     ...opts.links,
     providerId: opts.providerId || undefined,
     hardware: opts.hardware,
-    reuseSession: opts.reuseSession.trim() || undefined,
-    ...(opts.reuseSession.trim() ? { requireVisibleSession: true } : {}),
+    ...(fallbackTiers.length ? { fallbackTiers } : {}),
+    reuseSession: reuse || undefined,
+    ...(reuse ? { requireVisibleSession: true } : {}),
     presetId: opts.presetId,
     localPort: opts.localPort,
     customNodes: opts.presetId === 'custom' ? opts.customNodes : undefined,
@@ -175,7 +187,7 @@ export function buildStartLaunchPayload(opts: {
     syncLocalLoras: opts.selectedLoras,
     cloudModelAssets: opts.meta?.hasStorageCloud && opts.cloudAssets.length > 0 ? opts.cloudAssets : undefined,
     useDrive: Boolean(opts.useDrive && curProv?.supportsStorageMount),
-    driveSubdir: opts.driveSubdir.trim() || 'ai-toolkit',
+    driveSubdir: opts.driveSubdir.trim() || 'stelaxis',
     idempotencyKey: makeFreshIdempotencyKey(...opts.avoidKeys),
   };
 }
@@ -187,6 +199,7 @@ export function buildRetryLaunchPayload(opts: {
   fallback: {
     providerId: string;
     hardware: GpuTier;
+    fallbackTiers?: GpuTier[];
     reuseSession: string;
     presetId: string;
     localPort: string;
@@ -223,9 +236,11 @@ export function buildRetryLaunchPayload(opts: {
     undefined;
   if (base) return { ...base, reuseSession, idempotencyKey };
   const parsedPort = opts.activeRun?.metrics.localPort ?? Number(opts.fallback.localPort);
+  const retryFallbacks = reuseSession ? [] : normalizeComfyFallbacks(opts.fallback.hardware, opts.fallback.fallbackTiers);
   return {
     providerId: opts.activeRun?.providerId || opts.fallback.providerId || undefined,
     hardware: opts.fallback.hardware,
+    ...(retryFallbacks.length ? { fallbackTiers: retryFallbacks } : {}),
     reuseSession,
     presetId: opts.fallback.presetId,
     localPort: Number.isInteger(parsedPort) && parsedPort >= 1024 && parsedPort <= 65535 ? parsedPort : 8188,
@@ -233,7 +248,7 @@ export function buildRetryLaunchPayload(opts: {
     syncWorkflows: opts.fallback.selectedWorkflows.length > 0 ? opts.fallback.selectedWorkflows : false,
     syncLocalLoras: opts.fallback.selectedLoras,
     useDrive: opts.fallback.useDrive,
-    driveSubdir: opts.fallback.driveSubdir.trim() || 'ai-toolkit',
+    driveSubdir: opts.fallback.driveSubdir.trim() || 'stelaxis',
     idempotencyKey,
   };
 }

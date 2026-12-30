@@ -3,8 +3,9 @@ import { stopImageWorker } from './imageWorker.js';
 import { registerAlbum, guardDatasetRoutes } from './albumRoutes.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import { z } from 'zod';
 import { pairInfo } from './albumIndex.js';
-import { albumOverview } from './albumOverview.js';
+import { albumOverviewAsync } from './albumOverview.js';
 import {
   defineServerPlugin,
   type DatasetProvider,
@@ -22,21 +23,23 @@ import {
   CaptionUndoConflictError,
   createCaptionUndoStore,
   INVALID_UTF8_ERROR_CODE,
-  runCaptionBatch,
-  undoLastCaptionBatch,
 } from './captionBatch.js';
+import { runCaptionBatchAsync, undoLastCaptionBatchAsync } from './captionBatchAsync.js';
+import { readCaptionFileAtPathAsync } from './captionIoAsync.js';
 import { createDatasetStoreHelpers, registerBaseDatasetRoutes } from './datasetRoutes.js';
 import { analyzeDatasetDuplicates } from './dedupe.js';
 import {
   IMAGE_EXTS,
   isPathContainedReal,
-  readCaptionFileAtPath,
   resolveSafeChildPath,
   resolveSingleSegmentChild,
   UNSAFE_SYMLINK_ERROR_CODE,
   UnsafeCaptionPathError,
   writeCaptionAtomically,
 } from './utils.js';
+
+const captionUpdateBodySchema = z.object({ filename: z.string().refine((s) => s.trim().length > 0), caption: z.string() }).strict();
+const dedupeBodySchema = z.object({ includeNear: z.boolean().optional() }).strict();
 
 export interface DatasetStudioProvider extends DatasetProvider {
   getDatasetHealth(idOrName: string): Promise<DatasetHealthReport | null>;
@@ -62,12 +65,12 @@ export default defineServerPlugin({
       id: ctx.pluginId,
       listDatasets: () => store.listAll(),
       getDataset: async (idOrName) => {
-        const rec = store.readDatasetRecord(store.getRoot(), idOrName);
+        const rec = await store.readDatasetRecord(store.getRoot(), idOrName);
         if (!rec || rec.broken) return null;
         return rec;
       },
       getDatasetHealth: async (idOrName) => {
-        const rec = store.readDatasetRecord(store.getRoot(), idOrName);
+        const rec = await store.readDatasetRecord(store.getRoot(), idOrName);
         if (!rec || rec.broken) return null;
         return (await getDatasetHealthCached(rec.localPath)).report;
       },
@@ -118,10 +121,9 @@ export default defineServerPlugin({
       handler: async (req) => {
         const resolved = store.resolveExistingDir(req.params.name);
         if (!('dir' in resolved)) return resolved;
-        const body = (req.body ?? {}) as { filename?: unknown; caption?: unknown };
-        if (typeof body.filename !== 'string' || !body.filename.trim() || typeof body.caption !== 'string') {
-          return { status: 400, body: { ok: false, error: '缺少或无效的参数' } };
-        }
+        const parsedBody = captionUpdateBodySchema.safeParse(req.body ?? {});
+        if (!parsedBody.success) return { status: 400, body: { ok: false, error: '缺少或无效的参数' } };
+        const body = parsedBody.data;
         const key=body.filename.replaceAll('\\','/');
         if(pairInfo(key)||/\.(mp4|webm|mov)$/i.test(key)){
           const item=await album.cache.preview(album.dir(resolved.name),key);
@@ -145,7 +147,7 @@ export default defineServerPlugin({
         const capFileName = `${path.basename(imgPath, path.extname(imgPath))}.txt`;
         const capPath = resolveSingleSegmentChild(path.dirname(imgPath), capFileName);
         if (!capPath) return { status: 400, body: { ok: false, error: '非法标注文件名' } };
-        const existingCap = readCaptionFileAtPath(resolved.dir, capPath);
+        const existingCap = await readCaptionFileAtPathAsync(resolved.dir, capPath);
         if (existingCap.unsafeSymlink || !existingCap.capPath) {
           invalidateDatasetHealthCache(resolved.dir);
           return { status: 400, body: { ok: false, code: UNSAFE_SYMLINK_ERROR_CODE, error: '检测到符号链接或越界标注文件，已拒绝保存以保护原件' } };
@@ -183,14 +185,14 @@ export default defineServerPlugin({
           return { status: 400, body: { ok: false, error: parsed.error.message, issues: parsed.error.issues } };
         }
         try {
-          if(albumOverview(resolved.dir).kinds.some(kind=>kind!=='image')){
+          if ((await albumOverviewAsync(resolved.dir)).kinds.some(kind => kind !== 'image')) {
             const rows=await album.list(resolved.name);
             const result=await album.batch(resolved.name,rows,parsed.data,undefined,req.signal);
             return {body:{ok:true,action:parsed.data.action,dryRun:parsed.data.dryRun,totalScanned:rows.length,
               affectedCount:result.affectedCount,skippedCount:rows.length-result.affectedCount,skippedUnsafeFiles:[],
               previews:result.previews.slice(0,5),undoAvailable:undoStore.hasUndo(resolved.dir)}};
           }
-          const result = runCaptionBatch(resolved.dir, parsed.data, undoStore);
+          const result = await runCaptionBatchAsync(resolved.dir, parsed.data, undoStore);
           if (!result.dryRun && result.affectedCount > 0) ctx.events.emit({ type: 'dataset.changed' });
           return { body: result };
         } catch (err) {
@@ -216,7 +218,7 @@ export default defineServerPlugin({
         const resolved = store.resolveExistingDir(req.params.name);
         if (!('dir' in resolved)) return resolved;
         try {
-          const result = undoLastCaptionBatch(resolved.dir, undoStore);
+          const result = await undoLastCaptionBatchAsync(resolved.dir, undoStore);
           if (!result) return { status: 404, body: { ok: false, error: '没有可撤销的批量标注操作' } };
           ctx.events.emit({ type: 'dataset.changed' });
           return { body: result };
@@ -260,15 +262,13 @@ export default defineServerPlugin({
       handler: async (req) => {
         const resolved = store.resolveExistingDir(req.params.name);
         if (!('dir' in resolved)) return resolved;
-        const rawBody = req.body ?? {};
-        if (typeof rawBody !== 'object' || Array.isArray(rawBody)) {
-          return { status: 400, body: { ok: false, error: '请求体必须为 JSON 对象' } };
+        const parsedBody = dedupeBodySchema.safeParse(req.body ?? {});
+        if (!parsedBody.success) {
+          const isNonObj = parsedBody.error.issues.some((i) => i.path.length === 0 && i.code === 'invalid_type');
+          const isIncludeNear = parsedBody.error.issues.some((i) => i.path[0] === 'includeNear');
+          return { status: 400, body: { ok: false, error: isNonObj ? '请求体必须为 JSON 对象' : isIncludeNear ? 'includeNear 必须为布尔值' : '请求参数无效' } };
         }
-        const includeNear = (rawBody as { includeNear?: unknown }).includeNear;
-        if (includeNear !== undefined && typeof includeNear !== 'boolean') {
-          return { status: 400, body: { ok: false, error: 'includeNear 必须为布尔值' } };
-        }
-        const report = await analyzeDatasetDuplicates(resolved.dir, { includeNear: includeNear ?? true });
+        const report = await analyzeDatasetDuplicates(resolved.dir, { includeNear: parsedBody.data.includeNear ?? true });
         return { body: { ok: true, name: resolved.name, ...report } };
       },
     });
@@ -278,7 +278,7 @@ export default defineServerPlugin({
       handler: async (req) => {
         const resolved = store.resolveExistingDir(req.params.name);
         if (!('dir' in resolved)) return resolved;
-        const rec = store.readDatasetRecord(store.getRoot(), resolved.name);
+        const rec = await store.readDatasetRecord(store.getRoot(), resolved.name);
         if (!rec || rec.broken) {
           return { status: 404, body: { ok: false, error: '数据集不存在或链接已失效' } };
         }

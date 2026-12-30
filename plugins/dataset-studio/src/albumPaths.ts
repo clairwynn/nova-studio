@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import type { PluginContext } from '@stelaxis/plugin-sdk';
 import { isPathContainedReal, resolveSingleSegmentChild } from './pathSafety.js';
 
-export function mediaFile(root: string, key: string, system = false) {
+export function mediaFile(root: string, key: string, system = false, rootVerified = false) {
   const parts = key.split('/');
   if (parts.length > 36 || key.includes('\\')) throw new Error('素材路径无效');
   let target = root;
@@ -13,7 +13,7 @@ export function mediaFile(root: string, key: string, system = false) {
     if (!file || /[. ]$/.test(part) || part.startsWith('.') ||
         (!system && i < parts.length - 1 && part.startsWith('_'))) throw new Error('素材路径不可用');
     const state = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (state && (state.isSymbolicLink() || !isPathContainedReal(root, file) ||
+    if (state && (state.isSymbolicLink() || (!rootVerified && !isPathContainedReal(root, file)) ||
         (i < parts.length - 1 ? !state.isDirectory() : !state.isFile() || state.nlink > 1))) {
       throw new Error('不允许链接或异常素材文件');
     }
@@ -35,23 +35,23 @@ export async function writable(ctx: PluginContext, id: string) {
 }
 
 /** Link an exclusive staged file into place. No destination can be replaced by this operation. */
-export function publishNew(target: string, bytes: Uint8Array) {
-  fs.mkdirSync(path.dirname(target),{recursive:true});
+export async function publishNew(target: string, bytes: Uint8Array) {
+  await fs.promises.mkdir(path.dirname(target),{recursive:true});
   const temp = path.join(path.dirname(target), '.' + crypto.randomUUID() + '.part');
-  const fd = fs.openSync(temp,'wx',0o600);
+  const handle = await fs.promises.open(temp,'wx',0o600);
   try {
-    try { fs.writeFileSync(fd,bytes); fs.fsyncSync(fd); }
-    finally {fs.closeSync(fd);}
-    if (checksum(fs.readFileSync(temp)) !== checksum(bytes)) throw new Error('文件写入校验失败');
-    try{fs.linkSync(temp,target);}
+    try { await handle.writeFile(bytes); await handle.sync(); }
+    finally { await handle.close(); }
+    if (checksum(await fs.promises.readFile(temp)) !== checksum(bytes)) throw new Error('文件写入校验失败');
+    try { await fs.promises.link(temp,target); }
     catch(error){
       if(!['ENOTSUP','EOPNOTSUPP','EXDEV','EPERM','EINVAL','ENOSYS','EMLINK'].includes((error as NodeJS.ErrnoException).code??''))
         throw error;
-      fs.copyFileSync(temp,target,fs.constants.COPYFILE_EXCL);
-      const copied=fs.openSync(target,'r+');
-      try{fs.fsyncSync(copied);}finally{fs.closeSync(copied);}
+      await fs.promises.copyFile(temp,target,fs.constants.COPYFILE_EXCL);
+      const copied = await fs.promises.open(target,'r+');
+      try { await copied.sync(); } finally { await copied.close(); }
     }
   } finally {
-    fs.rmSync(temp,{force:true});
+    await fs.promises.rm(temp,{force:true});
   }
 }

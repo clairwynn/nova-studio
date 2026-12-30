@@ -4,15 +4,22 @@ import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { z } from 'zod';
 import { configTree, localPath } from '../config/fields.js';
-import { PackError, PackIdSchema, BUILTIN_IDS } from '../packs/packSecurity.js';
+import { PackError, PackIdSchema } from '../packs/packSecurity.js';
 import type { ModelPackStore } from '../packs/packStore.js';
+import { CloudModelProofs } from '../cloudProof/receipts.js';
+import type { CloudProofPorts } from '../cloudProof/ports.js';
+import { proofLookup } from '../cloudProof/schema.js';
 
 const localAsset = localPath.refine((x) =>
   path.isAbsolute(x) && !/^[\\/]{2}/.test(x) && path.resolve(x) !== path.parse(path.resolve(x)).root);
-const assets = z.record(z.enum(['repo', 'transformer', 'unet', 'vae', 'text_encoder', 'tokenizer',
-  't5_tokenizer', 'text_conditioner', 'llm_adapter', 'scheduler']), localAsset)
+const assets = z.record(z.enum(['repo', 'transformer', 'unet', 'vae', 'text_encoder', 'text_encoder_2',
+  'tokenizer', 't5_tokenizer', 'text_conditioner', 'llm_adapter', 'scheduler', 'auxiliary']), localAsset)
   .refine((x) => [x.repo, x.transformer, x.unet].filter(Boolean).length === 1);
-const input = configTree.pipe(z.object({ modelPackId: PackIdSchema, assets }).strict());
+export const modelInspectInput = configTree.pipe(z.object({ modelPackId: PackIdSchema, assets }).strict());
+const familySchema = z.string().regex(/^[a-z][a-z0-9_]{1,47}$/)
+  .refine((name) => !['constructor', 'prototype'].includes(name));
+const modalitySchema = z.enum(['image', 'video', 'edit']);
+const executionSchema = z.enum(['catalog', 'declarative', 'adapter']);
 const sha = z.string().regex(/^[a-f0-9]{64}$/);
 const text = z.string().min(1).max(200);
 const component=z.string().max(640).refine(p=>p.split('/').every(segment=>!!segment&&!segment.startsWith('.')&&
@@ -32,15 +39,18 @@ const inspectResult = z.object({
     weight_files: z.number(), indexed_shards: z.number(), tensor_count: z.number(), payload_bytes: z.number(),
   }),
 });
-const variant = z.enum(['raw','base','sft','fp16_healed','aesthetic','preview']);
-const accept = configTree.pipe(z.object({
+const variant = PackIdSchema;
+export const modelConfirmInput = configTree.pipe(z.object({
   inspectionId: z.string().uuid(), artifactSha256: sha, accepted: z.literal(true), variant,
   source: z.string().trim().min(3).max(360).regex(/^[^\r\n\0?#]+$/).refine(s => !/https?:\/\/[^/]*@/i.test(s)),
   derivative: z.enum(['original','finetune','merge']),
 }).strict());
 
-type Candidate = z.infer<typeof input> & { family: string; artifactSha256: string; packSha256: string };
-type Confirmation = z.infer<typeof accept> & { family: string; schemaVersion: 1 };
+type Candidate = z.infer<typeof modelInspectInput> & {
+  family: string; modality?: z.infer<typeof modalitySchema>; execution?: z.infer<typeof executionSchema>;
+  artifactSha256: string; packSha256: string;
+};
+type Confirmation = z.infer<typeof modelConfirmInput> & { family: string; schemaVersion: 1 };
 type Result = z.infer<typeof inspectResult>;
 type Inspector = (root: string, data: object, signal: AbortSignal) => Promise<Result>;
 
@@ -50,7 +60,7 @@ root = Path(sys.argv[1])
 sys.path.insert(0,str(root))
 from stelaxis_train.model_packs.sources import resolve_source,inspect,transfer_plan
 job=json.loads(sys.stdin.buffer.read(65537))
-source=resolve_source(job["family"],job["assets"])
+source=resolve_source(job["family"],job["assets"],modality=job.get("modality","image"),execution=job.get("execution"))
 output=(transfer_plan(source,job["assets"],job["decision"]) if job.get("includeFiles")
         else inspect(source,job.get("decision")))
 print(json.dumps(output,allow_nan=False,ensure_ascii=True))`;
@@ -98,8 +108,30 @@ export class ModelReviews {
   private readonly inspected = new Map<string,Candidate>();
   private readonly approved = new Map<string,{ item:Candidate; decision:Confirmation }>();
   private readonly controller = new AbortController();
+  private readonly cloud?: CloudModelProofs;
   constructor(private root:string,private packs:ModelPackStore,private inspector:Inspector=localInspection,
-    private settings?:Pick<PluginSettingsStore,'get'|'set'>) {}
+    private settings?:Pick<PluginSettingsStore,'get'|'set'>,cloudPorts?:CloudProofPorts) {
+    if (cloudPorts) this.cloud = new CloudModelProofs(packs,cloudPorts,settings);
+  }
+
+  confirmCloud(body:unknown, signal:AbortSignal) {
+    if (!this.cloud) throw new PackError('MODEL_CLOUD_STORAGE_UNAVAILABLE','云端模型核验不可用',503);
+    return this.cloud.confirm(body,AbortSignal.any([signal,this.controller.signal]));
+  }
+
+  async restoreProof(body:unknown, signal:AbortSignal) {
+    const combined = AbortSignal.any([signal,this.controller.signal]);
+    combined.throwIfAborted();
+    const lookup = proofLookup.parse(body);
+    const cloud = await this.cloud?.restore(lookup,combined);
+    return cloud ?? this.describeLocalProof(lookup);
+  }
+
+  revokeCloudProof(body:unknown) {
+    this.controller.signal.throwIfAborted();
+    const lookup = proofLookup.parse(body);
+    return this.cloud?.revoke(lookup) ?? {revoked:false};
+  }
 
   private entry(id:string){
     this.controller.signal.throwIfAborted();
@@ -108,21 +140,30 @@ export class ModelReviews {
     const stored=this.settings?.get<unknown>('model-proof-'+id);
     if(!stored||typeof stored!=='object')return null;
     const pair=z.object({
-      item:z.object({modelPackId:PackIdSchema,assets,family:z.enum(BUILTIN_IDS),artifactSha256:sha,packSha256:sha}).strict(),
+      item:z.object({
+        modelPackId:PackIdSchema,assets,family:familySchema,
+        modality:modalitySchema.optional(),execution:executionSchema.optional(),
+        artifactSha256:sha,packSha256:sha,
+      }).strict(),
       decision:z.unknown(),
     }).safeParse(stored);
     if(!pair.success)return null;
     const {item}=pair.data,saved=pair.data.decision;
     if(!saved||typeof saved!=='object')return null;
     const {family,schemaVersion,...value}=saved as Record<string,unknown>;
-    const result=accept.safeParse(value);
+    const result=modelConfirmInput.safeParse(value);
     if(!result.success||family!==item.family||schemaVersion!==1||result.data.artifactSha256!==item.artifactSha256)return null;
     const decision:Confirmation={...result.data,schemaVersion:1,family:item.family};
     return {item,decision};
   }
 
   describeProof(body:unknown) {
-    const {proofId,modelPackId}=z.object({proofId:z.string().uuid(),modelPackId:PackIdSchema}).strict().parse(body);
+    this.controller.signal.throwIfAborted();
+    const lookup = proofLookup.parse(body);
+    return this.cloud?.describe(lookup) ?? this.describeLocalProof(lookup);
+  }
+
+  private describeLocalProof({proofId,modelPackId}:z.infer<typeof proofLookup>) {
     const row=this.entry(proofId);
     if(!row||row.item.modelPackId!==modelPackId ||
         this.packs.resolveForTrainingSync(modelPackId).sha256!==row.item.packSha256)return {evidence:null};
@@ -134,14 +175,17 @@ export class ModelReviews {
     this.controller.abort();
     this.inspected.clear();
     this.approved.clear();
+    this.cloud?.dispose();
   }
 
   async inspect(body: unknown, signal: AbortSignal) {
-    const request = input.parse(body);
+    const request = modelInspectInput.parse(body);
     const pack = await this.packs.reviewModelPack(request.modelPackId);
-    const family = z.enum(BUILTIN_IDS).parse(pack.meta.family);
+    const family = pack.meta.inspectionFamily ?? (pack.meta.execution === 'adapter' ? pack.meta.family : undefined);
+    if (!family) throw new PackError('PACK_RUNTIME_UNSUPPORTED','该模型包暂无原生权重检查实现',422);
     const combined = AbortSignal.any([signal,this.controller.signal]);
-    const report = await this.inspector(this.root,{ assets:request.assets, family },combined);
+    const scope = { modality: pack.meta.modality, ...(pack.meta.execution ? { execution: pack.meta.execution } : {}) };
+    const report = await this.inspector(this.root,{ assets:request.assets, family, ...scope },combined);
     combined.throwIfAborted();
     const key = report.artifactSha256;
     if (!key || report.family !== family || report.completeness !== 'complete' ||
@@ -149,17 +193,26 @@ export class ModelReviews {
         report.reason_codes.includes('SUSPECTED_DMD_ALL_F32_REQUIRE_CONFIRMATION')) return { report, inspectionId:null };
     const inspectionId = randomUUID();
     if (this.inspected.size >= 64) this.inspected.delete(this.inspected.keys().next().value!);
-    this.inspected.set(inspectionId, { ...request, family, artifactSha256:key, packSha256:pack.sha256 });
+    this.inspected.set(inspectionId, { ...request, family, ...scope, artifactSha256:key, packSha256:pack.sha256 });
     return { report, inspectionId };
   }
 
   async confirm(body: unknown, signal: AbortSignal) {
-    const value = accept.parse(body);
+    const value = modelConfirmInput.parse(body);
     const item = this.inspected.get(value.inspectionId);
     if (!item || item.artifactSha256 !== value.artifactSha256) throw new PackError('STALE_REVIEW','请重新检查模型',409);
+    const snapshot = this.packs.resolveForTrainingSync(item.modelPackId);
+    const declaredVariants = snapshot.meta.variants?.map((entry) => entry.id);
+    if (declaredVariants?.length && !declaredVariants.includes(value.variant)) {
+      throw new PackError('UNCONFIRMED_MODEL','所选权重版本不在模型包声明范围内',409);
+    }
     const combined = AbortSignal.any([signal,this.controller.signal]);
     const decision: Confirmation = { ...value, schemaVersion:1, family:item.family };
-    const report = await this.inspector(this.root,{ assets:item.assets, family:item.family, decision },combined);
+    const report = await this.inspector(this.root,{
+      assets:item.assets, family:item.family, decision,
+      ...(item.modality ? { modality: item.modality } : {}),
+      ...(item.execution ? { execution: item.execution } : {}),
+    },combined);
     combined.throwIfAborted();
     if (report.family !== item.family || report.variant !== value.variant || !report.confirmed ||
         report.artifactSha256 !== item.artifactSha256 || report.completeness !== 'complete' ||
@@ -175,12 +228,20 @@ export class ModelReviews {
   }
 
   async inventory(id:string,modelPackId:string,signal:AbortSignal):Promise<VerifiedModelInventory>{
-    const entry=this.entry(z.string().uuid().parse(id));
+    const lookup = proofLookup.parse({proofId:id,modelPackId});
+    const combined=AbortSignal.any([signal,this.controller.signal]);
+    combined.throwIfAborted();
+    const cloud=await this.cloud?.inventory(lookup,combined);
+    if(cloud)return cloud;
+    const entry=this.entry(lookup.proofId);
     if(!entry)throw new PackError('MODEL_REVIEW_REQUIRED','请重新核对权重来源',409);
     const pack=this.packs.resolveForTrainingSync(modelPackId);
     const decision=this.proof(id,modelPackId,pack.sha256);
-    const combined=AbortSignal.any([signal,this.controller.signal]);
-    const report=await this.inspector(this.root,{assets:entry.item.assets,family:decision.family,decision,includeFiles:true},combined);
+    const report=await this.inspector(this.root,{
+      assets:entry.item.assets,family:decision.family,decision,includeFiles:true,
+      ...(entry.item.modality ? { modality: entry.item.modality } : {}),
+      ...(entry.item.execution ? { execution: entry.item.execution } : {}),
+    },combined);
     combined.throwIfAborted();
     if(!report.transfer||report.artifactSha256!==decision.artifactSha256||report.family!==decision.family||
       !report.confirmed||report.variant!==decision.variant||!['allow_auto','allow_with_warning'].includes(report.train_gate)||
@@ -194,7 +255,11 @@ export class ModelReviews {
   }
 
   proof(id: unknown, modelPackId: string, digest: string) {
-    const entry = this.entry(z.string().uuid().parse(id));
+    this.controller.signal.throwIfAborted();
+    const lookup=proofLookup.parse({proofId:id,modelPackId});
+    const cloud=this.cloud?.proof(lookup,digest);
+    if(cloud)return cloud;
+    const entry = this.entry(lookup.proofId);
     if (!entry || entry.item.modelPackId !== modelPackId || entry.item.packSha256 !== digest) {
       throw new PackError('MODEL_REVIEW_REQUIRED','模型或适配器已变化，请重新检查',409);
     }

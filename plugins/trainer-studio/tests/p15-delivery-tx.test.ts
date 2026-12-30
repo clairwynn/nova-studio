@@ -601,10 +601,10 @@ describe('0036 production delivery and retry evidence', () => {
       return record;
     }
 
-    function expectPrior(t: ReturnType<typeof scenario>, prior: SyncedCheckpointRecord): void {
+    async function expectPrior(t: ReturnType<typeof scenario>, prior: SyncedCheckpointRecord): Promise<void> {
       expect((t.h.runs.get(t.run.id)?.metrics as TrainerRunMetrics).lastSyncedCheckpoint).toEqual(prior);
       expect(fs.readFileSync(prior.localPath)).toEqual(previousWeight);
-      expect(verifySyncedCheckpointFile(prior)).toMatchObject({
+      expect(await verifySyncedCheckpointFile(prior)).toMatchObject({
         ok: true, bytes: previousWeight.length, sha256: prior.sha256,
       });
     }
@@ -650,7 +650,7 @@ describe('0036 production delivery and retry evidence', () => {
       await t.finish();
 
       expect(t.h.runs.get(t.run.id)).toMatchObject({ status: 'completed', metrics: { autoStopped: true } });
-      expectPrior(t, prior);
+      await expectPrior(t, prior);
       expect(fs.readFileSync(other)).toEqual(previousWeight);
       expect(fs.readFileSync(path.join(t.localOut, finalRel))).toEqual(currentWeight);
       expectNewManifest(t);
@@ -682,7 +682,7 @@ describe('0036 production delivery and retry evidence', () => {
         await t.finish();
 
         expectBlocked(t);
-        expectPrior(t, prior);
+        await expectPrior(t, prior);
         if (kind === 'changed-bytes') expect(previousWeight.length).toBe(currentWeight.length);
         if (kind === 'directory') expect(fs.readFileSync(path.join(occupied, 'keep.txt'), 'utf8')).toBe('original child');
         if (kind === 'junction') {
@@ -698,30 +698,30 @@ describe('0036 production delivery and retry evidence', () => {
         const files = { [finalRel]: currentWeight, 'train.log': log };
         const t = scenario({ files, graceful: true });
         const prior = addPrior(t);
-        const copy = fs.copyFileSync;
-        const rename = fs.renameSync;
+        const copy = fs.promises.copyFile;
+        const rename = fs.promises.rename;
         let injected = false;
         const error = Object.assign(new Error('simulated local disk failure'), { code: 'EIO' });
-        const copySpy = vi.spyOn(fs, 'copyFileSync').mockImplementation((from, to, mode) => {
+        const copySpy = vi.spyOn(fs.promises, 'copyFile').mockImplementation(async (from, to, mode) => {
           if (phase === 'copy' && String(from) === prior.localPath) { injected = true; throw error; }
-          copy(from, to, mode);
+          return copy(from, to, mode);
         });
-        const renameSpy = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+        const renameSpy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
           if (phase === 'exchange' && String(to) === t.localOut && path.basename(String(from)).startsWith('.stelaxis-delivery-stage-')) {
             injected = true;
             throw error;
           }
-          rename(from, to);
+          return rename(from, to);
         });
         try { await t.finish(); }
         finally { copySpy.mockRestore(); renameSpy.mockRestore(); }
 
         expect(injected).toBe(true);
         expectBlocked(t);
-        expectPrior(t, prior);
+        await expectPrior(t, prior);
         expect((await t.retry()).status).toBe(200);
         expect((await t.retry()).body).toMatchObject({ alreadyDelivered: true });
-        expectPrior(t, prior);
+        await expectPrior(t, prior);
         expectNewManifest(t);
         expect(t.h.runs.get(t.run.id)?.status).toBe('completed');
         expect(t.deliveredCount()).toBe(1);
@@ -732,10 +732,10 @@ describe('0036 production delivery and retry evidence', () => {
     it('retains a verified backup and blocks repeated publication when installation and rollback both fail', async () => {
       const t = scenario({ files: { [finalRel]: currentWeight, 'train.log': log } });
       const prior = addPrior(t);
-      const rename = fs.renameSync;
+      const rename = fs.promises.rename;
       let attemptedInstall = false;
       let attemptedRollback = false;
-      const spy = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      const spy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
         const source = String(from);
         if (String(to) === t.localOut) {
           if (path.basename(source).startsWith('.stelaxis-delivery-stage-')) {
@@ -747,7 +747,7 @@ describe('0036 production delivery and retry evidence', () => {
             throw Object.assign(new Error('simulated rollback failure'), { code: 'EACCES' });
           }
         }
-        rename(from, to);
+        return rename(from, to);
       });
       try { await t.finish(); }
       finally { spy.mockRestore(); }
@@ -770,9 +770,9 @@ describe('0036 production delivery and retry evidence', () => {
 
       fs.renameSync(backup, t.localOut);
       fs.rmdirSync(swap);
-      expectPrior(t, prior);
+      await expectPrior(t, prior);
       expect((await t.retry()).status).toBe(200);
-      expectPrior(t, prior);
+      await expectPrior(t, prior);
       expectNewManifest(t);
       expect(t.deliveredCount()).toBe(1);
       expect(t.counter().releaseCount).toBe(0);

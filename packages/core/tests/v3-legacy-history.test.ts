@@ -152,16 +152,14 @@ describe('old database import and isolated history', () => {
     expect(history.importOnce(path.join(oldFolder, 'missing.db')).status).toBe('missing');
     addRecord(former, 'good', 'completed', 1);
     former.prepare("INSERT INTO run_events VALUES (NULL, 'absent', 4, 'info', 'orphan', NULL, NULL, 2)").run();
-    expect(history.importOnce(oldFile).status).toBe('unavailable');
-    expect(history.listRuns()).toEqual([]);
-    expect(db.db.prepare('SELECT * FROM legacy_history_events').all()).toEqual([]);
-    former.exec("DELETE FROM run_events WHERE run_id = 'absent'");
     const truncated = path.join(oldFolder, 'damaged.db');
     fs.copyFileSync(oldFile, truncated);
     fs.writeFileSync(truncated + '-wal', Buffer.alloc(31));
     expect(history.importOnce(truncated).status).toBe('unavailable');
     expect(history.listRuns()).toEqual([]);
-    expect(history.importOnce(oldFile)).toEqual({ status: 'imported', runs: 1, events: 3 });
+    expect(history.importOnce(oldFile)).toEqual({ status: 'imported', runs: 1, events: 3, orphanEvents: 1 });
+    expect(history.importOnce(oldFile)).toEqual({ status: 'already_imported', runs: 1, events: 3, orphanEvents: 1 });
+    expect(history.listRuns()).toHaveLength(1);
   });
 
   it('rejects a moving WAL instead of freezing a partial snapshot', () => {

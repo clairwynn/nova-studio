@@ -26,6 +26,7 @@ export interface ActiveRunControl {
   remoteRunDir?: string; remoteOutputDir?: string; remoteDatasetDir?: string; remoteSecretsPath?: string;
   driveOutputDir?: string; localOutputDir?: string; profileId?: string; sampleDedupeSet?: Set<string>;
   resumeInputFingerprint?: WeightFingerprint;
+  launchDispatched?: boolean;
 }
 
 export interface MonitorOptions {

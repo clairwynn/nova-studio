@@ -53,6 +53,8 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
 CREATE INDEX IF NOT EXISTS idx_runs_plugin ON runs(plugin_id);
+CREATE INDEX IF NOT EXISTS idx_runs_started_at ON runs(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_kind_plugin_started ON runs(kind, plugin_id, started_at DESC);
 
 CREATE TABLE IF NOT EXISTS run_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -72,6 +74,12 @@ CREATE TABLE IF NOT EXISTS legacy_history_import (
   id INTEGER PRIMARY KEY CHECK(id = 1),
   runs INTEGER NOT NULL,
   events INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS legacy_history_import_status (
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  state TEXT NOT NULL,
+  source_stamp TEXT,
+  orphan_events INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS legacy_history_runs (
   id INTEGER PRIMARY KEY,

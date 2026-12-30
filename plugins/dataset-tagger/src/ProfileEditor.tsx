@@ -15,7 +15,8 @@ export function ProfileEditor({host,api,disabled,profile,onChange,backends,backe
     setDraft(profile);setKey(undefined);setExclude(profile?.exclude.join(', ')??'');setError('');
   },[profile]);
   const choose=async(field:'python'|'onnx'|'csv')=>{
-    const file=await host.pickFile({title:'选择本机文件',extensions:field==='python'?(/Windows/i.test(navigator.userAgent)?['exe']:undefined):[field]});
+    const windows=typeof navigator!=='undefined'&&/Windows/i.test(navigator.userAgent);
+    const file=await host.pickFile({title:'选择本机文件',extensions:field==='python'?(windows?['exe']:undefined):[field]});
     if(file){changed();setDraft(prev=>prev&&({...prev,[field]:file}));}
   };
   const save=async()=>{

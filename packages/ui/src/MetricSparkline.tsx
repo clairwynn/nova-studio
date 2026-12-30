@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FC } from 'react';
+import { useEffect, useMemo, useRef, useState, type FC } from 'react';
 import { cn } from './components.js';
 
 export interface MetricSparklinePoint {
@@ -29,16 +29,28 @@ export const MetricSparkline: FC<MetricSparklineProps> = ({
   const ref = useRef<HTMLDivElement>(null);
   const [w, setW] = useState(240);
   const [idx, setIdx] = useState<number | null>(null);
-  const h = pos(height) ? height : 64, py = 9, by = h - py, mid = h / 2;
-
-  const ok = points.filter((p) => p && isFinite(p.x) && isFinite(p.y)).sort((a, b) => a.x - b.x);
-  const n = ok.length, last = n - 1, ys = ok.map((p) => p.y), y0 = Math.min(...ys), ry = Math.max(...ys) - y0;
-  const x0 = ok[0]?.x ?? 0, rx = (ok[last]?.x ?? 0) - x0, hx = pos(rx), hy = pos(ry);
-  const pts: [number, number][] = ok.map((p, i) => [
-    (8 + (hx ? (p.x - x0) / rx : last ? i / last : 0.5) * (w - 16)) | 0,
-    (hy ? py + (1 - (p.y - y0) / ry) * (by - py) : mid) | 0,
-  ]);
-  const d = n > 1 ? 'M ' + pts.map((c) => c.join(' ')).join(' L ') : '';
+  const h = pos(height) ? height : 64;
+  const ok = useMemo(() => points.filter(p => p && Number.isFinite(p.x) && Number.isFinite(p.y))
+    .sort((a, b) => a.x - b.x), [points]);
+  const n = ok.length;
+  const last = n - 1;
+  const { pts, d, py, by, mid, hy } = useMemo(() => {
+    let low = Infinity, high = -Infinity;
+    for (const point of ok) {
+      low = Math.min(low, point.y);
+      high = Math.max(high, point.y);
+    }
+    const py = 9, by = h - py, mid = h / 2;
+    const x0 = ok[0]?.x ?? 0;
+    const rx = (ok.at(-1)?.x ?? x0) - x0;
+    const ry = high - low, hx = pos(rx), hy = pos(ry);
+    const pts: [number, number][] = ok.map((p, i) => [
+      (8 + (hx ? (p.x - x0) / rx : last ? i / last : 0.5) * (w - 16)) | 0,
+      (hy ? py + (1 - (p.y - low) / ry) * (by - py) : mid) | 0,
+    ]);
+    const d = pts.length > 1 ? 'M ' + pts.map(c => c.join(' ')).join(' L ') : '';
+    return { pts, d, py, by, mid, hy };
+  }, [ok, last, w, h]);
 
   useEffect(() => {
     const RO = globalThis.ResizeObserver, el = n ? ref.current : null;
@@ -62,7 +74,14 @@ export const MetricSparkline: FC<MetricSparklineProps> = ({
         const r = e.currentTarget.getBoundingClientRect();
         if (n && r.width) {
           const tx = ((e.clientX - r.left) / r.width) * w;
-          setIdx(pts.reduce((b, p, i) => (Math.abs(p[0] - tx) < Math.abs(pts[b]![0] - tx) ? i : b), 0));
+          let left = 0, right = last;
+          while (left < right) {
+            const middle = (left + right) >>> 1;
+            if (pts[middle]![0] < tx) left = middle + 1;
+            else right = middle;
+          }
+          const closest = left && tx - pts[left - 1]![0] <= pts[left]![0] - tx ? left - 1 : left;
+          setIdx(closest);
         }
       }}
       onMouseLeave={(e) => { if (e.currentTarget !== document.activeElement) setIdx(null); }}

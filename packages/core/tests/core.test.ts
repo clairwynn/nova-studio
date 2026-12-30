@@ -207,11 +207,10 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
     evilZip.getEntries()[0]!.entryName = '../escape.txt';
     await expect(pm.installFromZip(evilZip.toBuffer())).rejects.toThrow(/路径穿越/);
 
-    // 3. Builtin plugin ID hijack via ZIP must be blocked
+    // 3. Builtin plugin ID hijack via ZIP must be blocked (both cold-start before discoverAndLoadAll and after)
     const builtinDir = path.join(root, 'b');
     fs.mkdirSync(builtinDir, { recursive: true });
     createPluginFixture(builtinDir, 'stelaxis.builtin', 'export default { activate() {} };');
-    await pm.discoverAndLoadAll();
     const hijackZip = new AdmZip();
     hijackZip.addFile(
       'stelaxis.plugin.json',
@@ -227,6 +226,15 @@ describe('Core Microkernel: PluginManager & RunOrchestrator', () => {
       ),
     );
     hijackZip.addFile('dist/server.mjs', Buffer.from('export default { activate() {} };'));
+    const coldPm = new PluginManager(
+      { builtinPluginsDir: builtinDir, userPluginsDir: path.join(root, 'u-cold'), appDataRoot: root },
+      db,
+      events,
+      new CoreCapabilityRegistry(),
+      new RunOrchestrator(db, events),
+    );
+    await expect(coldPm.installFromZip(hijackZip.toBuffer())).rejects.toThrow(/内置官方插件/);
+    await pm.discoverAndLoadAll();
     await expect(pm.installFromZip(hijackZip.toBuffer())).rejects.toThrow(/内置官方插件/);
 
     // 4. ZIP symlink entry must be blocked

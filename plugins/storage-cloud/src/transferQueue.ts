@@ -19,14 +19,14 @@ const receive=z.object({kind:z.literal('return'),source:text,local:text,
   expected:z.object({bytes:z.number().safe().positive().int(),sha256:sha})}).strict();
 const upload=z.object({kind:z.literal('upload'),local:text,target:text,expected:sha.optional(),cache:z.boolean().optional()}).strict();
 const download=z.object({kind:z.literal('download'),assets:z.array(ModelAssetSourceSchema).min(1).max(64),
-  sourceIds:z.array(text).optional(),target:text,preferMirror:z.boolean().optional(),cache:z.boolean().optional()}).strict();
+  sourceIds:z.array(text).optional(),target:text,preferMirror:z.boolean().optional(),cache:z.boolean().optional(),forceRefresh:z.boolean().optional()}).strict();
 export const Input=z.object({anchor,plan:z.discriminatedUnion('kind',[upload,download,receive]),label:text,role:text}).strict();
 const stage=z.enum(['queued','checking_cache','transferring','verifying','paused','failed','completed','cancelled']);
 const row=Input.extend({id:z.string().uuid(),stage,done:z.number().nonnegative(),total:z.number().nonnegative(),
-  speed:z.number().nonnegative(),cacheHit:z.boolean(),error:z.string().max(480).optional(),created:z.number(),updated:z.number()});
+  speed:z.number().nonnegative(),cacheHit:z.boolean(),transferMode:z.enum(['stream','segments']).optional(),error:z.string().max(480).optional(),created:z.number(),updated:z.number()});
 export type Transfer=z.output<typeof row>;
 export type Request=z.input<typeof Input>;
-export type Meter=Pick<Transfer,'done'|'total'>&Partial<Pick<Transfer,'stage'|'speed'|'cacheHit'>>;
+export type Meter=Pick<Transfer,'done'|'total'>&Partial<Pick<Transfer,'stage'|'speed'|'cacheHit'|'transferMode'>>;
 export type Worker=(task:Transfer,signal:AbortSignal,progress:(patch:Meter)=>void)=>Promise<unknown>;
 export function sessionAnchor(session:ComputeSession){
   return {sessionId:session.id,providerId:session.providerId,
@@ -76,7 +76,7 @@ export function transferQueue(ctx:PluginContext,worker:Worker){
     let last=0;
     try{
       ctrl.signal.throwIfAborted();
-      task.stage='checking_cache';task.error=undefined;task.updated=start;task.cacheHit=false;task.done=0;
+      task.stage='checking_cache';task.error=undefined;task.updated=start;task.cacheHit=false;task.transferMode=undefined;task.done=0;
       persist();
       const binding=attached.get(task.id);
       ctrl.signal.throwIfAborted();
@@ -87,7 +87,7 @@ export function transferQueue(ctx:PluginContext,worker:Worker){
         if(now-last>150||patch.done===patch.total){
           last=now;
           ctx.events.emit({type:'storage.download.progress',progress:{taskId:task.id,assetRole:task.role,
-            sourceLabel:task.label,downloadedBytes:task.done,totalBytes:task.total,speedBytesPerSec:task.speed,
+            sourceLabel:task.label+(task.transferMode==='stream'?' · 单线程流式':''),downloadedBytes:task.done,totalBytes:task.total,speedBytesPerSec:task.speed,
             cacheHit:task.cacheHit,stage:task.stage==='verifying'?'verifying':'downloading'}});
         }
       });

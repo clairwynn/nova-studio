@@ -1,12 +1,11 @@
 import { defineConfig } from 'vite';
-import { brandMarkup } from './brand';
+import { fileURLToPath } from 'node:url';
+import { launchBrand } from './brand';
 import react from '@vitejs/plugin-react';
 
 export default defineConfig({
-  plugins: [react(), {
-    name: 'stelaxis-brand',
-    transformIndexHtml: html => html.replace('<!-- stelaxis-brand -->', () => brandMarkup()),
-  }],
+  plugins: [react(), launchBrand()],
+  resolve: { alias: [{ find: /^@stelaxis\/ui$/, replacement: fileURLToPath(new URL('../../packages/ui/src/index.ts', import.meta.url)) }] },
   server: {
     port: 5173,
     strictPort: true,
@@ -20,6 +19,8 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    manifest: true,
+    assetsInlineLimit: 0,
     // Application changes should not invalidate the shared renderer cached by WebView2.
     rollupOptions: {
       output: { manualChunks: { 'react-runtime': ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client'] } },

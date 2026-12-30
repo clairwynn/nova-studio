@@ -73,10 +73,10 @@ export function resolveSingleSegmentChild(rootDir: string, name: string): string
   return full;
 }
 
-export function isPathContainedReal(rootDir: string, candidatePath: string): boolean {
+export function isPathContainedReal(rootDir: string, candidatePath: string, knownRealRoot?: string): boolean {
   try {
-    const realRoot = fs.realpathSync(rootDir);
-    const realCandidate = fs.realpathSync(candidatePath);
+    const realRoot = knownRealRoot ?? fs.realpathSync.native(rootDir);
+    const realCandidate = candidatePath === realRoot || rootDir === candidatePath ? realRoot : fs.realpathSync.native(candidatePath);
     const rootCmp = withTrailingSep(normalizePathForCmp(realRoot));
     const candCmp = normalizePathForCmp(realCandidate);
     return candCmp.startsWith(rootCmp);
@@ -85,10 +85,10 @@ export function isPathContainedReal(rootDir: string, candidatePath: string): boo
   }
 }
 
-export function isPathContainedOrEqualReal(rootDir: string, candidatePath: string): boolean {
+export function isPathContainedOrEqualReal(rootDir: string, candidatePath: string, knownRealRoot?: string): boolean {
   try {
-    const realRoot = fs.realpathSync(rootDir);
-    const realCandidate = fs.realpathSync(candidatePath);
+    const realRoot = knownRealRoot ?? fs.realpathSync.native(rootDir);
+    const realCandidate = candidatePath === realRoot || rootDir === candidatePath ? realRoot : fs.realpathSync.native(candidatePath);
     const rootCmp = normalizePathForCmp(realRoot);
     const candCmp = normalizePathForCmp(realCandidate);
     return candCmp === rootCmp || candCmp.startsWith(withTrailingSep(rootCmp));

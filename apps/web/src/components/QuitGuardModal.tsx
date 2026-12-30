@@ -6,15 +6,19 @@ import { Button, Modal } from '@stelaxis/ui';
 import { apiFetch } from '../lib/api.js';
 import {
   cancelDesktopQuit, confirmDesktopQuit, getDesktopQuitRequest, onDesktopQuitRequested,
-  setCloseToTray, validateDesktopQuitRequest,
+  validateDesktopQuitRequest,
 } from '../lib/desktopBridge.js';
-import { useEventStream } from '../lib/eventStream.js';
 import { createQuitGuardController, type QuitGuardState } from './quitGuardCheck.js';
 import { getQuitSessionProtection, recheckQuitStopTargets } from './quitGuardSessions.js';
 import { renderQuitSessions } from './QuitSessionList.js';
 
-export const QuitGuardModal: React.FC<{ onActiveChange?: (active: boolean) => void }> = ({ onActiveChange } = {}) => {
-  const { subscribe } = useEventStream();
+export interface QuitGuardModalProps {
+  onActiveChange?: (active: boolean) => void;
+  subscribeToQuit?: typeof onDesktopQuitRequested;
+}
+
+export const QuitGuardModal: React.FC<QuitGuardModalProps> = ({
+  onActiveChange, subscribeToQuit = onDesktopQuitRequested } = {}) => {
   const [open, setOpen] = useState(false);
   const [billingSessions, setBillingSessions] = useState<ComputeSession[]>([]);
   const [providerErrors, setProviderErrors] = useState<{ providerId: string; error: string }[]>([]);
@@ -45,7 +49,7 @@ export const QuitGuardModal: React.FC<{ onActiveChange?: (active: boolean) => vo
       fetchJson: apiFetch,
       confirmQuit: confirmDesktopQuit,
       onDesktopQuitRequested: (handler) =>
-        onDesktopQuitRequested(() => {
+        subscribeToQuit(() => {
           if (!stoppingRef.current) {
             setRequestExpired(false);
             handler();
@@ -82,23 +86,6 @@ export const QuitGuardModal: React.FC<{ onActiveChange?: (active: boolean) => vo
     }),
   );
   controllerRef.current = controller;
-
-  const syncTraySetting = () => {
-    apiFetch<{ scopes: { scope: string; values: Record<string, unknown> }[] }>('/api/core/settings')
-      .then((res) => {
-        const core = res.scopes.find((s) => s.scope === 'core');
-        const closeToTray = core?.values?.closeToTray !== false;
-        void setCloseToTray(closeToTray);
-      })
-      .catch(() => {});
-  };
-
-  useEffect(() => {
-    syncTraySetting();
-    return subscribe((ev) => {
-      if (ev.type === 'settings.changed' && ev.scope === 'core') syncTraySetting();
-    });
-  }, [subscribe]);
 
   useEffect(() => {
     const unmount = controller.mount();
@@ -228,14 +215,14 @@ export const QuitGuardModal: React.FC<{ onActiveChange?: (active: boolean) => vo
         ) : (
           <>
             {checkError ? (
-              <div style={{ background: 'color-mix(in srgb, var(--stelaxis-red) 9%, var(--stelaxis-surface))', color: 'var(--stelaxis-red)' }} className="rounded-xl p-3 text-xs flex items-start gap-2.5 min-w-0">
+              <div role="alert" style={{ background: 'color-mix(in srgb, var(--stelaxis-red) 9%, var(--stelaxis-surface))', color: 'var(--stelaxis-red)' }} className="rounded-xl p-3 text-xs flex items-start gap-2.5 min-w-0">
                 <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
                 <span className="min-w-0 break-words leading-relaxed">{checkError}{requestExpired ? null : "。请重试核查，或确认风险后再退出。"}</span>
               </div>
             ) : null}
 
             {providerErrors.length > 0 ? (
-              <div style={{ background: 'color-mix(in srgb, var(--stelaxis-red) 9%, var(--stelaxis-surface))', color: 'var(--stelaxis-red)' }} className="rounded-xl p-3 text-xs space-y-1 min-w-0">
+              <div role="alert" style={{ background: 'color-mix(in srgb, var(--stelaxis-red) 9%, var(--stelaxis-surface))', color: 'var(--stelaxis-red)' }} className="rounded-xl p-3 text-xs space-y-1 min-w-0">
                 <div className="font-semibold flex items-center gap-1.5">
                   <AlertTriangle className="w-4 h-4 flex-shrink-0" />部分算力插件核查失败
                 </div>

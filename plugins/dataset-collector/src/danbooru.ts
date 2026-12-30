@@ -88,9 +88,9 @@ export function network(client:typeof fetch=fetch,interval=1150){
     if(response.status!==200||response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()!==mime){
       await response.body?.cancel();
       if(response.status===429){
-        const raw=response.headers.get('retry-after');
-        const requested=raw===null?NaN:/^\d+$/.test(raw)?Number(raw)*1000:Date.parse(raw)-Date.now();
-        const delay=Math.max(1000,Number.isFinite(requested)?requested:60_000);
+        const raw=response.headers.get('retry-after')?.trim()??'';
+        const requested=!raw?NaN:/^\d+$/.test(raw)?Number(raw)*1000:Date.parse(raw)-Date.now();
+        const delay=Math.min(600_000,Math.max(1000,Number.isFinite(requested)?requested:60_000));
         nextRequest=Date.now()+delay;
         throw new Throttled('站点已限速，'+Math.ceil(delay/1000)+' 秒后可重试');
       }

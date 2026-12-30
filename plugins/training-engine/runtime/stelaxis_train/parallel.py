@@ -135,9 +135,17 @@ class Group:
             from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
             if cfg["network"].get("freezeSchedule") or runtime["mixedPrecision"] == "fp16":
                 raise ValueError("FSDP requires static trainable groups and BF16 or FP32")
-            frozen = [p for p in model.parameters() if not p.requires_grad]
+            blocks = {block for name, layers in model.named_modules()
+                      if isinstance(layers, torch.nn.ModuleList) and name.split(".")[-1] in ("transformer_blocks", "layers")
+                      for block in layers}
+            # FSDP1 flattens tensors of one dtype per unit. Isolate FP32 norms and adapters
+            # inside BF16 blocks without excluding the frozen backbone from sharding.
+            main_dtype = next((p.dtype for p in model.parameters() if p.is_floating_point() and not p.requires_grad),
+                              torch.float32)
+            def wrap(module, recurse, nonwrapped_numel):
+                return recurse or module in blocks or any(p.dtype != main_dtype for p in module.parameters(recurse=False))
             self.module = FSDP(Objective(model), device_id=device, use_orig_params=True,
-                               ignored_states=frozen or None, **self.args)
+                               auto_wrap_policy=wrap, **self.args)
 
     def attach(self, model, optimizer, cfg):
         if self.mode != "deepspeed":

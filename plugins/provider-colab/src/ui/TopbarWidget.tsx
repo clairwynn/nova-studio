@@ -9,9 +9,13 @@ import {
 } from './poolBalance.js';
 export * from './poolBalance.js';
 
+interface PoolSummaryExt extends PoolSummaryView {
+  patchState?: 'active' | 'legacy_active' | 'degraded';
+}
+
 export const PoolSummaryCapsule: React.FC<PoolSummaryCapsuleProps> = ({
   host, pluginId, summary, accounts: providedAccounts, cooldowns, activeTunnelsCount,
-  onRefresh, onRequestSwitch, showOpenPage = false, align = 'right',
+  onRefresh, onRequestSwitch, showOpenPage = false, unavailable = false, align = 'right',
 }) => {
   const [open, setOpen] = useState(false);
   const [lazyOverview, setLazyOverview] = useState<ComputeOverview | null>(null);
@@ -69,23 +73,28 @@ export const PoolSummaryCapsule: React.FC<PoolSummaryCapsuleProps> = ({
   const burnRate = summary?.burnRatePerHour ?? lazyOverview?.totalBurnRateCuPerHour ?? null;
   const balanceNow = useBalanceClock(accounts, summary?.balanceUpdatedAt);
 
-  const tone = !summary
+  const summaryExt: PoolSummaryExt | null = summary;
+  const patchDegraded = summaryExt?.patchState === 'degraded';
+  const patchLegacy = summaryExt?.patchState === 'legacy_active';
+  const tone = unavailable ? 'warning' : !summaryExt
     ? 'idle'
-    : !summary.ready || summary.proxyMode === 'unreachable'
+    : !summaryExt.ready || summaryExt.proxyMode === 'unreachable' || patchDegraded || patchLegacy || Boolean(summaryExt.issueSummary)
       ? 'warning'
-      : activeCount > 0 || summary.activeAccountEmail
+      : activeCount > 0 || summaryExt.activeAccountEmail
         ? 'active'
         : 'idle';
-  const statusText = !summary
+  const statusText = unavailable ? '云端读取失败' : !summaryExt
     ? '云端检测中'
-    : summary.proxyMode === 'unreachable'
+    : summaryExt.proxyMode === 'unreachable'
       ? '云端异常'
-      : !summary.ready
-        ? '云端待配置'
-        : activeCount > 0
-          ? `云端 ${activeCount} 卡`
-          : '云端就绪';
-  const statusDetail = summary?.proxyMode === 'unreachable' ? 'Colab 网络异常' : statusText;
+      : patchDegraded
+        ? '云端降级'
+        : !summaryExt.ready
+          ? '云端待配置'
+          : activeCount > 0
+            ? `云端 ${activeCount} 卡`
+            : '云端就绪';
+  const statusDetail = summaryExt?.proxyMode === 'unreachable' ? 'Colab 网络异常' : statusText;
   const requestSwitch = (accountId: string) => {
     setOpen(false);
     if (onRequestSwitch) {
@@ -108,7 +117,10 @@ export const PoolSummaryCapsule: React.FC<PoolSummaryCapsuleProps> = ({
       });
       if (scope.signal.aborted || !isTopOverlay(wrapRef.current)) return;
       if (res.ok) {
-        if (res.accountId && !accounts.find((account) => account.id === res.accountId)?.active) requestSwitch(res.accountId);
+        const alreadyActive = Boolean(
+          res.accountId && (res.accountId === summaryExt?.activeAccountId || accounts.find((account) => account.id === res.accountId)?.active),
+        );
+        if (res.accountId && !alreadyActive) requestSwitch(res.accountId);
         else { host.toast('info', '当前已是最佳账号', res.reason); onRefresh(); }
       } else {
         host.toast('warning', '未切换账号', res.reason);
@@ -171,15 +183,15 @@ export const PoolSummaryCapsule: React.FC<PoolSummaryCapsuleProps> = ({
 
           {loadingList && accounts.length === 0 ? (
             <Skeleton lines={2} label="加载账号" />
-          ) : !providedAccounts && listFailed ? (
+          ) : unavailable || (!providedAccounts && listFailed) ? (
             <div className="flex items-center justify-between gap-2 text-xs" role="alert">
-              暂无法读取账号
-              <Button size="sm" onClick={() => { if (listScope.current) void loadLazyOverview(listScope.current.signal); }}>重试</Button>
+              暂无法读取算力状态
+              <Button size="sm" onClick={() => { onRefresh(); if (!providedAccounts && listScope.current) void loadLazyOverview(listScope.current.signal); }}>重试</Button>
             </div>
           ) : accounts.length > 0 ? (
             <div className="space-y-1 max-h-44 overflow-y-auto">
               {accounts.map((a) => {
-                const cd = formatCooldownBadge(cooldowns?.[a.id]?.untilMs ?? a.cooldownUntilMs);
+                const cd = formatCooldownBadge(cooldowns?.[a.id]?.untilMs ?? a.cooldownUntilMs, balanceNow);
                 return (
                   <button
                     key={a.id}
@@ -224,6 +236,7 @@ export const PoolSummaryCapsule: React.FC<PoolSummaryCapsuleProps> = ({
 
 export const TopbarWidget: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pluginId }) => {
   const [summary, setSummary] = useState<PoolSummaryView | null>(null);
+  const [failed, setFailed] = useState(false);
   const reqSeqRef = useRef(0);
   const sseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -231,9 +244,9 @@ export const TopbarWidget: React.FC<{ host: PluginClientHost; pluginId: string }
     const seq = ++reqSeqRef.current;
     try {
       const data = await host.fetchJson<PoolSummaryView>(`/api/plugins/${pluginId}/pool-summary`);
-      if (seq === reqSeqRef.current) setSummary(data);
+      if (seq === reqSeqRef.current) { setSummary(data); setFailed(false); }
     } catch {
-      if (seq === reqSeqRef.current) setSummary(null);
+      if (seq === reqSeqRef.current) setFailed(true);
     }
   }, [host, pluginId]);
 
@@ -253,5 +266,5 @@ export const TopbarWidget: React.FC<{ host: PluginClientHost; pluginId: string }
     };
   }, [host, load, pluginId]);
 
-  return <PoolSummaryCapsule host={host} pluginId={pluginId} summary={summary} onRefresh={() => void load()} showOpenPage align="right" />;
+  return <PoolSummaryCapsule host={host} pluginId={pluginId} summary={summary} unavailable={failed} onRefresh={() => void load()} showOpenPage align="right" />;
 };

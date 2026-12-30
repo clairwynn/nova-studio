@@ -3,7 +3,8 @@ import path from 'node:path';
 import type { DatasetMedia } from '@stelaxis/plugin-sdk';
 import { pairInfo, stem } from './albumIndex.js';
 import { checksum, token } from './albumPaths.js';
-import { walkDatasetFiles } from './utils.js';
+import { walkDatasetFilesAsync } from './captionIoAsync.js';
+import { walkDatasetFiles, type WalkDatasetResult } from './utils.js';
 
 const summaries=new Map<string,{expires:number;rootToken:string;value:ReturnType<typeof collect>}>();
 function collect(dir:string){
@@ -53,8 +54,56 @@ export function albumOverview(dir:string){
   return value;
 }
 
-export function invalidateOverview(dir?:string){
+async function collectAsync(dir:string){
+  const files:WalkDatasetResult=await walkDatasetFilesAsync(dir);
+  const kinds=new Set<DatasetMedia['kind']>();
+  let needsReview=files.truncatedByDepth, count=0;
+  const groups=new Map<string,{left:number;right:number}>();
+  for(const file of files.images){
+    const info=pairInfo(file.filename);
+    if(!info)continue;
+    const group=groups.get(info.key)??{left:0,right:0};
+    group[info.side]++;
+    groups.set(info.key,group);
+  }
+  async function caption(bytes:string){
+    try{const info=await fs.promises.lstat(path.join(dir,bytes));return info.isFile()&&info.size>0;}
+    catch{return false;}
+  }
+  for(const file of files.images){
+    const pair=pairInfo(file.filename), group=pair&&groups.get(pair.key);
+    const complete=pair&&group?.left===1&&group.right===1;
+    if(complete&&pair.side==='right')continue;
+    count++;
+    kinds.add(complete?'pair':'image');
+    const label=complete?pair.caption:stem(file.filename)+'.txt';
+    if(pair&&!complete||!(await caption(label))&&!(complete&&pair.alternate&&(await caption(pair.alternate))))needsReview=true;
+  }
+  for(const file of files.videos){
+    count++;kinds.add('video');
+    if(!(await caption(stem(file.filename)+'.txt')))needsReview=true;
+  }
+  const cover=files.images[0]??files.videos[0];
+  return {fileCount:files.totalFiles,totalBytes:files.totalBytes,imageCount:files.images.length,
+    cover:cover?.filename,coverRevision:cover?checksum(Buffer.from(files.signature)).slice(0,24):undefined,
+    count,kinds:[...kinds],needsReview};
+}
+
+export async function albumOverviewAsync(dir:string){
+  const key=await fs.promises.realpath(dir);
+  const rootToken=token(key);
+  const cached=summaries.get(key);
+  if(cached&&cached.rootToken===rootToken&&cached.expires>Date.now())return cached.value;
+  const value=await collectAsync(key);
+  summaries.delete(key);
+  summaries.set(key,{expires:Date.now()+2000,rootToken,value});
+  while(summaries.size>64)summaries.delete(summaries.keys().next().value!);
+  return value;
+}
+
+export function invalidateOverview(dir?:string, resolved=false){
   if(!dir)summaries.clear();
+  else if(resolved)summaries.delete(dir);
   else{
     try{summaries.delete(fs.realpathSync.native(dir));}catch{summaries.delete(path.resolve(dir));}
   }

@@ -1,10 +1,11 @@
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
+import { PluginActionOptionsSchema } from '@stelaxis/plugin-sdk';
 import type { FastifyInstance } from 'fastify';
 import {
   type CoreCapabilityRegistry, type PluginManager, type StelaxisDatabase,
-  type DesktopEnvironment, diagnosticBundle,
+  type DesktopEnvironment, diagnosticBundleWithLogs,
 } from '@stelaxis/core';
 import type { ComputeProvider, LocalComputeTools } from '@stelaxis/plugin-sdk';
 import { serverVersion } from './serverVersion.js';
@@ -15,6 +16,7 @@ interface Services {
   registry: CoreCapabilityRegistry;
   db: StelaxisDatabase;
   plugins: PluginManager;
+  logFiles: { server: string; kernel?: string };
 }
 
 async function writable(folder: string) {
@@ -61,6 +63,10 @@ export async function desktopEnvironment({ dataDir,registry }: Pick<Services,'da
   return { version:serverVersion, node:process.versions.node, dataWritable, freeBytes, ...tools };
 }
 
+const releaseAction = PluginActionOptionsSchema.pick({}).extend({
+  manual: PluginActionOptionsSchema.shape.force.unwrap().refine(value => value === true),
+});
+
 export function registerSystemRoutes(app: FastifyInstance, services: Services) {
   let busy: { provider: ComputeProvider | undefined; task: Promise<DesktopEnvironment> } | undefined;
   const collect = () => {
@@ -83,14 +89,14 @@ export function registerSystemRoutes(app: FastifyInstance, services: Services) {
   });
   app.post('/api/core/system/diagnostics', async (_request,reply) => {
     const env = await collect();
-    const bytes = diagnosticBundle(services.db, services.plugins.listPlugins(), env);
+    const bytes = await diagnosticBundleWithLogs(services.db, services.plugins.listPlugins(), env, services.logFiles);
     return reply.type('application/zip').header('Cache-Control','no-store')
       .header('Content-Disposition','attachment; filename="stelaxis-diagnostics.zip"').send(bytes);
   });
   let pending: ReturnType<typeof fetchPublicRelease> | undefined;
   app.post('/api/core/system/check-release', async (req,reply) => {
-    const action = req.body;
-    if (!action || typeof action !== 'object' || !('manual' in action) || action.manual !== true) {
+    const action = releaseAction.safeParse(req.body);
+    if (!action.success) {
       return reply.code(400).send({error:'请手动检查更新'});
     }
     try {

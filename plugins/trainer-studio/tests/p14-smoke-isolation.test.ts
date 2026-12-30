@@ -920,7 +920,7 @@ interface OfflineSmokeSandbox {
   readTelemetry: () => ShimTelemetry;
   resetTelemetry: () => void;
   execSmokeScript: (rawScript: string, opts?: ExecSmokeScriptOptions) => Promise<ExecResult>;
-  execDriveSyncScript: (rawScript: string, opts?: { flushFail?: boolean }) => ExecResult;
+  execDriveSyncScript: (rawScript: string, opts?: { flushFail?: boolean }) => Promise<ExecResult>;
 }
 
 function createOfflineSmokeSandbox(tag = 'sandbox'): OfflineSmokeSandbox {
@@ -1130,23 +1130,43 @@ function createOfflineSmokeSandbox(tag = 'sandbox'): OfflineSmokeSandbox {
     }
 
     const runnerSnippet = `export PATH="$STELAXIS_SANDBOX_BIN:$PATH"; exec bash ${shSingleQuote(toMsysPosixPath(scriptFile))}`;
-    const res = spawnSync(bashBin, ['--noprofile', '--norc', '-c', runnerSnippet], {
-      cwd: rootDir,
-      env,
-      encoding: 'utf8',
-      timeout: 45_000,
+    return new Promise<ExecResult>((resolve) => {
+      const child = spawn(bashBin, ['--noprofile', '--norc', '-c', runnerSnippet], {
+        cwd: rootDir,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      let stdout = '';
+      let stderr = '';
+      let timedOut = false;
+      let settled = false;
+      const done = (res: ExecResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(res);
+      };
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', (chunk: string) => { stdout += chunk; });
+      child.stderr.on('data', (chunk: string) => { stderr += chunk; });
+      const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, 45_000);
+      child.on('error', (err) => done({
+        ok: false, exitCode: null, stdout: unmapOutputFromSandbox(stdout),
+        stderr: unmapOutputFromSandbox(stderr), error: err.message,
+      }));
+      child.on('close', (code) => done({
+        ok: !timedOut && code === 0,
+        exitCode: timedOut ? null : code,
+        stdout: unmapOutputFromSandbox(stdout),
+        stderr: unmapOutputFromSandbox(stderr),
+        ...(timedOut ? { error: 'ETIMEDOUT' } : {}),
+      }));
     });
-    const exitCode = res.status;
-    return {
-      ok: exitCode === 0 && !res.error,
-      exitCode,
-      stdout: unmapOutputFromSandbox(res.stdout ?? ''),
-      stderr: unmapOutputFromSandbox(res.stderr ?? ''),
-      ...(res.error ? { error: res.error.message } : {}),
-    };
   };
 
-  const execDriveSyncScript = (rawScript: string, opts: { flushFail?: boolean } = {}): ExecResult => {
+  const execDriveSyncScript = async (rawScript: string, opts: { flushFail?: boolean } = {}): Promise<ExecResult> => {
     const mapped = mapScriptForSandbox(rawScript)
       .replace(/^sync$/gm, ':')
       .replace("python3 - <<'PY'", "python -I -S - <<'PY'")
@@ -1160,20 +1180,44 @@ function createOfflineSmokeSandbox(tag = 'sandbox'): OfflineSmokeSandbox {
     // Pass the full receipt and flush script by file to avoid Windows -c truncation.
     const scriptFile = path.join(rootDir, 'artifact_exec.sh');
     fs.writeFileSync(scriptFile, runner, { encoding: 'utf8', mode: 0o755 });
-    const res = spawnSync(bashBin, ['--noprofile', '--norc', toMsysPosixPath(scriptFile)], {
-      cwd: rootDir,
-      env: buildChildEnv(),
-      encoding: 'utf8',
-      timeout: 45_000,
+    return new Promise<ExecResult>((resolve) => {
+      const child = spawn(bashBin, ['--noprofile', '--norc', toMsysPosixPath(scriptFile)], {
+        cwd: rootDir,
+        env: buildChildEnv(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      let stdout = '';
+      let stderr = '';
+      let timedOut = false;
+      let settled = false;
+      const done = (res: ExecResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(res);
+      };
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', (chunk: string) => { stdout += chunk; });
+      child.stderr.on('data', (chunk: string) => { stderr += chunk; });
+      const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, 45_000);
+      child.on('error', (err) => done({
+        ok: false, exitCode: null, stdout: unmapOutputFromSandbox(stdout),
+        stderr: unmapOutputFromSandbox(stderr), error: err.message,
+      }));
+      child.on('close', (code) => {
+        const exitCode = timedOut ? null : code;
+        done({
+          ok: !timedOut && exitCode === 0,
+          exitCode,
+          stdout: unmapOutputFromSandbox(stdout),
+          stderr: unmapOutputFromSandbox(stderr),
+          ...(timedOut ? { error: 'ETIMEDOUT' }
+            : exitCode !== 0 && stderr.trim() ? { error: unmapOutputFromSandbox(stderr.trim()) } : {}),
+        });
+      });
     });
-    return {
-      ok: res.status === 0 && !res.error,
-      exitCode: res.status,
-      stdout: unmapOutputFromSandbox(res.stdout ?? ''),
-      stderr: unmapOutputFromSandbox(res.stderr ?? ''),
-      ...(res.error ? { error: res.error.message }
-        : res.status !== 0 && res.stderr?.trim() ? { error: unmapOutputFromSandbox(res.stderr.trim()) } : {}),
-    };
   };
 
   return {
@@ -2925,7 +2969,7 @@ describe('P14 0034 offline real-execution smoke isolation (Git Bash + python -I 
       expect(deliveredEvents.length).toBe(1);
       expect(deliveredEvents[0]!.loraFiles).toEqual(['formal_step_0200.safetensors']);
 
-      const scan = scanRunLocalArtifacts(runRec);
+      const scan = await scanRunLocalArtifacts(runRec);
       expect(scan.latestCheckpoint?.fileName).toBe('formal_step_0200.safetensors');
       expect(scan.latestCheckpoint?.path).not.toContain('.stelaxis_smoke_');
     },

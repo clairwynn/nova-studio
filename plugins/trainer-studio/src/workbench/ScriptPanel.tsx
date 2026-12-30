@@ -2,19 +2,23 @@ import React, { useRef, useState } from 'react';
 import { Button, Input, Textarea } from '@stelaxis/ui';
 import { FileCode, Upload } from 'lucide-react';
 import { Area, FieldGrid, Group, keyStyle, quiet, red } from './Controls.js';
-import { failure, obj, value, type Form, type Format } from './state.js';
+import { engine, failure, locked, obj, post, value, type Form, type Format } from './state.js';
 import { JobFields } from './BaseParameters.js';
 import { EnvEditor } from './EnvEditor.js';
 import { Hooks } from './Hooks.js';
 import { Templates } from './Templates.js';
+import { RegexPreview } from './RegexPreview.js';
 
-const variables=['DATASET_DIR','OUTPUT_DIR','MODELS_DIR','CONFIG_FILE','STEPS','LR','RANK'];
+const variables=['DATASET_DIR','OUTPUT_DIR','MODELS_DIR','CONFIG_FILE','STEPS','EPOCHS','LR','RANK','RESOLUTION','RUN_ID',
+  'JOB_NAME','RUN_DIR','TRIGGER_WORD','RESUME_PATH','CONTROL_DIR','GRACEFUL_STOP_FILE'];
 export function ScriptPanel({form,code}:{form:Form;code:()=>void}){
   const script=obj(form.sheet.config.scriptMode);
   const file=obj(script.configFile);
   const disabled=form.disabled;
   const command=value(script.launchCommand);
   const [error,report]=useState('');
+  const [busy,wait]=useState(false);
+  const source=locked(form.sheet.config)?obj(form.sheet.config.rawOverride):file;
   const upload=useRef<HTMLInputElement>(null);
   const input=useRef<HTMLDivElement>(null);
   const cursor=useRef<[number,number]|null>(null);
@@ -31,17 +35,20 @@ export function ScriptPanel({form,code}:{form:Form;code:()=>void}){
     });
   };
   async function load(f?:File) {
-    if(!f||disabled)return;
-    report('');
+    if(!f||disabled||busy)return;
+    report('');wait(true);
     try{
       const suffix=f.name.split('.').pop()?.toLowerCase();
       const kind=suffix==='yml'?'yaml':suffix;
       if(!kind||!['toml','json','yaml'].includes(kind))throw new Error('请选择 JSON、YAML 或 TOML 文件');
       if(f.size>1024*1024)throw new Error('文件超过 1 MiB');
       const content=new TextDecoder('utf-8',{fatal:true}).decode(await f.arrayBuffer());
-      form.change(s=>({...s,config:{...s.config,rawOverride:{locked:true,format:kind as Format,content}}}));
-      code();
-    }catch(e){report(failure(e));}
+      if (/[/\\\p{Cc}]/u.test(f.name))throw new Error('文件名无效');
+      const format=kind as Format;
+      await form.host.fetchJson(engine+'/parse-raw',post({content,format}));
+      form.change(s=>locked(s.config)?s:{...s,config:{...s.config,
+        scriptMode:{...obj(s.config.scriptMode),configFile:{filename:f.name,format,content}}}});
+    }catch(e){report(failure(e));}finally{wait(false);}
   }
   return <>
     <JobFields form={form}/>
@@ -56,7 +63,7 @@ export function ScriptPanel({form,code}:{form:Form;code:()=>void}){
         <div className="flex flex-wrap gap-1.5">
           {variables.map(k=><button type="button" disabled={disabled} key={k} onClick={()=>insert(k)}
             className="rounded-full font-mono text-xs py-1 px-2.5" title={'$STELAXIS_'+k}
-            style={{background:'var(--stelaxis-accent-soft)',color:'var(--stelaxis-accent)'}}>{'{{'+k+'}}'}</button>)}
+            style={{background:'var(--stelaxis-accent-soft)',color:'var(--stelaxis-accent)'}}>{'$STELAXIS_'+k}</button>)}
         </div>
         <div ref={input}><Area title="启动命令"><Input className={keyStyle} spellCheck={false} aria-label="启动命令"
           value={command} disabled={disabled} placeholder="python train.py"
@@ -66,15 +73,17 @@ export function ScriptPanel({form,code}:{form:Form;code:()=>void}){
       <div className="flex items-center flex-wrap gap-2">
         <input type="file" className="hidden" ref={upload} data-testid="script-config-upload" accept=".json,.yaml,.yml,.toml"
           onChange={e=>{void load(e.target.files?.[0]);e.target.value='';}}/>
-        <Button onClick={()=>upload.current?.click()} disabled={disabled}><Upload size={15}/>导入配置文件</Button>
+        <Button onClick={()=>upload.current?.click()} disabled={disabled||busy}><Upload size={15}/>导入配置文件</Button>
         <Button variant="ghost" onClick={code}><FileCode size={15}/>代码视图</Button>
-        {!!file.filename&&<><span style={quiet} className="text-xs">{value(file.filename)}</span>
-          <Button size="sm" variant="ghost" disabled={disabled} onClick={()=>form.set('scriptMode.configFile',undefined)}>移除配置</Button></>}
+        {!!source.format&&<><span style={quiet} className="text-xs">{value(file.filename)||'user_config.'+value(source.format)}</span>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={()=>form.change(s=>({...s,config:{...s.config,
+            rawOverride:{locked:false},scriptMode:{...obj(s.config.scriptMode),configFile:undefined}}}))}>移除配置</Button></>}
       </div>
       {error&&<p style={red} role="alert">{error}</p>}
       <FieldGrid form={form} base="scriptMode" fields={[
         ['stepRegex','步数正则','optional','从脚本输出中提取当前步数'],['lossRegex','Loss 正则','optional','从脚本输出中提取损失值'],
       ]}/>
+      <RegexPreview step={value(script.stepRegex)} loss={value(script.lossRegex)}/>
     </Group>
     <EnvEditor form={form}/><Hooks form={form}/>
   </>;

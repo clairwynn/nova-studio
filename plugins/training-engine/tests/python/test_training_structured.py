@@ -74,3 +74,58 @@ class StructuredAdapters(unittest.TestCase):
         net.assign_step(2)
         self.assertTrue(model[0].weight.requires_grad)
         self.assertFalse(model[0].bias.requires_grad)
+
+    def test_bf16_lora_precision_across_all_adapter_families(self):
+        for kind in ("lokr", "loha", "dora", "oft", "boft", "lora", "locon"):
+            with self.subTest(kind=kind), torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(317)
+                cfg = config()
+                cfg["network"] = {"type": kind, "linearDim": 4, "linearAlpha": 4}
+                cfg = prepare(cfg, Batches())
+                model = nn.Sequential(nn.Linear(16, 24))
+                block = inject(model, ["0"], cfg["network"])
+                for member in block.members.values():
+                    member.tensor.data = member.tensor.data.to(dtype=torch.bfloat16)
+                x = torch.randn(2, 5, 16)
+                target = torch.randn(2, 5, 24)
+                opt = build_optimizer(block, cfg["optimizer"])
+                for _ in range(2):
+                    opt.zero_grad(set_to_none=True)
+                    loss = (model(x) - target).square().mean()
+                    loss.backward()
+                    self.assertTrue(all(m.tensor.grad is not None and bool(m.tensor.grad.isfinite().all())
+                                        for m in block.members.values()))
+                    opt.step()
+                expected = model.eval()(x).detach()
+                merged = block.merge_to(model)
+                self.assertLess(float((merged(x).detach() - expected).abs().max()), 1e-4)
+
+    def test_lora_plus_applies_to_structured_up_factors(self):
+        for kind, boosted in (("lokr", {"0.lokr_w2_a"}), ("loha", {"0.hada_w1_a", "0.hada_w2_a"}), ("oft", set())):
+            with self.subTest(kind=kind):
+                cfg = config()
+                cfg["network"] = {"type": kind, "linearDim": 4, "linearAlpha": 4}
+                cfg["optimizer"].update(lr=0.01, loraPlusLrRatio=4.0)
+                cfg = prepare(cfg, Batches())
+                block = inject(nn.Sequential(nn.Linear(16, 24)), ["0"], cfg["network"])
+                opt = build_optimizer(block, cfg["optimizer"])
+                by_param = {id(p): g["lr"] for g in opt.param_groups for p in g["params"]}
+                for name, member in block.members.items():
+                    self.assertAlmostEqual(by_param[id(member.tensor)], 0.04 if name in boosted else 0.01)
+
+    def test_network_patterns_reject_redos_and_allow_layer_regexes(self):
+        bad_patterns = ("(a+)+$", "([a-z]*)*", "(a|aa)+", "((a|aa))+", "(a{1,5}){2,5}",
+                        "a++", "(?<=x)a", r"(a)\1", "a" * 257)
+        for bad in bad_patterns:
+            for field in ("includePatterns", "excludePatterns", "freezeSchedule"):
+                with self.subTest(bad=bad, field=field):
+                    cfg = config()
+                    cfg["network"][field] = ([{"pattern": bad, "unfreezeAtStep": 1}]
+                                             if field == "freezeSchedule" else [bad])
+                    with self.assertRaises(ValueError):
+                        inject(nn.Sequential(nn.Linear(8, 8)), ["0"], prepare(cfg, Batches())["network"])
+        safe = r"transformer_blocks\.\d+\.(attn[12]\.(to_q|to_k|to_v|to_out\.0)|ff\.net\.(0\.proj|2))"
+        cfg = config()
+        cfg["network"]["excludePatterns"] = [safe]
+        net = inject(nn.Sequential(nn.Linear(8, 8)), ["0"], prepare(cfg, Batches())["network"])
+        self.assertEqual(set(net.adapters), {"0"})

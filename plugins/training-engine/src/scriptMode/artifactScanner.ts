@@ -1,21 +1,27 @@
 /** Executed on the target. A zero exit, a pre-existing file or an optimizer checkpoint cannot certify delivery. */
 export const ARTIFACT_SCANNER = String.raw`def skipped(name, reason):
     # Never interpolate raw paths or exception text into the telemetry channel.
-    print("[artifact] " + json.dumps(str(name)[:240]) + ": " + reason, file=sys.stderr, flush=True)
+    print("[artifact] " + json.dumps(visible_line(str(name)[:240])) + ": " + reason, file=sys.stderr, flush=True)
+
+rejected_artifact = re.compile(r"(?:optim(?:izers?)?|schedulers?|(?:random|rng)(?:_states?)?|scaler|states?|training_args|training_state|trainer_state|global_step|momentum)(?:_states?)?(?:[._-]?\d+)?", re.I)
+reserved_artifact_names = {"__pycache__", "cache", "logs", "training.safetensors"}
+
+def reserved_artifact(path):
+    return path.name.startswith(".") or path.name.lower() in reserved_artifact_names or rejected_artifact.fullmatch(path.stem)
 
 def artifact_scan(output, snapshot=False):
     if output.is_symlink() or output.resolve() != output.absolute() or not output.is_dir():
         raise RuntimeError("invalid output directory")
-    rejected = re.compile(r"(?:optim(?:izers?)?|schedulers?|(?:random|rng)(?:_states?)?|scaler|states?|training_args|training_state|trainer_state|global_step|momentum)(?:_states?)?(?:[._-]?\d+)?", re.I)
-    excluded = {"__pycache__", "cache", "logs", "training.safetensors"}
     def ignored(path):
-        if (path.name.startswith(".") or path.name.lower() in excluded or rejected.fullmatch(path.stem)
+        if (reserved_artifact(path)
                 or path.is_symlink() or path.resolve() != path.absolute()):
             if not snapshot:
                 skipped(path.relative_to(output), "reserved state, cache or link")
             return True
         return False
     candidates = {}
+    suffixes = {".safetensors", ".pt", ".pth", ".ckpt", ".bin", ".gguf", ".onnx"}
+    suffixes.update(settings.get("artifactExtensions", []))
     for folder, dirs, names in os.walk(output, followlinks=False):
         base = Path(folder)
         dirs[:] = [d for d in dirs if not ignored(base / d)]
@@ -23,7 +29,7 @@ def artifact_scan(output, snapshot=False):
             file = base / name
             if ignored(file) or not file.is_file():
                 continue
-            if file.suffix.lower() not in (".safetensors", ".pt", ".pth", ".ckpt", ".bin"):
+            if file.suffix.lower() not in suffixes:
                 continue
             rel = file.relative_to(output).as_posix()
             stat = file.stat()
@@ -95,21 +101,108 @@ def valid_torch_checkpoint(file):
         skipped(file.name, "torch weights_only: " + type(exc).__name__)
         return False
 
-def new_weights(output, previous):
-    candidates = artifact_scan(output)
-    result = []
-    for name, (size, modified, _) in candidates.items():
-        if size <= 0:
-            skipped(name, "empty output")
-            continue
-        item = output / name
-        old = previous.get(name)
-        if old and old[0] == size and old[2] == digest(item):
-            skipped(name, "unchanged" if old[1] == modified else "only timestamp changed")
-            continue
-        ok = valid_safetensors(item,size) if item.suffix.lower()==".safetensors" else valid_torch_checkpoint(item)
-        if ok:
-            result.append(item)
+def valid_gguf_header(file, size):
+    widths = {0:1, 1:1, 2:2, 3:2, 4:4, 5:4, 6:4, 7:1, 10:8, 11:8, 12:8}
+    rem = [min(size, 64 * 1024**2)]
+    with file.open("rb") as f:
+        def take(n, skip=False):
+            if n < 0 or n > rem[0]:
+                raise ValueError("truncated")
+            rem[0] -= n
+            if skip:
+                f.seek(n, 1)
+                return b""
+            part = f.read(n)
+            if len(part) != n:
+                raise ValueError("truncated")
+            return part
+        def num(n):
+            return int.from_bytes(take(n), "little")
+        def skip_val(kind, count=1, depth=0):
+            if depth > 4 or count > 250000:
+                raise ValueError("depth")
+            if kind in widths:
+                take(count * widths[kind], True)
+            elif kind == 8:
+                for _ in range(count):
+                    take(num(8), True)
+            elif kind == 9:
+                for _ in range(count):
+                    skip_val(num(4), num(8), depth + 1)
+            else:
+                raise ValueError("kind")
+        if take(4) != b"GGUF" or num(4) not in (2, 3):
+            return False
+        tensors, kvs = num(8), num(8)
+        if not 0 < tensors <= 250000 or kvs > 250000:
+            return False
+        for _ in range(kvs):
+            take(num(8), True)
+            skip_val(num(4))
+        for _ in range(tensors):
+            name_len = num(8)
+            if not 0 < name_len <= 4096:
+                return False
+            take(name_len, True)
+            rank = num(4)
+            if not 0 < rank <= 8:
+                return False
+            if any(num(8) <= 0 for _ in range(rank)):
+                return False
+            take(12, True)
+        return f.tell() < size
+
+def valid_special(file, suffix, size):
+    if suffix == ".gguf":
+        try:
+            from gguf import GGUFReader
+        except ImportError:
+            return valid_gguf_header(file, size)
+        tensors = GGUFReader(str(file), mode="r").tensors
+        return bool(tensors) and all(item.n_bytes > 0 and item.data.nbytes == item.n_bytes for item in tensors)
+    import onnx
+    graph = onnx.load_model(str(file), load_external_data=False)
+    if any(item.data_location == onnx.TensorProto.EXTERNAL for item in graph.graph.initializer):
+        return False
+    onnx.checker.check_model(graph, full_check=False)
+    return any(tensor.dims and all(n > 0 for n in tensor.dims)
+               and (tensor.raw_data or tensor.float_data or tensor.double_data or tensor.int32_data
+                    or tensor.int64_data or tensor.uint64_data)
+               for tensor in graph.graph.initializer)
+
+def verified_weight(file, previous):
+    label = file.relative_to(output).as_posix()
+    suffix = file.suffix.lower()
+    extras = settings.get("artifactExtensions", [])
+    regular = {".safetensors", ".pt", ".pth", ".ckpt", ".bin", ".gguf", ".onnx"}
+    if (suffix not in regular and suffix not in extras) or safe_output_path(output_label(file)) != file:
+        return None
+    if any(reserved_artifact(Path(part)) for part in Path(label).parts):
+        skipped(label, "reserved state")
+        return None
+    try:
+        stat = file.stat()
+        if stat.st_size <= 0 or stat.st_nlink != 1:
+            skipped(label, "empty or linked output")
+            return None
+        fingerprint = digest(file)
+        old = previous.get(label)
+        if old and old[0] == stat.st_size and old[2] == fingerprint:
+            skipped(label, "unchanged" if old[1] == stat.st_mtime_ns else "only timestamp changed")
+            return None
+        if suffix == ".safetensors":
+            ok = valid_safetensors(file, stat.st_size)
+        elif suffix in (".gguf", ".onnx"):
+            ok = valid_special(file, suffix, stat.st_size)
         else:
-            skipped(name, "invalid checkpoint or no weight tensors")
-    return sorted(result)`;
+            ok = valid_safetensors(file, stat.st_size) or valid_torch_checkpoint(file)
+        latest = file.stat()
+        if ok and (latest.st_size,latest.st_mtime_ns,latest.st_ino,latest.st_nlink) == (stat.st_size,stat.st_mtime_ns,stat.st_ino,1):
+            return fingerprint
+        skipped(label, "invalid, changed or missing weight tensors")
+    except Exception as exc:
+        skipped(label, "weight validation: " + type(exc).__name__)
+    return None
+
+def new_weights(output, previous):
+    return sorted(output / name for name in artifact_scan(output) if verified_weight(output / name, previous))`;

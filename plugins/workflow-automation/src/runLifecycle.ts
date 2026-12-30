@@ -1,7 +1,7 @@
 import { isActiveRunStatus, isTrainingDiagnosticCode, type PluginContext, type RunRecord } from '@stelaxis/plugin-sdk';
 import {
   extractCheckpointFromRun, extractFinalLoss, extractSamplePreview,
-  findBudgetExceededReason, findRunByDispatchKey, resolveRunSpentCu,
+  findRunByDispatchKey, resolveRunSpentCu,
 } from './computeGate.js';
 import { extractAutoRelayCheckpoint } from './queueSchema.js';
 import type { WorkflowQueueStore } from './queueStore.js';
@@ -11,7 +11,10 @@ import {
 import {retryCapacity} from './computeRetry.js';
 import {handleFailedRun} from './runFailure.js';
 import {completeStage} from './pipelineRunner.js';
+import { enforceBudgetPause } from './budgetPause.js';
 import { type WorkflowJobExecutor, type WorkflowNotifierPort, type WorkflowQueueItem, type WorkflowSettings } from './types.js';
+
+export { enforceBudgetPause, pauseForBudget } from './budgetPause.js';
 
 export const UNCONFIRMED_DISPATCH_MSG = '上次派发中断状态未确认，暂停防重发';
 
@@ -69,36 +72,6 @@ export async function reconcileInFlightItems(
   }
   if (deps.signal?.aborted) return;
   await reconcileActiveInFlightItems(ctx, executor, deps.store, (run) => processRunUpdated(deps, run, false), handledIds, deps.signal);
-}
-
-export function pauseForBudget(
-  deps: RunLifecycleDeps,
-  batchId: string | null,
-  settings: WorkflowSettings,
-): Promise<unknown> | undefined {
-  if (deps.signal?.aborted) return;
-  const reason = findBudgetExceededReason(deps.store, batchId, settings);
-  if (!reason) return;
-  deps.store.trip(reason);
-  deps.emitQueueUpdated();
-  return deps.notifier.notify({
-    level: 'warning',
-    title: 'CU 预算熔断暂停',
-    body: reason,
-    eventType: 'budget_reached',
-    timestamp: deps.now(),
-  });
-}
-
-export async function enforceBudgetPause(
-  deps: RunLifecycleDeps,
-  batchId: string | null,
-  settings: WorkflowSettings,
-): Promise<boolean> {
-  const notice = pauseForBudget(deps, batchId, settings);
-  if (!notice) return false;
-  await notice;
-  return true;
 }
 
 export function pauseUnconfirmedDispatch(deps: RunLifecycleDeps, itemId: string, err?: unknown): void {

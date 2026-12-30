@@ -6,7 +6,7 @@ import math
 from ..optimizers import group_lr
 from ..training_options import number, positive_int, probability
 
-KINDS = {"constant", "constant_with_warmup", "linear", "cosine", "cosine_with_restarts", "polynomial",
+KINDS = {"constant", "constant_with_warmup", "cosine_with_warmup", "linear", "cosine", "cosine_with_restarts", "polynomial",
          "inverse_sqrt", "rex", "piecewise"}
 
 
@@ -22,9 +22,10 @@ class Schedule:
         ratio = spec["warmupRatio"]
         warmup = (math.ceil(self.total * probability(ratio, "warmupRatio")) if ratio is not None
                   else positive_int(spec["warmupSteps"], "warmupSteps", 0))
-        self.warmup = 0 if self.kind == "constant" else warmup
+        self.warmup = warmup
         if self.warmup > self.total:
             raise ValueError("warmup exceeds horizon")
+        self._configure_warmup()
         self.cycles = number(spec["numCycles"], "numCycles")
         self.floor = probability(spec["minLrRatio"], "minLrRatio")
         self.power = number(spec["power"], "power")
@@ -47,6 +48,11 @@ class Schedule:
             raise ValueError("piecewise scheduler needs at least one point")
         self.rebaseline_lrs(cfg["optimizer"])
 
+    def _configure_warmup(self):
+        configure = getattr(self.optimizer, "configure_external_warmup", None)
+        if callable(configure):
+            configure(self.warmup)
+
     def multiplier(self) -> float:
         if self.cursor < self.warmup:
             return (self.cursor + 1) / self.warmup
@@ -56,7 +62,7 @@ class Schedule:
             value = 1.0
         elif self.kind == "linear":
             value = 1.0 - progress
-        elif self.kind in ("cosine", "cosine_with_restarts"):
+        elif self.kind in ("cosine", "cosine_with_warmup", "cosine_with_restarts"):
             if self.kind.endswith("restarts") and progress < 1:
                 progress = (progress * self.cycles) % 1
             value = 0.5 + 0.5 * math.cos(math.pi * progress)
@@ -106,6 +112,7 @@ class Schedule:
         return {"cursor": self.cursor, "base_lrs": list(self.base_lrs)}
 
     def load_state_dict(self, state: dict, cfg: dict) -> None:
+        self._configure_warmup()
         self.cursor = positive_int(state["cursor"], "cursor", 0)
         self.rebaseline_lrs(cfg["optimizer"])
         if self.cursor >= self.total or self.base_lrs != state["base_lrs"]:

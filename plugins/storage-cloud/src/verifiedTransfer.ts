@@ -15,14 +15,32 @@ export function remotePath(value:string){
      value.split('/').slice(1).some(p=>!p||p==='.'||p==='..'||p.length>240))throw new Error('传输路径无效');
   return value;
 }
+function sameTransferFile(expected:fs.BigIntStats,actual:fs.BigIntStats){
+  return actual.isFile()&&!actual.isSymbolicLink()&&actual.nlink===1n&&expected.ino===actual.ino&&
+    expected.dev===actual.dev&&expected.size===actual.size&&expected.mtimeNs===actual.mtimeNs&&expected.ctimeNs===actual.ctimeNs;
+}
 export async function hashFile(file:string,signal?:AbortSignal){
-  const hash=createHash('sha256');
-  const info=fs.lstatSync(file);
-  if(!info.isFile()||info.isSymbolicLink()||info.nlink>1||!info.size)throw new Error('仅支持独立且非空的普通文件');
-  for await(const bytes of fs.createReadStream(file,{signal}))hash.update(bytes);
-  const now=fs.lstatSync(file);
-  if(info.size!==now.size||info.mtimeMs!==now.mtimeMs||info.ino!==now.ino)throw new Error('传输源已变化');
-  return {bytes:info.size,sha256:hash.digest('hex')};
+  signal?.throwIfAborted();
+  const expected=fs.lstatSync(file,{bigint:true});
+  if(!expected.isFile()||expected.isSymbolicLink()||expected.nlink!==1n||expected.size<=0n||
+    expected.size>BigInt(Number.MAX_SAFE_INTEGER))throw new Error('仅支持独立且非空的普通文件');
+  const handle=await fs.promises.open(file,'r');
+  try{
+    if(!sameTransferFile(expected,await handle.stat({bigint:true})))throw new Error('传输源已变化');
+    const hash=createHash('sha256'),buffer=Buffer.allocUnsafe(1024*1024),size=Number(expected.size);
+    let offset=0;
+    while(offset<size){
+      signal?.throwIfAborted();
+      const {bytesRead}=await handle.read(buffer,0,Math.min(buffer.length,size-offset),offset);
+      if(!bytesRead)throw new Error('传输源在读取时截断');
+      offset+=bytesRead;
+      hash.update(buffer.subarray(0,bytesRead));
+    }
+    signal?.throwIfAborted();
+    if(!sameTransferFile(expected,await handle.stat({bigint:true}))||
+      !sameTransferFile(expected,fs.lstatSync(file,{bigint:true})))throw new Error('传输源已变化');
+    return {bytes:size,sha256:hash.digest('hex')};
+  }finally{await handle.close();}
 }
 export const remoteSource=String.raw`import base64,os,hashlib,json,sys
 from pathlib import Path

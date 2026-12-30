@@ -1,16 +1,15 @@
+import { notifyProvisionObserver } from './provisionObserver.js';
 import type {
   ComputeConfirmedRelease, ComputeOverview, ComputeSession, ExecOptions, ExecResult, GpuTier, InteractiveAuthHooks,
   MountStorageRequest, MountStorageResult, PortForwardInfo, ProvisionEvent, TransferOptions,
 } from '@stelaxis/plugin-sdk';
-import { AccountCooldownTracker, type AccountCooldownEntry, type AccountRoutingResult } from './accountRouter.js';
+import type { AccountCooldownTracker, AccountCooldownEntry, AccountRoutingResult } from './accountRouter.js';
 import { AccountStore, type KeyringSlotStatus, type PendingOAuthState, type SavedAccountMeta } from './accountStore.js';
 import { ColabCostGuard } from './costGuard.js';
-import {
-  assertActiveCliAccount, buildFreshComputeOverview, buildSwitchImpactPreview, runAutoSelectAccount,
-} from './driverAccountOps.js';
+import { assertActiveCliAccount, buildSwitchImpactPreview, runAutoSelectAccount } from './driverAccountOps.js';
 import { CliInstallController, type CliInstallState } from './driverCliInstall.js';
 import {
-  buildPoolSummary, formatHealthChecks, selectAccountForTierFromPool,
+  buildPoolSummary, selectAccountForTierFromPool,
   type AutoSelectAccountOptions, type AutoSelectAccountResult, type PoolSummary, type SelectBestAccountForTierOptions,
 } from './driverPool.js';
 import {
@@ -25,19 +24,17 @@ import { ColabProvisioner, type ColabAcquireRequest, type PendingReconcileReport
 import { ColabTunnelManager } from './tunnelManager.js';
 import { UsageTracker } from './usageTracker.js';
 import { WslHostKeepalive, type CliInstallMethod, type EnvironmentReport } from './wslHost.js';
-import { DriverEnvironment, canReuseOverview } from './driverEnvironment.js';
+import { createDriverCooldowns, DriverOverview, knownEmptyOverview } from './driverOverview.js';
+import { DriverEnvironment } from './driverEnvironment.js';
 import { WslProxyBridge } from './wslProxyBridge.js';
-
 export type { CliInstallState } from './driverCliInstall.js';
 export type { AutoSelectAccountOptions, AutoSelectAccountResult, PoolSummary, SelectBestAccountForTierOptions } from './driverPool.js';
 export type { ColabDriver, SwitchImpactPreview, WslColabDriverOpts } from './driverTypes.js';
-
 const SLOT_STATUS_CACHE_MS = 15_000;
-
 export class WslColabDriver implements ColabDriver {
   private readonly keepalive = new WslHostKeepalive();
   private readonly proxyBridge: WslProxyBridge;
-  private readonly cooldowns = new AccountCooldownTracker();
+  private readonly cooldowns: AccountCooldownTracker;
   private readonly accounts: AccountStore;
   private readonly ledger: ColabLedgerStore;
   private readonly execRunner: ColabExecRunner;
@@ -46,15 +43,12 @@ export class WslColabDriver implements ColabDriver {
   private readonly costGuard: ColabCostGuard;
   private readonly provisioner: ColabProvisioner;
   private readonly cliInstall: CliInstallController;
-
   private readonly environment: DriverEnvironment;
-  private overviewCache: { ts: number; data: ComputeOverview } | null = null;
-  private inflightOverview: Promise<ComputeOverview> | null = null;
+  private readonly overview: DriverOverview;
   private lastSlotStatus: { ts: number; data: KeyringSlotStatus } | null = null;
-
   constructor(private readonly opts: WslColabDriverOpts) {
     this.proxyBridge = new WslProxyBridge({
-      onStateChanged: () => { this.environment.clear(); this.overviewCache = null; this.opts.onChanged(); },
+      onStateChanged: () => { this.environment.clear(); this.overview.clear(); this.opts.onChanged(); },
     });
     this.environment = new DriverEnvironment(opts, this.proxyBridge);
     const getEffectiveProxyUrl = (): string => this.proxyBridge.getCachedEffectiveProxyUrl(opts.getProxyUrl?.());
@@ -64,35 +58,38 @@ export class WslColabDriver implements ColabDriver {
     };
     this.accounts = new AccountStore({
       ...baseCfg, dataDir: opts.dataDir, keepalive: this.keepalive,
-      onOAuthChanged: () => { this.lastSlotStatus = null; this.overviewCache = null; this.opts.onChanged(); },
+      onOAuthChanged: () => { this.lastSlotStatus = null; this.overview.clear(); this.opts.onChanged(); },
     });
     this.ledger = new ColabLedgerStore(opts.dataDir);
+    this.cooldowns = createDriverCooldowns(this.ledger);
     this.execRunner = new ColabExecRunner({ ...baseCfg, keepalive: this.keepalive, accounts: this.accounts });
     this.tunnels = new ColabTunnelManager({
       ...baseCfg, slotLock: this.accounts.slotLock, keepalive: this.keepalive,
-      onChange: () => { this.overviewCache = null; this.opts.onChanged(); },
+      onChange: () => { this.overview.clear(); this.opts.onChanged(); },
     });
     this.usage = new UsageTracker(this.accounts, this.ledger, opts.providerId, async () => {
       reconcilePendingFromLiveSessions(this.ledger, this.usage.buildAccountsAndSessions().sessions);
-      this.overviewCache = null;
-      await this.costGuard.runGuardRound(); this.overviewCache = null; this.opts.onChanged();
+      this.overview.clear();
+      await this.costGuard.runGuardRound(); this.overview.clear(); this.opts.onChanged();
     });
     this.costGuard = new ColabCostGuard({
-      ...baseCfg, accounts: this.accounts, ledger: this.ledger, execRunner: this.execRunner,
-      getAccountUsage: (id) => this.usage.getAccountUsage(id),
-      closeTunnelsForSession: (s) => this.tunnels.closeForSession(s),
-      onEndpointStopped: (accId, ep) => this.usage.removeEndpoint(accId, ep), onNotify: opts.onNotify,
+      ...baseCfg, providerId: opts.providerId, accounts: this.accounts, ledger: this.ledger, execRunner: this.execRunner,
+      getAccountUsage: (id) => this.usage.getAccountUsage(id), onNotify: opts.onNotify,
+      closeTunnelsForSession: (name, owner) => this.tunnels.closeForSession(name, owner), onEndpointStopped: (accId, ep) => this.usage.removeEndpoint(accId, ep), getSessionReleaseHold: opts.getSessionReleaseHold, getSessionLockOwner: opts.getSessionLockOwner,
     });
     this.provisioner = new ColabProvisioner({
       ...baseCfg, providerId: opts.providerId, keepalive: this.keepalive, accounts: this.accounts,
       ledger: this.ledger, execRunner: this.execRunner, onStopSession: (t, hardware) => this.costGuard.stopFreshAllocation(t, hardware),
-      onChange: () => { this.overviewCache = null; this.opts.onChanged(); },
+      onChange: () => { this.overview.clear(); this.opts.onChanged(); },
       getAccountUsage: (id) => this.usage.getAccountUsage(id),
       refreshUsage: async () => { await this.usage.refreshAll(); },
       getRemoteAssignments: (id) => this.usage.getAssignments(id),
       listActiveTunnels: () => this.tunnels.list(), cooldowns: this.cooldowns,
       selectBestAccount: (o) => this.selectBestAccountForTier(o.tier, o),
-      switchAccount: (targetId) => this.switchAccount(targetId),
+      switchAccount: async (targetId) => {
+        if (!(await this.getOverview(true)).sessionsFresh) throw new Error('无法核实当前云端会话');
+        return this.switchAccount(targetId);
+      },
     });
     this.cliInstall = new CliInstallController({
       pluginRootDir: opts.pluginRootDir, getDistro: opts.getDistro, getProxyUrl: opts.getProxyUrl,
@@ -104,10 +101,14 @@ export class WslColabDriver implements ColabDriver {
         this.opts.onChanged();
       },
     });
+    this.overview = new DriverOverview({
+      providerId: opts.providerId, getEnvironment: (force) => this.getEnvironment(force),
+      getSlotStatus: (force) => this.getSlotStatus(force), listTunnels: () => this.tunnels.list(),
+      refreshUsage: () => this.usage.refreshAll(true), buildUsageSnapshot: () => this.usage.buildAccountsAndSessions(),
+    }, this.cooldowns);
     this.usage.start();
     if (this.listPendingAllocations().length) void this.reconcilePendingAllocations().catch(() => {});
   }
-
   private transferDeps(): DriverTransferDeps {
     return {
       pluginRootDir: this.opts.pluginRootDir, getDistro: this.opts.getDistro, getColabPath: this.opts.getColabPath,
@@ -117,17 +118,15 @@ export class WslColabDriver implements ColabDriver {
       onChanged: this.opts.onChanged, execSession: (s, script, o) => this.exec(s, script, o, 'bash'),
     };
   }
-
   private assertActive(sessionAccountId?: string): string {
     return assertActiveCliAccount(this.accounts.getActiveAccountId(), this.accounts.listSaved(), sessionAccountId);
   }
-
   async dispose(): Promise<void> {
     this.usage.dispose(); this.cliInstall.dispose(); await this.tunnels.closeAll();
     this.accounts.dispose(); this.proxyBridge.stop(); this.keepalive.stop();
   }
   onSettingsChanged(): void {
-    this.environment.clear(); this.overviewCache = null; this.lastSlotStatus = null;
+    this.environment.clear(); this.overview.clear(); this.lastSlotStatus = null;
     this.proxyBridge.stop(); this.accounts.stopHelper(); this.opts.onChanged();
     void this.getEnvironment(true).then(() => this.usage.refreshAll()).catch(() => {}).finally(() => this.opts.onChanged());
   }
@@ -146,20 +145,24 @@ export class WslColabDriver implements ColabDriver {
   async adoptCliAccount(): Promise<SavedAccountMeta> {
     await this.getEnvironment(false).catch(() => {});
     const acc = await this.accounts.adoptCliAccount();
-    this.cooldowns.clearCooldown(acc.id); this.lastSlotStatus = null; this.overviewCache = null;
+    this.cooldowns.clearCooldown(acc.id); this.lastSlotStatus = null; this.overview.clear();
     await this.usage.refreshAll().catch(() => {}); this.opts.onChanged(); return acc;
   }
   async clearLegacyToken(): Promise<void> {
-    await this.accounts.clearLegacyToken(); this.lastSlotStatus = null; this.overviewCache = null; this.opts.onChanged();
+    await this.accounts.clearLegacyToken(); this.lastSlotStatus = null; this.overview.clear(); this.opts.onChanged();
   }
-  async startOAuthLogin(opts?: { forceReplaceUnadopted?: boolean }): Promise<PendingOAuthState> {
-    await this.getEnvironment(false).catch(() => {});
+  renameAccount(id: string, alias: string | null): void {
+    this.accounts.renameAccount(id, alias); this.overview.clear(); this.opts.onChanged();
+  }
+  async startOAuthLogin(opts?: { forceReplaceUnadopted?: boolean; expectedAccountId?: string }): Promise<PendingOAuthState> {
+    const env = await this.getEnvironment(false);
+    if (!env.networkOk) throw new Error(env.networkDetail || '云端服务不可达');
     const st = await this.accounts.startOAuthLogin(() => this.tunnels.closeAll(), opts);
     this.lastSlotStatus = null; this.opts.onChanged(); return st;
   }
   async submitOAuthCode(code: string): Promise<SavedAccountMeta> {
     const acc = await this.accounts.submitOAuthCode(code);
-    this.cooldowns.clearCooldown(acc.id); this.lastSlotStatus = null; this.overviewCache = null;
+    this.cooldowns.clearCooldown(acc.id); this.lastSlotStatus = null; this.overview.clear();
     await this.usage.refreshAll().catch(() => {}); this.opts.onChanged(); return acc;
   }
   async cancelOAuthLogin(): Promise<void> {
@@ -173,41 +176,24 @@ export class WslColabDriver implements ColabDriver {
   }
   async switchAccount(targetId: string): Promise<SavedAccountMeta> {
     const acc = await this.accounts.switchAccount(targetId, () => this.tunnels.closeAll());
-    this.lastSlotStatus = null; this.overviewCache = null;
+    this.lastSlotStatus = null; this.overview.clear();
     await this.usage.refreshAll().catch(() => {}); this.opts.onChanged(); return acc;
   }
   async removeAccount(targetId: string): Promise<void> {
-    const live = await this.usage.refreshAll().catch(() => this.usage.buildAccountsAndSessions());
+    const live = await this.usage.refreshAll(true);
+    if (!live.sessionsFresh || (this.listPendingAllocations().some((rec) => rec.accountId === targetId) || this.listActiveProvisions().some((task) => task.accountId === targetId))) {
+      throw new Error('无法确认账号没有远端会话或待核对申请，暂不能移除');
+    }
     const hasLive = live.sessions.some((s) => s.accountId === targetId) || this.ledger.listManaged().some((m) => m.accountId === targetId);
     await this.accounts.removeAccount(targetId, hasLive);
     this.usage.purgeAccount(targetId); this.cooldowns.clearCooldown(targetId);
-    this.lastSlotStatus = null; this.overviewCache = null; this.opts.onChanged();
+    this.lastSlotStatus = null; this.overview.clear(); this.opts.onChanged();
   }
-  getKnownEmptySessionsOverview(): ComputeOverview | null {
-    if (!this.accounts.hasConfirmedNoSavedAccounts() || !this.ledger.hasConfirmedNoBillableRecords() ||
-        this.provisioner.listActiveTasks().length > 0 || this.tunnels.list().length > 0) return null;
-    return {
-      providerId: this.opts.providerId, connected: false, canMutate: false, sessionsFresh: true,
-      accounts: [], sessions: [], forwards: [],
-    };
-  }
-
-  async getOverview(bypassCache = false): Promise<ComputeOverview> {
-    if (!bypassCache && this.overviewCache && canReuseOverview(this.overviewCache)) return this.overviewCache.data;
-    if (!bypassCache && this.inflightOverview) return this.inflightOverview;
-    const task = buildFreshComputeOverview({
-      providerId: this.opts.providerId, forceRefresh: bypassCache,
-      getEnvironment: (f) => this.getEnvironment(f), getSlotStatus: (f) => this.getSlotStatus(f),
-      listTunnels: () => this.tunnels.list(), refreshUsage: () => this.usage.refreshAll(true),
-      buildUsageSnapshot: () => this.usage.buildAccountsAndSessions(),
-    }).then((data) => { this.overviewCache = { ts: Date.now(), data }; return data; })
-      .finally(() => { if (this.inflightOverview === task) this.inflightOverview = null; });
-    this.inflightOverview = task;
-    return task;
-  }
+  getKnownEmptySessionsOverview() { return knownEmptyOverview(this.opts.providerId, this.accounts, this.ledger, this.provisioner, this.tunnels); }
+  getOverview(fresh = false): Promise<ComputeOverview> { return this.overview.get(fresh); }
   async getPoolSummary(fresh = false): Promise<PoolSummary> {
-    const env = await this.getEnvironment(fresh);
     const overview = await this.getOverview(fresh);
+    const env = await this.getEnvironment(false);
     return buildPoolSummary({ env, overview, slotStatus: env.cliOk ? this.getCachedSlotStatus() : null });
   }
   selectBestAccountForTier(tier: GpuTier, opts?: SelectBestAccountForTierOptions): AccountRoutingResult {
@@ -219,7 +205,10 @@ export class WslColabDriver implements ColabDriver {
       getMeasuredRate: (k) => this.ledger.getMeasuredRate(k), options: opts,
     });
   }
-  autoSelectAccount(opts?: AutoSelectAccountOptions): Promise<AutoSelectAccountResult> {
+  async autoSelectAccount(opts?: AutoSelectAccountOptions): Promise<AutoSelectAccountResult> {
+    if (!opts?.dryRun && !(await this.getOverview(true)).sessionsFresh) {
+      return { status: 409, ok: false, reason: '无法核实当前云端会话', accountId: null, switched: false };
+    }
     return runAutoSelectAccount({
       savedAccounts: this.accounts.listSaved(), getActiveAccountId: () => this.accounts.getActiveAccountId(),
       getSlotStatus: (f) => this.getSlotStatus(f), getDefaults: () => this.ledger.getDefaults(),
@@ -228,7 +217,6 @@ export class WslColabDriver implements ColabDriver {
       switchAccount: (id) => this.switchAccount(id), opts,
     });
   }
-
   getActiveCooldowns(): Record<string, AccountCooldownEntry> { return this.cooldowns.listActiveCooldowns(); }
   validateStartRequest(req: ColabAcquireRequest) { return this.provisioner.validateStartPreconditions(req); }
   acquire(req: ColabAcquireRequest, onEvent: (e: ProvisionEvent) => void, signal?: AbortSignal) { return this.provisioner.acquire(req, onEvent, signal); }
@@ -241,7 +229,7 @@ export class WslColabDriver implements ColabDriver {
   }
   async resolvePendingAllocation(input: PendingResolution) {
     const result = await this.provisioner.resolvePendingAllocation(input);
-    this.overviewCache = null;
+    this.overview.clear();
     this.opts.onChanged();
     return result;
   }
@@ -249,31 +237,31 @@ export class WslColabDriver implements ColabDriver {
   async completeStartup(session: ComputeSession, key: string) {
     this.assertActive(session.accountId);
     await this.costGuard.completeStartup(session, key);
-    this.overviewCache = null; this.opts.onChanged();
+    this.overview.clear(); notifyProvisionObserver(() => this.opts.onChanged());
   }
   async stopConfirmedSession(request: ComputeConfirmedRelease): Promise<void> {
     await this.costGuard.stopConfirmedSession(request);
-    this.overviewCache = null;
-    this.opts.onChanged();
+    this.overview.clear();
+    notifyProvisionObserver(() => this.opts.onChanged());
   }
   async stopSession(target: Pick<ComputeSession, 'name' | 'endpoint' | 'accountId'>, reason: 'user' | 'cli' | 'cost_guard' | 'automatic' = 'user'): Promise<void> {
-    await this.costGuard.stopSession(target, reason); this.overviewCache = null;
-    await this.usage.refreshAll().catch(() => {}); this.opts.onChanged();
+    await this.costGuard.stopSession(target, reason); this.overview.clear();
+    await this.usage.refreshAll().catch(() => {}); notifyProvisionObserver(() => this.opts.onChanged());
   }
   async extendSession(nameOrEp: string, accountId?: string, bySec?: number, mode: 'additive' | 'sliding' = 'additive') {
     const rec = this.ledger.getManaged(nameOrEp, accountId); if (rec) this.assertActive(rec.accountId);
     const res = await this.costGuard.extendSession(nameOrEp, accountId, bySec, mode);
-    this.overviewCache = null; this.opts.onChanged(); return res;
+    this.overview.clear(); this.opts.onChanged(); return res;
   }
   async setAutoStop(nameOrEp: string, accountId: string | undefined, inSec: number) {
     const rec = this.ledger.getManaged(nameOrEp, accountId); if (rec) this.assertActive(rec.accountId);
     const res = await this.costGuard.setAutoStop(nameOrEp, accountId, inSec);
-    this.overviewCache = null; this.opts.onChanged(); return res;
+    this.overview.clear(); this.opts.onChanged(); return res;
   }
   async cancelAutoStop(nameOrEp: string, accountId?: string) {
     const rec = this.ledger.getManaged(nameOrEp, accountId); if (rec) this.assertActive(rec.accountId);
     const res = await this.costGuard.cancelAutoStop(nameOrEp, accountId);
-    this.overviewCache = null; this.opts.onChanged(); return res;
+    this.overview.clear(); this.opts.onChanged(); return res;
   }
   openPortForward(session: ComputeSession, remotePort: number, localPort: number, healthPath?: string): Promise<PortForwardInfo> {
     return this.tunnels.open({ sessionName: session.name, accountId: this.assertActive(session.accountId), remotePort, localPort, healthPath });
@@ -306,8 +294,5 @@ export class WslColabDriver implements ColabDriver {
     const next = this.ledger.resetDefaults(); this.usage.reschedule(); this.opts.onChanged(); return next;
   }
   listRecentlyEnded(): StoppedSessionRecord[] { return this.ledger.listRecentlyEnded(); }
-  async checkHealth() {
-    const env = await this.getEnvironment(true);
-    return formatHealthChecks(env, env.cliOk ? await this.getSlotStatus(true) : null);
-  }
+  checkHealth() { return this.overview.checkHealth(); }
 }

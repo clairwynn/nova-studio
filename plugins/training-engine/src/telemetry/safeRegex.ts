@@ -1,7 +1,12 @@
-import type { TrainProgressEvent } from '@stelaxis/plugin-sdk';
+import type { TrainTelemetryEventV3 } from '@stelaxis/plugin-sdk';
 
 export const MAX_CUSTOM_REGEX_LENGTH = 256;
-export const MAX_REGEX_LINE_LENGTH = 512;
+export const MAX_REGEX_LINE_LENGTH = 2048;
+
+export const DEFAULT_TEMPLATE_REGEXES = {
+  stepRegex: String.raw`\b(?:step|steps)\s*[:= ]\s*(\d+)(?:\s*/\s*(\d+))?`,
+  lossRegex: String.raw`\b(?:loss|train_loss)\s*[:=]\s*([0-9.eE+-]+)`,
+} as const;
 
 const MAX_REGEX_GROUP_DEPTH = 6;
 const MAX_REGEX_REPEAT_BOUND = 64;
@@ -198,7 +203,7 @@ export function compileSafeRegex(pattern: string, flags?: string): RegExp | null
   }
 }
 
-export function parseWithCompiledRegex(line: string, stepRe: RegExp | null, lossRe: RegExp | null): TrainProgressEvent | null {
+export function parseWithCompiledRegex(line: string, stepRe: RegExp | null, lossRe: RegExp | null): TrainTelemetryEventV3 | null {
   const clipped = line.length > MAX_REGEX_LINE_LENGTH ? line.slice(0, MAX_REGEX_LINE_LENGTH) : line;
   let step: number | undefined;
   let totalSteps: number | undefined;
@@ -207,10 +212,10 @@ export function parseWithCompiledRegex(line: string, stepRe: RegExp | null, loss
     const sm = clipped.match(stepRe);
     if (sm?.[1]) {
       const s = Number(sm[1]);
-      if (Number.isFinite(s)) step = s;
+      if (Number.isSafeInteger(s) && s >= 0) step = s;
       if (sm[2]) {
         const t = Number(sm[2]);
-        if (Number.isFinite(t)) totalSteps = t;
+        if (Number.isSafeInteger(t) && t > 0) totalSteps = t;
       }
     }
   }
@@ -218,8 +223,20 @@ export function parseWithCompiledRegex(line: string, stepRe: RegExp | null, loss
     const lm = clipped.match(lossRe);
     if (lm?.[1]) {
       const l = Number(lm[1]);
-      if (Number.isFinite(l)) loss = l;
+      if (Number.isFinite(l) && l >= 0) loss = l;
     }
   }
-  return step === undefined && loss === undefined ? null : { step, totalSteps, loss };
+  const read = (pattern: RegExp) => {
+    const raw = pattern.exec(clipped)?.[1];
+    const numeric = raw === undefined ? NaN : Number(raw);
+    return Number.isFinite(numeric) && numeric >= 0 ? numeric : undefined;
+  };
+  const numeric = String.raw`(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)`;
+  const field = (tag: string, sep = '[:=]') => read(new RegExp('\\b(?:' + tag + ')\\s*' + sep + '\\s*' + numeric, 'i'));
+  const epoch = field('epoch', '[:= ]');
+  const speed = /\d+(?:\.\d+)?\s*(?:it\/s|s\/it|steps?\/s)\b/i.exec(clipped)?.[0];
+  const result = { step, totalSteps, loss, lr:field('lr|learning_rate'), gradNorm:field('grad_norm|gradnorm'),
+    vramUsedGb:field('vram|vram_used_gb'), etaSec:field('eta|eta_sec'),
+    epoch:epoch !== undefined && Number.isSafeInteger(epoch) ? epoch : undefined, speedText:speed };
+  return Object.values(result).some(value => value !== undefined) ? result : null;
 }

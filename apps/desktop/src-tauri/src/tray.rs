@@ -15,6 +15,30 @@ pub(crate) fn system_dark() -> Option<bool> {
 #[cfg(not(windows))]
 fn system_dark() -> Option<bool> { None }
 
+#[cfg(windows)]
+fn watch_system_theme(app: AppHandle) {
+    use std::ptr;
+    use winreg::{RegKey, enums::{HKEY_CURRENT_USER, KEY_NOTIFY}};
+    use windows_sys::Win32::System::Registry::{RegNotifyChangeKeyValue, REG_NOTIFY_CHANGE_LAST_SET};
+    let _ = std::thread::Builder::new().name("stelaxis-tray-theme".into()).spawn(move || {
+        let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", KEY_NOTIFY)
+        else { return; };
+        loop {
+            let status = unsafe {
+                RegNotifyChangeKeyValue(key.raw_handle() as _, 0, REG_NOTIFY_CHANGE_LAST_SET, ptr::null_mut(), 0)
+            };
+            if status != 0 { break; }
+            let handle = app.clone();
+            if app.run_on_main_thread(move || {
+                if let Some(dark) = system_dark() {
+                    refresh(&handle, if dark { Theme::Dark } else { Theme::Light });
+                }
+            }).is_err() { break; }
+        }
+    });
+}
+
 fn icon(fallback: Option<Theme>) -> tauri::Result<Image<'static>> {
     let dark = system_dark().unwrap_or(matches!(fallback, Some(Theme::Dark)));
     let bytes: &'static [u8] = if dark { include_bytes!("../icons/tray-dark.png") }
@@ -51,5 +75,7 @@ pub fn create_startup_tray(app: &AppHandle) -> tauri::Result<()> {
         });
     let handle = tray.icon(icon(None)?).build(app)?;
     if !super::interactive() { handle.set_visible(false)?; }
+    #[cfg(windows)]
+    if super::interactive() { watch_system_theme(app.clone()); }
     Ok(())
 }

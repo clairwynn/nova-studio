@@ -1,5 +1,6 @@
-import AdmZip from 'adm-zip';
-import { crc32, inflateRawSync } from 'node:zlib';
+import { Readable, Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { crc32, createInflateRaw } from 'node:zlib';
 import {
   checkedText, MAX_PACK_BYTES, MAX_PACK_ENTRIES, PackError, PortablePaths, rejectPath, rejectSize,
 } from './packSecurity.js';
@@ -19,7 +20,7 @@ interface ZipItem {
   offset: number;
 }
 
-/** Check limits before asking adm-zip to index names or inflate anything. */
+/** Validate central directory structure, paths and declared limits before inflating anything. */
 function index(data: Buffer): { items: ZipItem[]; central: number } {
   if (data.length > MAX_PACK_BYTES) rejectSize();
   if (data.length < 22 || data.readUInt32LE(0) !== 0x04034b50) invalid();
@@ -55,21 +56,24 @@ function index(data: Buffer): { items: ZipItem[]; central: number } {
     const compressed = data.readUInt32LE(pos + 20);
     if (compressed > data.length || (method === 0 && compressed !== size)) invalid();
     paths.add(file, directory, size);
-    items.push({ file, directory, size, compressed, flags, method, crc: data.readUInt32LE(pos + 16),
-      offset: data.readUInt32LE(pos + 42) });
+    items.push({
+      file, directory, size, compressed, flags, method,
+      crc: data.readUInt32LE(pos + 16), offset: data.readUInt32LE(pos + 42),
+    });
     pos = endPos;
   }
   if (pos !== end) invalid();
   return { items, central };
 }
 
-function checkLocal(data: Buffer, item: ZipItem, next: number): void {
+function checkLocal(data: Buffer, item: ZipItem, next: number): number {
   const { offset, flags, method, crc, compressed, size, file, directory } = item;
   if (offset + 30 > next || data.readUInt32LE(offset) !== 0x04034b50 ||
       data.readUInt16LE(offset + 6) !== flags || data.readUInt16LE(offset + 8) !== method) invalid();
   const nameEnd = offset + 30 + data.readUInt16LE(offset + 26);
   if (!data.subarray(offset + 30, nameEnd).equals(Buffer.from(file + (directory ? '/' : '')))) invalid();
-  const end = nameEnd + data.readUInt16LE(offset + 28) + compressed;
+  const payloadStart = nameEnd + data.readUInt16LE(offset + 28);
+  const end = payloadStart + compressed;
   if (end > next) invalid();
   let fields = offset + 14;
   if (flags & 8) {
@@ -77,33 +81,77 @@ function checkLocal(data: Buffer, item: ZipItem, next: number): void {
     if (fields + 12 !== next) invalid();
   } else if (end !== next) invalid();
   if (data.readUInt32LE(fields) !== crc || data.readUInt32LE(fields + 4) !== compressed ||
-    data.readUInt32LE(fields + 8) !== size) invalid();
+      data.readUInt32LE(fields + 8) !== size) invalid();
+  return payloadStart;
+}
+
+async function inflateBounded(
+  raw: Buffer, expectedSize: number, expectedCrc: number, maxRemaining: number,
+): Promise<Buffer> {
+  const cap = Math.min(expectedSize, maxRemaining);
+  const chunks: Buffer[] = [];
+  let expanded = 0;
+  let checksum = 0;
+  const sink = new Writable({
+    write(chunk: Buffer, _encoding, done) {
+      expanded += chunk.length;
+      if (expanded > cap) {
+        done(new PackError('PACK_SIZE_LIMIT', '模型包解压体积超出声明或安全上限', 413));
+        return;
+      }
+      checksum = crc32(chunk, checksum);
+      chunks.push(chunk);
+      done();
+    },
+    final(done) {
+      if (expanded !== expectedSize || checksum !== expectedCrc) {
+        done(new PackError('PACK_ZIP_INVALID', '模型包 ZIP 目录、成员或校验值无效'));
+        return;
+      }
+      done();
+    },
+  });
+  const input = raw.length ? Readable.from([raw]) : Readable.from([]);
+  await pipeline(input, createInflateRaw(), sink);
+  return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, expanded);
 }
 
 /** Accept either the directory contents or one wrapper directory from a Git archive. */
-export function readPackZip(data: Buffer): Map<string, Buffer> {
+export async function readPackZip(data: Buffer): Promise<Map<string, Buffer>> {
   try {
     const { items, central } = index(data);
     const local = [...items].sort((a, b) => a.offset - b.offset);
     if (local[0]?.offset !== 0) invalid();
-    local.forEach((item, n) => checkLocal(data, item, local[n + 1]?.offset ?? central));
-    const entries = new AdmZip(data, { noSort: true }).getEntries();
-    if (entries.length !== items.length) invalid();
+    const payloadOffsets = new Map<ZipItem, number>();
+    local.forEach((item, n) => {
+      payloadOffsets.set(item, checkLocal(data, item, local[n + 1]?.offset ?? central));
+    });
     const candidates = items.filter((item) => !item.directory && /^(?:[^/]+\/)?pack\.json$/.test(item.file));
     if (candidates.length !== 1) invalid();
     const prefix = candidates[0]!.file.slice(0, -'pack.json'.length);
     const contents = new Map<string, Buffer>();
-    for (const [i, item] of items.entries()) {
-      const entry = entries[i]!;
+    let remaining = MAX_PACK_BYTES;
+    for (const item of items) {
       const name = item.file + (item.directory ? '/' : '');
-      if (!name.startsWith(prefix) || entry.entryName !== name ||
-          entry.header.offset !== item.offset || entry.header.size !== item.size ||
-          entry.header.compressedSize !== item.compressed || entry.isDirectory !== item.directory) invalid();
-      const raw = entry.getCompressedData();
+      if (!name.startsWith(prefix)) invalid();
+      const payloadStart = payloadOffsets.get(item);
+      if (payloadStart === undefined) invalid();
+      const raw = data.subarray(payloadStart, payloadStart + item.compressed);
       if (raw.length !== item.compressed) invalid();
-      const file = item.method === 0 ? raw : inflateRawSync(raw, { maxOutputLength: Math.max(1, item.size) });
-      if (file.length !== item.size || crc32(file) !== item.crc) invalid();
-      if (!item.directory) contents.set(item.file.slice(prefix.length), file);
+      if (item.directory) {
+        if (item.size !== 0 || item.compressed !== 0) invalid();
+        continue;
+      }
+      let file: Buffer;
+      if (item.method === 0) {
+        if (raw.length !== item.size || raw.length > remaining || crc32(raw) !== item.crc) invalid();
+        file = Buffer.from(raw);
+      } else {
+        file = await inflateBounded(raw, item.size, item.crc, remaining);
+      }
+      remaining -= file.length;
+      if (remaining < 0) rejectSize();
+      contents.set(item.file.slice(prefix.length), file);
     }
     return contents;
   } catch (error) {

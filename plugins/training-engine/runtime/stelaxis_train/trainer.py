@@ -2,10 +2,8 @@
 from __future__ import annotations
 
 import math
-import os
 import secrets
 import time
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, TextIO
@@ -19,7 +17,8 @@ from .smoke import smoke_one_step
 from .telemetry import Telemetry, wire_path
 from .training_options import prepare
 from .training_session import Session
-from .memory import optimizer_on_device, attention, device_metrics
+from .preview import render_preview
+from .memory import step_offloaded, attention, device_metrics
 from . import parallel
 
 __all__ = ["TrainResult", "train", "smoke_one_step"]
@@ -99,49 +98,33 @@ def _step(job: Session, observe: bool) -> tuple[float, dict | None] | None:
     if observe:
         with job.group.full(grads=True):
             snapshot = job.health.snapshot(job.network)
-    with optimizer_on_device(job):
-        if job.scaler is None:
-            job.group.step(job.optimizer)
-        else:
-            previous = job.scaler.get_scale()
-            job.scaler.step(job.optimizer)
+    if job.device.type == "cuda" and job.cfg["runtime"].get("cpuOffload"):
+        # unscale_ above recorded overflow once for the entire optimizer. Do not
+        # advance any chunk if a different chunk has nonfinite gradients.
+        if math.isfinite(norm):
+            step_offloaded(job.optimizer)
+        if job.scaler is not None:
             job.scaler.update()
-            if job.scaler.get_scale() < previous:
-                return None  # No optimizer update was made. Do not advance the scheduler.
+        if not math.isfinite(norm):
+            return None
+    elif job.scaler is None:
+        job.group.step(job.optimizer)
+    else:
+        previous = job.scaler.get_scale()
+        job.scaler.step(job.optimizer)
+        job.scaler.update()
+        if job.scaler.get_scale() < previous:
+            return None
     job.step += 1
     health = None
     if observe or job.ema is not None:
         with job.group.full(grads=observe):
             if observe:
-                health = job.health.measure(job.step, job.network, snapshot, norm)
+                health = job.health.measure(job.step, job.network, snapshot, norm,
+                                            job.cfg["optimizer"].get("gradExplodeThreshold", 10))
             job.update_ema()
     job.scheduler.step()
     return norm, health
-
-
-def _sample(job: Session, sample, options: dict) -> Path:
-    with job.group.full():
-        result = _sample_once(job, sample, options) if job.group.primary else None
-    return parallel.primary(result)
-
-
-def _sample_once(job: Session, sample, options: dict) -> Path:
-    from PIL import Image
-    folder = directory(job.output / "samples")
-    filename = f"step_{job.step}_{uuid.uuid4().hex[:12]}.png"
-    scratch = directory(job.run / "preview-staging") / filename
-    target = folder / filename
-    with job.preview(options.get("seed")), attention(job.cfg["runtime"]):
-        sample(job.model, options, scratch)
-    if scratch.resolve() != scratch or not scratch.is_file():
-        raise ValueError("sample output missing or not a regular file")
-    with Image.open(scratch) as check:
-        if check.format != "PNG" or check.size != (options["width"], options["height"]):
-            raise ValueError("sample dimensions or format do not match the request")
-        check.verify()
-    os.replace(scratch, target)
-    job.telemetry.emit(step=job.step, samplePath=wire_path(target, job.run))
-    return target
 
 
 def _due(step: int, interval: int) -> bool:
@@ -161,21 +144,25 @@ def _boundary(job: Session, sample: Callable | None, epoch: int, stop: bool) -> 
             if completed:
                 job.inbox.ack(cmd, job.step, "too_late")
             else:
-                job.update(cmd.values)
-                job.inbox.ack(cmd, job.step, paramPatched=cmd.values)
+                try:
+                    job.update(cmd.values)
+                except (TypeError, ValueError, OverflowError):
+                    job.inbox.ack(cmd, job.step, "rejected")
+                else:
+                    job.inbox.ack(cmd, job.step, paramPatched=cmd.values)
         if cmd.kind == "sample_now":
             if sample is None:
                 job.inbox.ack(cmd, job.step, "unavailable")
             else:
-                preview = _sample(job, sample, {**sampling, "prompt": "", **cmd.values})
+                preview = render_preview(job, sample, {**sampling, "prompt": "", **cmd.values})
                 job.inbox.ack(cmd, job.step, samplePath=wire_path(preview, job.run))
     at = epoch if sampling["intervalUnit"] == "epochs" else job.step
     if sampling["enabled"] and _due(at, sampling["every"]) and terminal not in ("pause", "graceful_stop"):
         for i, prompt in enumerate(sampling["prompts"]):
             options = {**sampling, "prompt": prompt}
             if sampling.get("walkSeed") and options.get("seed") is not None:
-                options["seed"] += i
-            _sample(job, sample, options)
+                options["seed"] = (options["seed"] + i + job.step) % 2147483648
+            render_preview(job, sample, options)
     periodic = _due(job.step, save["saveEverySteps"]) or _due(epoch, save["saveEveryEpochs"])
     if terminal or periodic or "save_now" in kinds:
         require = terminal in ("pause", "graceful_stop") or (
@@ -204,7 +191,6 @@ def _loop(job: Session, compute_loss, sample, stop_requested, validate_model) ->
         if not job.network.assign_step(job.step):
             raise RuntimeError("all parameters frozen before requested updates")
         previous = job.micro
-        rates = job.scheduler.lr_map()
         loss = _loss(job, compute_loss)
         if loss is None:
             failures += 1
@@ -231,6 +217,7 @@ def _loop(job: Session, compute_loss, sample, stop_requested, validate_model) ->
             continue
         failures = 0
         norm, health = metrics
+        rates = job.scheduler.lr_map()
         duration = time.perf_counter() - start
         fields = {"step": job.step, "totalSteps": total, "loss": loss,
                   "lr": next(iter(rates.values())), "lrMap": rates, "gradNorm": norm,
@@ -248,7 +235,7 @@ def _loop(job: Session, compute_loss, sample, stop_requested, validate_model) ->
             fields["layerHealth"] = health
             if health["status"] == "zero_grad":
                 fields["alert"] = "GRAD_ZERO"
-        if norm > 10:
+        if norm > job.cfg["optimizer"].get("gradExplodeThreshold", 10):
             fields["alert"] = "GRAD_EXPLODE"
         fields.update(device_metrics(job))
         job.telemetry.emit(**fields)
@@ -288,6 +275,7 @@ def train(cfg: dict, *, model: nn.Module, target_modules: Targets, batches, comp
                               optimizer_classes, can_prune)
             return _loop(session, compute_loss, sample, stop_requested, validate_model)
         except Exception as exc:
-            Telemetry(stream).emit(status="failed", error=type(exc).__name__,
+            from .failure import safe_failure
+            Telemetry(stream).emit(status="failed", error=safe_failure(exc),
                                    oomDetected=isinstance(exc, torch.OutOfMemoryError))
             raise

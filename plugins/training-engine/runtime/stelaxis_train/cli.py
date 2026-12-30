@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 
-from .config import Job, load_job
+from .config import BUILTIN_PACK_IDS, Job, load_job
 
 ENGINE = "stelaxis.training-engine"
 SMOKE = "__STELAXIS_SMOKE_RESULT__"
@@ -47,13 +47,23 @@ def emit(marker, payload):
 
 
 @contextlib.contextmanager
-def isolation():
-    """No user credentials, Hub downloads, persistent compiler cache or inherited tokenizers."""
+def isolation(runtime=None):
+    """Isolate credentials and model caches. Only compiled kernels may be reused."""
     with tempfile.TemporaryDirectory(prefix="stelaxis-probe-") as name:
         keys = ("HF_HOME", "HUGGINGFACE_HUB_CACHE", "HF_HUB_CACHE", "TRANSFORMERS_CACHE",
                 "TORCH_HOME", "TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR", "XDG_CACHE_HOME",
                 "CUDA_CACHE_PATH", "MPLCONFIGDIR", "TMP", "TEMP", "TMPDIR")
         env = {k: name for k in keys}
+        if runtime and runtime.get("torchCompile") and runtime.get("persistCompileCache", True):
+            root = Path.home() / ".cache" / "stelaxis"
+            for variable, child in (("TORCHINDUCTOR_CACHE_DIR", "inductor"), ("TRITON_CACHE_DIR", "triton")):
+                folder = root / child
+                if any(p.is_symlink() for p in [folder, *folder.parents]):
+                    raise ValueError("linked compiler cache")
+                folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if hasattr(os, "getuid") and (folder.stat().st_uid != os.getuid() or folder.stat().st_mode & 0o022):
+                    raise ValueError("shared compiler cache is not trusted")
+                env[variable] = str(folder)
         env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
                    HF_HUB_DISABLE_IMPLICIT_TOKEN="1", TOKENIZERS_PARALLELISM="false", PYTHONDONTWRITEBYTECODE="1")
         secret = [k for k in os.environ if re.search(r"(TOKEN|PASSWORD|API_KEY|SECRET|COOKIE|AUTHORIZATION)", k, re.I)]
@@ -76,13 +86,14 @@ def isolation():
 
 def inspect_job(job: Job):
     from .model_packs.sources import inspect, resolve_source
-    report = inspect(resolve_source(job.family, job.assets), job.decision)
+    report = inspect(resolve_source(job.family, job.assets, modality=job.modality, execution=job.execution), job.decision)
     emit(INSPECT, report)
     return 0
 
 
-def training_inputs(job: Job, device, smoke=False):
-    from .data import ImageBatches
+def training_inputs(job: Job, device, smoke=False, stop=None):
+    import torch
+    from .validation import split_albums, validation_callback, tag_frequency
     from .data.index import digest
     from .model_packs.base import BaseModelPack
     from .model_packs.sources import authorize, resolve_source
@@ -90,8 +101,12 @@ def training_inputs(job: Job, device, smoke=False):
 
     cfg = job.config
     if smoke:
-        cfg["caching"] = {**cfg.get("caching", {}), "cacheDirOverride": "", "cacheLatentsToDisk": False}
-    batches = ImageBatches(cfg, alignment=16)
+        cfg["caching"] = {**cfg.get("caching", {}), "cacheDirOverride": "",
+                          "cacheLatentsToDisk": False, "cacheTextEmbeddingsToDisk": False}
+    batches, validation = split_albums(cfg, job.pack_alignment)
+    if not smoke and cfg.get("saving", {}).get("embedTagFrequency"):
+        cfg["saving"]["metadata"] = {**cfg["saving"].get("metadata", {}),
+                                     "ss_tag_frequency": tag_frequency(batches.items)}
     prepare(cfg, batches)
     module = importlib.import_module(".model_packs.builtin." + cfg["modelPackId"] + ".adapter", __package__)
     if Path(module.__file__).resolve() != job.pack_dir / "adapter.py":
@@ -99,16 +114,29 @@ def training_inputs(job: Job, device, smoke=False):
     pack = module.Pack()
     if not isinstance(pack, BaseModelPack) or pack.pack_id != job.family:
         raise ValueError("pack must implement the selected model family")
-    source = resolve_source(job.family, job.assets)
-    if cfg["modelPackId"] != job.family:
+    source = resolve_source(job.family, job.assets, modality=job.modality, execution=job.execution)
+    if cfg["modelPackId"] not in BUILTIN_PACK_IDS or cfg["modelPackId"] != job.family:
         authorize(source, job.decision)
     components = pack.load_components(job.assets, cfg, decision=job.decision, device=device)
     if not components.binding or components.binding != job.decision["artifactSha256"] or source.fingerprint() != components.binding:
         raise ValueError("model content changed during load")
     pack.configure_cache(cfg, components, job.root)
-    names = pack.target_linear_modules(components)
+    if components.cache is not None:
+        from .data.features import FeatureReader
+        batches.features = FeatureReader(batches.cfg, pack, components)
+        if not smoke:
+            batches.features.warm(batches, stop=stop)
+    network = cfg.get("network", {})
+    locon = network.get("type") == "locon"
+    names = pack.target_linear_modules(components, include_convolutions=True) if locon else pack.target_linear_modules(components)
+    if locon and (not network.get("convDim") or not any(
+            isinstance(components.trainable.get_submodule(name), torch.nn.Conv2d) for name in names)):
+        raise ValueError("LoCon requires positive convDim and an eligible Conv2d projection")
     targets = {name: "te1" if name.startswith("text_encoder.") else "main" for name in names}
-    key = digest([components.binding, batches.fingerprint, job.pack_digest, job.decision["variant"]])
+    identities = [components.binding, batches.fingerprint, job.pack_digest, job.decision["variant"]]
+    if validation is not None:
+        identities.append(validation.fingerprint)
+    key = digest(identities)
 
     def sample(model, options, path):
         if model is not components.trainable:
@@ -116,8 +144,11 @@ def training_inputs(job: Job, device, smoke=False):
         image = pack.generate_sample(options["prompt"], components, options)
         image.save(path, format="PNG")
 
-    return dict(model=components.trainable, target_modules=targets, batches=batches, sample=sample,
-                compute_loss=partial(pack.batch_loss, components=components), fingerprint=key)
+    result = dict(model=components.trainable, target_modules=targets, batches=batches, sample=sample,
+                  compute_loss=partial(pack.batch_loss, components=components), fingerprint=key)
+    if validation is not None and not smoke:
+        result["validate_model"] = validation_callback(pack, components, validation)
+    return result
 
 
 def approved_optimizer(name, approved):
@@ -130,10 +161,24 @@ def approved_optimizer(name, approved):
         raise ValueError("missing approval for optimizer import")
     from importlib import import_module
     from torch.optim import Optimizer
-    from .optimizers import Automagic, Lion, CAME, ScheduleFreeAdamW
+    from .optimizers import (
+        AdEMAMix, Automagic, Automagic2, Automagic3, CAME, CautiousAdamW, Compass, Lion,
+        ScheduleFreeAdamW, Sophia, resolve_adafactor,
+    )
     module, _, constructor = name.rpartition(".")
     if module == "stelaxis_train.optimizers":
-        entry = {c.__name__: c for c in (Automagic, Lion, CAME, ScheduleFreeAdamW)}.get(constructor)
+        if constructor == "Prodigy8bit":
+            from .optimizers.prodigy8 import Prodigy8bit
+            entry = Prodigy8bit
+        elif constructor == "Adafactor":
+            entry = resolve_adafactor()
+        else:
+            entry = {
+                c.__name__: c for c in (
+                    Automagic, Automagic2, Automagic3, Lion, CAME, ScheduleFreeAdamW,
+                    AdEMAMix, CautiousAdamW, Compass, Sophia,
+                )
+            }.get(constructor)
     else:
         entry = getattr(import_module(module), constructor)
     if not isinstance(entry, type) or not issubclass(entry, Optimizer):
@@ -157,15 +202,22 @@ def execute(args, job, scratch):
         torch.set_num_threads(1)
     with training_signals() as stop:
         approved = approved_optimizer(job.config.get("optimizer", {}).get("type", "adamw"), args.approved_optimizer)
-        inputs = training_inputs(job, device, smoke)
+        inputs = training_inputs(job, device, smoke, stop.is_set)
         inputs["optimizer_classes"] = approved
         inputs.update(run_dir=scratch if smoke else job.root, stop_requested=stop.is_set)
         if not smoke:
-            return train(job.config, **inputs).exit_code
+            try:
+                from .checkpoints.retention import host_pruned
+                return train(job.config, can_prune=host_pruned, **inputs).exit_code
+            finally:
+                inputs["batches"].close()
         if device == "cuda":
             torch.cuda.synchronize()
         before = time.perf_counter()
-        record = smoke_one_step(job.config, **inputs)
+        try:
+            record = smoke_one_step(job.config, **inputs)
+        finally:
+            inputs["batches"].close()
         if device == "cuda":
             torch.cuda.synchronize()
             record.update(peakVramGb=torch.cuda.max_memory_allocated()/2**30, peakVramSource="cuda_max_memory")
@@ -191,17 +243,21 @@ def main(argv=None):
         _, workers = strategy(runtime)
         if workers > 1 and not os.getenv("STELAXIS_GROUP_FILE"):
             return launch(runtime, sys.argv[1:] if argv is None else argv)
-        with isolation() as scratch, process_group(runtime):
+        with isolation(runtime) as scratch, process_group(runtime):
             return execute(args, job, scratch)
     except Exception as exc:
+        from .failure import safe_failure, failure_tail
         kind = type(exc).__name__
+        if args.command not in ("inspect", "smoke"):
+            for line in failure_tail(exc):
+                print(line, file=sys.stderr, flush=True)
         if args.command == "smoke":
             emit(SMOKE, dict(version=1, kind="one_step_train", status="error", engine=ENGINE, runId=args.run_id,
                              probeId=args.probe_id, executedSteps=0, reason=kind))
         elif args.command == "inspect":
             emit(INSPECT, dict(can_train=False, train_gate="block_invalid_input", reason_codes=[kind]))
         else:
-            emit(TELEMETRY, dict(status="failed", error=kind, oomDetected="OutOfMemory" in kind))
+            emit(TELEMETRY, dict(status="failed", error=safe_failure(exc), oomDetected="OutOfMemory" in kind))
         return 1
 
 

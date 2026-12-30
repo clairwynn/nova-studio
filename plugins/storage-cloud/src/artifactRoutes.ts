@@ -23,14 +23,15 @@ function openDir(folder:string){
 export function registerArtifacts(ctx:PluginContext,items:Catalog){
   const api=safeRoutes(ctx);
   api('GET','/artifacts',async r=>{
-    const {kind,q,starred}=z.object({kind:z.enum(['weight','comfy_output']).optional(),
-      q:z.string().max(240).optional(),starred:z.enum(['true','false']).optional()}).parse(r.query);
-    const rows=await items.list({kind,query:q,starred:starred===undefined?undefined:starred==='true'},r.signal);
+    const {kind,q,starred,offset,limit}=z.object({kind:z.enum(['weight','comfy_output']).optional(),
+      q:z.string().max(240).optional(),starred:z.enum(['true','false']).optional(),
+      offset:z.coerce.number().int().nonnegative().max(100000).default(0),limit:z.coerce.number().int().min(1).max(100).optional()}).parse(r.query);
+    const rows=await items.list({kind,query:q,starred:starred===undefined?undefined:starred==='true'},r.signal,limit!==undefined);
     const port=ctx.registry.getComfyWorkload?.();
     const instances=port?await port.listActiveInstances():[];
-    return {ok:true,artifacts:rows,instances:instances.map(i=>({id:i.instanceId,name:i.sessionName}))};
+    return {ok:true,artifacts:limit===undefined?rows:rows.slice(offset,offset+limit),total:rows.length,instances:instances.map(i=>({id:i.instanceId,name:i.sessionName}))};
   });
-  api('GET','/artifacts/:id/manifest',r=>({ok:true,manifest:items.read(id.parse(r.params.id))}));
+  api('GET','/artifacts/:id/manifest',async r=>({ok:true,manifest:await items.readVerified(id.parse(r.params.id),r.signal)}));
   api('PATCH','/artifacts/:id/meta',r=>{
     const patch=z.object({starred:z.boolean().optional(),note:z.string().trim().max(360).optional()}).strict().parse(r.body);
     return {ok:true,...items.annotate(id.parse(r.params.id),patch)};

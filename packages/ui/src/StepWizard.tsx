@@ -22,9 +22,9 @@ export interface StepWizardProps {
 const META: Record<StepWizardStatus, [string, string, string, string]> = {
   pending: ['待开始', 'var(--stelaxis-text-secondary)', 'var(--stelaxis-surface-hover)', ''],
   active: ['进行中', 'var(--stelaxis-accent)', 'var(--stelaxis-accent-soft)', ''],
-  completed: ['已完成', 'var(--stelaxis-green)', 'rgba(52,199,89,.14)', 'M3 8l3 3 7-7'],
-  warning: ['有警告', 'var(--stelaxis-amber)', 'rgba(255,149,0,.14)', 'M8 2 14 13H2ZM8 6v3m0 2v.1'],
-  error: ['有错误', 'var(--stelaxis-red)', 'rgba(255,59,48,.14)', 'M5 5l6 6m0-6-6 6'],
+  completed: ['已完成', 'var(--stelaxis-green)', 'var(--stelaxis-green-soft)', 'M3 8l3 3 7-7'],
+  warning: ['有警告', 'var(--stelaxis-amber)', 'var(--stelaxis-amber-soft)', 'M8 2 14 13H2ZM8 6v3m0 2v.1'],
+  error: ['有错误', 'var(--stelaxis-red)', 'var(--stelaxis-red-soft)', 'M5 5l6 6m0-6-6 6'],
 };
 
 export function StepWizard({ steps, activeStep, onStepChange, allowJumpForward, className }: StepWizardProps) {

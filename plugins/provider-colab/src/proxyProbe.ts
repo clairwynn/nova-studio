@@ -55,22 +55,29 @@ export function detectWindowsSystemProxy(): Promise<string | null> {
 }
 
 export async function probeGoogleFromWsl(distro: string, proxyUrl?: string): Promise<boolean> {
-  const proxyArgs = proxyUrl ? `-x ${shellQuote(proxyUrl)}` : '';
+  const requireConnect = Boolean(proxyUrl && /^https?:/i.test(proxyUrl));
+  const proxyArgs = proxyUrl ? `-x ${shellQuote(proxyUrl)} --noproxy ''` : "--noproxy '*'";
   const script = `if command -v curl >/dev/null 2>&1; then
-  CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 4 ${proxyArgs} https://oauth2.googleapis.com/tokeninfo 2>/dev/null || true)
-  CODE="\${CODE##*$'\n'}"
+  STATUS=$(curl -s -o /dev/null -w '%{http_connect}:%{http_code}' --max-time 4 ${proxyArgs} https://colab.research.google.com/tun/m/assignments 2>/dev/null || true)
+  CODE="\${STATUS#*:}"
+  CONNECT="\${STATUS%%:*}"
+  if [ ${requireConnect ? 1 : 0} -eq 1 ] && [ "$CONNECT" != "200" ]; then exit 1; fi
   case "$CODE" in
     2??|3??|4??) echo "STELAXIS_NET_OK:$CODE"; exit 0 ;;
   esac
   exit 1
 else
-  ${proxyUrl ? `export HTTPS_PROXY=${shellQuote(proxyUrl)} HTTP_PROXY=${shellQuote(proxyUrl)}` : ''}
+  ${proxyUrl
+    ? `export HTTPS_PROXY=${shellQuote(proxyUrl)} HTTP_PROXY=${shellQuote(proxyUrl)} ALL_PROXY=${shellQuote(proxyUrl)} NO_PROXY='' no_proxy=''`
+    : 'unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy'}
   python3 -c 'import urllib.request, urllib.error
 try:
-    urllib.request.urlopen("https://oauth2.googleapis.com/tokeninfo", timeout=4)
-    print("STELAXIS_NET_OK:200")
+    resp = urllib.request.urlopen("https://colab.research.google.com/tun/m/assignments", timeout=4)
+    if 200 <= resp.status < 500:
+        print(f"STELAXIS_NET_OK:{resp.status}")
 except urllib.error.HTTPError as e:
-    print(f"STELAXIS_NET_OK:{e.code}")' 2>/dev/null
+    if 200 <= e.code < 500:
+        print(f"STELAXIS_NET_OK:{e.code}")' 2>/dev/null
 fi`;
   const r = await runWslScript(distro, script, { timeoutMs: 8_000 });
   return r.ok && r.stdout.includes('STELAXIS_NET_OK:');

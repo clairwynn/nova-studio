@@ -14,6 +14,7 @@ const REATTACH_TIMEOUT_MS = 15_000;
 
 export interface ReconcileActiveRunsOptions {
   pluginId?: string;
+  references?: readonly RunCapabilityReference[];
   isPluginDisabled?: (id: string) => boolean;
 }
 
@@ -95,7 +96,7 @@ export async function reconcileActiveRunsInDb(
   opts?: ReconcileActiveRunsOptions,
 ): Promise<ReconcileActiveRunsSummary> {
   const activeRuns = opts?.pluginId
-    ? listActiveRunsForPluginInDb(storage, opts.pluginId)
+    ? listActiveRunsForPluginInDb(storage, opts.pluginId, opts.references)
     : (
         storage.db
           .prepare(`SELECT * FROM runs WHERE status IN (${ACTIVE_STATUS_SQL_PLACEHOLDERS})`)
@@ -106,16 +107,21 @@ export async function reconcileActiveRunsInDb(
   let orphaned = 0;
   let deferred = 0;
   // A previous asynchronous handler may have paused this job or moved it to a different session.
-  const probe = storage.db.prepare('SELECT status, session_json FROM runs WHERE id = ?');
+  const probe = storage.db.prepare('SELECT status, session_json, remote_run_dir, config_json FROM runs WHERE id = ?');
   for (const run of activeRuns) {
     const stillCurrent = (): boolean => {
       const state = probe.get(run.id);
-      if (!state || state.status !== run.status) return false;
+      if (!state || state.status !== run.status || state.remote_run_dir !== run.remoteRunDir) return false;
+      const config = safeJsonParse<Record<string, unknown>>(
+        typeof state.config_json === 'string' ? state.config_json : null, {},
+      );
+      if (config.launchAttempt !== run.config.launchAttempt || config.launchPending !== run.config.launchPending) return false;
       const session = safeJsonParse<ComputeSession | null>(
         typeof state.session_json === 'string' ? state.session_json : null, null,
       );
       return session?.id === run.session?.id && session?.name === run.session?.name &&
-        session?.providerId === run.session?.providerId && session?.accountId === run.session?.accountId;
+        session?.providerId === run.session?.providerId && session?.accountId === run.session?.accountId &&
+        session?.endpoint === run.session?.endpoint && session?.startedAt === run.session?.startedAt;
     };
     if (!stillCurrent()) continue;
     const isDepDisabled =
@@ -123,7 +129,8 @@ export async function reconcileActiveRunsInDb(
       Boolean(run.providerId && opts?.isPluginDisabled?.(run.providerId)) ||
       Boolean(run.engineId && opts?.isPluginDisabled?.(run.engineId));
 
-    if (run.status === 'running' && run.session && isDepDisabled) {
+    const launchPending = run.kind === 'train' && run.config.launchPending === true;
+    if ((run.status === 'running' || launchPending) && run.session && isDepDisabled) {
       deps.appendLog(
         run.id,
         'warn',
@@ -164,6 +171,12 @@ export async function reconcileActiveRunsInDb(
       }
     }
     if (!stillCurrent()) continue;
+    // The remote launch may have succeeded even when its acknowledgement was lost.
+    if (launchPending) {
+      deps.appendLog(run.id, 'warn', '训练启动结果待核对，已保留原任务和会话。请接回原会话确认。');
+      deferred++;
+      continue;
+    }
     deps.updateRun(run.id, {
       status: 'stopped',
       metrics: { message: '服务重启后未检测到可续接的云端会话，已标记为已停止' },

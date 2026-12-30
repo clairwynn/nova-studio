@@ -21,7 +21,8 @@ class Optimizers(unittest.TestCase):
         self.root = Path(work.name)
 
     def test_resume_for_each_cpu_optimizer(self):
-        for kind in ("lion", "automagic", "came", "adamw_schedulefree", "adafactor"):
+        for kind in ("lion", "automagic", "automagic2", "automagic3", "came", "adamw_schedulefree", "adafactor",
+                     "adamw", "adam", "sgd", "radam", "rmsprop", "cautious_adamw", "sophia", "ademamix", "compass"):
             with self.subTest(kind=kind):
                 cfg = config(6)
                 cfg["optimizer"].update(type=kind, lr=0.003)
@@ -39,7 +40,8 @@ class Optimizers(unittest.TestCase):
     def test_external_equivalence(self):
         from importlib.util import find_spec
         for kind, module in [("prodigy8bit", "prodigyopt"), ("prodigy", "prodigyopt"), ("dadapt_adam", "dadaptation"),
-                             ("dadapt_lion", "dadaptation"), ("prodigy_schedulefree", "prodigyplus")]:
+                             ("dadapt_lion", "dadaptation"), ("dadapt_adagrad", "dadaptation"),
+                             ("prodigy_schedulefree", "prodigyplus")]:
             with self.subTest(kind=kind):
                 if find_spec(module) is None:
                     self.skipTest(f"optional training dependency: {module}")
@@ -57,7 +59,7 @@ class Optimizers(unittest.TestCase):
                 if kind == "prodigy8bit":
                     slots = decode(end.state_path)["optimizer"]["state"]
                     for row in slots.values():
-                        self.assertEqual(row["exp_avg_sq"]["code"].dtype, torch.int8)
+                        self.assertEqual(row["exp_avg_sq"]["code"].dtype, torch.uint8)
                         self.assertEqual(row["exp_avg_sq"]["scale"].dtype, torch.float32)
 
     def test_automagic_adapts_by_coordinate(self):
@@ -88,8 +90,31 @@ class Optimizers(unittest.TestCase):
                     approved_optimizer(name, grant)
             lookup.assert_not_called()
         self.assertIs(approved_optimizer(name, name)[name], torch.optim.RMSprop)
+        for cls_name in ("Automagic", "Automagic2", "Automagic3", "Lion", "CAME", "ScheduleFreeAdamW",
+                         "AdEMAMix", "CautiousAdamW", "Compass", "Sophia", "Adafactor"):
+            full = "stelaxis_train.optimizers." + cls_name
+            resolved = approved_optimizer(full, full)[full]
+            self.assertTrue(issubclass(resolved, torch.optim.Optimizer))
+        from importlib.util import find_spec
+        if find_spec("prodigyopt") is not None:
+            full = "stelaxis_train.optimizers.Prodigy8bit"
+            self.assertTrue(issubclass(approved_optimizer(full, full)[full], torch.optim.Optimizer))
         with self.assertRaisesRegex(ValueError, "optimizer class"):
             approved_optimizer("torch.nn.Linear", "torch.nn.Linear")
+
+    def test_builtin_adafactor_fallback_matches_pause_resume(self):
+        from unittest.mock import patch
+        from stelaxis_train.optimizers.adafactor import Adafactor as FallbackAdafactor
+        with patch("stelaxis_train.optimizers.resolve_adafactor", return_value=FallbackAdafactor):
+            cfg = config(6)
+            cfg["optimizer"].update(type="adafactor", lr=0.003)
+            cfg["scheduler"] = {"type": "constant"}
+            ref, _, _, a = execute(self.root / "adafactor_fb" / "all", cfg)
+            mid, _, _, b = execute(self.root / "adafactor_fb" / "mid", cfg, {3: {"pause": {"requestId": "af-fb"}}})
+            end, _, _, c = execute(self.root / "adafactor_fb" / "end", cfg | {"resumeStatePath": str(mid.state_path)})
+            self.assertEqual(a.losses, b.losses + c.losses)
+            first, last = load_file(str(ref.weights_path)), load_file(str(end.weights_path))
+            self.assertTrue(all(torch.equal(x, last[name]) for name, x in first.items()))
 
     def test_cpu_rejects_8bit_and_unregistered_constructors(self):
         cfg = prepare(config(), Batches())

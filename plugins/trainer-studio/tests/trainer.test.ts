@@ -1,6 +1,6 @@
 import { compatibilityPath, manifestName } from './compatibilityPaths.js';
 import { provideMockDeliveryInventory } from './deliveryFixture.js';
-import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'node:child_process';
+import { spawn, type SpawnSyncOptionsWithStringEncoding } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -65,10 +65,10 @@ import {
   type CatalogResponse,
   type EstimateResponse,
   type UserTrainingPreset,
-} from '../src/ui/wizardTypes.js';
-import { FocusMonitor } from '../src/ui/FocusMonitor.js';
-import { RunHistoryDrawer } from '../src/ui/RunHistoryDrawer.js';
-import { SampleGallery } from '../src/ui/SampleGallery.js';
+} from './compatibility-ui/wizardTypes.js';
+import { FocusMonitor } from './compatibility-ui/FocusMonitor.js';
+import { RunHistoryDrawer } from './compatibility-ui/RunHistoryDrawer.js';
+import { SampleGallery } from './compatibility-ui/SampleGallery.js';
 import {
   appendSampleFromEvent,
   applyRunConfigToWizardState,
@@ -83,27 +83,88 @@ import {
   toSparklinePoints,
   TRAIN_PIPELINE_STAGES,
   type RunHistoryItem as UiRunHistoryItem,
-} from '../src/ui/monitorTypes.js';
+} from './compatibility-ui/monitorTypes.js';
 import { parseYamlOrJson } from '../src/yamlParser.js';
 
 const TMP_PREFIX = 'stelaxis-p08-test-';
 const TRAINER_PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WORKSPACE_PLUGINS_ROOT = path.resolve(TRAINER_PLUGIN_ROOT, '..');
 
-function runGitBashFixture(
+async function runGitBashFixture(
   label: string,
   executable: string,
   args: string[],
   options: Pick<SpawnSyncOptionsWithStringEncoding, 'input' | 'env'> & { cwd: string },
 ) {
   const started = performance.now();
-  const result = spawnSync(executable, ['--noprofile', '--norc', ...args], { ...options, encoding: 'utf8', timeout: 20_000 });
+  const result = await new Promise<{
+    stdout: string;
+    stderr: string;
+    status: number | null;
+    signal: NodeJS.Signals | null;
+    error?: NodeJS.ErrnoException;
+  }>((resolve) => {
+    const child = spawn(executable, ['--noprofile', '--norc', ...args], {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: 'pipe',
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let timedOut = false;
+    const finish = (payload: {
+      stdout: string;
+      stderr: string;
+      status: number | null;
+      signal: NodeJS.Signals | null;
+      error?: NodeJS.ErrnoException;
+    }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(payload);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      const err = Object.assign(new Error('spawnSync ETIMEDOUT'), { code: 'ETIMEDOUT' }) as NodeJS.ErrnoException;
+      finish({ stdout, stderr, status: null, signal: 'SIGTERM', error: err });
+    }, 20_000);
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    child.on('error', (err) => {
+      finish({ stdout, stderr, status: null, signal: null, error: err as NodeJS.ErrnoException });
+    });
+    child.on('close', (status, signal) => {
+      if (timedOut) return;
+      finish({ stdout, stderr, status, signal });
+    });
+    if (options.input !== undefined) {
+      child.stdin.on('error', () => {
+        // ignore EPIPE if shell exits early
+      });
+      child.stdin.end(options.input);
+    } else {
+      child.stdin.end();
+    }
+  });
   const elapsedMs = Math.round(performance.now() - started);
   const paths = [options.cwd, os.tmpdir(), os.homedir(), process.cwd()].flatMap((p) => {
     const slash = p.replace(/\\/g, '/');
     return [p, slash, slash.replace(/^([a-z]):/i, (_, drive: string) => '/' + drive.toLowerCase())];
   });
-  const error = result.error as NodeJS.ErrnoException | undefined;
+  const error = result.error;
   const diagnostics = {
     case: label,
     errorCode: error ? (error.code ?? error.name) : null,
@@ -116,7 +177,7 @@ function runGitBashFixture(
   return { result, diagnostics };
 }
 
-type BashFixtureDiagnostics = ReturnType<typeof runGitBashFixture>['diagnostics'];
+type BashFixtureDiagnostics = Awaited<ReturnType<typeof runGitBashFixture>>['diagnostics'];
 
 function expectBashFixtureExited(diagnostics: BashFixtureDiagnostics): void {
   const reason = JSON.stringify(diagnostics);
@@ -4675,7 +4736,7 @@ describe('P09 regression: frontend monitorTypes pure functions & React SSR (Focu
     }));
 
     try {
-      const { useTrainerMonitor } = await import('../src/ui/useTrainerMonitor.js');
+      const { useTrainerMonitor } = await import('./compatibility-ui/useTrainerMonitor.js');
       const subscribers = new Set<(ev: StelaxisEvent) => void>();
       let historyCalls = 0;
       let serverCanResume = false;
@@ -5835,7 +5896,7 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
       const resumeInputPath = path.join(tmpRoot, 'input', 'case_100.safetensors');
       fs.mkdirSync(path.dirname(resumeInputPath), { recursive: true });
       fs.writeFileSync(resumeInputPath, oldWeight);
-      const resumeFp = policy.computeWeightFingerprint(resumeInputPath, 'case/case_100.safetensors');
+      const resumeFp = await policy.computeWeightFingerprint(resumeInputPath, 'case/case_100.safetensors');
       expect(resumeFp).not.toBeNull();
 
       const pureOptPkl = Buffer.from('\x80\x02}q\x00(X\x0c\x00\x00\x00param_groupsq\x01]X\x07\x00\x00\x00exp_avgq\x02}X\x0a\x00\x00\x00exp_avg_sqq\x03}u.', 'latin1');
@@ -6059,7 +6120,7 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
 
     async function withRealDriveCase(runCase: (fixture: {
       tmpRoot: string;
-      resumeFp: NonNullable<ReturnType<typeof import('../src/artifactPolicy.js').computeWeightFingerprint>>;
+      resumeFp: NonNullable<Awaited<ReturnType<typeof import('../src/artifactPolicy.js').computeWeightFingerprint>>>;
       driveSync: typeof import('../src/driveSync.js');
       runRealDriveCase: (id: string, opts: RealDriveCaseOptions) => Promise<RealDriveCaseResult>;
     }) => Promise<void>) {
@@ -6070,7 +6131,7 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
         const resumeInputFile = path.join(tmpRoot, 'resume_src', 'case_100.safetensors');
         fs.mkdirSync(path.dirname(resumeInputFile), { recursive: true });
         fs.writeFileSync(resumeInputFile, oldDriveWeight);
-        const resumeFp = policy.computeWeightFingerprint(resumeInputFile, 'case/case_100.safetensors')!;
+        const resumeFp = (await policy.computeWeightFingerprint(resumeInputFile, 'case/case_100.safetensors'))!;
 
         const runRealDriveCase = async (
           id: string,
@@ -6156,7 +6217,7 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
               const stripped = script
                 .replace(/python3 - <<'PY'[\s\S]*?\nPY\n/, '')
                 .replace(/^sync$/gm, opts.mutateBeforeReadbackBash ?? ':');
-              const { result: res, diagnostics } = runGitBashFixture(id, bashExe, ['-s'], { input: stripped, cwd: caseDir });
+              const { result: res, diagnostics } = await runGitBashFixture(id, bashExe, ['-s'], { input: stripped, cwd: caseDir });
               bashDiagnostics.push(diagnostics);
               capturedStdout = res.stdout ?? '';
               return {
@@ -6379,7 +6440,7 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
         provider: {
           exec: async (_s: ComputeSession, script: string): Promise<ExecResult> => {
             const stripped = script.replace(/python3 - <<'PY'[\s\S]*?\nPY\n/, '').replace(/^sync$/gm, ':');
-            const { result: res, diagnostics } = runGitBashFixture('drive-resume-direct', bashExe, ['-c', stripped], { cwd: tmpRoot });
+            const { result: res, diagnostics } = await runGitBashFixture('drive-resume-direct', bashExe, ['-c', stripped], { cwd: tmpRoot });
             directBashDiagnostics.push(diagnostics);
             directResumeStdout = res.stdout ?? '';
             return { ok: res.status === 0, exitCode: res.status, stdout: directResumeStdout, stderr: res.stderr ?? '' };
@@ -6493,7 +6554,7 @@ describe('0030 P09 regression: delivery credentials, model policy, real Bash Dri
     // 2. Run with ONLY unchanged resume input matching recorded fingerprint -> canResume=false, /resume 400
     const resumeSrc = path.join(world.rootDir, 'src_resume_input.safetensors');
     fs.writeFileSync(resumeSrc, makeMiniSafetensors({ fillByte: 0x0a }));
-    const resumeFp = policy.computeWeightFingerprint(resumeSrc)!;
+    const resumeFp = (await policy.computeWeightFingerprint(resumeSrc))!;
     const resumeOnlyDir = path.join(world.rootDir, 'out_resume_only__run-0030-resume-only');
     fs.mkdirSync(resumeOnlyDir, { recursive: true });
     fs.copyFileSync(resumeSrc, path.join(resumeOnlyDir, 'case_300.safetensors'));
@@ -6873,10 +6934,10 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
       readFileSyncSpy.mockClear();
       for (const [name, buf, expectedCode] of negativeCases) {
         const fp = writeCase(name, buf);
-        const res = stCheck.validateSafetensorsFile(fp);
+        const res = await stCheck.validateSafetensorsFile(fp);
         expect(res.ok, name).toBe(false);
         if (!res.ok) expect(res.code, name).toBe(expectedCode);
-        const cls = policy.classifyArtifactPath(name, { fullPath: fp });
+        const cls = await policy.classifyArtifactFile(name, { fullPath: fp });
         expect(cls.ok, `classify:${name}`).toBe(false);
         expect(cls.kind, `classify:${name}`).toBe('corrupt_safetensors');
       }
@@ -6884,18 +6945,18 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
       // Directory rejected as io_error
       const dirCase = path.join(tmpRoot, 'dir_as_file.safetensors');
       fs.mkdirSync(dirCase, { recursive: true });
-      const dirRes = stCheck.validateSafetensorsFile(dirCase);
+      const dirRes = await stCheck.validateSafetensorsFile(dirCase);
       expect(dirRes.ok).toBe(false);
       if (!dirRes.ok) expect(dirRes.code).toBe('io_error');
 
       // Positive safetensors matrix: recover.cjs 96B, multi-tensor with all 16 dtypes + __metadata__, scalar shape:[], zero-dim shape:[0,4]
       const validRecoverPath = writeCase('valid_recover_96.safetensors', complete96);
-      const resRecover = stCheck.validateSafetensorsFile(validRecoverPath);
+      const resRecover = await stCheck.validateSafetensorsFile(validRecoverPath);
       expect(resRecover).toMatchObject({ ok: true, tensorCount: 1, dataBytes: 16, fileBytes: 96 });
       const multiValidPath = writeCase('valid_multi_all_dtypes.safetensors', multiValidBuf);
-      const resMulti = stCheck.validateSafetensorsFile(multiValidPath);
+      const resMulti = await stCheck.validateSafetensorsFile(multiValidPath);
       expect(resMulti).toMatchObject({ ok: true, tensorCount: 18, dataBytes: cursor, fileBytes: multiValidBuf.length });
-      expect(policy.classifyArtifactPath('valid_multi_all_dtypes.safetensors', { fullPath: multiValidPath })).toMatchObject({
+      expect(await policy.classifyArtifactFile('valid_multi_all_dtypes.safetensors', { fullPath: multiValidPath })).toMatchObject({
         ok: true,
         kind: 'model_weight',
       });
@@ -6915,12 +6976,12 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
       const okRawPt = writeCase('ok_raw_300.pt', Buffer.from('RAW_PYTORCH_LEGACY_PICKLE_WEIGHTS', 'utf8'));
       const okRawCkpt = writeCase('ok_raw_300.ckpt', Buffer.from('RAW_CKPT_MODEL_WEIGHTS', 'utf8'));
 
-      expect(policy.classifyArtifactPath('trunc_zip.pt', { fullPath: truncZipPt })).toMatchObject({ ok: false, kind: 'corrupt_archive' });
-      expect(policy.classifyArtifactPath('short_pk.ckpt', { fullPath: shortPkCkpt })).toMatchObject({ ok: false, kind: 'corrupt_archive' });
-      expect(policy.classifyArtifactPath('pure_opt_300.pt', { fullPath: pureOptPt })).toMatchObject({ ok: false, kind: 'optimizer_archive' });
-      expect(policy.classifyArtifactPath('ok_zip_300.pt', { fullPath: okZipPt })).toMatchObject({ ok: true, kind: 'model_weight' });
-      expect(policy.classifyArtifactPath('ok_raw_300.pt', { fullPath: okRawPt })).toMatchObject({ ok: true, kind: 'model_weight' });
-      expect(policy.classifyArtifactPath('ok_raw_300.ckpt', { fullPath: okRawCkpt })).toMatchObject({ ok: true, kind: 'model_weight' });
+      expect(await policy.classifyArtifactFile('trunc_zip.pt', { fullPath: truncZipPt })).toMatchObject({ ok: false, kind: 'corrupt_archive' });
+      expect(await policy.classifyArtifactFile('short_pk.ckpt', { fullPath: shortPkCkpt })).toMatchObject({ ok: false, kind: 'corrupt_archive' });
+      expect(await policy.classifyArtifactFile('pure_opt_300.pt', { fullPath: pureOptPt })).toMatchObject({ ok: false, kind: 'optimizer_archive' });
+      expect(await policy.classifyArtifactFile('ok_zip_300.pt', { fullPath: okZipPt })).toMatchObject({ ok: true, kind: 'model_weight' });
+      expect(await policy.classifyArtifactFile('ok_raw_300.pt', { fullPath: okRawPt })).toMatchObject({ ok: true, kind: 'model_weight' });
+      expect(await policy.classifyArtifactFile('ok_raw_300.ckpt', { fullPath: okRawCkpt })).toMatchObject({ ok: true, kind: 'model_weight' });
     } finally {
       readFileSyncSpy.mockRestore();
       fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -6962,7 +7023,7 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
         fs.writeFileSync(file, fixtures.get(name)!);
         bashDriver.push(`stelaxis_check_safetensors "${toPosix0031(file)}" && echo "R${i}=OK" || echo "R${i}=FAIL"`);
       }
-      const { result: bashRun, diagnostics } = runGitBashFixture('safetensors parity: ' + label, resolveBashExe0031(), ['-c', bashDriver.join('\n')], { cwd: tmpRoot });
+      const { result: bashRun, diagnostics } = await runGitBashFixture('safetensors parity: ' + label, resolveBashExe0031(), ['-c', bashDriver.join('\n')], { cwd: tmpRoot });
       expectBashFixtureExited(diagnostics);
       expect(bashRun.status).toBe(0);
       for (const i of indexes) {
@@ -7087,7 +7148,7 @@ describe('0031 P09 regression: safetensors binary integrity, Drive flush failure
                 expect(localScript).not.toContain('flush_and_unmount');
                 expect(localScript).not.toContain('google.colab');
               }
-              const { result: res, diagnostics } = runGitBashFixture(id, bashExe, ['-s'], {
+              const { result: res, diagnostics } = await runGitBashFixture(id, bashExe, ['-s'], {
                 input: localScript,
                 cwd,
                 env: { ...process.env, PYTHONIOENCODING: 'utf-8' },

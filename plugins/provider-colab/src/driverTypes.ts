@@ -44,7 +44,8 @@ export interface ColabDriver {
   getPendingOAuth(): PendingOAuthState | null;
   adoptCliAccount(): Promise<SavedAccountMeta>;
   clearLegacyToken(): Promise<void>;
-  startOAuthLogin(opts?: { forceReplaceUnadopted?: boolean }): Promise<PendingOAuthState>;
+  renameAccount?(id: string, alias: string | null): void;
+  startOAuthLogin(opts?: { forceReplaceUnadopted?: boolean; expectedAccountId?: string }): Promise<PendingOAuthState>;
   submitOAuthCode(code: string): Promise<SavedAccountMeta>;
   cancelOAuthLogin(): Promise<void>;
   previewSwitchImpact(targetId: string): SwitchImpactPreview;
@@ -118,4 +119,6 @@ export interface WslColabDriverOpts {
   getProxyUrl?: () => string;
   onChanged: () => void;
   onNotify: (level: 'info' | 'warning' | 'error', title: string, body: string) => void;
+  getSessionReleaseHold?: (session: ComputeSession) => ComputeSession['releaseHold'];
+  getSessionLockOwner?: (sessionKey: string) => { ownerRunId: string; label: string } | null;
 }

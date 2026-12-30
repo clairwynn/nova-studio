@@ -7,6 +7,7 @@ import { validateForwardPort } from './portProbe.js';
 export { validateForwardPort };
 
 const SHELL_META_RE = /[\x00-\x1f\x7f;|&`$()<>'"*?{}[\]!]/;
+const SHELL_META_QUERY_URL_RE = /[\x00-\x1f\x7f;|`$()<>'"*{}[\]!#]/;
 const GIT_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const NODE_DIR_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{1,64}$/;
@@ -103,7 +104,8 @@ export function validateHttpsRepoUrl(rawUrl: string, opts?: { allowQuery?: boole
   if (!trimmed || trimmed.length > 512) {
     throw new Error('仓库地址不能为空且长度不可超过 512 字符');
   }
-  if (/\s/.test(trimmed) || trimmed.includes('\\') || SHELL_META_RE.test(trimmed)) {
+  const metaRe = opts?.allowQuery ? SHELL_META_QUERY_URL_RE : SHELL_META_RE;
+  if (/\s/.test(trimmed) || trimmed.includes('\\') || metaRe.test(trimmed)) {
     throw new Error(`仓库地址包含非法空白或危险元字符：${rawUrl}`);
   }
   if (trimmed.includes('..') || /%2e/i.test(trimmed)) {
@@ -117,6 +119,9 @@ export function validateHttpsRepoUrl(rawUrl: string, opts?: { allowQuery?: boole
     parsed = new URL(trimmed);
   } catch {
     throw new Error(`无效的仓库 URL：${rawUrl}`);
+  }
+  if (opts?.allowQuery && SHELL_META_RE.test(parsed.pathname)) {
+    throw new Error(`仓库地址包含非法空白或危险元字符：${rawUrl}`);
   }
   if (parsed.protocol !== 'https:') {
     throw new Error(`仅允许 https:// 协议地址：${rawUrl}`);

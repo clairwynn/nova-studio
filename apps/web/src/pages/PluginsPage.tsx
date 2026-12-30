@@ -1,29 +1,24 @@
 import React, { useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { AlertTriangle, Download, FolderPlus, Link2, RefreshCw, Trash2, Upload } from 'lucide-react';
-import type { PluginDescriptor, PluginGroupSummary } from '@stelaxis/plugin-sdk';
+import type { PluginDescriptor } from '@stelaxis/plugin-sdk';
 import { Badge, Button, Card, EmptyState, InfoTooltip, Modal, SegmentedControl, StatusDot, Switch } from '@stelaxis/ui';
 import { ApiError, apiFetch, downloadPluginDiagnostics } from '../lib/api.js';
 import { pickDirectory } from '../lib/desktopBridge.js';
 import {
   PLUGIN_FILTER_GROUP_ORDER, PLUGIN_GROUP_LABELS, resolvePluginGroupFallback,
   resolvePluginGroupsWithFallback, summarizeDescription,
-  type PluginCompatibility,
 } from '../lib/hostDiscovery.js';
 import { useToast } from '../lib/toast.js';
+
+import type { PluginsPageProps } from './hostPageProps.js';
+export type { PluginsPageProps } from './hostPageProps.js';
 
 type PluginAction = 'enable' | 'disable' | 'reload' | 'uninstall';
 interface ActiveRunSummary { id: string; title: string; status: string; }
 type ForceState = [string, 'disable' | 'uninstall' | 'reload', ActiveRunSummary[], HTMLElement | null];
 type PackageTarget = Pick<PluginDescriptor['manifest'], 'id' | 'name' | 'version'>;
-export interface PluginsPageProps {
-  plugins: PluginDescriptor[];
-  groups?: PluginGroupSummary[];
-  compatibility?: Readonly<Record<string, PluginCompatibility>>;
-  pluginsLoading?: boolean;
-  pluginsError?: string | null;
-  onRefresh: () => void;
-}
+
 
 const VERBS: Readonly<Record<PluginAction, string>> = { enable: '启用', disable: '停用', reload: '重载', uninstall: '卸载' };
 const S_SEC: React.CSSProperties = { color: 'var(--stelaxis-text-secondary)' };
@@ -97,8 +92,8 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, compa
         setUpload(null);
       } catch (error) {
         if (error instanceof ApiError && error.code === 'PLUGIN_UPGRADE_ROLLED_BACK') {
-          toast('error', '更新失败，已恢复旧版', error.message);
-          setUpload(null);
+          if (file) setUploadError('更新失败，已恢复旧版。' + error.message);
+          else toast('error', '更新失败，已恢复旧版', error.message);
           onRefresh();
         } else if (file) {
           setUploadError(error instanceof Error ? error.message : String(error));
@@ -266,7 +261,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({ plugins, groups, compa
       )}
       <Modal dangerous open={!!upload} closeDisabled={busyId !== null} title={upload?.target ? '确认更新' : '确认导入'} onClose={() => setUpload(null)}>
         {upload && <div className="space-y-3">
-          {uploadError && <p role="alert" className="text-sm text-[var(--stelaxis-danger-fg)] [overflow-wrap:anywhere]">{uploadError}</p>}
+          {uploadError && <p role="alert" className="text-sm text-[var(--stelaxis-red)] [overflow-wrap:anywhere]">{uploadError}</p>}
           {upload.target && <p className="text-sm [overflow-wrap:anywhere]">更新 {upload.target.name} v{upload.target.version}</p>}
           <p className="text-xs [overflow-wrap:anywhere]" style={S_SEC}>{upload.file.name}。确认来源可信后再继续。</p>
           <div className="flex justify-end gap-2">

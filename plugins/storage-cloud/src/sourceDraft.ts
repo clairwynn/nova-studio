@@ -1,3 +1,4 @@
+import {includesCredentials} from './urlCredentials.js';
 import type { ModelAssetRole } from '@stelaxis/plugin-sdk';
 import type { CloudSourceType, ModelSourceCategory } from './types.js';
 
@@ -8,7 +9,7 @@ const REV_RE = /^[A-Za-z0-9._/-]{1,128}$/;
 const SAFE_SEG_RE = /^[A-Za-z0-9._@+-]+$/;
 const SHA_RE = /^[0-9a-f]{64}$/i;
 const BLOCKED_HOSTS = new Set(['localhost', 'localhost.localdomain', 'ip6-localhost', 'ip6-loopback', 'metadata', 'metadata.google.internal', 'metadata.goog', 'instance-data']);
-export const EMPTY_FORM = { id: '', name: '', category: 'base_model' as ModelSourceCategory, role: 'transformer' as ModelAssetRole, sourceType: 'huggingface' as CloudSourceType, repoOrUrl: '', revision: 'main', filename: '', sha256: '', tags: '', requiresAuth: false };
+export const EMPTY_FORM = { id: '', name: '', category: 'base_model' as ModelSourceCategory, role: 'transformer' as ModelAssetRole, sourceType: 'huggingface' as CloudSourceType, repoOrUrl: '', revision: 'main', filename: '', sha256: '', approxBytes: '', fileCount: '', precision: '', architecture: '', tags: '', requiresAuth: false };
 export type DraftForm = typeof EMPTY_FORM;
 
 function parseIpv4(host: string): [number, number, number, number] | null {
@@ -39,10 +40,11 @@ function isPrivateHost(hostname: string): boolean {
   if ((g.slice(0, 6).every((n) => n === 0) && g6 === 0 && g7 <= 1) || (g0 & 0xfe00) === 0xfc00 || (g0 & 0xffc0) === 0xfe80 || (g0 & 0xff00) === 0xff00) return true;
   return g.slice(0, 5).every((n) => n === 0) && (g5 === 0xffff || g5 === 0) && isBlockedV4([(g6 >> 8) & 255, g6 & 255, (g7 >> 8) & 255, g7 & 255]);
 }
-function validateUrl(raw: string, allowed?: readonly string[], requireHttps?: boolean): string | null {
+function validateUrl(raw: string, allowed?: readonly string[]): string | null {
   try {
     const u = new URL(raw);
-    if (requireHttps ? u.protocol !== 'https:' : (u.protocol !== 'http:' && u.protocol !== 'https:')) return requireHttps ? '仅支持 https 协议' : '仅支持 http/https 协议';
+    if (u.protocol !== 'https:') return '仅支持 HTTPS 链接';
+    if (includesCredentials(u)) return '请使用源站凭据设置，链接不能携带密钥';
     if (u.username || u.password) return '禁止在链接中内嵌账号密码';
     if (isPrivateHost(u.hostname)) return '禁止访问内网、回环或元数据地址';
     const host = u.hostname.toLowerCase();
@@ -57,13 +59,12 @@ export function validateDraft(form: DraftForm): string | null {
   if (name.length > 80) return '模型名称不能超过 80 字符';
   if (id && !ID_RE.test(id)) return 'ID 仅允许小写字母、数字、点、下划线和连字符';
   if (!target) return '请填写仓库 ID 或下载链接';
-  if (SHELL_RE.test(target) || /\s/.test(target)) return '源地址包含非法字符';
+  if (SHELL_RE.test(target.replace(/&(?=[a-zA-Z0-9_.-]+=)/g, '')) || /\s/.test(target)) return '源地址包含非法字符';
   if (form.sourceType === 'direct_url') {
     const err = validateUrl(target); if (err) return err;
   } else if (form.sourceType === 'civitai') {
     if (!/^(?:civitai:)?\d{1,12}$/i.test(target)) {
-      const err = validateUrl(target, ['civitai.com'], true); if (err) return err;
-      if (new URL(target).searchParams.has('token')) return '禁止在链接查询参数中携带明文 token';
+      const err = validateUrl(target, ['civitai.com']); if (err) return err;
     }
   } else if (REPO_RE.test(target)) {
     if (target.includes('..')) return '仓库 ID 禁止包含 ..';
@@ -75,6 +76,11 @@ export function validateDraft(form: DraftForm): string | null {
   }
   if (rev && (SHELL_RE.test(rev) || /\s/.test(rev) || !REV_RE.test(rev) || rev.includes('..') || rev.startsWith('-') || rev.startsWith('/') || rev.endsWith('/'))) return '分支或版本号包含非法字符';
   if (file && (SHELL_RE.test(file) || file.includes('\\') || file.startsWith('/') || /^[A-Za-z]:/.test(file) || file.split('/').some((s) => !s || s === '.' || s.includes('..') || !SAFE_SEG_RE.test(s)))) return '文件名必须为安全相对路径';
+  if (form.sourceType === 'direct_url' && form.requiresAuth) return '请选择支持凭据的源站';
+  const approx = form.approxBytes.trim();
+  if (approx && (!/^\d+$/.test(approx) || !Number.isSafeInteger(Number(approx)) || Number(approx) < 1)) return '预计字节数必须为正整数';
+  const count = form.fileCount.trim();
+  if (count && (!/^\d+$/.test(count) || !Number.isSafeInteger(Number(count)) || Number(count) < 1 || Number(count) > 1_000_000)) return '文件数必须为正整数';
   return sha && !SHA_RE.test(sha) ? 'SHA-256 必须为 64 位十六进制字符' : null;
 }
 

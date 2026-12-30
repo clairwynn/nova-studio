@@ -10,9 +10,9 @@ import { validateSafetensorsFile } from '../safetensorsCheck.js';
 
 const manifestName = 'state_manifest.json';
 
-function direct(p: string, directory = false) {
-  const st = fs.lstatSync(p);
-  if (!path.isAbsolute(p) || fs.realpathSync.native(p) !== path.resolve(p) || st.isSymbolicLink()
+async function direct(p: string, directory = false) {
+  const st = await fs.promises.lstat(p);
+  if (!path.isAbsolute(p) || await fs.promises.realpath(p) !== path.resolve(p) || st.isSymbolicLink()
       || (directory ? !st.isDirectory() : !st.isFile() || st.nlink !== 1 || !st.size)) {
     throw new Error('断点必须使用独立的本机文件');
   }
@@ -21,25 +21,25 @@ function direct(p: string, directory = false) {
 
 export async function verifyLocal(file: string, signal: AbortSignal, sha256?: string, size?: number) {
   signal.throwIfAborted();
-  const st = direct(file);
+  const st = await direct(file);
   if (size !== undefined && st.size !== size) throw new Error('文件大小与记录不符');
   const sha = createHash('sha256');
   for await (const chunk of fs.createReadStream(file, { signal })) sha.update(chunk);
   const hash = sha.digest('hex');
-  const end = direct(file);
+  const end = await direct(file);
   if (st.size !== end.size || st.mtimeMs !== end.mtimeMs || st.ino !== end.ino || (sha256 && hash !== sha256)) {
     throw new Error('文件已变更或摘要与记录不符');
   }
-  if (/\.safetensors$/i.test(file) && !validateSafetensorsFile(file).ok) throw new Error('权重张量文件无效');
+  if (/\.safetensors$/i.test(file) && !(await validateSafetensorsFile(file)).ok) throw new Error('权重张量文件无效');
   return { path: file, size: st.size, sha256: hash };
 }
 
 export async function stateList(h: VerifiedHandoff, signal: AbortSignal) {
   const state = h.state!;
-  direct(state.path, true);
+  await direct(state.path, true);
   const file = path.join(state.path, manifestName);
-  if (direct(file).size > 65536) throw new Error('断点清单大小异常');
-  const raw = fs.readFileSync(file);
+  if ((await direct(file)).size > 65536) throw new Error('断点清单大小异常');
+  const raw = await fs.promises.readFile(file);
   signal.throwIfAborted();
   if (createHash('sha256').update(raw).digest('hex') !== state.manifestSha256) throw new Error('状态清单摘要不一致');
   const doc = TrainStateManifestSchema.parse(JSON.parse(raw.toString('utf8')));
@@ -64,10 +64,10 @@ export async function resumeFiles(ctx: PluginContext, input: unknown, signal: Ab
   return { h, files };
 }
 
-async function verifiedState(h: VerifiedHandoff, signal: AbortSignal) {
+export async function verifiedState(h: VerifiedHandoff, signal: AbortSignal) {
   const state = h.state!;
   const doc = await stateList(h, signal);
-  if (fs.readdirSync(state.path).length !== 3) throw new Error('断点文件集合不完整');
+  if ((await fs.promises.readdir(state.path)).length !== 3) throw new Error('断点文件集合不完整');
   const files = [await verifyLocal(path.join(state.path, manifestName), signal, state.manifestSha256)];
   for (const [name, entry] of Object.entries(doc.files)) {
     files.push(await verifyLocal(path.join(state.path, name), signal, entry.sha256, entry.size));
@@ -105,17 +105,17 @@ export async function syncCheckpoint(ctx: PluginContext, id: string, provider: C
   }
   const outputRoot = path.resolve(ctx.settings.getCore<string>('outputDir','').trim() || path.join(ctx.appDataRoot,'output'));
   if (path.parse(outputRoot).root === outputRoot) throw new Error('检查点需要专用输出目录');
-  direct(outputRoot, true);
+  await direct(outputRoot, true);
   const checkpoints = path.join(outputRoot,'checkpoints');
   const base = path.join(checkpoints,id);
   for (const dir of [checkpoints,base]) {
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir);
-    direct(dir,true);
+    try { await fs.promises.mkdir(dir); } catch (err) { if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err; }
+    await direct(dir,true);
   }
   const token = randomUUID();
   const stage = path.join(base, '.tmp-' + token);
   const target = path.join(base, token);
-  fs.mkdirSync(stage);
+  await fs.promises.mkdir(stage);
   const name = path.posix.basename(remote);
   try {
     const storageId = ctx.runs.getRun(id)?.config.__stelaxisStorageProviderId;
@@ -131,7 +131,7 @@ export async function syncCheckpoint(ctx: PluginContext, id: string, provider: C
     const handoff: VerifiedHandoff = { step, weights };
     if (statePath && stateManifestSha256) {
       const folder = path.join(stage, 'state');
-      fs.mkdirSync(folder);
+      await fs.promises.mkdir(folder);
       handoff.state = { path: folder, manifestSha256: stateManifestSha256 };
       await download(statePath + '/' + manifestName, path.join(folder, manifestName));
       const state = await stateList(handoff, signal);
@@ -148,7 +148,7 @@ export async function syncCheckpoint(ctx: PluginContext, id: string, provider: C
     handoff.weights.path = path.join(target, name);
     if (handoff.state) handoff.state.path = path.join(target, 'state');
     const saved = VerifiedHandoffSchema.parse(handoff);
-    fs.renameSync(stage, target);
+    await fs.promises.rename(stage, target);
     const info = { runId: id, localPath: saved.weights.path, remotePath: remote, fileName: name, bytes: weights.size,
       sha256: weights.sha256, step, syncedAt: Date.now(), verified: true as const };
     if (!ctx.runs.updateRun(id, { metrics: { verifiedHandoff: saved, lastSyncedCheckpoint: info } })) {
@@ -158,6 +158,6 @@ export async function syncCheckpoint(ctx: PluginContext, id: string, provider: C
       syncedLocalPath: saved.weights.path, verified: true, sha256: weights.sha256 });
     return saved;
   } finally {
-    if (fs.existsSync(stage) && path.dirname(stage) === base) fs.rmSync(stage, { recursive: true, force: true });
+    if (path.dirname(stage) === base) await fs.promises.rm(stage, { recursive: true, force: true }).catch(() => {});
   }
 }

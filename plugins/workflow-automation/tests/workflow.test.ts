@@ -1095,7 +1095,9 @@ describe('Plugin server integration, REST routes, WorkflowAutomationPort, hot re
     });
     await harness.activateWorkflow(plugin);
     expect(harness.intervals).toHaveLength(1);
-    expect(harness.routes.size).toBe(15);
+    expect(harness.routes.size).toBe(16);
+    const comfyTargetsRes = await harness.invoke('GET', '/comfy-targets');
+    expect((comfyTargetsRes.body as { ok: boolean; items: unknown[] })).toEqual({ ok: true, items: [] });
 
     const port = harness.getWorkflowPort();
     expect(port?.id).toBe(WORKFLOW_PLUGIN_ID);

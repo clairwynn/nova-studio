@@ -84,11 +84,13 @@ class LoKr(LinearAdapter):
 
     def residual(self, x, output):
         blocks = x.unflatten(-1, (self.lokr_w1.shape[1], self.lokr_w2_b.shape[1]))
-        b = F.linear(F.linear(blocks, self.dropout(self.lokr_w2_b)), self.lokr_w2_a)
-        return F.linear(b.transpose(-1, -2), self.lokr_w1).transpose(-1, -2).flatten(-2) * self.scale
+        b = F.linear(F.linear(blocks, self.dropout(self.lokr_w2_b.float())), self.lokr_w2_a.float())
+        return F.linear(b.transpose(-1, -2), self.lokr_w1.float()).transpose(-1, -2).flatten(-2) * self.scale
 
     def merged_weight(self):
-        return self.weight.float() + self.scale * torch.kron(self.lokr_w1, self.lokr_w2_a @ self.lokr_w2_b)
+        return self.weight.float() + self.scale * torch.kron(
+            self.lokr_w1.float(), self.lokr_w2_a.float() @ self.lokr_w2_b.float()
+        )
 
 
 class LoHa(LinearAdapter):
@@ -103,8 +105,8 @@ class LoHa(LinearAdapter):
         self.hada_w2_b = self.factor(rank, base.in_features)
 
     def residual(self, x, output):
-        b1, b2 = self.dropout(self.hada_w1_b), self.dropout(self.hada_w2_b)
-        a1, a2 = self.hada_w1_a, self.hada_w2_a
+        b1, b2 = self.dropout(self.hada_w1_b.float()), self.dropout(self.hada_w2_b.float())
+        a1, a2 = self.hada_w1_a.float(), self.hada_w2_a.float()
         if b1.shape[0] ** 2 < min(self.weight.shape):
             # Expand only the rank axes when this is cheaper than dense weights.
             down = (b1[:, None, :] * b2[None, :, :]).flatten(0, 1)
@@ -113,7 +115,7 @@ class LoHa(LinearAdapter):
         return F.linear(x, (a1 @ b1) * (a2 @ b2)) * self.scale
 
     def merged_weight(self):
-        update = (self.hada_w1_a @ self.hada_w1_b) * (self.hada_w2_a @ self.hada_w2_b)
+        update = (self.hada_w1_a.float() @ self.hada_w1_b.float()) * (self.hada_w2_a.float() @ self.hada_w2_b.float())
         return self.weight.float() + update * self.scale
 
 
@@ -130,17 +132,17 @@ class DoRA(LinearAdapter):
         self.dora_scale = nn.Parameter(self.weight.detach().float().norm(dim=1))
 
     def residual(self, x, output):
-        a, b = self.dropout(self.lora_A.weight), self.lora_B.weight
+        a, b = self.dropout(self.lora_A.weight.float()), self.lora_B.weight.float()
         with torch.no_grad(), torch.autocast(self.weight.device.type, enabled=False):
             # Row norm of W + sBA without materializing the full BA matrix.
             base = self.weight.float()
             cross = ((base @ a.T) * b).sum(dim=1)
             square = ((b @ (a @ a.T)) * b).sum(dim=1)
             norm = (base.square().sum(dim=1) + 2 * self.scale * cross + self.scale**2 * square).clamp_min(1e-16).sqrt()
-        factor = self.dora_scale / norm
+        factor = self.dora_scale.float() / norm
         core = output.float() if self.bias is None else output.float() - self.bias.float()
         return core * (factor - 1) + F.linear(F.linear(x, a), b) * (factor * self.scale)
 
     def merged_weight(self):
-        new = self.weight.float() + (self.lora_B.weight @ self.lora_A.weight) * self.scale
-        return F.normalize(new, dim=1, eps=1e-8) * self.dora_scale.unsqueeze(1)
+        new = self.weight.float() + (self.lora_B.weight.float() @ self.lora_A.weight.float()) * self.scale
+        return F.normalize(new, dim=1, eps=1e-8) * self.dora_scale.float().unsqueeze(1)

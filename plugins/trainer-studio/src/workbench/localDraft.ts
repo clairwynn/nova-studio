@@ -31,7 +31,22 @@ async function readOrPut(scope:string, next?:EncryptedDraft) {
     });
   } finally { db.close(); }
 }
+const keys=new Map<string,Promise<CryptoKey>>();
+const digests=new Map<string,string>();
+function sessionKey(scope:string){
+  const current=keys.get(scope);
+  if(current)return current;
+  const next=crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+  keys.set(scope,next);
+  void next.catch(()=>keys.delete(scope));
+  return next;
+}
 const utf = (s:string) => new TextEncoder().encode(s);
+async function contentDigest(draft:Draft):Promise<string> {
+  const bytes = utf(JSON.stringify({mode:draft.mode,engine:draft.engine,script:draft.script}));
+  const hash = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2,'0')).join('');
+}
 export async function localDraft(scope:string) {
   const row = await readOrPut(scope);
   if (!row) return null;
@@ -39,11 +54,15 @@ export async function localDraft(scope:string) {
   const draft:Draft = JSON.parse(new TextDecoder().decode(plain));
   if (draft.updatedAt !== row.updatedAt || draft.engine?.config.mode!=='engine' || draft.script?.config.mode!=='script' ||
       !['engine','script'].includes(draft.mode)) throw new Error('本机草稿格式已更改');
+  digests.set(scope, await contentDigest(draft));
   return draft;
 }
 export async function keepLocal(scope:string, draft:Draft) {
-  const key = await crypto.subtle.generateKey({ name:'AES-GCM',length:256 },false,['encrypt','decrypt']);
+  const hash = await contentDigest(draft);
+  if (digests.get(scope) === hash) return;
+  const key = await sessionKey(scope);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const payload = await crypto.subtle.encrypt({ name:'AES-GCM',iv,additionalData:utf(scope) },key,utf(JSON.stringify(draft)));
   await readOrPut(scope,{key,iv,payload,updatedAt:draft.updatedAt});
+  digests.set(scope, hash);
 }

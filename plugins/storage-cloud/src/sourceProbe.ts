@@ -19,8 +19,8 @@ export function probeMetadata(headers:Headers,secrets:readonly (string|undefined
   const range=/^bytes \d+-\d+\/(\d+)$/.exec(headers.get('content-range')??'');
   const disposition=headers.get('content-disposition');
   const contentType=headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
-  const rawTag=headers.get('x-linked-etag')||headers.get('etag');
-  const etag=rawTag&&sanitizeSecretText(rawTag,secrets)===rawTag?strongETag(rawTag):undefined;
+  const safeTag=(raw:string|null)=>raw&&sanitizeSecretText(raw,secrets)===raw?strongETag(raw):undefined;
+  const etag=safeTag(headers.get('x-linked-etag'))??safeTag(headers.get('etag'));
   return {contentLength:bytes(range?.[1]??headers.get('content-length')),
     linkedSize:bytes(headers.get('x-linked-size')),
     repoCommit:commit&&/^[a-f0-9]{40,64}$/i.test(commit)?commit.toLowerCase():undefined,etag,
@@ -32,6 +32,13 @@ export function mergeProbeMetadata(early:ProbeMetadata,next:ProbeMetadata):Probe
   return {repoCommit:early.repoCommit??next.repoCommit,linkedSize:early.linkedSize??next.linkedSize,
     contentLength:next.contentLength??early.contentLength,etag:next.etag??early.etag,
     contentType:next.contentType??early.contentType,contentDisposition:next.contentDisposition??early.contentDisposition};
+}
+
+function mismatchedIdentity(early:ProbeMetadata,next:ProbeMetadata,terminal:boolean){
+  return !!(early.repoCommit&&next.repoCommit&&early.repoCommit!==next.repoCommit||
+    early.linkedSize!==undefined&&next.linkedSize!==undefined&&early.linkedSize!==next.linkedSize||
+    terminal&&early.linkedSize!==undefined&&next.contentLength!==undefined&&early.linkedSize!==next.contentLength||
+    terminal&&next.linkedSize!==undefined&&next.contentLength!==undefined&&next.linkedSize!==next.contentLength);
 }
 
 export async function probeSource(target:string,headers:HeadersInit,fetcher:FetchLike,signal:AbortSignal,
@@ -59,9 +66,11 @@ export async function probeSource(target:string,headers:HeadersInit,fetcher:Fetc
     if(statusCode>=200&&statusCode<300){
       if(nextMeta.contentType==='text/html'||nextMeta.contentType==='application/xhtml+xml')
         return {ok:false,statusCode,detail:'源站返回 HTML 页面，无法确认模型文件或仓库'};
+      if(mismatchedIdentity(metadata,nextMeta,true))
+        return {ok:false,statusCode:409,detail:'重定向前后源站文件的版本或字节数不一致'};
       if(statusCode===206&&!/^bytes 0-0\/[1-9]\d*$/.test(res.headers.get('content-range')??''))
         return {ok:false,statusCode,detail:'源站返回无效的探测字节范围'};
-      if(nextMeta.contentLength===0&&nextMeta.linkedSize===undefined)
+      if(statusCode===204||(nextMeta.contentLength===0&&nextMeta.linkedSize===undefined))
         return {ok:false,statusCode,detail:'源站返回空内容'};
       return {ok:true,statusCode,detail:'源站可访问（HTTP '+statusCode+'）',metadata:mergeProbeMetadata(metadata,nextMeta)};
     }
@@ -72,7 +81,9 @@ export async function probeSource(target:string,headers:HeadersInit,fetcher:Fetc
       try{next=validateRedirectLocation(location,current);}
       catch{return {ok:false,statusCode,detail:'重定向目标命中安全拦截策略'};}
       if(loginPath(next))return {ok:false,statusCode:401,detail:'源站跳转至登录或授权页面'};
-      const carry={repoCommit:nextMeta.repoCommit,linkedSize:nextMeta.linkedSize};
+      const carry={repoCommit:nextMeta.repoCommit,linkedSize:nextMeta.linkedSize,etag:nextMeta.etag};
+      if(mismatchedIdentity(metadata,carry,false))
+        return {ok:false,statusCode:409,detail:'重定向返回了互相冲突的源站版本或字节数'};
       metadata=mergeProbeMetadata(metadata,carry);
       if(!followRedirects)return {ok:true,statusCode,detail:'源站可访问（HTTP '+statusCode+' 重定向）',metadata};
       if(visited.has(next.href))return {ok:false,statusCode,detail:'重定向目标存在循环跳转，已拦截'};

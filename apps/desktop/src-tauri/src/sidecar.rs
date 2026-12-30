@@ -105,7 +105,8 @@ impl OwnedKernel {
     ) -> io::Result<u16> {
         phase(StartupPhase::Launching);
         let Runtime { root, data, node } = resources(app)?;
-        let log = KernelLog::open(data.parent().unwrap_or(&data).join("logs/kernel.log"))?;
+        let log_file = data.parent().unwrap_or(&data).join("logs/kernel.log");
+        let log = KernelLog::open(log_file.clone())?;
         let mut cmd = Command::new(node);
         cmd.arg(server_entry(&root))
             .current_dir(&root)
@@ -114,6 +115,7 @@ impl OwnedKernel {
             .stderr(Stdio::piped())
             .env("STELAXIS_ROOT_DIR", &root)
             .env("STELAXIS_DATA_DIR", &data)
+            .env("STELAXIS_DESKTOP_KERNEL_LOG", &log_file)
             .env("STELAXIS_HOST", "127.0.0.1")
             .env("STELAXIS_PORT", "8675")
             .env("STELAXIS_ALLOW_PORT_FALLBACK", "1")

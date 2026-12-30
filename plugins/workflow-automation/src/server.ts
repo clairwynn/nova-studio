@@ -1,3 +1,4 @@
+import { registerQueueReads } from './queueReadRoutes.js';
 import crypto from 'node:crypto';
 import {z} from 'zod';
 import {readSettings,registerWorkflowOptions} from './workflowOptions.js';
@@ -10,7 +11,7 @@ import {
   type PluginRouteDefinition,
   type PluginServerModule,
 } from '@stelaxis/plugin-sdk';
-import { createDefaultExecutor, listAvailableDatasets } from './computeGate.js';
+import { createDefaultExecutor } from './computeGate.js';
 import { expandGridSweep } from './gridExpander.js';
 import { createWorkflowNotifier } from './notifier.js';
 import { WorkflowQueueStore } from './queueStore.js';
@@ -36,6 +37,13 @@ export interface WorkflowPluginOptions {
 }
 
 const formatZodError = (issues: readonly { message: string }[]): string => issues[0]?.message || '请求参数校验失败';
+const guardedQueueInput = z.unknown().transform((raw) => { guardQueueData(raw); return raw; });
+const GuardedEnqueueJobSchema = guardedQueueInput.pipe(EnqueueJobInputSchema);
+const GuardedGridSweepSchema = guardedQueueInput.pipe(GridSweepRequestSchema);
+const GuardedPauseQueueSchema = guardedQueueInput.pipe(PauseQueueInputSchema);
+const GuardedResumeQueueSchema = guardedQueueInput.pipe(ResumeQueueInputSchema);
+const GuardedCancelQueueItemSchema = guardedQueueInput.pipe(CancelQueueItemInputSchema);
+const GuardedPrioritizeSchema = guardedQueueInput.pipe(z.object({}).strict());
 
 export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginServerModule {
   return defineServerPlugin({
@@ -71,7 +79,6 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
           if (phase === 'reconciling') await startup;
           if(phase!=='ready')return {status:503,body:{ok:false,error:startupError()}};
           try{
-            if(route.path!=='/notify-test'&&route.path!=='/options')guardQueueData(req.body);
             return await route.handler(req);
           }catch(e){
             const message=e instanceof z.ZodError?'请核对任务配置':e instanceof Error?notifier.redactSensitiveText(e.message):'请求未完成';
@@ -79,6 +86,11 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
           }
         },
       });
+      const safeRead=(handler:PluginRouteDefinition['handler']):PluginRouteDefinition['handler']=>async req=>{
+        if(phase==='reconciling')await startup;
+        if(phase==='failed'||phase==='disposed')return {status:503,body:{ok:false,error:startupError()}};
+        return handler(req);
+      };
       const tick = () => phase === 'ready' ? scheduler.tick() : undefined;
       const runEvent = (handle: () => void | Promise<void>) => {
         const onError = () => ctx.logger.warn('工作流未能处理任务状态变化');
@@ -121,7 +133,8 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
         void tick();
       });
       ctx.events.on('settings.changed', (ev) => {
-        if (phase === 'ready' && (ev.scope === ctx.pluginId || ev.scope === 'stelaxis.provider-colab')) void scheduler.computeChanged(true);
+        if (phase === 'ready' && (ev.scope === ctx.pluginId || ev.scope === 'stelaxis.provider-colab'
+          || ctx.registry.listComputeProviders().some((p) => p.id === ev.scope))) void scheduler.computeChanged(true);
       });
       ctx.events.on('compute.changed', () => { if (phase === 'ready') void scheduler.computeChanged(); });
       ctx.events.on('dataset.changed', () => { void tick(); });
@@ -145,43 +158,36 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
           const item = await scheduler.enqueue({ ...parsed.data, relayCheckpoint: checkpoint });
           return { queueId: item.id };
         },
-        listQueue: async () => store.listSdkQueue(),
+        listQueue: async () => { if(phase==='reconciling')await startup; return store.listSdkQueue(); },
       });
 
-      ctx.registerRoute({ method: 'GET', path: '/state', handler: () => ({ body: scheduler.getSnapshot() }) });
-      ctx.registerRoute({
-        method: 'GET',
-        path: '/datasets',
-        handler: async () => ({ body: { ok: true, ...(await listAvailableDatasets(ctx)) } }),
-      });
-      ctx.registerRoute({
-        method: 'GET',
-        path: '/queue',
-        handler: () => {
-          const s = scheduler.getSnapshot();
-          return { body: { ok: true, items: s.items, counts: s.counts, paused: s.paused, pauseReason: s.pauseReason } };
-        },
-      });
+      registerQueueReads(ctx,scheduler,safeRead);
+      const gridBudget=()=>{
+        const value=readSettings(ctx).maxTotalCuBudget;
+        if(!Number.isFinite(value)||value<0)throw new Error('累计 CU 预算配置无效');
+        return Math.max(0,value-store.getState().totalSpentCu-store.heldCu());
+      };
       registerQueueMutation({
         method: 'POST',
         path: '/queue',
         handler: async (req) => {
-          const parsed = EnqueueJobInputSchema.safeParse(req.body ?? {});
+          const parsed = GuardedEnqueueJobSchema.safeParse(req.body ?? {});
           if (!parsed.success) return { status: 400, body: { ok: false, error: formatZodError(parsed.error.issues) } };
           const item = await scheduler.enqueue(parsed.data);
           return { body: { ok: true, queueId: item.id, item } };
         },
       });
       ctx.registerRoute({
-        method: 'POST',
-        path: '/grid-preview',
-        handler: (req) => {
-          const parsed = GridSweepRequestSchema.safeParse(req.body ?? {});
-          if (!parsed.success) return { status: 400, body: { ok: false, error: formatZodError(parsed.error.issues) } };
+        method: 'POST', path: '/grid-preview',
+        handler: async (req) => {
+          if (phase === 'reconciling') await startup;
+          if (phase === 'failed' || phase === 'disposed') return { status: 503, body: { ok: false, error: startupError() } };
           try {
-            return { body: { ok: true, preview: expandGridSweep(parsed.data, { maxTotalCuBudget: Math.max(0,readSettings(ctx).maxTotalCuBudget-store.getState().totalSpentCu-store.heldCu()) }) } };
+            const parsed = GuardedGridSweepSchema.safeParse(req.body ?? {});
+            if (!parsed.success) return { status: 400, body: { ok: false, error: formatZodError(parsed.error.issues) } };
+            return { body: { ok: true, preview: expandGridSweep(parsed.data, { maxTotalCuBudget: gridBudget() }) } };
           } catch (err) {
-            return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+            return { status: 400, body: { ok: false, error: err instanceof Error ? notifier.redactSensitiveText(err.message) : String(err) } };
           }
         },
       });
@@ -189,13 +195,13 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
         method: 'POST',
         path: '/grid-enqueue',
         handler: async (req) => {
-          const parsed = GridSweepRequestSchema.safeParse(req.body ?? {});
+          const parsed = GuardedGridSweepSchema.safeParse(req.body ?? {});
           if (!parsed.success) return { status: 400, body: { ok: false, error: formatZodError(parsed.error.issues) } };
           try {
-            let preview = expandGridSweep(parsed.data, { maxTotalCuBudget: Math.max(0,readSettings(ctx).maxTotalCuBudget-store.getState().totalSpentCu-store.heldCu()) });
+            let preview = expandGridSweep(parsed.data, { maxTotalCuBudget: gridBudget() });
             if (store.getBatch(preview.batchId)) {
               preview = expandGridSweep(parsed.data, {
-                maxTotalCuBudget: Math.max(0,readSettings(ctx).maxTotalCuBudget-store.getState().totalSpentCu-store.heldCu()),
+                maxTotalCuBudget: gridBudget(),
                 batchId: `${preview.batchId}-${crypto.randomBytes(3).toString('hex')}`,
               });
             }
@@ -207,19 +213,17 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
         },
       });
       registerQueueMutation({
-        method: 'POST',
-        path: '/pause',
+        method: 'POST', path: '/pause',
         handler: async (req) => {
-          const parsed = PauseQueueInputSchema.safeParse(req.body ?? {});
+          const parsed = GuardedPauseQueueSchema.safeParse(req.body ?? {});
           if (!parsed.success) return { status: 400, body: { ok: false, error: formatZodError(parsed.error.issues) } };
           return { body: { ok: true, state: await scheduler.pause(parsed.data.reason) } };
         },
       });
       registerQueueMutation({
-        method: 'POST',
-        path: '/resume',
+        method: 'POST', path: '/resume',
         handler: async (req) => {
-          const parsed = ResumeQueueInputSchema.safeParse(req.body ?? {});
+          const parsed = GuardedResumeQueueSchema.safeParse(req.body ?? {});
           if (!parsed.success) return { status: 400, body: { ok: false, error: formatZodError(parsed.error.issues) } };
           return { body: { ok: true, state: await scheduler.resume(parsed.data.resetCircuitBreaker===true) } };
         },
@@ -228,7 +232,7 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
         method: 'POST',
         path: '/queue/:id/cancel',
         handler: async (req) => {
-          const parsed = CancelQueueItemInputSchema.safeParse(req.body ?? {});
+          const parsed = GuardedCancelQueueItemSchema.safeParse(req.body ?? {});
           if (!parsed.success) return { status: 400, body: { ok: false, error: formatZodError(parsed.error.issues) } };
           const item = await scheduler.cancelItem(req.params.id || '', parsed.data.reason, {
             stopSession: parsed.data.stopSession,
@@ -242,6 +246,8 @@ export function createWorkflowPlugin(opts: WorkflowPluginOptions = {}): PluginSe
         method: 'POST',
         path: '/queue/:id/prioritize',
         handler: async (req) => {
+          const parsed = GuardedPrioritizeSchema.safeParse(req.body ?? {});
+          if (!parsed.success) return { status: 400, body: { ok: false, error: formatZodError(parsed.error.issues) } };
           const res = await scheduler.prioritizeItem(req.params.id || '');
           return res.ok ? { body: { ok: true, item: res.item } } : { status: res.status ?? 400, body: { ok: false, error: res.error } };
         },

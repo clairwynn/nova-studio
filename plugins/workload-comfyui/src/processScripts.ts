@@ -66,12 +66,7 @@ fi`;
 ${guard}
 cat <<'SH' > /content/_start_comfy.sh
 #!/usr/bin/env bash
-trap 'rm -f /content/comfy_secrets.env' EXIT
-if [ -f /content/comfy_secrets.env ]; then
-  chmod 600 /content/comfy_secrets.env
-  set -a; source /content/comfy_secrets.env; set +a
-  rm -f /content/comfy_secrets.env
-fi
+
 cd /content/ComfyUI
 if [ -x /content/.stelaxis/comfy-venv/bin/python3 ]; then export PATH=/content/.stelaxis/comfy-venv/bin:$PATH; fi
 export STELAXIS_MANAGED_COMFY=1

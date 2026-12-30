@@ -22,16 +22,16 @@ export function adapterRoot(run: RunRecord) {
   return folder.test(name) ? 'exports/' + name + '/' : '';
 }
 
-function metadata(file: VerifiedStagedFile | undefined, secrets: readonly (string | undefined)[]) {
+async function metadata(file: VerifiedStagedFile | undefined, secrets: readonly (string | undefined)[]) {
   if (!file || !adapterMetadata(file.relPath) || file.bytes > 4 * 1024 ** 2) throw new Error('导出配置缺失或过大');
-  const value = fs.readFileSync(file.stagingPath, 'utf8');
+  const value = await fs.promises.readFile(file.stagingPath, 'utf8');
   assertManifestNoSecrets(value, secrets);
   return record(JSON.parse(value));
 }
 
 const validKeys = new Set(['peft_type','bias','inference_mode','r','lora_alpha','lora_dropout','target_modules',
   'rank_pattern','alpha_pattern','use_rslora','use_dora']);
-function checkConfig(item: ReturnType<typeof metadata>) {
+function checkConfig(item: Awaited<ReturnType<typeof metadata>>) {
   if (item.peft_type !== 'LORA' || item.bias !== 'none' || item.inference_mode !== true ||
       item.use_rslora !== false || item.use_dora !== false || item.lora_dropout !== 0 ||
       !Number.isSafeInteger(item.r) || Number(item.r) <= 0 || item.r !== item.lora_alpha ||
@@ -42,13 +42,13 @@ function checkConfig(item: ReturnType<typeof metadata>) {
         Number.isSafeInteger(rank) && Number(rank) > 0)) throw new Error('PEFT 配置与导出格式不一致');
 }
 
-export function verifyAdapterSet(run: RunRecord, files: VerifiedStagedFile[], secrets: readonly (string | undefined)[]) {
+export async function verifyAdapterSet(run: RunRecord, files: VerifiedStagedFile[], secrets: readonly (string | undefined)[]) {
   const root = adapterRoot(run);
   if (root === undefined) return;
   if (!root) throw new Error('缺少终步导出目录');
   const items = new Map(files.filter(f => f.relPath.startsWith(root)).map(f => [f.relPath.slice(root.length), f]));
   const manifest = items.get('adapter_manifest.json');
-  const meta = metadata(manifest, secrets);
+  const meta = await metadata(manifest, secrets);
   if (!manifest || manifest.sha256 !== run.metrics.telemetry?.adapterManifestSha256 ||
       meta.step !== run.metrics.step || !Array.isArray(meta.components) || !meta.components.length ||
       Object.keys(meta).length !== 3 || new Set(meta.components).size !== meta.components.length ||
@@ -56,7 +56,7 @@ export function verifyAdapterSet(run: RunRecord, files: VerifiedStagedFile[], se
   const expected = ['pytorch_lora_weights.safetensors'];
   for (const role of meta.components) {
     expected.push(role + '/adapter_config.json', role + '/adapter_model.safetensors');
-    checkConfig(metadata(items.get(role + '/adapter_config.json'), secrets));
+    checkConfig(await metadata(items.get(role + '/adapter_config.json'), secrets));
   }
   const rows = record(meta.files);
   if (items.size !== expected.length + 1 || Object.keys(rows).length !== expected.length) throw new Error('导出文件集合不完整');

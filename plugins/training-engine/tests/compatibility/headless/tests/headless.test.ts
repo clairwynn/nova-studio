@@ -2066,7 +2066,55 @@ describe('0029 P09 regression: graceful stop script status markers and exit code
     expect(buildGracefulStopScriptText(BASE_RUN_CTX, 999)).toContain('seq 1 300');
   });
 
-  it('executes graceful stop script in real bash across not_running (exit 2), exited_gracefully (exit 0), and forced_kill (exit 124)', () => {
+  const spawnAsync = (
+    command: string,
+    args: readonly string[],
+    options: { timeout?: number } = {},
+  ): Promise<{ status: number | null; stdout: string; stderr: string }> =>
+    new Promise((resolve, reject) => {
+      const child = spawn(command, [...args], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      const out: Buffer[] = [];
+      const err: Buffer[] = [];
+      let settled = false;
+      const timer = options.timeout
+        ? setTimeout(() => {
+            if (settled) return;
+            if (process.platform === 'win32' && child.pid) {
+              const killer = spawn(
+                path.join(process.env.SystemRoot ?? 'C:/Windows', 'System32', 'taskkill.exe'),
+                ['/PID', String(child.pid), '/T', '/F'],
+                { stdio: 'ignore', windowsHide: true },
+              );
+              killer.once('error', () => child.kill());
+            } else {
+              child.kill('SIGKILL');
+            }
+          }, options.timeout)
+        : undefined;
+      child.stdout.on('data', (chunk: Buffer) => out.push(chunk));
+      child.stderr.on('data', (chunk: Buffer) => err.push(chunk));
+      child.once('error', (error) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        reject(error);
+      });
+      child.once('close', (code) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve({
+          status: code,
+          stdout: Buffer.concat(out).toString('utf8'),
+          stderr: Buffer.concat(err).toString('utf8'),
+        });
+      });
+    });
+
+  it('executes graceful stop script in real bash across not_running (exit 2), exited_gracefully (exit 0), and forced_kill (exit 124)', async () => {
     const bashExe = resolveBashExe();
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
     try {
@@ -2096,7 +2144,7 @@ describe('0029 P09 regression: graceful stop script status markers and exit code
         if (pidContent !== null) fs.writeFileSync(path.join(dir, 'train.pid'), pidContent, 'utf8');
         const stopFile = path.join(dir, 'stop.sh');
         fs.writeFileSync(stopFile, buildGracefulStopScriptText(ctx, 1), 'utf8');
-        const res = spawnSync(bashExe, [toSlash(stopFile)], { encoding: 'utf8', timeout: 10_000 });
+        const res = await spawnAsync(bashExe, [toSlash(stopFile)], { timeout: 10_000 });
         expect(res.status, label).toBe(2);
         expect(res.stdout, label).toContain('STELAXIS_GRACEFUL_STOP_STATUS=not_running');
         expect(fs.existsSync(path.join(dir, '.stelaxis_graceful_stop')), label).toBe(false);
@@ -2117,7 +2165,7 @@ describe('0029 P09 regression: graceful stop script status markers and exit code
           'wait "$DPID" 2>/dev/null || true',
           'exit "$RC"',
         ].join('\n');
-        const res = spawnSync(bashExe, ['-c', driver], { encoding: 'utf8', timeout: 15_000 });
+        const res = await spawnAsync(bashExe, ['-c', driver], { timeout: 15_000 });
         expect(res.status, res.stderr).toBe(0);
         expect(res.stdout).toContain('STELAXIS_GRACEFUL_STOP_STATUS=exited_gracefully');
         expect(fs.existsSync(path.join(dir, '.stelaxis_graceful_stop'))).toBe(false);
@@ -2139,7 +2187,7 @@ describe('0029 P09 regression: graceful stop script status markers and exit code
           'wait "$DPID" 2>/dev/null || true',
           'exit "$RC"',
         ].join('\n');
-        const res = spawnSync(bashExe, ['-c', driver], { encoding: 'utf8', timeout: 15_000 });
+        const res = await spawnAsync(bashExe, ['-c', driver], { timeout: 15_000 });
         expect(res.status, res.stderr).toBe(124);
         expect(res.stdout).toContain('STELAXIS_GRACEFUL_STOP_STATUS=forced_kill');
         expect(fs.existsSync(path.join(dir, '.stelaxis_graceful_stop'))).toBe(false);

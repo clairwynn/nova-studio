@@ -1,10 +1,11 @@
-import type { ComputeConfirmedRelease, ComputeSession } from '@stelaxis/plugin-sdk';
+import { computeSessionKey, type ComputeConfirmedRelease, type ComputeSession } from '@stelaxis/plugin-sdk';
 import type { CostGuardDeps } from './costGuard.js';
 import { evaluateSessionCostGuard } from './costEvaluation.js';
+import { recordPendingAllocation } from './pendingAllocStore.js';
 import { ComputeSessionChangedError, currentIdentity, withSessionChange } from './sessionChanges.js';
 import { protectsSession } from './sessionProtection.js';
-import { buildAccountStatePathExpr, buildColabResolveSnippet } from './wslHost.js';
-import { runWslScript, shellQuote } from './wslTransport.js';
+import { notifyProvisionObserver } from './provisionObserver.js';
+import { parseValidGpuTier } from './validators.js';
 
 export type StopTarget = Pick<ComputeSession, 'name' | 'endpoint' | 'accountId'> & Partial<ComputeSession>;
 export type StopReason = 'user' | 'cli' | 'cost_guard' | 'automatic';
@@ -54,7 +55,14 @@ export async function stopConfirmed(
       const matches = deps.ledger.listManaged().filter((rec) =>
         rec.endpoint === endpoint || (rec.accountId === accountId && (rec.name === name || rec.name === endpoint)));
       const match = matches[0];
-      return matches.length === 1 && match !== undefined && match.accountId === accountId &&
+      const hostHeld = reason === 'cost_guard' && Boolean(
+        deps.getSessionReleaseHold?.({ ...session, providerId: session.providerId || deps.providerId || 'stelaxis.provider-colab' }) ||
+        deps.getSessionLockOwner?.(computeSessionKey({
+          providerId: session.providerId || deps.providerId || 'stelaxis.provider-colab',
+          endpoint, id,
+        })),
+      );
+      return !hostHeld && matches.length === 1 && match !== undefined && match.accountId === accountId &&
         match.name === name && match.endpoint === endpoint && match.startedAtMs === Date.parse(startedAt) &&
         match.hardware === hardware.toUpperCase() && !protectsSession(match) &&
         (match.gpuName ?? match.hardware).trim().toUpperCase() === (gpuName ?? hardware).trim().toUpperCase() &&
@@ -88,7 +96,7 @@ export async function stopManaged(deps: CostGuardDeps, target: StopTarget, reaso
     expectedActiveAccountId: deps.accounts.getActiveAccountId() ?? undefined,
     deadlineMs: Date.now() + 30_000, signal: new AbortController().signal,
   }, reason);
-  await deps.closeTunnelsForSession(name);
+  await deps.closeTunnelsForSession(name, accountId);
 }
 
 /** Only the owning provision attempt may clean up its just-allocated, not-yet-managed VM. */
@@ -101,80 +109,70 @@ export async function stopFreshAllocation(deps: CostGuardDeps, target: StopTarge
 }
 
 export async function stopManually(deps: CostGuardDeps, target: StopTarget): Promise<void> {
-  const managed = deps.ledger.getManaged(target.endpoint || target.name, target.accountId);
-  await deps.closeTunnelsForSession(target.name);
-  if (managed?.name && managed.name !== target.name) {
-    await deps.closeTunnelsForSession(managed.name);
+  const accountId = target.accountId || deps.accounts.getActiveAccountId();
+  if (!accountId || !deps.accounts.listSaved().some(account => account.id === accountId)) {
+    throw new ComputeSessionChangedError();
   }
-
-  const accountId = target.accountId || managed?.accountId || deps.accounts.getActiveAccountId();
-  const inferredEndpoint = !target.endpoint && !managed?.endpoint && /^m-s-/i.test(target.name) ? target.name : undefined;
-  const endpoint = target.endpoint || managed?.endpoint || inferredEndpoint;
-  const activeId = deps.accounts.getActiveAccountId();
-  const cliSessionName = managed?.name || (!inferredEndpoint ? target.name : undefined);
-
-  let stopped = false;
-  // 1. Try `colab stop` when session belongs to active account and has a CLI name
-  if (accountId && accountId === activeId && cliSessionName) {
-    const stateExpr = buildAccountStatePathExpr(accountId);
-    const r = await deps.accounts.slotLock.acquireRead(() =>
-      runWslScript(
-        deps.getDistro(),
-        `${buildColabResolveSnippet(deps.getColabPath(), deps.getPythonPath(), deps.getProxyUrl?.())}
-STATE=${stateExpr}
-if [ -f "$STATE" ]; then "$STELAXIS_COLAB" --config "$STATE" stop -s ${shellQuote(cliSessionName)}; else "$STELAXIS_COLAB" stop -s ${shellQuote(cliSessionName)}; fi`,
-        { timeoutMs: 45_000 },
-      ),
-    );
-    if (r.ok) stopped = true;
+  const matches = deps.ledger.listManaged().filter(row => row.accountId === accountId &&
+    (row.name === target.name || row.endpoint === target.name || row.endpoint === target.endpoint));
+  if (matches.length > 1) throw new ComputeSessionChangedError();
+  const managed = matches[0];
+  if (managed && ((target.endpoint && managed.endpoint !== target.endpoint) ||
+      (target.name !== managed.name && target.name !== managed.endpoint) ||
+      (target.startedAt && Date.parse(target.startedAt) !== managed.startedAtMs))) {
+    throw new ComputeSessionChangedError();
   }
+  const endpoint = target.endpoint || managed?.endpoint || (/^m-s-/i.test(target.name) ? target.name : undefined);
+  if (!endpoint) throw new ComputeSessionChangedError();
 
-  // 2. Fallback / cross-account / unmanaged VM: direct `helper.unassign(accountId, endpoint)`
-  if (!stopped && accountId && endpoint) {
-    const u = await deps.accounts.callHelper('unassign', [accountId, endpoint], undefined, 30_000);
-    if (u.ok || u.error?.kind === 'session_gone') {
-      stopped = true;
-    } else {
-      throw new Error(u.error?.detail || `释放云端实例 ${endpoint} 失败`);
+  await withSessionChange(deps.ledger, endpoint, async () => {
+    // A CLI name can be rebound while a confirmation is displayed. Submit only the chosen account and endpoint.
+    const stopped = await deps.accounts.callHelper('unassign', [accountId, endpoint], undefined, 30_000);
+    if (!stopped.ok && stopped.error?.kind !== 'session_gone') {
+      throw new Error(stopped.error?.detail || '停卡结果未能核实');
     }
-  }
 
-  if (!stopped) {
-    throw new Error(`无法定位要停止的云端会话：${target.name}`);
-  }
-
-  // 3. Verify endpoint disappeared from assignments (with brief retry for eventual consistency)
-  if (accountId && endpoint) {
     let verifiedGone = false;
-    let lastVerifyErr = '';
+    let lastVerifyError = '';
     for (let attempt = 1; attempt <= 3; attempt++) {
-      const verify = await deps.accounts.callHelper<{
+      const result = await deps.accounts.callHelper<{
         accounts?: { id: string; ok: boolean; assignments?: { endpoint: string }[] }[];
       }>('assignments', [accountId], undefined, 25_000);
-      const rows = verify.data?.accounts;
-      const acc = Array.isArray(rows) && rows.length === 1 && rows[0]?.id === accountId ? rows[0] : null;
-      if (verify.ok !== true || acc?.ok !== true || !Array.isArray(acc.assignments) ||
-          acc.assignments.some((item) => !item || typeof item.endpoint !== 'string' || !item.endpoint.trim())) {
-        lastVerifyErr = verify.error?.detail || '无法获取 Google Colab 分配列表进行核验';
-      } else {
-        const stillPresent = (acc.assignments ?? []).some((a) => a.endpoint === endpoint);
-        if (!stillPresent) {
+      const rows = result.data?.accounts;
+      const owner = Array.isArray(rows) && rows.length === 1 && rows[0]?.id === accountId ? rows[0] : null;
+      if (result.ok && owner?.ok === true && Array.isArray(owner.assignments) &&
+          owner.assignments.every(item => item && typeof item.endpoint === 'string' && item.endpoint.trim())) {
+        if (!owner.assignments.some(item => item.endpoint === endpoint)) {
           verifiedGone = true;
           break;
         }
-        lastVerifyErr = `实例 ${endpoint} 仍在 Google Colab 活跃列表中`;
+        lastVerifyError = '实例仍在 Google Colab 活跃列表中';
+      } else {
+        lastVerifyError = result.error?.detail || '无法获取 Google Colab 分配列表进行核验';
       }
-      if (attempt < 3) {
-        await new Promise((r) => setTimeout(r, 1500));
-      }
+      if (attempt < 3) await new Promise<void>(resolve => setTimeout(resolve, 1500));
     }
     if (!verifiedGone) {
-      throw new Error(`停卡核验失败：${lastVerifyErr}`);
+      const detail = '停卡核验失败：' + lastVerifyError;
+      if (managed) deps.ledger.patchManaged(endpoint, { guardStopError: detail }, accountId);
+      const hw = managed?.hardware ?? parseValidGpuTier(target.hardware);
+      if (hw) {
+        recordPendingAllocation(deps.ledger, {
+          accountId, sessionName: managed?.name || endpoint, hardware: hw,
+          endpoint, reason: 'unknown_outcome', detail,
+        });
+      }
+      throw new Error(detail);
     }
-  }
 
-  if (accountId && endpoint) {
-    deps.onEndpointStopped?.(accountId, endpoint);
-  }
-  deps.ledger.markEnded(endpoint || target.name, 'user', accountId || undefined);
+    deps.ledger.markEnded(endpoint, 'user', accountId);
+    notifyProvisionObserver(deps.onEndpointStopped, accountId, endpoint);
+    const names = new Set([target.name, managed?.name].filter((name): name is string => Boolean(name)));
+    for (const name of names) {
+      try { await deps.closeTunnelsForSession(name, accountId); }
+      catch {
+        notifyProvisionObserver(() => deps.onNotify('warning', '本地转发未关闭', '所选云端会话已结束，可重试关闭对应本地转发。'));
+      }
+    }
+  });
 }

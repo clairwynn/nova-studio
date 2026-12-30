@@ -1,7 +1,7 @@
 import type { ComputeAccount, ComputeSession } from '@stelaxis/plugin-sdk';
 import type { AccountStore } from './accountStore.js';
 import type { ColabLedgerStore } from './ledger.js';
-import { applyUsageResponse, usageAt } from './usageBalances.js';
+import { applyUsageResponse, readUsageWithRetry, usageAt } from './usageBalances.js';
 import { SessionUsage } from './sessionUsage.js';
 import { normalizeHardwareName, type AccountUsageSnapshot, type RemoteAssignment } from './usageMath.js';
 export * from './usageMath.js';
@@ -107,7 +107,7 @@ export class UsageTracker {
     const ids = saved.map((a) => a.id);
     const queryStartMs = Date.now();
     const [usageRes, assignRes, cliSessRes] = await Promise.all([
-      this.accounts.callHelper<unknown>('usage', ids, undefined, 30_000).catch(() => undefined),
+      readUsageWithRetry(() => this.accounts.callHelper<unknown>('usage', ids, undefined, 20_000)),
       this.accounts.callHelper<{
         accounts?: {
           id: string;

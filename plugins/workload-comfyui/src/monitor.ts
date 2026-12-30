@@ -9,12 +9,12 @@ export {sameSession,protectedSession,checkedForward} from './sessionIdentity.js'
 
 export const delays=[1000,2000,5000,10000];
 const wsDelays=[1000,2000,5000,15000,30000];
-type State={connected:boolean;attempts:number;vram:number|null;available:number|null;
+type State={connected:boolean;attempts:number;vram:number|null;vramTotal:number|null;available:number|null;
   spend:number|null;lastError?:string;lost:boolean;port:number};
 type Options={probeLocal?:(port:number)=>Promise<boolean>;isPortOccupied?:PortOccupiedChecker;
   noBackground?:boolean;onLost:()=>void;};
 export function monitor(ctx:PluginContext,runId:string,io:Channel,port:number,backup:Backups,opts:Options){
-  const state:State={connected:true,port,attempts:0,vram:null,available:null,spend:null,lost:false};
+  const state:State={connected:true,port,attempts:0,vram:null,vramTotal:null,available:null,spend:null,lost:false};
   const {provider,session,signal}=io;
   const probe=opts.probeLocal??defaultProbeComfyLocal,occupied=opts.isPortOccupied??isLocalPortOccupied;
   let timer:ReturnType<typeof setTimeout>|undefined,socket:WebSocket|undefined;
@@ -121,9 +121,9 @@ export function monitor(ctx:PluginContext,runId:string,io:Channel,port:number,ba
       try{
         const info=await readRemote(io);
         if(!live())return;
-        state.available=info.available;state.vram=info.vram;
+        state.available=info.available;state.vram=info.vram;state.vramTotal=info.vramTotal??null;
         ctx.events.emit({type:'comfyui.disk',runId,available:info.available,level:level(info.available)});
-      }catch{state.available=null;state.vram=null;state.lastError='云端磁盘状态待核实';}
+      }catch{state.available=null;state.vram=null;state.vramTotal=null;state.lastError='云端磁盘状态待核实';}
       if(!opts.noBackground)scan();
     }catch{
       if(!live())return;

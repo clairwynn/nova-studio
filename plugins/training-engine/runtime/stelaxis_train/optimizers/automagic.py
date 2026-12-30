@@ -4,6 +4,8 @@ from __future__ import annotations
 import math
 import torch
 
+from .native import _load_fp32_slots
+
 
 class Automagic(torch.optim.Optimizer):
     def __init__(self, params, lr=1e-4, weight_decay=0., min_lr=1e-7, max_lr=1e-3,
@@ -22,7 +24,9 @@ class Automagic(torch.optim.Optimizer):
     @staticmethod
     def _normalize(grad, state, group):
         count = state["step"]
-        mix = count ** group["decay_rate"] if group["beta2"] is None else 1 - group["beta2"]
+        beta = group["beta2"]
+        mix = count ** group["decay_rate"] if beta is None else 1 - beta
+        correction = 1. if beta is None else 1 - beta ** count
         power = grad.square().add_(group["eps"])
 
         def smooth(name, sample):
@@ -31,14 +35,19 @@ class Automagic(torch.optim.Optimizer):
             return state[name].lerp_(sample, mix)
 
         if grad.ndim < 2:
-            update = grad * smooth("power", power).rsqrt()
+            update = grad * (smooth("power", power) / correction).rsqrt()
         else:
             rows = smooth("rows", power.mean(dim=-1))
             columns = smooth("columns", power.mean(dim=-2))
             row_scale = (rows.mean(dim=-1, keepdim=True) / rows).sqrt()
-            update = grad * row_scale.unsqueeze(-1) * columns.rsqrt().unsqueeze(-2)
+            update = grad * row_scale.unsqueeze(-1) * (columns / correction).rsqrt().unsqueeze(-2)
         rms = update.square().mean().sqrt()
         return update / (rms / group["clip_threshold"]).clamp_min(1.)
+
+    def load_state_dict(self, checkpoint):
+        return _load_fp32_slots(self, super().load_state_dict, checkpoint, {
+            "rates", "signs", "power", "rows", "columns",
+        })
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -48,6 +57,8 @@ class Automagic(torch.optim.Optimizer):
                 result = closure()
         for group in self.param_groups:
             lr = group["lr"]
+            if not math.isfinite(lr) or lr < 0:
+                raise ValueError("invalid Automagic learning rate")
             for tensor in group["params"]:
                 if tensor.grad is None or tensor.numel() == 0:
                     continue
@@ -57,15 +68,25 @@ class Automagic(torch.optim.Optimizer):
                 state["step"] = state.get("step", 0) + 1
                 delta = self._normalize(tensor.grad.float(), state, group)
                 signs = delta.sign()
-                if "rates" in state:
-                    # Follow both scheduled and interactive group changes without resetting the learned differences.
-                    rates = state["rates"] + (lr - state["base"])
-                    rates.add_(signs * state["signs"], alpha=group["lr_bump"])
+                if lr == 0:
+                    state["signs"] = signs
+                    continue
+                previous = state.get("base", 0.)
+                reference = state.get("lr_reference", previous if previous > 0 else lr)
+                nominal = group.get("initial_lr")
+                if nominal is not None:
+                    if not math.isfinite(nominal) or nominal < 0:
+                        raise ValueError("invalid Automagic nominal learning rate")
+                    if nominal > 0:
+                        reference = nominal
+                scale = lr / reference
+                if "rates" in state and previous > 0:
+                    rates = state["rates"] * (lr / previous)
+                    rates.add_(signs * state["signs"], alpha=group["lr_bump"] * scale)
                 else:
                     rates = torch.full_like(delta, lr)
-                rates.clamp_(group["min_lr"], group["max_lr"])
-                state.update(rates=rates, signs=signs, base=lr)
-                if lr > 0:
-                    tensor.mul_(1 - group["weight_decay"] * lr)
-                    tensor.add_((delta * rates).to(tensor.dtype), alpha=-1.)
+                rates.clamp_(group["min_lr"] * scale, group["max_lr"] * scale)
+                state.update(rates=rates, signs=signs, base=lr, lr_reference=reference)
+                tensor.mul_(1 - group["weight_decay"] * lr)
+                tensor.add_((delta * rates).to(tensor.dtype), alpha=-1.)
         return result

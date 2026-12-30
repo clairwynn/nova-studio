@@ -2,7 +2,19 @@ import React, { useEffect, useRef, useState } from 'react';
 import { engine, failure, obj, post, studio, value, workflowId, type Data, type Form } from './state.js';
 import { requestFor, targetFor, type Check, type Intent, type Preview, type Validation } from './request.js';
 import { hardwareIssue, type DeviceState } from './HardwareStep.js';
+import { tierVram } from './VramBudgetBar.js';
 import type { RunRecord } from '@stelaxis/plugin-sdk';
+
+export function scriptEntryIssue(cfg:Data){
+  if(cfg.mode!=='script')return '';
+  const s=obj(cfg.scriptMode), env=obj(s.env), cmd=value(s.launchCommand);
+  if(!['diffusers-entrypoint','kohya-entrypoint'].includes(value(s.templateId)))return '';
+  const missing=[
+    /\$(?:\{)?TRAIN_ENTRYPOINT\b/.test(cmd)&&!value(env.TRAIN_ENTRYPOINT).trim()?'TRAIN_ENTRYPOINT':'',
+    /\$(?:\{)?BASE_MODEL\b/.test(cmd)&&!value(env.BASE_MODEL).trim()?'BASE_MODEL':'',
+  ].filter(Boolean);
+  return missing.length?'请在自定义脚本页填写 '+missing.join(' 和 '):'';
+}
 
 interface Result {
   key:string;
@@ -28,9 +40,13 @@ export function usePreflight(form:Form, device:DeviceState, enabled:boolean, pau
   const [error,report]=useState('');
   const active=useRef(false);
   const sameRequest=useRef<{key:string;id:string}|undefined>(undefined);
+  const session=device.info?.sessions.find(s=>s.id===sheet.settings.reuseSession);
+  const availableVramGb=session?.vram?session.vram/1024:tierVram[sheet.settings.hardware];
+  const datasetStatus=Object.fromEntries(catalog.albums.filter(a=>a.provider===sheet.settings.datasetProviderId).map(a=>
+    [a.id,{exists:!a.broken,validFiles:form.mode==='script'?a.images+a.videos:a.images}]));
   const hwIssue=hardwareIssue(form,device);
   const params=requestFor(form,device,sheet.config,pausedRunId);
-  const key=JSON.stringify([params,revision,allowed,device.info?.usable,device.info?.stale,catalog.engine]);
+  const key=JSON.stringify([params,revision,allowed,device.info?.usable,device.info?.stale,hwIssue,availableVramGb,datasetStatus,catalog.engine]);
   const usable=result?.key===key?result:undefined;
   useEffect(()=>{
     if(!enabled) {set(undefined);ask(undefined);report('');return;}
@@ -41,7 +57,8 @@ export function usePreflight(form:Form, device:DeviceState, enabled:boolean, pau
       let validation:Validation|undefined, request:Data|undefined;
       try{
         validation=await call<Validation>(engine+'/validate',{config:sheet.config,context:{
-          hardware:sheet.settings.hardware,relayEnabled:sheet.settings.autoRelayOnDisconnect,
+          hardware:sheet.settings.hardware,availableVramGb,datasetStatus,pauseEnabled:form.mode==='engine',
+          relayEnabled:sheet.settings.autoRelayOnDisconnect,
         }});
         if(signal.aborted)return;
         if(!validation.ok||!validation.config){
@@ -59,13 +76,8 @@ export function usePreflight(form:Form, device:DeviceState, enabled:boolean, pau
         if(review?.required&&review.sha256!==allowed){
           set({key,validation,review:true,error:'请核对本次任务的可执行内容'});return;
         }
-        if(cfg.mode==='script'){
-          const s=obj(cfg.scriptMode), env=obj(s.env);
-          if(['diffusers-entrypoint','kohya-entrypoint'].includes(value(s.templateId))&&
-            (!value(env.TRAIN_ENTRYPOINT).trim()||!value(env.BASE_MODEL).trim())){
-            set({key,validation,error:'请在自定义脚本页填写 TRAIN_ENTRYPOINT 和 BASE_MODEL'});return;
-          }
-        }
+        const scriptProblem=scriptEntryIssue(cfg);
+        if(scriptProblem){set({key,validation,error:scriptProblem});return;}
         request=requestFor(form,device,cfg,pausedRunId);
         if(device.busy&&!device.info)return;
         if(hwIssue){set({key,validation,error:hwIssue});return;}

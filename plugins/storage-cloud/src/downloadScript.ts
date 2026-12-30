@@ -181,6 +181,7 @@ export function buildRemoteDownloadScript(params: {
   remoteCacheEnabled?: boolean;
   remoteCacheDir?: string;
   remoteCacheWriteBack?: boolean;
+  forceRefresh?:boolean;
 }): RemoteDownloadScriptResult {
   const taskId = SAFE_TASK_ID_RE.test(params.taskId)
     ? params.taskId
@@ -222,6 +223,7 @@ export function buildRemoteDownloadScript(params: {
     const cacheDisplayName = deriveCacheDisplayName(normCache);
     return {
       role: plan.asset.role,
+      targetSubdir:plan.asset.targetSubdir,forceRefresh:params.forceRefresh===true,
       sourceType: plan.sourceType,
       downloadMode: plan.downloadMode,
       authKind: plan.authKind,
@@ -263,7 +265,7 @@ export function buildRemoteDownloadScript(params: {
     'umask 077',
     'if [ -f "$SECRET_FILE" ]; then chmod 0600 "$SECRET_FILE"; fi',
     `mkdir -p ${shellSingleQuote(targetDir)}`,
-    `STELAXIS_DL_TASK_ID=${shellSingleQuote(taskId)} STELAXIS_DL_TASKS_B64=${shellSingleQuote(tasksB64)} STELAXIS_DL_CONCURRENCY=${concurrency} STELAXIS_MAX_MBPS=${limit} STELAXIS_DL_SECRET_FILE="$SECRET_FILE" STELAXIS_DL_ARIA_CONF="$ARIA_CONF" ${cacheEnv} python3 - <<'__STELAXIS_PY_EOF__'`,
+    `STELAXIS_DL_TASK_ID=${shellSingleQuote(taskId)} STELAXIS_DL_TASKS_B64=${shellSingleQuote(tasksB64)} STELAXIS_DL_PARTS_ROOT='/content/.stelaxis/parts' STELAXIS_DL_CONCURRENCY=${concurrency} STELAXIS_MAX_MBPS=${limit} STELAXIS_DL_SECRET_FILE="$SECRET_FILE" STELAXIS_DL_ARIA_CONF="$ARIA_CONF" ${cacheEnv} python3 - <<'__STELAXIS_PY_EOF__'`,
     ...PYTHON_DOWNLOADER_LINES,
     '__STELAXIS_PY_EOF__',
   ];

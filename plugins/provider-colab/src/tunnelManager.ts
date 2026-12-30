@@ -1,3 +1,4 @@
+import { notifyProvisionObserver } from './provisionObserver.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import type { PortForwardInfo } from '@stelaxis/plugin-sdk';
@@ -266,7 +267,7 @@ export class ColabTunnelManager {
       entry.child = null;
     }
     this.tunnels.delete(localPort);
-    this.deps.onChange();
+    notifyProvisionObserver(() => this.deps.onChange());
     // Wait briefly for WSL's background ssh process (FD-3 monitor) to release the local port
     const releaseDeadline = Date.now() + 1_500;
     while (Date.now() < releaseDeadline) {
@@ -275,11 +276,11 @@ export class ColabTunnelManager {
     }
   }
 
-  async closeForSession(sessionName: string): Promise<void> {
-    const ports = Array.from(this.tunnels.values())
-      .filter((t) => t.info.sessionName === sessionName)
-      .map((t) => t.info.localPort);
-    for (const p of ports) await this.close(p);
+  async closeForSession(sessionName: string, accountId: string): Promise<void> {
+    const matched = [...this.tunnels.values()].filter(t => t.info.sessionName === sessionName && t.info.accountId === accountId);
+    for (const tunnel of matched) {
+      if (this.tunnels.get(tunnel.info.localPort) === tunnel) await this.close(tunnel.info.localPort);
+    }
   }
 
   async closeAll(): Promise<void> {

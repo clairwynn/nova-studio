@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { z } from 'zod';
 import { VALID_GPU_TIERS, type GpuTier, type LossHistoryPoint, type ModelProfile, type PluginContext, type RunRecord, type RunStatus } from '@stelaxis/plugin-sdk';
-import { classifyArtifactPath, INTERNAL_RESUME_FINGERPRINT_KEY, isExcludedArtifactDirName, isUnchangedResumeInput, parseWeightStep, resolveResumeInputFingerprint, type WeightFingerprint } from './artifactPolicy.js';
+import { classifyArtifactFile, INTERNAL_RESUME_FINGERPRINT_KEY, isExcludedArtifactDirName, isUnchangedResumeInputFile, parseWeightStep, resolveResumeInputFingerprint, type WeightFingerprint } from './artifactPolicy.js';
 import { verifySyncedCheckpointFile, type SyncedCheckpointRecord } from './checkpointSync.js';
 import { resolveEngineProfile } from './datasetHealth.js';
 import type { RunDeliveryState } from './delivery.js';
@@ -81,9 +82,11 @@ function extractDeliveryState(run: RunRecord): RunDeliveryState | null {
   return isPlainRecord(ds) && typeof ds.deliveryVerified === 'boolean' && typeof ds.archivedAllRequiredTargets === 'boolean' ? (ds as unknown as RunDeliveryState) : null;
 }
 
-function resolveVerifiedSyncedCheckpoint(
+const ResumeRunBodySchema = z.object({ mode: z.enum(['resume', 'reproduce']).optional() }).passthrough().nullish();
+
+async function resolveVerifiedSyncedCheckpoint(
   run: RunRecord, targetDir: string, resumeFp: WeightFingerprint | null,
-): { record: SyncedCheckpointRecord | null; info: LocalCheckpointInfo | null; corrupt: boolean; ownedDir: string } {
+): Promise<{ record: SyncedCheckpointRecord | null; info: LocalCheckpointInfo | null; corrupt: boolean; ownedDir: string }> {
   const raw = (run.metrics as TrainerRunMetrics | undefined)?.lastSyncedCheckpoint;
   if (!isPlainRecord(raw)) return { record: null, info: null, corrupt: false, ownedDir: '' };
   const rawPath = typeof raw.localPath === 'string' ? raw.localPath.trim() : '';
@@ -95,60 +98,60 @@ function resolveVerifiedSyncedCheckpoint(
   }
   if (!ownedDir) return { record: null, info: null, corrupt: false, ownedDir: '' };
   const rec = raw as unknown as SyncedCheckpointRecord;
-  const ver = verifySyncedCheckpointFile(rec, { resumeInputFingerprint: resumeFp, containedInDir: ownedDir });
+  const ver = await verifySyncedCheckpointFile(rec, { resumeInputFingerprint: resumeFp, containedInDir: ownedDir });
   if (!ver.ok) return { record: null, info: null, corrupt: ver.code === 'invalid_artifact' || ver.code === 'sha256_mismatch' || ver.code === 'size_mismatch' || ver.code === 'empty', ownedDir };
   let mtimeMs = typeof rec.syncedAt === 'number' && Number.isFinite(rec.syncedAt) ? rec.syncedAt : Date.now();
-  try { mtimeMs = fs.lstatSync(ver.realPath).mtimeMs; } catch { /* fallback */ }
+  try { mtimeMs = (await fs.promises.lstat(ver.realPath)).mtimeMs; } catch { /* fallback */ }
   const record: SyncedCheckpointRecord = { ...rec, localPath: ver.realPath, fileName: ver.fileName, sha256: ver.sha256, bytes: ver.bytes, verified: true };
   return { record, info: { path: ver.realPath, fileName: ver.fileName, sizeBytes: ver.bytes, mtimeMs, step: record.step, sha256: ver.sha256, verified: true }, corrupt: false, ownedDir };
 }
 
-function walkCheckpoints(
+async function walkCheckpoints(
   rootReal: string, dir: string, relPrefix: string, depth: number, visited: Set<string>,
   resumeFp: WeightFingerprint | null, out: LocalCheckpointInfo[], stats: { filtered: number; corrupt: number },
-): void {
+): Promise<void> {
   if (depth > MAX_SCAN_DEPTH) return;
   let entries: fs.Dirent[];
-  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return; }
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
     let lst: fs.Stats, realTarget: string;
-    try { lst = fs.lstatSync(full); if (lst.isSymbolicLink()) continue; realTarget = fs.realpathSync(full); } catch { continue; }
+    try { lst = await fs.promises.lstat(full); if (lst.isSymbolicLink()) continue; realTarget = await fs.promises.realpath(full); } catch { continue; }
     if (!isInsideRoot(rootReal, realTarget)) continue;
     const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
     if (lst.isDirectory()) {
       if (isExcludedArtifactDirName(entry.name)) { stats.filtered += 1; continue; }
       const key = normCase(realTarget);
-      if (!visited.has(key)) { visited.add(key); walkCheckpoints(rootReal, full, rel, depth + 1, visited, resumeFp, out, stats); }
+      if (!visited.has(key)) { visited.add(key); await walkCheckpoints(rootReal, full, rel, depth + 1, visited, resumeFp, out, stats); }
       continue;
     }
     if (!lst.isFile() || lst.size <= 0) continue;
-    const cls = classifyArtifactPath(rel, { fullPath: full });
+    const cls = await classifyArtifactFile(rel, { fullPath: full });
     if (!cls.ok) { if (cls.kind === 'corrupt_safetensors' || cls.kind === 'corrupt_archive') stats.corrupt += 1; else if (cls.kind !== 'non_model_ext' && cls.kind !== 'invalid_path') stats.filtered += 1; continue; }
-    if (isUnchangedResumeInput({ fullPath: full, size: lst.size }, resumeFp)) { stats.filtered += 1; continue; }
+    if (await isUnchangedResumeInputFile({ fullPath: full, size: lst.size }, resumeFp)) { stats.filtered += 1; continue; }
     const step = parseCheckpointStep(entry.name);
     out.push({ path: full, fileName: entry.name, sizeBytes: lst.size, mtimeMs: lst.mtimeMs, ...(step !== undefined ? { step } : {}) });
   }
 }
 
-export function scanRunLocalArtifacts(run: RunRecord, _localOutputRoot?: string): {
+export async function scanRunLocalArtifacts(run: RunRecord, _localOutputRoot?: string): Promise<{
   localOutputPath: string | null; localOutputExists: boolean; latestCheckpoint: LocalCheckpointInfo | null;
   lastSyncedCheckpoint?: SyncedCheckpointRecord | null; filteredNonDeliverableCount?: number; filteredCorruptCount?: number;
-} {
+}> {
   const recM = typeof run.metrics?.localOutputPath === 'string' ? run.metrics.localOutputPath.trim() : '';
   const recC = typeof run.config?.localOutputDir === 'string' ? run.config.localOutputDir.trim() : '';
   const fromMetrics = recM && !recM.includes('\0') ? path.resolve(recM) : '';
   const fromConfig = !fromMetrics && recC && !recC.includes('\0') && pathHasRunId(recC, run.id) ? path.resolve(recC) : '';
-  const resumeFp = resolveResumeInputFingerprint(run);
-  const synced = resolveVerifiedSyncedCheckpoint(run, fromMetrics || fromConfig, resumeFp);
+  const resumeFp = await resolveResumeInputFingerprint(run);
+  const synced = await resolveVerifiedSyncedCheckpoint(run, fromMetrics || fromConfig, resumeFp);
   const targetDir = fromMetrics || fromConfig || synced.ownedDir;
   if (!targetDir) return { localOutputPath: null, localOutputExists: false, latestCheckpoint: null, lastSyncedCheckpoint: null };
 
   const [found, stats] = [[] as LocalCheckpointInfo[], { filtered: 0, corrupt: synced.corrupt ? 1 : 0 }];
   let exists = false;
   try {
-    const lst = fs.lstatSync(targetDir);
-    if (!lst.isSymbolicLink() && lst.isDirectory()) { const rr = fs.realpathSync(targetDir); exists = true; walkCheckpoints(rr, targetDir, '', 0, new Set<string>([normCase(rr)]), resumeFp, found, stats); }
+    const lst = await fs.promises.lstat(targetDir);
+    if (!lst.isSymbolicLink() && lst.isDirectory()) { const rr = await fs.promises.realpath(targetDir); exists = true; await walkCheckpoints(rr, targetDir, '', 0, new Set<string>([normCase(rr)]), resumeFp, found, stats); }
   } catch { /* absent */ }
   const diskBest = pickLatestCheckpoint(found);
   const preferDisk = Boolean(synced.info && diskBest && run.status === 'completed' && diskBest.step !== undefined && synced.info.step !== undefined && diskBest.step > synced.info.step);
@@ -225,8 +228,8 @@ export function registerHistoryRoutes(ctx: PluginContext, getLocalOutputRoot: ()
     const eng = ctx.registry?.getTrainingEngine(engineId), prof = eng ? (await resolveEngineProfile(eng, profileId))?.profile ?? null : null;
     cache?.set(key, prof); return prof;
   };
-  const evaluateResume = (run: RunRecord, allRuns: readonly RunRecord[], outputRoot: string, supportsResume: boolean, forResumeRoute: boolean) => {
-    const artifacts = scanRunLocalArtifacts(run, outputRoot);
+  const evaluateResume = async (run: RunRecord, allRuns: readonly RunRecord[], outputRoot: string, supportsResume: boolean, forResumeRoute: boolean) => {
+    const artifacts = await scanRunLocalArtifacts(run, outputRoot);
     const sharedConflict = artifacts.localOutputPath !== null && hasSharedDirectoryConflict(run, artifacts.localOutputPath, allRuns);
     const [latestCheckpoint, lastSyncedCheckpoint] = sharedConflict ? [null, null] : [artifacts.latestCheckpoint, artifacts.lastSyncedCheckpoint ?? null];
     const [canResume, hasCorrupt] = [supportsResume && !sharedConflict && latestCheckpoint !== null, (artifacts.filteredCorruptCount ?? 0) > 0];
@@ -252,7 +255,7 @@ export function registerHistoryRoutes(ctx: PluginContext, getLocalOutputRoot: ()
         const supportsGracefulStop = Boolean(engine && typeof engine.buildGracefulStopScript === 'function');
         const supportsMidSampling = Boolean(engine && typeof engine.buildOnDemandSampleScript === 'function' && profile?.capabilities.supportsMidSampling !== false && run.config?.supportsMidSampling !== false);
         const supportsResume = Boolean((profile ? profile.capabilities.supportsResume !== false : true) && run.config?.supportsResume !== false);
-        const { artifacts, latestCheckpoint, lastSyncedCheckpoint, canResume, reason } = evaluateResume(run, allTrainRuns, outputRoot, supportsResume, false);
+        const { artifacts, latestCheckpoint, lastSyncedCheckpoint, canResume, reason } = await evaluateResume(run, allTrainRuns, outputRoot, supportsResume, false);
         runs.push({
           run, id: run.id, title: run.title, status: run.status, engineId: run.engineId ?? null, profileId: getRunProfileId(run) || null,
           startedAt: run.startedAt, updatedAt: run.updatedAt, finishedAt: run.finishedAt,
@@ -269,13 +272,16 @@ export function registerHistoryRoutes(ctx: PluginContext, getLocalOutputRoot: ()
     handler: async (req) => {
       const found = lookupRun(req.params.id);
       if (!found.ok) return found.err;
-      if (req.body !== undefined && req.body !== null && !isPlainRecord(req.body)) return { status: 400, body: { ok: false, error: '请求体必须为 JSON 对象' } };
-      const mode = isPlainRecord(req.body) && req.body.mode !== undefined ? req.body.mode : 'resume';
-      if (mode !== 'resume' && mode !== 'reproduce') return { status: 400, body: { ok: false, error: 'mode 仅支持 resume 或 reproduce' } };
+      const parsedBody = ResumeRunBodySchema.safeParse(req.body);
+      if (!parsedBody.success) {
+        const isMode = parsedBody.error.issues[0]?.path[0] === 'mode';
+        return { status: 400, body: { ok: false, error: isMode ? 'mode 仅支持 resume 或 reproduce' : '请求体必须为 JSON 对象' } };
+      }
+      const mode = parsedBody.data?.mode ?? 'resume';
       const { run } = found;
       if (mode === 'reproduce') return { body: { ok: true, mode: 'reproduce', runId: run.id, wizardPatch: buildWizardPatchFromRunConfig(run, { mode: 'reproduce' }) } };
       const profile = await resolveProfile(run), supportsResume = Boolean((profile ? profile.capabilities.supportsResume !== false : true) && run.config?.supportsResume !== false);
-      const { latestCheckpoint, lastSyncedCheckpoint, canResume, reason } = evaluateResume(run, listAllTrainRuns(), getLocalOutputRoot(), supportsResume, true);
+      const { latestCheckpoint, lastSyncedCheckpoint, canResume, reason } = await evaluateResume(run, listAllTrainRuns(), getLocalOutputRoot(), supportsResume, true);
       if (!canResume || !latestCheckpoint) return { status: 400, body: { ok: false, error: reason || NO_VALID_WEIGHT_RESUME_REASON } };
       return { body: { ok: true, mode: 'resume', runId: run.id, checkpoint: latestCheckpoint, ...(lastSyncedCheckpoint ? { lastSyncedCheckpoint } : {}), resumeCheckpointPath: latestCheckpoint.path, wizardPatch: buildWizardPatchFromRunConfig(run, { mode: 'resume', resumeCheckpointPath: latestCheckpoint.path }) } };
     },

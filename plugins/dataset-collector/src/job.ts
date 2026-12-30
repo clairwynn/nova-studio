@@ -51,16 +51,20 @@ export function collector(ctx:PluginContext,source=network()){
           const stem='danbooru_'+item.id;
           if(seen.has(item.id)||known.has(stem)){task.duplicates++;continue;}
           seen.add(item.id);
-          let phase:'远端下载'|'本机校验'|'本机写入'='远端下载';
+          let phase:'远端下载'|'本机校验'|'本机写入'='远端下载',localFile='';
           try{
             const bytes=await source.image(item,signal);
             const sha=digest(bytes);
             phase='本机校验';
-            for(const candidate of sizes.get(bytes.length)??[]){
+            const candidates=sizes.get(bytes.length)??[];
+            while(candidates.length){
+              const candidate=candidates.shift()!;
+              localFile=candidate.filename;
               signal.throwIfAborted();
               hashes.add(digest((await album.readMedia(id,candidate.filename,candidate.revision)).bytes));
             }
             sizes.delete(bytes.length);
+            localFile='';
             if(hashes.has(sha)){task.duplicates++;continue;}
             if(ctx.registry.getDatasetProvider()!==album)throw new Error('数据集插件已更换');
             const tags=[...new Set(item.tag_string.trim().split(/\s+/).filter(Boolean))];
@@ -75,7 +79,7 @@ export function collector(ctx:PluginContext,source=network()){
           }catch(e){
             signal.throwIfAborted();
             if(e instanceof Throttled||ctx.registry.getDatasetProvider()!==album)throw e;
-            task.errors.push(phase+' · #'+item.id+' · '+describe(e));
+            task.errors.push(phase+' · '+(localFile||'#'+item.id)+' · '+describe(e));
             if(task.errors.length>=25)throw new Error('失败条目过多，已暂停');
           }
           progress(task);

@@ -50,8 +50,8 @@ import {
   SMOKE_SLOW_WARNING_MULTIPLIER,
   smokeResultToCheckItem,
 } from '../src/smokeTest.js';
-import { isVerifiedSmokePass } from '../src/ui/PreflightDownloadBanner.js';
-import { resolveDefaultEnableSmokeTest } from '../src/ui/wizardModels.js';
+import { isVerifiedSmokePass } from './compatibility-ui/PreflightDownloadBanner.js';
+import { resolveDefaultEnableSmokeTest } from './compatibility-ui/wizardModels.js';
 import trainerPlugin, { evaluateTrainingEstimate } from '../src/server.js';
 
 const TMP_PREFIX = 'stelaxis-p14-smoke-test-';
@@ -2041,11 +2041,44 @@ describe('0033 adversarial unit matrix: verifiable __STELAXIS_SMOKE_RESULT__ rec
       makeValidRec({ isolatedOutputDir: '../output' }),
       makeValidRec({ isolatedOutputDir: driveOutputDir }),
       makeValidRec({ isolatedOutputDir: `${driveOutputDir}/smoke_sub` }),
+      makeValidRec({ isolatedOutputDir: '/content/drive' }),
+      makeValidRec({ isolatedOutputDir: `/content/drive/MyDrive/stelaxis/output/job__${baseRunId}/sub` }),
+      makeValidRec({ isolatedOutputDir: `/content/Drive/MyDrive/Stelaxis/output/job__${baseRunId}/sub` }),
+      makeValidRec({ isolatedOutputDir: `/content/runs/${baseRunId}/../../drive/MyDrive/other` }),
+      makeValidRec({ isolatedOutputDir: '/content' }),
     ]) {
       const r = verify(formatSmokeRecordLine(badIso));
       expect(r.ok).toBe(false);
       if (!r.ok) expect(r.code).toBe('SMOKE_ISOLATION_VIOLATION');
     }
+
+    // Drive mount pollution must still be blocked even when driveOutputDir is omitted (useDrive=false),
+    // custom non-/content/drive driveOutputDir overlap must still be blocked, and non-overlapping sibling dirs must pass
+    const driveWithoutOpt = parseAndVerifySmokeCompletion({
+      stdout: formatSmokeRecordLine(makeValidRec({ isolatedOutputDir: '/content/drive/MyDrive/Stelaxis/output/unmounted_sub' })),
+      expectedRunId: baseRunId,
+      expectedProbeId: baseProbeId,
+      formalOutputDir,
+      gpuTotalVramGb: 22.5,
+    });
+    expect(driveWithoutOpt.ok).toBe(false);
+    if (!driveWithoutOpt.ok) expect(driveWithoutOpt.code).toBe('SMOKE_ISOLATION_VIOLATION');
+
+    const customDriveOverlap = parseAndVerifySmokeCompletion({
+      stdout: formatSmokeRecordLine(makeValidRec({ isolatedOutputDir: '/mnt/backup/drive/MyDrive/other/sub' })),
+      expectedRunId: baseRunId,
+      expectedProbeId: baseProbeId,
+      formalOutputDir,
+      driveOutputDir: '/mnt/backup/drive/MyDrive/stelaxis/output/job__1',
+      gpuTotalVramGb: 22.5,
+    });
+    expect(customDriveOverlap.ok).toBe(false);
+    if (!customDriveOverlap.ok) expect(customDriveOverlap.code).toBe('SMOKE_ISOLATION_VIOLATION');
+
+    const siblingDrivePrefixOk = verify(
+      formatSmokeRecordLine(makeValidRec({ isolatedOutputDir: `/content/drives_scratch/.stelaxis_smoke_${baseProbeId}/output` })),
+    );
+    expect(siblingDrivePrefixOk.ok).toBe(true);
 
     // kind: unsupported -> SMOKE_UNSUPPORTED
     const unsup = verify(
@@ -2306,6 +2339,38 @@ describe('0033 adversarial E2E matrix: fail-closed pipeline blocks, zero-launch,
             exitCode: 0,
             stdout: buildValidSmokeOkStdout(script, {
               isolatedOutputDir: `/content/drive/MyDrive/ai-toolkit/output/smoke_isolated_dir_overlaps_drive_output__${ctx.runId}/sub`,
+            }),
+            stderr: '',
+          };
+        },
+      },
+      {
+        name: 'isolated_dir_overlaps_default_stelaxis_drive_output',
+        expectedCode: 'SMOKE_ISOLATION_VIOLATION',
+        useDrive: true,
+        buildResult: (script) => {
+          const ctx = extractSmokeContextFromScript(script);
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: buildValidSmokeOkStdout(script, {
+              isolatedOutputDir: `/content/drive/MyDrive/stelaxis/output/smoke_isolated_dir_overlaps_default_stelaxis_drive_output__${ctx.runId}/sub`,
+            }),
+            stderr: '',
+          };
+        },
+      },
+      {
+        name: 'isolated_dir_pollutes_drive_mount_without_use_drive',
+        expectedCode: 'SMOKE_ISOLATION_VIOLATION',
+        useDrive: false,
+        buildResult: (script) => {
+          const ctx = extractSmokeContextFromScript(script);
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: buildValidSmokeOkStdout(script, {
+              isolatedOutputDir: `/content/drive/MyDrive/Stelaxis/output/smoke_isolated_dir_pollutes_drive_mount_without_use_drive__${ctx.runId}/sub`,
             }),
             stderr: '',
           };

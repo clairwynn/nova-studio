@@ -3,9 +3,10 @@ import {
   isActiveRunStatus, TrainingHandoffSchema, type PluginContext, type ResourceReference, type RunRecord,
 } from '@stelaxis/plugin-sdk';
 import type { TrainStartOptions, StartTrainInternalResult } from '../trainRunner.js';
+import { ArtifactId } from './artifactResume.js';
 import { resolveIsolatedLocalOutputDir } from '../trainReattach.js';
 import { isProtectedGpu } from '../policy.js';
-import { record, text } from './compute.js';
+import { parseFallbacks, record, text, tier } from './compute.js';
 import { nativeId, readPlan, type Body } from './prepare.js';
 import { execute, follow, safeMessage, task, type Active } from './lifecycle.js';
 
@@ -37,13 +38,17 @@ export function fromRequest(ctx: PluginContext, p: Body, opts?: TrainStartOption
   const assetProof = safeId(extra.stelaxisProofId, '模型检查记录');
   if (plan.mode === 'engine' && !assetProof) throw new Error('请先核实底模及配套文件');
   const handoff = extra.stelaxisHandoff ? TrainingHandoffSchema.parse(extra.stelaxisHandoff) : undefined;
+  const artifactId=extra.stelaxisArtifactId===undefined?undefined:ArtifactId.parse(extra.stelaxisArtifactId);
+  if(artifactId&&handoff?.handoffMode!=='resumeStatePath')throw new Error('成品证明缺少完整训练状态');
   if (opts?.relayCheckpoint || p.resumeCheckpointPath && !handoff) throw new Error('新训练不接受未经绑定的旧断点路径');
   const datasetId = plan.datasets.find(d => !d.isReg)?.id;
   const reuse = text(p.reuseSession);
+  const minMib = typeof p.minVramMib === 'number' && Number.isFinite(p.minVramMib) ? p.minVramMib : 0;
+  const fallbackTiers = parseFallbacks(p.fallbackTiers, tier(p.hardware), minMib, Boolean(reuse));
   const autoStop = p.autoStopOnFinish === true && !reuse && !isProtectedGpu(text(p.hardware));
   const payload: Body = {
     engineId: nativeId, modelPackId: plan.modelPackId, profileId: plan.modelPackId, jobName: plan.jobName, mode: plan.mode,
-    providerId: provider.id, hardware: p.hardware, expectedAccountId: account || undefined, minVramMib: p.minVramMib ?? 0,
+    providerId: provider.id, hardware: p.hardware, ...(fallbackTiers ? { fallbackTiers } : {}), expectedAccountId: account || undefined, minVramMib: p.minVramMib ?? 0,
     reuseSession: reuse || undefined, minBalanceCu: p.minBalanceCu ?? 0, autoStopOnFinish: autoStop,
     datasetId, datasetProviderId: safeId(p.datasetProviderId, '数据集插件'), autoRelayOnDisconnect: p.autoRelayOnDisconnect === true,
     steps: plan.steps, learningRate: plan.learningRate, loraRank: plan.loraRank, gradAccum: plan.gradAccum, batchSize: plan.batchSize,
@@ -51,7 +56,7 @@ export function fromRequest(ctx: PluginContext, p: Body, opts?: TrainStartOption
     storageFavorite: safeId(p.storageFavorite, '收藏来源'), storageFavoriteIdentity: safeId(p.storageFavoriteIdentity, '来源版本'),
     prepareEnv: plan.mode === 'engine' && p.prepareEnv === true,
     useDrive: p.useDrive === true, driveSubdir: text(p.driveSubdir) || 'Stelaxis', queueId: safeId(p.queueId, '队列标识'),
-    extraConfig: { stelaxisV3: plan.config, stelaxisHandoff: handoff, stelaxisProofId: assetProof,
+    extraConfig: { stelaxisV3: plan.config, stelaxisHandoff: handoff, stelaxisProofId: assetProof,stelaxisArtifactId:artifactId,
       initSha256: safeId(extra.initSha256, '初始权重摘要') },
   };
   return { provider, payload, plan, autoStop };
@@ -96,9 +101,11 @@ export function references(ctx: PluginContext) {
     }
     keep('model_pack', cfg.modelPackId);
     keep('model_source', run.config.storageFavorite);
+    keep('artifact',extra.stelaxisArtifactId);keep('checkpoint',extra.stelaxisArtifactId);
+    for(const id of Array.isArray(run.config.modelFavoriteIds)?run.config.modelFavoriteIds:[])keep('model_source',id);
     for (const ds of Array.isArray(cfg.datasets) ? cfg.datasets : []) keep('dataset', record(ds).id);
     for (const slot of [cfg.resumeStatePath, cfg.initWeightsPath, run.metrics.verifiedHandoff?.weights.path,
-      run.metrics.verifiedHandoff?.state?.path, record(record(extra.stelaxisHandoff).weights).path]) {
+      run.metrics.verifiedHandoff?.state?.path, record(record(extra.stelaxisHandoff).weights).path,record(record(extra.stelaxisHandoff).state).path]) {
       keep('artifact', slot);
       keep('checkpoint', slot);
     }

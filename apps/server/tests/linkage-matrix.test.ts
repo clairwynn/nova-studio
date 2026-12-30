@@ -3,10 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { StelaxisEvent, PluginDescriptor } from '@stelaxis/plugin-sdk';
 import { createStelaxisServer } from '../src/app.js';
+
+const execFileAsync = promisify(execFile);
 
 const workspace = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const hostHeaders = { host: '127.0.0.1:8675' };
@@ -39,25 +42,25 @@ const cp: typeof import('node:child_process') = requireLocal('node:child_process
 let temporary = '';
 let products = '';
 
-beforeAll(() => {
-  temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-p17-real-linkage-'));
+beforeAll(async () => {
+  temporary = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'stelaxis-p17-real-linkage-'));
   products = path.join(temporary, 'products');
-  execFileSync(process.execPath, ['scripts/build-plugins.mjs', '--output-root', products], {
-    cwd: workspace, timeout: 90_000,
+  await execFileAsync(process.execPath, ['scripts/build-plugins.mjs', '--output-root', products], {
+    cwd: workspace, timeout: 90_000, maxBuffer: 16 * 1024 * 1024,
   });
   for (const name of ids) {
     const source = path.join(workspace, 'plugins', name);
     const out = path.join(products, name);
-    expect(fs.statSync(path.join(out, 'dist/server.mjs')).size).toBeGreaterThan(100);
-    fs.copyFileSync(path.join(source, 'stelaxis.plugin.json'), path.join(out, 'stelaxis.plugin.json'));
-    if (name==='training-engine') fs.cpSync(path.join(source,'runtime'),path.join(out,'runtime'),
-      { recursive:true,filter:file=>!file.includes('__pycache__')&&!file.endsWith('.pyc') });
-    if (fs.existsSync(path.join(source, 'scripts'))) fs.cpSync(path.join(source, 'scripts'), path.join(out, 'scripts'), { recursive: true });
+    expect((await fs.promises.stat(path.join(out, 'dist/server.mjs'))).size).toBeGreaterThan(100);
+    await fs.promises.copyFile(path.join(source, 'stelaxis.plugin.json'), path.join(out, 'stelaxis.plugin.json'));
+    if (name === 'training-engine') await fs.promises.cp(path.join(source, 'runtime'), path.join(out, 'runtime'),
+      { recursive: true, filter: (file) => !file.includes('__pycache__') && !file.endsWith('.pyc') });
+    if (fs.existsSync(path.join(source, 'scripts'))) await fs.promises.cp(path.join(source, 'scripts'), path.join(out, 'scripts'), { recursive: true });
   }
 
   const noExternal = () => { throw new Error('External process or network unavailable in P17 topology tests'); };
   const identity = path.join(temporary, 'profile');
-  fs.mkdirSync(identity);
+  await fs.promises.mkdir(identity);
   for (const env of ['HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA']) vi.stubEnv(env, identity);
   vi.stubEnv('STELAXIS_DISABLE_OS_OPEN', '1');
   vi.stubGlobal('fetch', noExternal);
@@ -67,7 +70,7 @@ beforeAll(() => {
   syncBuiltinESMExports();
 }, 120_000);
 
-afterAll(() => {
+afterAll(async () => {
   vi.restoreAllMocks();
   syncBuiltinESMExports();
   vi.unstubAllEnvs();
@@ -77,34 +80,34 @@ afterAll(() => {
         fs.realpathSync.native(temporary)!==path.join(fs.realpathSync.native(os.tmpdir()),path.basename(temporary))) {
       throw new Error('unexpected linkage test directory');
     }
-    fs.rmSync(temporary, { recursive:true, force:true, maxRetries:5, retryDelay:150 });
+    await fs.promises.rm(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
   }
 });
 
-function world(label: string, enabled: readonly PluginName[]): string {
+async function world(label: string, enabled: readonly PluginName[]): Promise<string> {
   const root = path.join(temporary, label.replace(/[^\w]+/g, '-'));
   const pluginRoot = path.join(root, 'plugins');
-  fs.mkdirSync(pluginRoot, { recursive: true });
+  await fs.promises.mkdir(pluginRoot, { recursive: true });
   // Use independent files just like the desktop payload. Model packs reject multi-link files.
-  for (const name of enabled) fs.cpSync(path.join(products, name), path.join(pluginRoot, name), {
+  for (const name of enabled) await fs.promises.cp(path.join(products, name), path.join(pluginRoot, name), {
     recursive: true, force: false, errorOnExist: true,
   });
   return root;
 }
 
 async function boot(label: string, enabled: readonly PluginName[]) {
-  const root = world(label, enabled);
+  const root = await world(label, enabled);
   const ctx = await createStelaxisServer({ rootDir: root, dataDir: path.join(root, 'data') });
   await ctx.plugins.discoverAndLoadAll();
   const call = (url: string, method: 'GET' | 'POST' = 'GET') =>
     ctx.app.inject({ url, method, headers: hostHeaders, ...(method === 'POST' ? { payload: {} } : {}) });
-  return { ctx, call };
+  return { root, ctx, call };
 }
 
 describe('P17 real plugin artifact linkage and lifecycle', () => {
   it.each(topologies)('loads and routes %s through the real host', async (label, enabled) => {
     const started = performance.now();
-    const { ctx, call } = await boot(label, enabled);
+    const { root, ctx, call } = await boot(label, enabled);
     const afterBoot = performance.now();
     try {
       const response = await call('/api/core/plugins');
@@ -156,12 +159,13 @@ describe('P17 real plugin artifact linkage and lifecycle', () => {
     } finally {
       const beforeClose = performance.now();
       await ctx.close();
+      await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 }).catch(() => undefined);
       console.info(`[P17 topology] ${label}: boot=${Math.round(afterBoot - started)}ms routes=${Math.round(beforeClose - afterBoot)}ms close=${Math.round(performance.now() - beforeClose)}ms`);
     }
   }, 20_000);
 
   it('aborts an outstanding request and suppresses its old-generation response after disable', async () => {
-    const root = world('request-lifecycle', []);
+    const root = await world('request-lifecycle', []);
     const id = 'test.p17-request';
     const folder = path.join(root, 'plugins', id);
     const dataDir = path.join(root, 'data');
@@ -192,13 +196,13 @@ describe('P17 real plugin artifact linkage and lifecycle', () => {
       await vi.waitFor(() => expect(fs.existsSync(started)).toBe(true));
       await ctx.plugins.disablePlugin(id);
       const response = await request;
-      expect(response.statusCode).toBe(200);
+      expect(response.statusCode).toBe(409);
       expect(response.json()).toMatchObject({ ok: false, code: 'PLUGIN_LIFECYCLE_CHANGED' });
       expect(response.body).not.toContain('previous generation');
       expect(fs.existsSync(retired)).toBe(true);
       // An old client can still be sending requests while its SSE delivery is delayed.
       const stale = await ctx.app.inject({ url: `/api/plugins/${id}/delayed`, headers });
-      expect(stale.statusCode).toBe(200);
+      expect(stale.statusCode).toBe(409);
       expect(stale.json().code).toBe('PLUGIN_LIFECYCLE_CHANGED');
       const obsolete = await ctx.app.inject({ url: `/api/core/plugins/${id}/client.mjs?v=${previous}`, headers: hostHeaders });
       expect(obsolete.statusCode).toBe(200);

@@ -43,12 +43,14 @@ export interface PoolSummaryCapsuleProps {
   onRefresh: () => void;
   onRequestSwitch?: (accountId: string) => void;
   showOpenPage?: boolean;
+  unavailable?: boolean;
   align?: 'left' | 'right';
 }
 
-export function formatCooldownBadge(cooldownUntilMs?: number): string | null {
+export function formatCooldownBadge(cooldownUntilMs?: number, nowMs = Date.now()): string | null {
   if (typeof cooldownUntilMs !== 'number') return null;
-  const remMs = cooldownUntilMs - Date.now();
+  const remMs = cooldownUntilMs - nowMs;
+  if (cooldownUntilMs >= 8.64e15) return '需重新授权';
   return remMs > 0 ? `冷却 ${Math.max(1, Math.ceil(remMs / 60_000))}m` : null;
 }
 
@@ -59,7 +61,8 @@ export function useBalanceClock(accounts: ComputeAccount[], updatedAt?: number |
   const deadlines = [...accounts.map((a) => a.usageUpdatedAt), updatedAt]
     .filter((ts): ts is number => typeof ts === 'number' && ts <= now)
     .map((ts) => ts + USAGE_STALE_AFTER_MS).filter((deadline) => deadline > now);
-  const next = deadlines.length ? Math.min(...deadlines) : null;
+  const cooldownActive = accounts.some((account) => account.cooldownUntilMs && account.cooldownUntilMs > now && account.cooldownUntilMs < 8.64e15);
+  const next = cooldownActive ? now + 1000 : deadlines.length ? Math.min(...deadlines) : null;
   useEffect(() => {
     if (!next) return;
     const timer = setTimeout(() => rerender((count) => count + 1), Math.max(1, next - Date.now()));

@@ -52,7 +52,7 @@ export function thumbnails(cacheRoot:string,ffmpeg:()=>string|undefined){
       'X-Content-Type-Options':'nosniff'};
     if(ifNoneMatch?.split(',').some(s=>s.trim()===etag||s.trim()==='W/'+etag||s.trim()==='*')){
       const cached=path.join(cacheRoot,hash+'.webp');
-      if(fs.lstatSync(cached,{throwIfNoEntry:false})?.isFile())return {status:304,headers,body:''};
+      if((await fs.promises.lstat(cached).catch(()=>null))?.isFile())return {status:304,headers,body:''};
     }
     let result=pending.get(hash);
     if(!result){

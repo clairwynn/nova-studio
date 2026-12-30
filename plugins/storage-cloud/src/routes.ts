@@ -1,4 +1,4 @@
-import type { ModelAssetSource, PluginContext, PluginHttpResponse } from '@stelaxis/plugin-sdk';
+import type { ModelAssetSource, PluginContext, PluginHttpResponse, PluginRouteDefinition } from '@stelaxis/plugin-sdk';
 import { archiveArtifacts } from './artifactArchiver.js';
 import {CacheKeySchema,computeModelCacheKey} from './cacheIndex.js';
 import {assertUnused,type CacheOps} from './cacheOperations.js';
@@ -51,7 +51,21 @@ export function registerStorageRoutes(
   activeControllers: Set<AbortController>,
   cache:CacheOps,transfers:import('./transfers.js').Transfers,
 ): void {
-  ctx.registerRoute({
+  const register=(route:PluginRouteDefinition)=>ctx.registerRoute({...route,async handler(req){
+    let result:PluginHttpResponse;
+    try{result=await route.handler(req);}
+    catch(error){result={status:409,body:{error:error instanceof Error?error.message:'存储操作失败'}};}
+    const current=result.body&&typeof result.body==='object'&&!Array.isArray(result.body)?
+      result.body as Record<string,unknown>:{};
+    if((result.status??200)<400&&current.ok!==false)return result;
+    const status=result.status??200;
+    const raw=current.message??current.error??current.detail;
+    const message=typeof raw==='string'?sanitizeSecretText(raw):'存储操作失败';
+    const code=status===404?'NOT_FOUND':status===400?'INVALID_INPUT':status===409?'STORAGE_CONFLICT':
+      status===502?'TRANSFER_FAILED':'SOURCE_UNAVAILABLE';
+    return {...result,body:{...current,ok:false,code,message,error:message}};
+  }});
+  register({
     method: 'GET',
     path: '/sources',
     handler: async (req) => {
@@ -70,14 +84,14 @@ export function registerStorageRoutes(
         const favorite = buildStorageFavorite(entry, toModelAssetSource(entry), endpoint);
         const cached=favorite&&inventory.get(computeModelCacheKey(favorite.asset));
         const present=cached&&(!entry.sha256||entry.sha256.toLowerCase()===cached.sha256);
-        const place=!present?'仅链接':storage.localCacheVolumeDir?'本机':storage.cacheMode==='remote_drive'?'云盘':'会话临时盘';
+        const place=!present?'仅云端链接':storage.localCacheVolumeDir?'本机缓存':storage.cacheMode==='remote_drive'?'云盘缓存':'会话临时盘';
         return favorite ? { ...entry, revision:favorite.asset.revision,filename:favorite.asset.filename,identity: favorite.identity,place } : { ...entry, repoOrUrl: '请重新核对模型源地址',place };
       });
       return { status: 200, body: { ok: true, sources: listed, status: await buildSourceProviderStatus(ctx) } };
     },
   });
 
-  ctx.registerRoute({
+  register({
     method: 'POST',
     path: '/sources',
     handler: async (req) => {
@@ -108,7 +122,7 @@ export function registerStorageRoutes(
     },
   });
 
-  ctx.registerRoute({
+  register({
     method: 'DELETE',
     path: '/sources/:id',
     handler: async (req) => {
@@ -124,7 +138,7 @@ export function registerStorageRoutes(
     },
   });
 
-  ctx.registerRoute({
+  register({
     method: 'POST',
     path: '/check-access',
     handler: async (req) => {
@@ -145,16 +159,16 @@ export function registerStorageRoutes(
         revision = revision ?? source.revision;
         filename = filename ?? source.filename;
       }
+      const requiresAuth=source?.requiresAuth??d.requiresAuth??Boolean(d.token);
       try {
         resolveModelAssetSource(
-          { role: source?.role ?? 'transformer', sourceType: sourceType!, repoOrUrl: repoOrUrl!, revision: revision ?? 'main', filename, targetSubdir: '', requiresAuth: source?.requiresAuth ?? false },
+          { role: source?.role ?? 'transformer', sourceType: sourceType!, repoOrUrl: repoOrUrl!, revision: revision ?? 'main', filename, targetSubdir: '', requiresAuth },
           { hfEndpoint: settings.hfEndpoint, preferMirror: d.preferMirror },
         );
       } catch (err) {
         const msg = sanitizeSecretText(err instanceof Error ? err.message : String(err), [d.token]);
         return { status: 400, body: { ok: false, error: msg, detail: msg } };
       }
-      const requiresAuth=source?.requiresAuth??d.requiresAuth??Boolean(d.token);
       const token = requiresAuth ? d.token ?? pickTokenForSource(sourceType!,ctx,settings) : undefined;
       const res = await checkSourceAccess({
         sourceType: sourceType!, repoOrUrl: repoOrUrl!, revision, filename, token,
@@ -165,16 +179,16 @@ export function registerStorageRoutes(
     },
   });
 
-  ctx.registerRoute({
+  register({
     method: 'GET',
     path: '/cache',
     handler:async(req)=>{
-      try{return {body:req.query.live==='1'?await cache.status(req.signal):await cache.cachedStatus(),status:200};}
+      try{return {body:req.query.live==='1'?await cache.status(req.signal,req.query.refresh==='1'):await cache.cachedStatus(),status:200};}
       catch(e){return {status:409,body:{ok:false,error:e instanceof Error?e.message:'无法读取缓存'}};}
     },
   });
 
-  ctx.registerRoute({
+  register({
     method: 'DELETE',
     path: '/cache/:key',
     handler: async (req) => {
@@ -188,12 +202,11 @@ export function registerStorageRoutes(
       if (!evicted) {
         return { status: 404, body: { ok: false, error: '缓存卷未挂载或指定缓存条目不存在' } };
       }
-      ctx.events.emit({ type: 'storage.cache.changed' });
       return { status: 200, body: { ok: true, key: parsedKey.data, evicted: true } };
     },
   });
 
-  ctx.registerRoute({
+  register({
     method: 'POST',
     path: '/archive',
     handler: async (req) => {
@@ -227,7 +240,7 @@ export function registerStorageRoutes(
     },
   });
 
-  ctx.registerRoute({
+  register({
     method: 'POST',
     path: '/download-to-session',
     handler: async (req) => {
@@ -266,7 +279,7 @@ export function registerStorageRoutes(
         const result=await transfers.ensureAssetsOnSession({
           session:target.session,assets,remoteTargetDir:d.remoteTargetDir,preferMirror:d.preferMirror,
           useRemoteCache:d.useRemoteCache,signal:ctrl.signal,
-        },d.concurrency);
+        },d.concurrency,d.forceRefresh);
         return {
           status: result.ok ? 200 : 502,
           body: { ...result, sessionId: target.session.id, sessionName: target.session.name },

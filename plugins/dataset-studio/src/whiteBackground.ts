@@ -13,7 +13,8 @@ async function syncFile(file:string){
 }
 
 async function writeBackup(source:string,backup:string,expected:string){
-  if(!fs.lstatSync(backup,{throwIfNoEntry:false})){
+  const existing=await fs.promises.lstat(backup).catch((e:NodeJS.ErrnoException)=>{if(e.code==='ENOENT')return undefined;throw e;});
+  if(!existing){
     await fs.promises.mkdir(path.dirname(backup),{recursive:true});
     const temp=backup+'.'+randomUUID()+'.part';
     try{
@@ -42,11 +43,12 @@ export async function whiten(root:string,names:string[],guard:()=>Promise<void>)
   const staged:Stage[]=[],changes:Stage[]=[];
   try{
     for(let offset=0;offset<keys.length;offset+=64){
+      await guard();
       for(const key of keys.slice(offset,offset+64)){
         const file=mediaFile(root,key),version=token(file);
         const header=await runImageTask({kind:'header',file});
         if(!('alpha'in header)||!header.alpha)continue;
-        if(fs.statSync(file).size>128*1024**2)throw new Error('素材超过 128 MiB');
+        if((await fs.promises.stat(file)).size>128*1024**2)throw new Error('素材超过 128 MiB');
         const original=await computeFileSha256(file);
         const image=await runImageTask({kind:'flatten',file});
         if(!('bytes'in image)||token(file)!==version)throw new Error('素材在转换时变化');

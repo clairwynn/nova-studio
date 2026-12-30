@@ -115,21 +115,23 @@ export const SettingsPage: React.FC<{ children?:React.ReactNode }> = ({ children
 
   const [notices, setNotices] = useState(() => backgroundNotificationsEnabled());
   const [changingNotices, setChangingNotices] = useState(false);
+  const saveDirtyRef = useRef<(event: KeyboardEvent) => void>(() => {});
+  saveDirtyRef.current = (event: KeyboardEvent) => {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat || event.altKey ||
+        event.shiftKey || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's' || hasActiveOverlay()) return;
+    event.preventDefault();
+    const dirty = (q.data?.scopes ?? []).filter(s => dirtyKeys[s.scope]);
+    const selected = dirty.find(s => s.scope === focusedScope.current) ?? dirty[0];
+    if (!selected) return;
+    const draft = { ...selected.values, ...dirtyKeys[selected.scope] };
+    void onSave(selected, draft, collectErrors(selected.fields, draft));
+  };
   useEffect(() => {
     if (typeof document === 'undefined') return;
-    const saveDirty = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat || event.altKey ||
-          event.shiftKey || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's' || hasActiveOverlay()) return;
-      event.preventDefault();
-      const dirty = (q.data?.scopes ?? []).filter(s => dirtyKeys[s.scope]);
-      const selected = dirty.find(s => s.scope === focusedScope.current) ?? dirty[0];
-      if (!selected) return;
-      const draft = { ...selected.values, ...dirtyKeys[selected.scope] };
-      void onSave(selected, draft, collectErrors(selected.fields, draft));
-    };
-    document.addEventListener('keydown', saveDirty);
-    return () => document.removeEventListener('keydown', saveDirty);
-  });
+    const onKey = (event: KeyboardEvent) => saveDirtyRef.current(event);
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, []);
   const qErr = q.isError;
   return (
     <div className="max-w-4xl mx-auto p-4 sm:p-7 space-y-5 min-w-0" data-stelaxis-unsaved={Object.keys(dirtyKeys).length > 0}>

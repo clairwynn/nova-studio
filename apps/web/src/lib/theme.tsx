@@ -1,6 +1,6 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { apiFetch } from './api.js';
-import { useEventStream } from './eventStream.js';
+import { useQuery } from '@tanstack/react-query';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
 
@@ -21,38 +21,26 @@ export function useTheme(): ThemeCtxValue {
 }
 
 export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { subscribe } = useEventStream();
   const [mode, setModeState] = useState<ThemeMode>(() => {
-    const saved = localStorage.getItem('stelaxis.theme');
+    let saved: string | null = null;
+    try { saved = localStorage.getItem('stelaxis.theme'); } catch { /* Use the system choice. */ }
     return saved === 'dark' || saved === 'system' || saved === 'light' ? saved : 'system';
   });
   const [systemDark, setSystemDark] = useState(() =>
     typeof window !== 'undefined' ? window.matchMedia('(prefers-color-scheme: dark)').matches : false,
   );
 
-  // Hydrate theme from SQLite core settings on boot and keep synced on settings.changed
-  const syncThemeFromServer = useCallback(() => {
-    apiFetch<{ scopes: { scope: string; values: Record<string, unknown> }[] }>('/api/core/settings')
-      .then((res) => {
-        const core = res.scopes.find((s) => s.scope === 'core');
-        const serverTheme = core?.values?.theme;
-        if (serverTheme === 'light' || serverTheme === 'dark' || serverTheme === 'system') {
-          setModeState(serverTheme);
-          localStorage.setItem('stelaxis.theme', serverTheme);
-        }
-      })
-      .catch(() => {});
-  }, []);
-
+  const activeTheme = useQuery({
+    queryKey: ['settings'],
+    queryFn: ({ signal }) => apiFetch<{ scopes: { scope: string; values: Record<string, unknown> }[] }>(
+      '/api/core/settings', { signal },
+    ),
+  }).data?.scopes.find(scope => scope.scope === 'core')?.values.theme;
   useEffect(() => {
-    syncThemeFromServer();
-    return subscribe((ev) => {
-      if (ev.type === 'settings.changed' && ev.scope === 'core') {
-        syncThemeFromServer();
-      }
-    });
-  }, [subscribe, syncThemeFromServer]);
-
+    if (activeTheme !== 'light' && activeTheme !== 'dark' && activeTheme !== 'system') return;
+    setModeState(activeTheme);
+    try { localStorage.setItem('stelaxis.theme', activeTheme); } catch { /* Appearance still applies. */ }
+  }, [activeTheme]);
   useEffect(() => {
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const handler = (e: MediaQueryListEvent) => setSystemDark(e.matches);
@@ -73,7 +61,7 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const setMode = useCallback((m: ThemeMode, persistToServer = true) => {
     setModeState(m);
-    localStorage.setItem('stelaxis.theme', m);
+    try { localStorage.setItem('stelaxis.theme', m); } catch { /* Server settings remain available. */ }
     if (persistToServer) {
       apiFetch('/api/core/settings/core', {
         method: 'PUT',
@@ -82,5 +70,6 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, []);
 
-  return <ThemeCtx.Provider value={{ mode, resolved, setMode }}>{children}</ThemeCtx.Provider>;
+  const value = useMemo<ThemeCtxValue>(() => ({ mode, resolved, setMode }), [mode, resolved, setMode]);
+  return <ThemeCtx.Provider value={value}>{children}</ThemeCtx.Provider>;
 };

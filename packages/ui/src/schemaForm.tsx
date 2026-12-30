@@ -1,4 +1,4 @@
-import { useId, useRef, type ChangeEvent, type FC } from 'react';
+import { useId, useRef, useState, type ChangeEvent, type FC } from 'react';
 import type { SettingsField } from '@stelaxis/plugin-sdk';
 import { Button, Input, PathPickerInput, Select, Switch, Textarea } from './components.js';
 import { InfoTooltip } from './InfoTooltip.js';
@@ -14,6 +14,15 @@ export interface SchemaFormProps {
 }
 
 const REDACTED = '__REDACTED__';
+const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
+type NumericDraft = { text: string; previous: string; committed?: string };
+
+function numericValue(text: string): number | null | undefined {
+  if (!text.trim()) return null;
+  if (!DECIMAL.test(text.trim())) return;
+  const value = Number(text);
+  return Number.isFinite(value) ? value : undefined;
+}
 
 export const SchemaForm: FC<SchemaFormProps> = ({
   fields,
@@ -25,6 +34,7 @@ export const SchemaForm: FC<SchemaFormProps> = ({
   errors,
 }) => {
   const formId = useId();
+  const [drafts, setDrafts] = useState<Record<string, NumericDraft>>({});
   const sec = useRef<Record<string, 1 | 2>>({});
 
   return (
@@ -38,7 +48,9 @@ export const SchemaForm: FC<SchemaFormProps> = ({
         const hasSaved = isSec && (savedValues ? savedValues[k] === REDACTED : isRedacted || Boolean(st));
         const pendingClear = hasSaved && cur === '' && (Boolean(savedValues) || st === 2);
         const raw = cur !== undefined ? cur : field.defaultValue;
-        const strVal = raw == null ? '' : String(raw);
+        const strVal = raw == null || (isNum && typeof raw === 'number' && !Number.isFinite(raw)) ? '' : String(raw);
+        const draft = isNum ? drafts[k] : undefined;
+        const fieldText = draft && (draft.previous === strVal || draft.committed === strVal) ? draft.text : strVal;
         const err = errors?.[k]?.trim(), inputId = `${formId}-${k}`, errorId = `${inputId}-error`;
         const a11y = err
           ? { id: inputId, 'aria-invalid': true as const, 'aria-describedby': errorId, style: { borderColor: 'var(--stelaxis-red)' } }
@@ -87,10 +99,12 @@ export const SchemaForm: FC<SchemaFormProps> = ({
         const inp = (
           <Input
             {...a11y}
-            type={isSec || isNum ? t : 'text'}
+            type={isSec ? 'password' : 'text'}
+            inputMode={isNum ? 'decimal' : undefined}
             autoComplete={isSec ? 'off' : undefined}
             className={isNum ? 'tabular-nums min-w-0' : 'min-w-0'}
-            value={isRedacted || (isNum && typeof raw === 'number' && !isFinite(raw)) ? '' : strVal}
+            value={isRedacted ? '' : fieldText}
+            onBlur={isNum ? () => setDrafts(({ [k]: _draft, ...rest }) => rest) : undefined}
             placeholder={isRedacted ? '已安全保存（留空保持不变）' : pendingClear ? '已标记清除（保存后生效）' : field.placeholder}
             onChange={(e) => {
               const v = e.target.value;
@@ -98,7 +112,14 @@ export const SchemaForm: FC<SchemaFormProps> = ({
                 if (!v && hasSaved && !pendingClear) return set(REDACTED);
                 if (!savedValues && v && st === 2) s[k] = 1;
               }
-              set(isNum ? (v && isFinite(+v) ? +v : null) : v);
+              if (!isNum) { set(v); return; }
+              const value = numericValue(v);
+              setDrafts(current => ({
+                ...current,
+                [k]: { text: v, previous: strVal, committed: value === undefined ? undefined : String(value ?? '') },
+              }));
+              // Settings can save by keyboard without blurring this input.
+              if (value !== undefined && (value === null ? raw !== null : value !== raw)) set(value);
             }}
           />
         );
@@ -107,10 +128,11 @@ export const SchemaForm: FC<SchemaFormProps> = ({
           <div key={k} className="space-y-1.5 min-w-0">
             <div className="flex items-center justify-between gap-2 min-w-0">
               <div className="flex items-center gap-1.5 min-w-0">
-                <label htmlFor={t === 'boolean' ? undefined : inputId} className="text-[13px] font-medium">{displayLabel}</label>
+                <label htmlFor={inputId} className="text-[13px] font-medium">{displayLabel}</label>
                 {tip && <InfoTooltip content={tip} label={`${field.label}说明`} />}
               </div>
-              {t === 'boolean' && <Switch checked={Boolean(raw)} onChange={set} />}
+              {t === 'boolean' && <Switch id={inputId} ariaLabel={displayLabel} checked={Boolean(raw)} onChange={set}
+                aria-invalid={err ? true : undefined} aria-describedby={err ? errorId : undefined} />}
             </div>
             {t === 'boolean' ? null : t === 'select' ? (
               <Select {...a11y} value={strVal} onChange={onStr}>

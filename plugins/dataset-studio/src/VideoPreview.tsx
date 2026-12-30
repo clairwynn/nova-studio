@@ -49,8 +49,8 @@ export function VideoPreview({item,port}:{item:DatasetMedia;port:AlbumPort}){
         <img className="w-full rounded mb-1" src={v.url} alt={v.at.toFixed(1)+' 秒'}/>{v.at.toFixed(1)}s</button>)}
     </div>
     <div className="grid grid-cols-2 gap-2">
-      <label>起点（秒）<Input type="number" step="0.1" min="0" value={start} onChange={e=>setStart(+e.target.value)}/></label>
-      <label>终点（秒）<Input type="number" step="0.1" min="0" value={end} onChange={e=>setEnd(+e.target.value)}/></label>
+      <label>起点（秒）<Input type="number" step="0.1" min="0" value={start} onChange={e=>setStart(prev=>Number.isFinite(e.target.valueAsNumber)?e.target.valueAsNumber:prev)}/></label>
+      <label>终点（秒）<Input type="number" step="0.1" min="0" value={end} onChange={e=>setEnd(prev=>Number.isFinite(e.target.valueAsNumber)?e.target.valueAsNumber:prev)}/></label>
       <Button size="sm" onClick={()=>setStart(ref.current?.currentTime??0)}>设为起点</Button>
       <Button size="sm" onClick={()=>setEnd(ref.current?.currentTime??0)}>设为终点</Button>
     </div>

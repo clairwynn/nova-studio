@@ -1,34 +1,57 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, FolderOpen, FolderPlus, Images, Plus, X } from 'lucide-react';
 import { Badge, Button, Card, Input, Select, StatusDot } from '@stelaxis/ui';
-import { datasetId, failure, plug, rows, value, type Album, type Data, type Form } from './state.js';
+import { datasetId, failure, locked, plug, post, rows, studio, value, type Album, type Data, type Form } from './state.js';
 
 const muted = { color:'var(--stelaxis-text-secondary)' };
+interface Review {name:string;images?:number;videos?:number;pairs?:number;unpaired?:number;missing?:number;corrupted?:number;
+  small?:number;transparent?:number;resolution?:string;bytes?:number;symlinks?:number;truncated?:boolean}
+export const normalizedPath=(path:string)=>path.trim().replace(/\\/gu,'/').replace(/\/+/gu,'/').replace(/\/+$/u,'').toLocaleLowerCase();
+export interface AlbumCheckOptions { mode?:Form['mode']; modality?:'image'|'video'|'edit' }
+export function albumProblem(a:Album,opts?:AlbumCheckOptions){
+  if(a.broken)return '源路径已失效';
+  if(opts?.mode==='script')return !(a.images||a.videos)?'相册没有有效素材':'';
+  if(opts?.modality==='video')return a.paired?'相册包含配对素材':!(a.videos||a.images)?'相册没有有效素材':'';
+  if(opts?.modality==='edit')return a.videos?'相册包含视频':!a.images?'相册没有有效图片':'';
+  return a.paired?'相册包含配对素材':a.videos?'相册包含视频':!a.images?'相册没有有效图片':'';
+}
 const edge = { borderColor:'var(--stelaxis-border)' };
+function albumOptions(form:Form):AlbumCheckOptions{
+  const pack=form.catalog.packs?.find(item=>item.id===form.sheet.config.modelPackId);
+  return {mode:form.mode,modality:pack?.modality};
+}
 
 export function dataIssue(form:Form) {
+  const opts=albumOptions(form);
+  if(form.mode==='engine'&&(opts.modality==='edit'||opts.modality==='video')){
+    return '当前训练传输尚未支持'+(opts.modality==='video'?'视频':'配对')+'模型包的数据';
+  }
   const chosen=rows(form.sheet.config.datasets);
   if (!chosen.length) return '请添加训练数据集';
   if (chosen.every(d=>d.isReg)) return '至少选择一份主数据';
   for(const d of chosen) {
     if (d.localPath) continue;
     const album=form.catalog.albums.find(a=>a.id===d.id&&a.provider===form.sheet.settings.datasetProviderId);
-    if (!album||album.broken) return '源路径已失效 · '+value(d.id);
-    if (!album.images) return '相册没有有效图片 · '+album.name;
-    if (album.paired) return '相册含配对素材 · '+album.name;
-    if (album.videos) return '相册含视频 · '+album.name;
+    if(!album)return '源路径已失效 · '+value(d.id);
+    const problem=albumProblem(album,opts);
+    if(problem)return problem+' · '+album.name;
   }
   return '';
 }
 
 function AlbumTile({ album:a, chosen, form, toggle }:{album:Album;chosen:boolean;form:Form;toggle:()=>void}) {
-  const label=a.broken?'源路径已失效':a.review?'有待核对项':'相册可用';
+  const problem=albumProblem(a,albumOptions(form));
+  const counts=[
+    a.missing?'缺标注 '+a.missing:'', a.corrupted?'损坏 '+a.corrupted:'', a.unpaired?'未配对 '+a.unpaired:'',
+    a.small?'小图 '+a.small:'', a.transparent?'透明底 '+a.transparent:'',
+  ].filter(Boolean);
+  const label=problem||(counts.length?counts.join(' · '):a.review?'有待核对项':'相册可用');
   const summary=[a.images+' 张图片',a.videos?a.videos+' 段视频':'',a.resolution].filter(Boolean).join(' · ');
-  const cover=a.provider===datasetId&&a.cover&&form.host.apiBase+plug(a.provider)+'/datasets/'+encodeURIComponent(a.id)
-    +'/media?file='+encodeURIComponent(a.cover);
+  const cover=a.cover&&form.host.apiBase+plug(a.provider)+'/datasets/'+encodeURIComponent(a.id)
+    +'/thumb?size=256&key='+encodeURIComponent(a.cover);
   return <button type="button" className="relative text-left min-w-0 overflow-hidden rounded-2xl border transition-colors"
     aria-label={'选择 '+a.name} aria-pressed={chosen} data-testid={'dataset-card-'+a.id}
-    disabled={form.disabled||a.broken&&!chosen} onClick={toggle}
+    disabled={form.disabled||!!problem&&!chosen} onClick={toggle}
     style={{background:'var(--stelaxis-surface-elevated)',borderColor:chosen?'var(--stelaxis-accent)':'var(--stelaxis-border)',
       boxShadow:chosen?'0 0 0 1px var(--stelaxis-accent)':undefined}}>
     <div className="relative grid place-items-center aspect-[16/9] overflow-hidden" style={{background:'var(--stelaxis-surface-hover)'}}>
@@ -44,7 +67,8 @@ function AlbumTile({ album:a, chosen, form, toggle }:{album:Album;chosen:boolean
       <span title={label} aria-label={label}><StatusDot tone={a.broken?'error':a.review?'warning':'active'}/></span>
     </div>
     <div className="flex flex-wrap items-center gap-1 px-4 pt-1 pb-4 text-xs" style={muted}>
-      {a.broken?'源路径已失效':summary}
+      <span>{problem||summary}</span>
+      {!problem&&counts.length>0&&<span className="basis-full">{counts.join(' · ')}</span>}
     </div>
   </button>;
 }
@@ -54,25 +78,58 @@ export function DatasetStep({form}:{form:Form}) {
   const [path, type]=useState('');
   const selected=rows(config.datasets);
   const [hint, explain]=useState('');
+  const [albumHint, explainAlbum]=useState('');
+  const [details,summarize]=useState<Record<string,Review>>({});
+  const [lastScan,setLastScan]=useState<{path:string;info:Review}>();
+  const [busy,wait]=useState(false);
+  const task=useRef<AbortController|undefined>(undefined);
+  useEffect(()=>()=>task.current?.abort(),[]);
+  const scanLine=(info:Review)=><div className="text-xs flex gap-x-2 flex-wrap" style={muted}>
+    {[[info.images,'图片'],[info.videos,'视频'],[info.pairs,'配对'],[info.unpaired,'未配对'],[info.missing,'缺标注'],
+      [info.corrupted,'损坏'],[info.small,'小图'],[info.transparent,'透明底'],[info.symlinks,'异常链接']].map(([n,label])=>n===undefined?null:<span key={String(label)}>{label} {n}</span>)}
+    {info.resolution&&<span>主分辨率 {info.resolution}</span>}
+    {info.truncated&&<span>超出体检范围</span>}
+  </div>;
+  async function review(key:string,input:Data,add?:()=>void){
+    task.current?.abort();
+    const controller=new AbortController();
+    task.current=controller;wait(true);explain('');
+    if(add)setLastScan(undefined);
+    try{
+      const row=await host.fetchJson<Review>(studio+'/v3/dataset-review',{...post(input),signal:controller.signal});
+      if(controller.signal.aborted)return;
+      summarize(items=>({...items,[key]:row}));
+      if(add){
+        setLastScan({path:value(input.localDatasetPath)||row.name,info:row});
+        if(row.symlinks||row.truncated)throw new Error(row.symlinks?'目录含 '+row.symlinks+' 个链接或非常规文件':'目录超出体检范围');
+        if(form.mode!=='script'&&(row.videos||row.pairs||row.unpaired))throw new Error('目录含视频或配对素材');
+        if(!(row.images||(form.mode==='script'&&row.videos))||row.corrupted)throw new Error(row.corrupted?'目录包含 '+row.corrupted+' 个损坏文件':'目录没有有效素材');
+        add();
+      }
+    }catch(e){if(!controller.signal.aborted)explain(failure(e));}
+    finally{if(!controller.signal.aborted)wait(false);}
+  }
   const remove=(at:number)=>form.set('datasets',selected.filter((_,i)=>i!==at));
   const append=(entry:Data,provider=settings.datasetProviderId)=>{
     if(disabled)return;
     if(selected.some(row=>!!row.id)&&provider!==settings.datasetProviderId){
-      explain('同一轮训练请选择同一数据集插件中的相册');return;
+      explainAlbum('同一轮训练请选择同一数据集插件中的相册');return;
     }
-    explain('');
-    form.change(s=>({...s,settings:{...s.settings,datasetProviderId:provider},
-      config:{...s.config,datasets:[...rows(s.config.datasets),{...form.defaults.dataset,...entry}]}}));
+    explain('');explainAlbum('');
+    const {resolution:_resolution,...datasetDefaults}=form.defaults.dataset;
+    form.change(s=>locked(s.config)?s:{...s,settings:{...s.settings,datasetProviderId:provider},
+      config:{...s.config,datasets:[...rows(s.config.datasets),{...datasetDefaults,...entry}]}});
   };
-  const local=()=>{
-    const p=path.trim();
-    if(!p)return;
-    if(selected.some(d=>value(d.localPath).toLowerCase()===p.toLowerCase())){explain('该目录已在列表中');return;}
-    append({localPath:p});type('');
+  const local=(input=path)=>{
+    const p=input.trim();
+    if(!p||busy||disabled)return;
+    const key=normalizedPath(p);
+    if(selected.some(d=>normalizedPath(value(d.localPath))===key)){explain('该目录已在列表中');return;}
+    void review(key,{localDatasetPath:p},()=>{append({localPath:p});type('');});
   };
   const manage=host.isPluginActive?.(datasetId);
   const browse=async()=>{
-    try{ const dir=await host.pickDirectory('选择训练图片目录'); if(dir)type(dir); }
+    try{ const dir=await host.pickDirectory('选择训练图片目录'); if(dir){type(dir);local(dir);} }
     catch(e){explain(failure(e));}
   };
   return <div className="space-y-6">
@@ -82,6 +139,7 @@ export function DatasetStep({form}:{form:Form}) {
         {manage&&<Button variant="ghost" size="sm" onClick={()=>host.navigate('/p/'+datasetId)}><FolderPlus size={15}/>管理数据集</Button>}
       </div>
       {catalog.albumError&&<p style={muted}>{catalog.albumError}</p>}
+      {albumHint&&<p role="alert" className="text-xs" style={{color:'var(--stelaxis-red)'}}>{albumHint}</p>}
       {catalog.albums.length?<div className="grid gap-4 [grid-template-columns:repeat(auto-fill,minmax(min(100%,206px),1fr))]">
         {catalog.albums.map(a=>{
           const i=selected.findIndex(d=>d.id===a.id&&a.provider===settings.datasetProviderId);
@@ -100,23 +158,34 @@ export function DatasetStep({form}:{form:Form}) {
       <Card className="p-4">
         <div className="flex flex-wrap gap-2">
           <div className="flex-1 min-w-[200px]"><Input aria-label="本机图片目录" placeholder="选择或输入图片目录"
-            value={path} disabled={disabled} onKeyDown={e=>{if(e.key==='Enter'&&!e.nativeEvent.isComposing)local();}} onChange={e=>type(e.target.value)}/></div>
+            value={path} disabled={disabled} onKeyDown={e=>{if(e.key==='Enter'&&!e.nativeEvent.isComposing)local();}}
+            onChange={e=>{type(e.target.value);if(!e.target.value.trim())setLastScan(undefined);}}/></div>
           <Button disabled={disabled} onClick={()=>void browse()}><FolderOpen size={15}/>浏览</Button>
-          <Button disabled={disabled||!path.trim()} variant="primary" onClick={local}><Plus size={15}/>添加</Button>
+          <Button disabled={disabled||busy||!path.trim()} variant="primary" onClick={()=>local()}><Plus size={15}/>{busy?'速检中…':'添加'}</Button>
         </div>
-        {hint&&<p className="mt-2" role="alert">{hint}</p>}
+        {lastScan&&<div className="mt-2 space-y-1">
+          <div className="text-xs truncate" style={muted} title={lastScan.path}>速检摘要 · {lastScan.path}</div>
+          {scanLine(lastScan.info)}
+        </div>}
+        {hint&&<p className="mt-2 text-xs" role="alert" style={{color:'var(--stelaxis-red)'}}>{hint}</p>}
       </Card>
     </section>
     <section>
       <div className="flex gap-2 items-center mb-3"><h2 className="font-semibold">已选数据集</h2><Badge>{selected.length}</Badge></div>
       {selected.length?<Card>{selected.map((item,i)=>{
-        const name=value(item.id)||value(item.localPath);
+        const found=catalog.albums.find(a=>a.id===item.id&&a.provider===settings.datasetProviderId);
+        const dir=value(item.localPath), key=dir?normalizedPath(dir):settings.datasetProviderId+'/'+value(item.id);
+        const info=details[key];
+        const name=found?.name||value(item.id)||dir;
         const missing=!!item.id&&!catalog.albums.some(a=>a.id===item.id&&a.provider===settings.datasetProviderId&&!a.broken);
         return <div key={i} className={'flex items-center gap-3 px-4 py-3 '+(i?'border-t':'')} style={edge}>
           <div className="flex-1 min-w-0">
             <div className="truncate" title={name}>{name}</div>
+            {info&&scanLine(info)}
             {missing&&<span className="text-xs" style={{color:'var(--stelaxis-red)'}}>源路径已失效</span>}
           </div>
+          <Button size="sm" variant="ghost" disabled={busy||missing} onClick={()=>void review(key,dir?{localDatasetPath:dir}:
+            {datasetId:item.id,datasetProviderId:settings.datasetProviderId})}>体检</Button>
           <div className="w-28"><Select aria-label={'用途 · '+name} disabled={disabled} value={item.isReg?'reg':'main'}
             onChange={e=>form.set('datasets',selected.map((d,k)=>k===i?{...d,isReg:e.target.value==='reg'}:d))}>
             <option value="main">主数据</option><option value="reg">正则图</option></Select></div>

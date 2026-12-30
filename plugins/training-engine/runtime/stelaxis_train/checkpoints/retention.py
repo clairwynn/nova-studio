@@ -1,10 +1,26 @@
 """Prune only immutable, confirmed, unreferenced periodic saves from this session."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Callable
 
 from . import Saved, _MANIFEST, _STATE_FILES, _known_file, digest_file, verify_state
+
+
+def host_pruned(item: Saved) -> bool:
+    """Acknowledge only a completed, hash-bound host transaction, never a request to unlink."""
+    run = item.weights.parent.parent
+    receipt = run / "control" / "retired" / (item.weights_sha256 + ".json")
+    try:
+        if (item.ema or item.export_sha256 or item.weights.exists() or item.weights.is_symlink()
+                or (item.state and (item.state.exists() or item.state.is_symlink()))
+                or not receipt.is_file() or receipt.resolve() != receipt or receipt.stat().st_size > 4096):
+            return False
+        return json.loads(receipt.read_bytes()) == {"name": item.weights.name, "sha": item.weights_sha256,
+                                                   "state": item.state_sha256}
+    except (ValueError, OSError):
+        return False
 
 
 class Retention:
@@ -42,6 +58,9 @@ class Retention:
             # The host must positively confirm the complete transfer, matching hashes
             # and absence of references. Never infer either from a newer local save.
             if self.can_prune(previous) is not True:
+                continue
+            if self.can_prune is host_pruned:
+                self.periodic.remove(previous)
                 continue
             try:
                 files = self._verified_files(previous)

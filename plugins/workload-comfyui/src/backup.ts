@@ -32,9 +32,8 @@ def entries(root,suffix,known):
             if not closing and root==out and key not in args['completed'] and time.time()-f.stat().st_mtime<3:continue
             tag=str(f.stat().st_mtime_ns)+'-'+str(f.stat().st_size)
             seen=known.get(key,{})
-            if seen.get('tag')==tag and seen.get('sha256'):
-                result.append(dict(name=key,tag=tag,bytes=f.stat().st_size,sha256=seen['sha256']))
-            else:result.append(dict(info(f,key),tag=tag))
+            if seen.get('tag')==tag and seen.get('sha256'):continue
+            result.append(dict(info(f,key),tag=tag))
     return result
 nodes=[]
 node_dir=home/'custom_nodes'
@@ -59,7 +58,7 @@ const inventory=z.object({workflows:z.array(file),nodes:z.array(node),outputs:z.
 type Inventory=z.output<typeof inventory>;
 type Backed={name:string;sha256:string;local:string;bytes:number;tag:string};
 const stateSchema=z.object({
-  workflows:z.record(z.string()),nodes:z.record(z.string()),outputs:z.array(file.extend({local:z.string()})),
+  baseline:z.boolean().optional(),workflows:z.record(z.string()),nodes:z.record(z.string()),outputs:z.array(file.extend({local:z.string()})),
 });
 export function differences(prior:Record<string,string>,actual:Record<string,string>){
   return [...new Set([...Object.keys(prior),...Object.keys(actual)])].filter(k=>actual[k]!==prior[k]).length;
@@ -87,6 +86,7 @@ export function backups(ctx:PluginContext,runId:string,io:Channel,out:string,out
   const output=safeUnder(outputRoot,'ComfyUI/'+runId);
   const state:z.output<typeof stateSchema>=fs.existsSync(stateFile)?
     stateSchema.parse(JSON.parse(fs.readFileSync(stateFile,'utf8'))):{nodes:{},workflows:{},outputs:[]};
+  let hasBaseline=state.baseline===true||Object.keys(state.workflows).length>0||Object.keys(state.nodes).length>0;
   let dirtyWorkflows=0,dirtyNodes=0,busy:Promise<Inventory>|undefined;
   function announce(){
     ctx.events.emit({type:'comfyui.backup.status',runId,dirtyWorkflows,dirtyNodes});
@@ -94,6 +94,11 @@ export function backups(ctx:PluginContext,runId:string,io:Channel,out:string,out
   function metadata(snapshot:Inventory){
     const workflows=Object.fromEntries(snapshot.workflows.map(w=>[w.name,w.sha256]));
     const nodes=Object.fromEntries(snapshot.nodes.map(n=>[n.name,JSON.stringify(n)]));
+    if(!hasBaseline){
+      writeJsonAtomicUtf8(stateFile,{...state,workflows,nodes,baseline:true});
+      Object.assign(state,{workflows,nodes,baseline:true});
+      hasBaseline=true;
+    }
     dirtyWorkflows=differences(state.workflows,workflows);
     dirtyNodes=differences(state.nodes,nodes);announce();
     return {workflows,nodes};
@@ -125,12 +130,14 @@ export function backups(ctx:PluginContext,runId:string,io:Channel,out:string,out
     }finally{fs.rmSync(temp,{force:true});}
   }
   async function scan(completed:string[]=[],closing=false){
-    const seen=Object.fromEntries(state.outputs.slice(-220).map(f=>[f.name,{tag:f.tag,sha256:f.sha256}]));
+    const seen=Object.fromEntries(state.outputs.map(f=>[f.name,{tag:f.tag,sha256:f.sha256}]));
     const data=await invoke(io,'backup-scan',scanBackup,{out,seen,completed,closing},inventory,270000);
     metadata(data);
+    const backed=new Map(state.outputs.map(f=>[JSON.stringify([f.name,f.sha256]),f]));
     for(const f of data.outputs){
       if(!/\.(?:png|jpe?g|webp|mp4|webm)$/i.test(f.name))throw new Error('文件格式超出允许范围');
-      if(state.outputs.some(prev=>prev.name===f.name&&prev.sha256===f.sha256))continue;
+      const prior=backed.get(JSON.stringify([f.name,f.sha256]));
+      if(prior){if(prior.tag!==f.tag){prior.tag=f.tag;writeJsonAtomicUtf8(stateFile,state);}continue;}
       const remote=out+'/'+relative(f.name),localPath=safeUnder(output,f.name);
       const dest=await copy(remote,f,localPath,true);
       const entry:Backed={...f,local:relative(path.relative(output,dest))};
@@ -155,7 +162,7 @@ export function backups(ctx:PluginContext,runId:string,io:Channel,out:string,out
     for(const f of snapshot.workflows){
       if(!f.name.toLowerCase().endsWith('.json')||f.bytes>16*1024**2)throw new Error('工作流文件类型或大小异常');
       const dest=await copy('/content/ComfyUI/user/default/workflows/'+relative(f.name),f,safeUnder(folder,'workflows/'+f.name));
-      JSON.parse(fs.readFileSync(dest,'utf8'));
+      JSON.parse(await fs.promises.readFile(dest,'utf8'));
     }
     writeJsonAtomicUtf8(path.join(folder,'nodes.json'),snapshot.nodes);
     const next=metadata(snapshot);

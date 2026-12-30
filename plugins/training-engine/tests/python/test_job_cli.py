@@ -85,3 +85,27 @@ class JobCLI(unittest.TestCase):
             self.save()
             with self.assertRaises(ValueError):
                 load_job(args)
+
+    def test_custom_adapter_supports_video_edit_modalities_and_custom_families(self):
+        from stelaxis_train.model_packs.sources import registered_family, resolve_source, inspect
+        self.assertEqual(registered_family("wan_video", "video", "adapter"), "wan_video")
+        self.assertEqual(registered_family("flux_edit", "edit", "adapter"), "flux_edit")
+        self.assertEqual(registered_family("custom_dit", "image", "adapter"), "custom_dit")
+        with self.assertRaises(ValueError):
+            registered_family("wan_video", "video", "catalog")
+        with self.assertRaises(ValueError):
+            registered_family("wan_video", "video", "declarative")
+        with self.assertRaises(ValueError):
+            registered_family("wan_video", "audio", "adapter")
+        weights = self.data / "model.safetensors"
+        weights.write_bytes(b"custom-fixture")
+        src = resolve_source("wan_video", {"repo": str(self.data)}, modality="video", execution="adapter")
+        initial = inspect(src)
+        self.assertEqual((initial["family"], initial["train_gate"]), ("wan_video", "require_manual_confirmation"))
+        decision = {
+            "schemaVersion": 1, "accepted": True, "family": "wan_video",
+            "artifactSha256": initial["artifactSha256"], "variant": "v2_custom", "source": "custom fixture",
+        }
+        confirmed = inspect(src, decision)
+        self.assertTrue(confirmed["confirmed"])
+        self.assertEqual(confirmed["variant"], "v2_custom")

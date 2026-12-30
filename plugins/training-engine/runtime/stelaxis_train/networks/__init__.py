@@ -16,7 +16,92 @@ from .structured import DoRA, LinearAdapter, LoHa, LoKr
 
 _COMPONENTS = {"main": "trainMain", "te1": "trainTextEncoder", "te2": "trainTextEncoder2"}
 _STRUCTURED = {"lokr": LoKr, "loha": LoHa, "dora": DoRA}
+_ROLE_MAP = {
+    "lora_A.weight": "A", "lora_B.weight": "B",
+    "lokr_w2_b": "A", "lokr_w2_a": "B",
+    "hada_w1_b": "A", "hada_w2_b": "A", "hada_w1_a": "B", "hada_w2_a": "B",
+}
+_UNSAFE_FEATURE = re.compile(r"\\(?:[1-9])|\(\?(?:P=|[=!<])")
 Targets = Sequence[str] | Mapping[str, str]
+
+
+def _compile_pattern(pattern: str) -> re.Pattern[str]:
+    if not isinstance(pattern, str) or not 1 <= len(pattern) <= 256 or "\0" in pattern:
+        raise ValueError("invalid network regex pattern")
+    if _UNSAFE_FEATURE.search(pattern):
+        raise ValueError("unsafe network regex pattern")
+    frames: list[dict[str, bool]] = [{"quant": False, "alt": False}]
+    last_group: dict[str, bool] | None = None
+    in_class = False
+    prev_quant = False
+    i, n = 0, len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            last_group, prev_quant = None, False
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class, last_group, prev_quant = True, None, False
+            i += 1
+            continue
+        if ch == "(":
+            frames.append({"quant": False, "alt": False})
+            last_group, prev_quant = None, False
+            i += 1
+            continue
+        if ch == ")":
+            if len(frames) > 1:
+                closed = frames.pop()
+                frames[-1]["quant"] |= closed["quant"]
+                frames[-1]["alt"] |= closed["alt"]
+                last_group = closed
+            prev_quant = False
+            i += 1
+            continue
+        if ch == "|":
+            frames[-1]["alt"] = True
+            last_group, prev_quant = None, False
+            i += 1
+            continue
+        if ch in "+*?" or ch == "{":
+            if ch == "?" and prev_quant:
+                prev_quant = False
+                i += 1
+                continue
+            if prev_quant:
+                raise ValueError("unsafe stacked regex quantifier")
+            repeating = ch in "+*"
+            if ch == "{":
+                end = pattern.find("}", i + 1)
+                if end == -1 or not re.fullmatch(r"\d+(?:,\d*)?", pattern[i + 1:end]):
+                    last_group, prev_quant = None, False
+                    i += 1
+                    continue
+                body = pattern[i + 1:end]
+                repeating = "," in body or int(body) > 1
+                i = end
+            if repeating:
+                if last_group is not None and (last_group["quant"] or last_group["alt"]):
+                    raise ValueError("unsafe nested regex quantifier")
+                frames[-1]["quant"] = True
+            last_group, prev_quant = None, True
+            i += 1
+            continue
+        last_group, prev_quant = None, False
+        i += 1
+    return re.compile(pattern)
+
+
+def _compile_list(items, field: str) -> list[re.Pattern[str]]:
+    if not isinstance(items, list) or len(items) > 64:
+        raise ValueError(f"invalid {field} list")
+    return [_compile_pattern(v) for v in items]
 
 
 def _by_prefix(values: dict, name: str, default):
@@ -106,8 +191,10 @@ def inject(model: nn.Module, targets: Targets, cfg: dict) -> Network:
         raise ValueError("unsupported network constructor arguments")
     if isinstance(targets, (str, bytes)) or len(set(targets)) != len(targets):
         raise ValueError("targets must be a list of unique qualified module names")
-    include, exclude = ([re.compile(v) for v in cfg[n]] for n in ("includePatterns", "excludePatterns"))
-    schedule = [(re.compile(x["pattern"]), positive_int(x["unfreezeAtStep"], "unfreezeAtStep", 0))
+    include, exclude = (_compile_list(cfg[n], n) for n in ("includePatterns", "excludePatterns"))
+    if not isinstance(cfg["freezeSchedule"], list) or len(cfg["freezeSchedule"]) > 64:
+        raise ValueError("invalid freezeSchedule list")
+    schedule = [(_compile_pattern(x["pattern"]), positive_int(x["unfreezeAtStep"], "unfreezeAtStep", 0))
                 for x in cfg["freezeSchedule"]]
     members, adapters, seen = {}, {}, set()
 
@@ -165,8 +252,10 @@ def inject(model: nn.Module, targets: Targets, cfg: dict) -> Network:
             for path, parameter in adapter.named_parameters():
                 if path.startswith("base."):
                     continue
-                role = {"lora_A.weight": "A", "lora_B.weight": "B"}.get(path, kind)
+                role = _ROLE_MAP.get(path, kind)
                 add(f"{name}.{path}", parameter, name, role)
+    if kind == "locon" and cfg.get("convDim") and not any(isinstance(mod.base, nn.Conv2d) for mod in adapters.values()):
+        raise ValueError("no Conv2d projection matched the LoCon filters")
     if not members:
         raise ValueError("no trainable parameter matched the selected network")
     model.requires_grad_(False)

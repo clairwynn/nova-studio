@@ -38,9 +38,15 @@ class LoRA(nn.Module):
     def bias(self):
         return self.base.bias
 
+    @staticmethod
+    def _project(layer: nn.Linear | nn.Conv2d, x: torch.Tensor) -> torch.Tensor:
+        if isinstance(layer, nn.Linear):
+            return F.linear(x, layer.weight.float())
+        return layer._conv_forward(x, layer.weight.float(), None)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         result = self.base(x)
-        hidden = self.lora_A(x.to(self.lora_A.weight.dtype))
+        hidden = self._project(self.lora_A, x.float())
         hidden = F.dropout(hidden, p=self.network_dropout, training=self.training)
         if self.training and self.rank_dropout:
             axes = [1] * hidden.ndim
@@ -48,7 +54,7 @@ class LoRA(nn.Module):
             axes[rank_axis] = hidden.shape[rank_axis]
             mask = torch.rand(axes, device=hidden.device) >= self.rank_dropout
             hidden = hidden * mask / (1 - self.rank_dropout)
-        update = self.lora_B(hidden) * self.scale
+        update = self._project(self.lora_B, hidden) * self.scale
         if self.training and self.module_dropout:
             update = update * (torch.rand((), device=hidden.device) >= self.module_dropout)
         return result + update.to(result.dtype)

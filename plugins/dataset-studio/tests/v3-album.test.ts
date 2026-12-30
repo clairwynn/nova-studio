@@ -66,7 +66,7 @@ describe('offline albums',()=>{
     const reader=createAlbumReader(),files=await reader.list(root);
     const op=await trash(root,files,['photo_src.png']);
     expect(await reader.list(root)).toEqual([]);
-    expect(removed(root)).toHaveLength(1);
+    expect(await removed(root)).toHaveLength(1);
     write('photo.txt','new');
     await expect(restore(root,op.id)).rejects.toThrow(/同名/);
     expect(read('photo.txt').toString()).toBe('new');
@@ -74,7 +74,7 @@ describe('offline albums',()=>{
     expect(await restore(root)).toEqual({count:1});
     expect(read('photo.txt').toString()).toBe('exact');
     expect(read('photo_tgt.png')).toEqual(png());
-    expect(removed(root)).toEqual([]);
+    expect(await removed(root)).toEqual([]);
   });
   it('backs up exact PNG bytes, makes opaque RGB and never rewrites originals',async()=>{
     const f=write('nested/a.png');
@@ -243,6 +243,51 @@ it('previews before writes under a training reference and preserves legacy pair 
   expect(read('captions/x.txt').toString()).toBe('new');
 });
 
+it('publishes one of two edits of the same revision and rejects the stale editor',async()=>{
+  write('a.png');write('a.txt','old');
+  const {ctx,emitted}=fixtureRoutes();
+  const service=createAlbumService(ctx,createDatasetStoreHelpers(ctx),createCaptionUndoStore());
+  const [item]=await service.list('相册');
+  const edits=['manual','automatic'];
+  const outcomes=await Promise.allSettled(edits.map(text=>service.saveCaption('相册','a.png',text,item!.revision)));
+  const winner=outcomes.findIndex(result=>result.status==='fulfilled');
+  expect(winner).toBeGreaterThanOrEqual(0);
+  expect(outcomes[1-winner]).toMatchObject({status:'rejected',reason:expect.objectContaining({message:expect.stringContaining('已更改')})});
+  expect(read('a.txt').toString()).toBe(edits[winner]);
+  expect(emitted).toEqual(['dataset.changed']);
+  expect(fs.readdirSync(root).sort()).toEqual(['a.png','a.txt']);
+});
+
+it.each(['lock','cancel','edit','replace'])('refuses %s between flush and publication',async(mode)=>{
+  write('a.png');write('a.txt','original');
+  const {ctx,emitted,lock}=fixtureRoutes();
+  const controller=new AbortController();
+  const service=createAlbumService(ctx,createDatasetStoreHelpers(ctx),createCaptionUndoStore());
+  const [item]=await service.list('相册');
+  const refs=ctx.registry.listResourceRefs!;
+  let checks=0,replaced='';
+  const registry=ctx.registry as typeof ctx.registry & {listResourceRefs:typeof refs};
+  vi.spyOn(registry,'listResourceRefs').mockImplementation(async(type,id)=>{
+    if(++checks===2){
+      if(mode==='lock')lock();
+      if(mode==='cancel')controller.abort();
+      if(mode==='edit')write('a.txt','external');
+      if(mode==='replace'){
+        replaced=fs.readdirSync(root).find(name=>name.startsWith('.stelaxis-cap-'))!;
+        fs.renameSync(path.join(root,replaced),path.join(root,'moved.tmp'));
+        write(replaced,'unrelated');
+      }
+    }
+    return refs(type,id);
+  });
+  await expect(service.saveCaption('相册','a.png','new',item!.revision,controller.signal)).rejects.toThrow();
+  expect(checks).toBe(2);
+  expect(read('a.txt').toString()).toBe(mode==='edit'?'external':'original');
+  if(replaced)expect(read(replaced).toString()).toBe('unrelated');
+  else expect(fs.readdirSync(root).sort()).toEqual(['a.png','a.txt']);
+  expect(emitted).toEqual([]);
+});
+
 it('updates a 1000-item album without a directory scan per save',async()=>{
   const {ctx,emitted}=fixtureRoutes();
   const service=createAlbumService(ctx,createDatasetStoreHelpers(ctx),createCaptionUndoStore());
@@ -251,6 +296,7 @@ it('updates a 1000-item album without a directory scan per save',async()=>{
   const rows=await service.list('相册');
   expect(rows).toHaveLength(1000);
   const reader=vi.spyOn(fs,'readdirSync');
+  const asyncReader=vi.spyOn(fs.promises,'readdir');
   try{
     const controller=new AbortController(),end=service.extension.beginDatasetWrites(controller.signal);
     const durations:number[]=[];
@@ -260,11 +306,12 @@ it('updates a 1000-item album without a directory scan per save',async()=>{
       durations.push(performance.now()-start);
     }
     expect(reader).not.toHaveBeenCalled();
+    expect(asyncReader).not.toHaveBeenCalled();
     expect(emitted).toEqual([]);
     end();
     expect(emitted).toEqual(['dataset.changed']);
     console.info('1000-item caption ms (5 samples)',durations.map(ms=>ms.toFixed(2)).join(', '));
-  }finally{reader.mockRestore();}
+  }finally{reader.mockRestore();asyncReader.mockRestore();}
 },90_000);
 
 it('checks ZIP bytes written against the cap and rejects fake declared lengths',async()=>{

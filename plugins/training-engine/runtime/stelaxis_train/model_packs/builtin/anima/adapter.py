@@ -14,12 +14,14 @@ class Pack(BaseModelPack):
             r"transformer_blocks\.\d+\.(attn[12]\.(to_q|to_k|to_v|to_out\.0)|ff\.net\.(0\.proj|2))", name))
 
     def predict(self, latents, times, cond, modules):
-        height, width = latents.shape[2:]
-        padding = latents.new_zeros(1, 1, height * self.downsample, width * self.downsample)
+        if latents.ndim != 4 or not latents.size(0):
+            raise ValueError("expected nonempty BCHW Anima latents")
+        batch, _, height, width = latents.shape
+        padding = latents.new_zeros(batch, 1, height * self.downsample, width * self.downsample)
         value = modules.trainable.transformer(hidden_states=latents.unsqueeze(2), timestep=times.to(latents),
                                               encoder_hidden_states=cond.embeds, padding_mask=padding,
                                               return_dict=False)[0]
-        if value.ndim != 5 or value.size(2) != 1:
+        if value.ndim != 5 or value.size(0) != batch or value.size(2) != 1:
             raise ValueError("expected a single Anima prediction frame")
         return value.squeeze(2)
 

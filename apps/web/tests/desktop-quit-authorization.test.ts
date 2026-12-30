@@ -84,6 +84,21 @@ describe('native desktop quit authorization bridge', () => {
     unlisten();
   });
 
+  it('keeps the native request across a listener remount', async () => {
+    const old = vi.fn();
+    const unlisten = await onDesktopQuitRequested(old);
+    desktop.listener?.({ payload: first });
+    unlisten();
+    expect(desktop.invoke).not.toHaveBeenCalled();
+    expect(getDesktopQuitRequest()).toBe(first);
+    desktop.invoke.mockResolvedValueOnce(true);
+    const next = vi.fn();
+    const cleanup = await onDesktopQuitRequested(next);
+    expect(next).toHaveBeenCalledOnce();
+    expect(desktop.invoke).toHaveBeenCalledExactlyOnceWith('validate_quit_request', { requestId: first });
+    cleanup();
+  });
+
   it('revokes cancellation and prevents a later local confirmation', async () => {
     const unlisten = await onDesktopQuitRequested(() => {});
     desktop.listener?.({ payload: first });

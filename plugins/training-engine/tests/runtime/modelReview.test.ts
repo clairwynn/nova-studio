@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ModelReviews, localInspection } from '../../src/runtime/modelReview.js';
+import { contents, manifest, writeFixture } from '../packs/fixtures.js';
 import { jobFixture } from './jobFixture.js';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -87,5 +88,47 @@ describe('reviewed model binding', () => {
     await started;
     gate.dispose();
     await expect(request).rejects.toThrow(/retired/);
+  });
+
+  it('supports custom external adapter packs with non-image modalities, custom families and custom variants', async () => {
+    const customDir = path.join(job.root, 'custom-video-pack');
+    const customMeta = {
+      ...manifest('wan_video_pack', 'wan_video'),
+      modality: 'video' as const,
+      execution: 'adapter' as const,
+      variants: [{ id: 'i2v_14b', label: 'I2V 14B' }],
+    };
+    writeFixture(customDir, contents(customMeta));
+    await job.store.importModelPack({ kind: 'local_dir', pathOrUrl: customDir });
+    const review = await job.store.reviewModelPack('wan_video_pack');
+    await job.store.confirmModelPack({
+      packId: 'wan_video_pack', sha256: review.sha256, installationId: review.installationId, accepted: true,
+    });
+    const entries = new Map<string, unknown>();
+    const storage = {
+      get: <T>(key: string) => entries.get(key) as T,
+      set: (key: string, value: unknown) => { entries.set(key, structuredClone(value)); },
+    };
+    const gate = new ModelReviews(root, job.store, async (_, data) => {
+      const req = data as { family: string; modality?: string; execution?: string; decision?: { variant: string } };
+      expect(req.family).toBe('wan_video');
+      expect(req.modality).toBe('video');
+      expect(req.execution).toBe('adapter');
+      return {
+        ...sample(Boolean(req.decision), 'd'.repeat(64)),
+        family: 'wan_video',
+        variant: req.decision?.variant ?? 'unknown_unverified',
+      };
+    }, storage);
+    const inspected = await gate.inspect({ modelPackId: 'wan_video_pack', assets: { repo: job.root } }, signal);
+    expect(inspected.inspectionId).toBeTruthy();
+    const confirmed = await gate.confirm({
+      inspectionId: inspected.inspectionId, artifactSha256: 'd'.repeat(64),
+      accepted: true, source: 'custom video fixture', variant: 'i2v_14b', derivative: 'original',
+    }, signal);
+    expect(gate.proof(confirmed.proofId, 'wan_video_pack', review.sha256)).toMatchObject({
+      family: 'wan_video', variant: 'i2v_14b',
+    });
+    gate.dispose();
   });
 });

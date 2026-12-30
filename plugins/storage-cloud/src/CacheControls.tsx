@@ -1,10 +1,10 @@
 import React,{useState} from 'react';
 import type {PluginClientHost} from '@stelaxis/plugin-sdk';
-import {Button,Modal,SegmentedControl} from '@stelaxis/ui';
+import {Button,Modal,SegmentedControl,Switch} from '@stelaxis/ui';
 import type {CacheStatusResponse} from './types.js';
 
-export function CacheControls({host,pluginId,cache,refresh}:{host:PluginClientHost;pluginId:string;cache:CacheStatusResponse;
-  refresh:()=>Promise<void>}){
+export function CacheControls({host,pluginId,cache,refresh,forceRefresh,onForceRefresh}:{host:PluginClientHost;pluginId:string;cache:CacheStatusResponse;
+  refresh:()=>Promise<void>;forceRefresh?:boolean;onForceRefresh?:(value:boolean)=>void}){
   const [busy,setBusy]=useState(false),[dialog,setDialog]=useState(false);
   const keys=cache.entries.filter(e=>!e.valid).map(e=>e.key);
   const change=async(route:string,body:unknown,method='PATCH')=>{
@@ -24,7 +24,8 @@ export function CacheControls({host,pluginId,cache,refresh}:{host:PluginClientHo
   return <div className="flex flex-wrap gap-2 items-center">
     <SegmentedControl value={cache.mode??'ephemeral'} onChange={mode=>void change('mode',{mode})}
       options={[{value:'ephemeral',label:'仅临时盘'},{value:'local',label:'本机目录缓存'},{value:'remote_drive',label:'云盘缓存'}]}/>
-    {cache.mode==='local'&&<Button disabled={busy} size="sm" onClick={()=>void pick()}>选择目录</Button>}
+    {onForceRefresh?<Switch checked={Boolean(forceRefresh)} onChange={onForceRefresh} label="下载时跳过已有缓存"/>:null}
+    {cache.mode==='local' &&<Button disabled={busy} size="sm" onClick={()=>void pick()}>选择目录</Button>}
     {!!keys.length&&<Button disabled={busy} size="sm" onClick={()=>setDialog(true)}>清理损坏条目</Button>}
     <Modal dangerous open={dialog} onClose={()=>setDialog(false)} closeDisabled={busy} title="清理损坏的缓存？">
       <p className="mb-4 text-sm">将复核 {keys.length} 项缓存。正在使用、已修复或归属不明的文件会保留。</p>

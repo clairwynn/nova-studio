@@ -25,7 +25,7 @@ export function restoreQueue(file:string,now:number,recover:boolean){
   }
 }
 
-export function commitQueue(file:string,state:PersistedWorkflowState){
+export function commitQueue(file:string,state:object){
   const data=JSON.stringify(state,null,2)+'\n';
   const tmp=file+'.'+randomUUID()+'.tmp';
   fs.mkdirSync(path.dirname(file),{recursive:true});

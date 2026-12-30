@@ -1,6 +1,7 @@
 import { defineServerPlugin, type PluginRouteDefinition, type PluginHttpRequest } from '@stelaxis/plugin-sdk';
 import { z } from 'zod';
 import { dictionaryInput, parseDictionaryCsv } from './dictionary.js';
+import { Filter } from './danbooru.js';
 import { collector } from './job.js';
 
 export default defineServerPlugin({
@@ -39,7 +40,7 @@ export default defineServerPlugin({
       ]).parse(req.body);
       return jobs.updateDictionary(payload.format==='csv'?parseDictionaryCsv(payload.text):payload.entries);
     });
-    route('POST','/jobs',r=>jobs.start(r.body));
+    route('POST','/jobs',r=>jobs.start(Filter.parse(r.body)));
     route('GET','/jobs',()=>({job:jobs.latest()}));
     route('GET','/jobs/:jobId',r=>jobs.get(z.string().uuid().parse(r.params.jobId)));
     route('POST','/jobs/:jobId/cancel',async r=>{

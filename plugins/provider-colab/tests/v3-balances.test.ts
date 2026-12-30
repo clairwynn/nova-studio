@@ -6,7 +6,7 @@ import type { AccountStore } from '../src/accountStore.js';
 import { accountState, balanceText, poolState, sumAccountValues, USAGE_STALE_AFTER_MS } from '../src/balances.js';
 import { selectBestAccount } from '../src/accountRouter.js';
 import { UsageTracker, type AccountUsageSnapshot } from '../src/usageTracker.js';
-import { applyUsageResponse, usageAt } from '../src/usageBalances.js';
+import { applyUsageResponse, readUsageWithRetry, usageAt } from '../src/usageBalances.js';
 import { evaluateAccountPreAlloc } from '../src/provisionerGuards.js';
 import { dispatchWslAllocScript } from '../src/provisionerOps.js';
 import type { ColabLedgerStore, ManagedSessionRecord } from '../src/ledger.js';
@@ -33,6 +33,30 @@ describe('account-scoped CU and balance guards', () => {
       execWsl, readBalance: () => null, effectiveMinBalanceCu: 1,
     })).rejects.toThrow(/派发前余额/);
     expect(execWsl).not.toHaveBeenCalled();
+
+    // Proactive single refresh recovers a stale balance before dispatch
+    let refreshed = false;
+    const execOk = vi.fn(async () => ({ ok: true, exitCode: 0, stdout: 'ok', stderr: '' }));
+    const refreshBalance = vi.fn(async () => { refreshed = true; });
+    const disp = await dispatchWslAllocScript({
+      accounts, activeId: id, expectedAccountId: id, distro: 'mock', cmd: 'echo ok', signal: new AbortController().signal,
+      execWsl: execOk, refreshBalance,
+      readBalance: () => refreshed
+        ? { accountId: id, balanceCu: 20, burnRateCuPerHour: 1.5, assignmentsCount: 0, etaHours: 10, updatedAt: now, stale: false, history: [] }
+        : { accountId: id, balanceCu: null, burnRateCuPerHour: null, assignmentsCount: 0, etaHours: null, updatedAt: now - USAGE_STALE_AFTER_MS, stale: true, history: [] },
+      effectiveMinBalanceCu: 5,
+    });
+    expect(disp).toMatchObject({ status: 'dispatched', ok: true });
+    expect(refreshBalance).toHaveBeenCalledTimes(1);
+    expect(execOk).toHaveBeenCalledTimes(1);
+
+    // Per-account transient timeout retries once without wiping balance
+    const rowRetry = vi.fn()
+      .mockResolvedValueOnce({ ok: true as const, data: { accounts: [{ id, ok: false, error: { kind: 'timeout' } }] } })
+      .mockResolvedValueOnce({ ok: true as const, data: { accounts: [valid] } });
+    const recovered = await readUsageWithRetry(rowRetry);
+    expect(rowRetry).toHaveBeenCalledTimes(2);
+    expect(recovered).toMatchObject({ ok: true, data: { accounts: [valid] } });
   });
   it('keeps zero, missing, and expired balances distinct across aggregate and display', () => {
     for (const [value, text] of [[0, '0.0 CU'], [null, '未知'], [0.01, '<0.1 CU']] as const) {
@@ -63,7 +87,7 @@ describe('account-scoped CU and balance guards', () => {
       expect(evaluateAccountPreAlloc({ ...threshold, usage }).ok).toBe(false);
       expect(evaluateSessionCostGuard({ session, usage, nowMs: now + 2 }).shouldStop).toBe(false);
       expect(selectBestAccount({ accounts: [{ id, balanceCu: usage.balanceCu, activeSessions: 0 }],
-        minBalanceCu: 0, maxConcurrentPerAccount: 3, allowUnknownBalance: true }).accountId).toBeNull();
+        minBalanceCu: 0, maxConcurrentPerAccount: 3 }).accountId).toBeNull();
     }
   });
 
@@ -98,7 +122,15 @@ describe('account-scoped CU and balance guards', () => {
     try {
       expect(tracker.buildAccountsAndSessions().accounts[0]).toMatchObject({ stale: true, usageStale: true, balanceCu: null });
       expect((await tracker.refreshAll(true)).accounts[0]?.balanceCu).toBe(45);
-      helper.mockRejectedValueOnce(new Error('offline'));
+      const normalHelper = helper.getMockImplementation()!;
+      let usageFailures = 2;
+      helper.mockImplementation(async (...args) => {
+        if (args[0] === 'usage' && usageFailures > 0) {
+          usageFailures -= 1;
+          throw new Error('offline');
+        }
+        return normalHelper(...args);
+      });
       expect((await tracker.refreshAll(true)).accounts[0]).toMatchObject({ balanceCu: null, stale: true });
       await tracker.refreshAll(true);
       helper.mockImplementationOnce(async () => { switched = true; return { ok: true, data: { accounts: [valid] } }; });

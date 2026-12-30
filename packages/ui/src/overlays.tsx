@@ -20,6 +20,9 @@ interface OverlayEntry {
 
 const FOCUSABLE = 'textarea,button,a[href],select,input,[tabindex]:not([tabindex="-1"])';
 const ENTER_BLOCK = 'textarea,button,a,select,[role=tooltip],[role=button],[contenteditable=true]';
+const OVERLAY_Z_BASE = 100;
+const OVERLAY_Z_STEP = 2;
+const OVERLAY_Z_MAX = 298; // Always strictly below --stelaxis-z-toast (300)
 const stack: OverlayEntry[] = [];
 const changeListeners = new Set<() => void>();
 let listeningWindow: Window | undefined;
@@ -74,7 +77,8 @@ function updateStack(entry: OverlayEntry, open: boolean): void {
 
   for (const [index, layer] of stack.entries()) {
     const wrapper = layer.options.containerRef.current?.closest?.<HTMLElement>('[data-stelaxis-overlay]');
-    wrapper?.style?.setProperty?.('z-index', String(100 + index));
+    const zIndex = Math.min(OVERLAY_Z_BASE + index * OVERLAY_Z_STEP, OVERLAY_Z_MAX);
+    wrapper?.style?.setProperty?.('z-index', String(zIndex));
   }
 
   const nextWindow = stack.length > 0 ? globalThis.window : undefined;

@@ -1,4 +1,4 @@
-import type { ComputeConfirmedRelease, ComputeSession } from '@stelaxis/plugin-sdk';
+import { computeSessionKey, type ComputeConfirmedRelease, type ComputeSession } from '@stelaxis/plugin-sdk';
 import type { ColabExecRunner } from './execRunner.js';
 import type { AccountStore } from './accountStore.js';
 import type { ColabLedgerStore, ManagedSessionRecord } from './ledger.js';
@@ -13,6 +13,7 @@ export * from './costEvaluation.js';
 export { ComputeSessionChangedError } from './sessionChanges.js';
 
 export interface CostGuardDeps {
+  providerId?: string;
   pluginRootDir: string;
   getDistro: () => string;
   getColabPath: () => string;
@@ -22,9 +23,11 @@ export interface CostGuardDeps {
   ledger: ColabLedgerStore;
   execRunner: ColabExecRunner;
   getAccountUsage: (accountId: string) => AccountUsageSnapshot | null;
-  closeTunnelsForSession: (sessionName: string) => Promise<void>;
+  closeTunnelsForSession: (sessionName: string, accountId: string) => Promise<void>;
   onEndpointStopped?: (accountId: string, endpoint: string) => void;
   onNotify: (level: 'info' | 'warning' | 'error', title: string, body: string) => void;
+  getSessionReleaseHold?: (session: ComputeSession) => ComputeSession['releaseHold'];
+  getSessionLockOwner?: (sessionKey: string) => { ownerRunId: string; label: string } | null;
 }
 
 export class ColabCostGuard {
@@ -32,15 +35,30 @@ export class ColabCostGuard {
 
   constructor(private readonly deps: CostGuardDeps) {}
 
+  private isHeldByHost(rec: ManagedSessionRecord): boolean {
+    const providerId = this.deps.providerId || 'stelaxis.provider-colab';
+    const session: ComputeSession = {
+      id: rec.name, name: rec.name, providerId, accountId: rec.accountId, endpoint: rec.endpoint,
+      hardware: rec.hardware, gpuName: rec.gpuName, status: 'running',
+      startedAt: new Date(rec.startedAtMs).toISOString(), reused: rec.reused,
+    };
+    if (this.deps.getSessionReleaseHold?.(session)) return true;
+    return Boolean(this.deps.getSessionLockOwner?.(computeSessionKey(session)));
+  }
+
   async runGuardRound(): Promise<void> {
     const now = Date.now();
     const stops: Promise<void>[] = [];
     for (const rec of this.deps.ledger.listManaged()) {
       const usage = this.deps.getAccountUsage(rec.accountId);
       const evalRes = evaluateSessionCostGuard({ session: rec, usage, nowMs: now });
-      this.deps.ledger.patchManaged(rec.endpoint, { guardWarnings: evalRes.warnings }, rec.accountId);
+      const held = evalRes.shouldStop && this.isHeldByHost(rec);
+      const warnings = held
+        ? [...new Set([...evalRes.warnings, '会话正被运行中、暂停、待核对或未归档任务占用，计费守卫暂不自动停卡'])]
+        : evalRes.warnings;
+      this.deps.ledger.patchManaged(rec.endpoint, { guardWarnings: warnings }, rec.accountId);
 
-      if (evalRes.shouldStop) {
+      if (evalRes.shouldStop && !held) {
         const stopKey = `${rec.accountId}:${rec.endpoint}`;
         if (this.stoppingEndpoints.has(stopKey)) continue;
         this.stoppingEndpoints.add(stopKey);
@@ -71,6 +89,9 @@ export class ColabCostGuard {
     if (!rec) return { ok: false, autoStopAtMs: null, message: '仅已纳管会话支持自动停卡续期' };
     if (protectsSession(rec)) {
       return { ok: mode === 'sliding', autoStopAtMs: null, message: '受保护会话不启用自动停卡' };
+    }
+    if (mode === 'additive' && this.isHeldByHost(rec)) {
+      return { ok: false, autoStopAtMs: rec.autoStopAtMs, message: '会话正被任务占用、待核对或尚未归档，不可变更自动停卡' };
     }
     return withSessionChange(this.deps.ledger, rec.endpoint, () => this.extendLocked(rec, bySec, mode));
   }
@@ -104,6 +125,7 @@ export class ColabCostGuard {
     }
 
     let armed = rec.watchdogArmed;
+    const wasArmed = rec.watchdogArmed;
     if (armed) {
       armed = await this.deps.execRunner.updateWatchdogConfig(rec.name, rec.accountId, {
         deadline_epoch: nextAutoStopAtMs / 1000,
@@ -117,8 +139,20 @@ export class ColabCostGuard {
         graceSec: rec.policy.winddownGraceSec,
       });
     }
-    currentIdentity(this.deps.ledger, rec);
-    this.deps.ledger.patchManaged(rec.endpoint, { autoStopAtMs: nextAutoStopAtMs, watchdogArmed: armed }, rec.accountId);
+    if (wasArmed && !armed) {
+      throw new Error('无法更新云端 VM 看门狗配置，原定时停卡可能仍在生效，请检查连接后重试');
+    }
+    try {
+      currentIdentity(this.deps.ledger, rec);
+      this.deps.ledger.patchManaged(rec.endpoint, { autoStopAtMs: nextAutoStopAtMs, watchdogArmed: armed }, rec.accountId);
+    } catch (err) {
+      if (!wasArmed && armed) {
+        await this.deps.execRunner.updateWatchdogConfig(rec.name, rec.accountId, {
+          deadline_epoch: null, idle_timeout_s: null, cancelled: true,
+        }).catch(() => {});
+      }
+      throw err;
+    }
     return { ok: true, autoStopAtMs: nextAutoStopAtMs };
   }
 
@@ -133,6 +167,7 @@ export class ColabCostGuard {
     const rec = this.deps.ledger.getManaged(nameOrEp, accountId);
     if (!rec) throw new Error('找不到对应的已纳管会话');
     if (protectsSession(rec)) throw new Error('受保护会话不启用自动停卡');
+    if (this.isHeldByHost(rec)) throw new Error('会话正被任务占用、待核对或尚未归档，不可设置自动停卡');
     return withSessionChange(this.deps.ledger, rec.endpoint, () => this.setLocked(rec, inSec));
   }
 
@@ -145,12 +180,21 @@ export class ColabCostGuard {
       idleTimeoutSec: rec.policy.idleTimeoutSec,
       graceSec: rec.policy.winddownGraceSec,
     });
-    currentIdentity(this.deps.ledger, rec);
-    this.deps.ledger.patchManaged(
-      rec.endpoint,
-      { autoStopAtMs: nextAutoStopAtMs, watchdogArmed: armed, policy: { ...rec.policy, maxRuntimeSec: safeSec } },
-      rec.accountId,
-    );
+    try {
+      currentIdentity(this.deps.ledger, rec);
+      this.deps.ledger.patchManaged(
+        rec.endpoint,
+        { autoStopAtMs: nextAutoStopAtMs, watchdogArmed: armed, policy: { ...rec.policy, maxRuntimeSec: safeSec } },
+        rec.accountId,
+      );
+    } catch (err) {
+      if (!rec.watchdogArmed && armed) {
+        await this.deps.execRunner.updateWatchdogConfig(rec.name, rec.accountId, {
+          deadline_epoch: null, idle_timeout_s: null, cancelled: true,
+        }).catch(() => {});
+      }
+      throw err;
+    }
     return { ok: true, autoStopAtMs: nextAutoStopAtMs, watchdogArmed: armed };
   }
 

@@ -9,10 +9,16 @@ const nonNegative = z.number().finite().nonnegative();
 const rate = z.number().finite().positive();
 const requestId = z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]*$/);
 const prompt = z.string().refine((value) => !value.includes('\0') && Array.from(value).length <= 4096);
+const sampleSeed = count.max(2_147_483_647).nullable();
+const sampleSampler = z.enum(['euler', 'flowmatch', 'flowmatch_euler']);
 const patchFields = {
   lr: rate.optional(),
   unetLr: rate.optional(),
   textEncoderLr: rate.optional(),
+  textEncoder2Lr: rate.optional(),
+  loraPlusLrRatio: rate.optional(),
+  weightDecay: nonNegative.optional(),
+  maxGradNorm: nonNegative.optional(),
   saveEverySteps: count.optional(),
   samplePrompts: z.array(prompt).max(128).optional(),
 };
@@ -31,10 +37,13 @@ export const TrainControlCommandSchema = z.discriminatedUnion('kind', [
     kind: z.literal('sample_now'),
     requestId,
     prompt,
+    negativePrompt: prompt.optional(),
+    seed: sampleSeed.optional(),
+    sampler: sampleSampler.optional(),
     steps: count.min(1).max(1000),
     guidanceScale: nonNegative,
-    width: count.min(64).max(16384),
-    height: count.min(64).max(16384),
+    width: count.min(64).max(8192).multipleOf(16),
+    height: count.min(64).max(8192).multipleOf(16),
   }).strict(),
 ]).refine((cmd) => cmd.kind !== 'patch_params' || hasPatchValue(cmd), '改参命令缺少参数');
 export type TrainControlCommand = z.infer<typeof TrainControlCommandSchema>;
@@ -105,6 +114,7 @@ export const TrainTelemetryEventV3Schema = z.object({
   loss: nonNegative.optional(),
   lossIssue: z.enum(['nan', 'inf']).optional(),
   validationLoss: nonNegative.optional(),
+  deferred_retention: count.optional(),
   lr: nonNegative.optional(),
   lrMap: z.record(groupName, nonNegative).optional(),
   vramUsedGb: nonNegative.optional(),

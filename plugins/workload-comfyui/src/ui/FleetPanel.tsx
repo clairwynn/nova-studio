@@ -1,4 +1,4 @@
-import React,{useRef,useState} from 'react';
+import React,{useEffect,useRef,useState} from 'react';
 import {Button,Card,CardContent,Input,Modal,SegmentedControl} from '@stelaxis/ui';
 import type {CachedModelEntry} from '@stelaxis/plugin-sdk';
 import {errorText,size,type FleetApi,type Backup,type Instance} from './useInstances.js';
@@ -31,13 +31,19 @@ export function FleetPanel({api,item,reload,started}:{
   const [dialog,prompt]=useState<Dialog>();
   const [name,setName]=useState(''),[saved,setSaved]=useState('');
   const [error,fail]=useState('');
+  const [now,setNow]=useState(Date.now());
+  useEffect(()=>{
+    if(!item.started||!active)return;
+    const timer=setInterval(()=>setNow(Date.now()),1000);
+    return ()=>clearInterval(timer);
+  },[item.started,active]);
   const blocker=useRef(false);
   const base='/instances/'+id;
   async function action(fn:()=>Promise<void>){
     if(blocker.current)return;
     blocker.current=true;setBusy(true);fail('');
     try{await fn();reload();}
-    catch(e){fail(errorText(e));host.toast('error','操作未完成',errorText(e));}
+    catch(e){fail(errorText(e));}
     finally{blocker.current=false;setBusy(false);}
   }
   const perform=(fn:()=>Promise<void>)=>()=>void action(fn);
@@ -63,8 +69,8 @@ export function FleetPanel({api,item,reload,started}:{
     prompt(undefined);setName('');host.toast('success','已保存锁定预设');
   });
   const url=item.localUrl;
-  const minutes=item.started?Math.max(0,Math.floor((Date.now()-item.started)/60000)):null;
-  const duration=minutes===null?'未知':Math.floor(minutes/60)+' 小时 '+minutes%60+' 分';
+  const secs=item.started?Math.max(0,Math.floor((now-item.started)/1000)):null;
+  const duration=secs===null?'未知':secs>=3600?Math.floor(secs/3600)+' 小时 '+Math.floor((secs%3600)/60)+' 分 '+secs%60+' 秒':Math.floor(secs/60)+' 分 '+secs%60+' 秒';
   const connected=!!c?.connected;
   const address=connected&&url&&/^http:\/\/127\.0\.0\.1:\d+$/.test(url)?url:undefined;
   const title=failed?'实例已中断':connected?'已连通':active?'重连中':'准备中';
@@ -102,7 +108,7 @@ export function FleetPanel({api,item,reload,started}:{
       </div>}
       {active&&<>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <Metric value={size(c?.vram)} name="已用显存"/>
+          <Metric value={size(c?.vram)+(c?.vramTotal!=null?' / '+size(c.vramTotal):'')} name="显存用量"/>
           <Metric value={size(c?.available)} name="云端磁盘剩余" color={diskAdvice(c?.available)}/>
           <Metric value={duration+' / '+(c?.spend==null?'未知':c.spend.toFixed(2))} name="已用时 / 已用 CU"/>
         </div>

@@ -8,6 +8,7 @@ import {
 import { DEFAULT_COMFY_PORT, validateForwardPort } from './portProbe.js';
 import { parseComfyLinkedSelection } from './comfySelections.js';
 import type { ComfyLinkedSelection } from './comfySelectionTypes.js';
+import { parseComfyFallbackTiers } from './fallbackTiers.js';
 
 export interface SchemaIssue { path: (string | number)[]; message: string; }
 export type SchemaParseResult<T> = { success: true; data: T } | { success: false; error: { issues: SchemaIssue[]; message: string } };
@@ -17,9 +18,9 @@ export interface ComfyPreset {
   comfyRef?: string; customNodes: ComfyCustomNodeSpec[]; recommendedCloudAssets?: ModelAssetSource[]; extraPipPackages?: string[];
 }
 export interface ComfyLaunchRequest extends ComfyLinkedSelection {
-  providerId?: string; hardware: GpuTier; reuseSession?: string; requireVisibleSession?: boolean; presetId: string; localPort: number;
+  providerId?: string; hardware: GpuTier; fallbackTiers?: GpuTier[]; reuseSession?: string; requireVisibleSession?: boolean; presetId: string; localPort: number;
   customNodes?: ComfyCustomNodeSpec[]; syncWorkflows?: boolean | string[]; syncLocalLoras?: string[]; syncLoras?: string[];
-  cloudModelAssets?: ModelAssetSource[]; autoStopMin?: number | null; useDrive?: boolean; driveSubdir?: string; idempotencyKey?: string;
+  cloudModelAssets?: ModelAssetSource[]; preferMirror?: boolean; useRemoteCache?: boolean; minVramMib?: number; minBalanceCu?: number; idleTimeoutSec?: number|null; maxSpendCu?: number|null; autoStopMin?: number | null; useDrive?: boolean; driveSubdir?: string; idempotencyKey?: string;
 }
 
 const PRESET_ID_RE = /^[a-z0-9][a-z0-9._-]{1,47}$/;
@@ -131,7 +132,7 @@ export const ComfyPresetSchema = {
     if (!name || name.length > 40) issues.push({ path: ['name'], message: '预设名称须为 1~40 字符' });
     const description = input.description === undefined ? '' : (optStr(input, 'description', 200, issues) ?? '');
     const hw = input.recommendedHardware === undefined ? 'L4' : input.recommendedHardware;
-    if (typeof hw !== 'string' || !GPU_TIER_SET.has(hw)) issues.push({ path: ['recommendedHardware'], message: '无效的推荐显卡规格' });
+    if (typeof hw !== 'string' || !GPU_TIER_SET.has(hw)) issues.push({ path: ['recommendedHardware'], message: '无效的默认显卡规格' });
     let comfyRef: string | undefined;
     const rawRef = optStr(input, 'comfyRef', 128, issues);
     if (rawRef) { try { comfyRef = validateGitRef(rawRef); } catch (e) { issues.push({ path: ['comfyRef'], message: errMsg(e) }); } }
@@ -182,6 +183,22 @@ export const ComfyLaunchRequestSchema = {
     const syncLocalLoras = input.syncLocalLoras === undefined ? undefined : parseRelPaths(input.syncLocalLoras, ['syncLocalLoras'], '.safetensors', issues);
     const syncLoras = input.syncLoras === undefined ? undefined : parseRelPaths(input.syncLoras, ['syncLoras'], '.safetensors', issues);
     const cloudModelAssets = input.cloudModelAssets === undefined ? undefined : parseCloudAssets(input.cloudModelAssets, ['cloudModelAssets'], issues);
+    const readLimit=(key:string,min:number,max:number,integer=false)=>{
+      const value=input[key];
+      if(value===undefined||value===null)return value;
+      if(typeof value!=='number'||!Number.isFinite(value)||value<min||value>max||integer&&!Number.isInteger(value)){
+        issues.push({path:[key],message:key+' 超出有效范围'});
+        return undefined;
+      }
+      return value;
+    };
+    const minVramMib=readLimit('minVramMib',0,200000,true)??undefined;
+    const fallbackTiers = parseComfyFallbackTiers(input.fallbackTiers, hw, minVramMib, issues);
+    const minBalanceCu=readLimit('minBalanceCu',0,10000)??undefined;
+    const idleTimeoutSec=readLimit('idleTimeoutSec',300,43200,true);
+    const maxSpendCu=readLimit('maxSpendCu',.1,10000);
+    for(const key of ['preferMirror','useRemoteCache'])
+      if(input[key]!==undefined&&typeof input[key]!=='boolean')issues.push({path:[key],message:key+' 须为布尔值'});
     let autoStopMin: number | null | undefined;
     if (input.autoStopMin !== undefined) {
       if (input.autoStopMin === null) autoStopMin = null;
@@ -199,8 +216,11 @@ export const ComfyLaunchRequestSchema = {
     return {
       success: true,
       data: {
-        ...selection.selection, providerId, hardware: hw as GpuTier, reuseSession, ...(requireVisibleSession ? { requireVisibleSession } : {}), presetId, localPort, customNodes, syncWorkflows,
-        syncLocalLoras, syncLoras, cloudModelAssets, autoStopMin, useDrive: typeof input.useDrive === 'boolean' ? input.useDrive : false, driveSubdir, idempotencyKey,
+        ...selection.selection, providerId, hardware: hw as GpuTier, ...(fallbackTiers?.length ? { fallbackTiers } : {}), reuseSession, ...(requireVisibleSession ? { requireVisibleSession } : {}), presetId, localPort, customNodes, syncWorkflows,
+        syncLocalLoras, syncLoras, cloudModelAssets,
+        preferMirror: typeof input.preferMirror === 'boolean' ? input.preferMirror : undefined,
+        useRemoteCache: typeof input.useRemoteCache === 'boolean' ? input.useRemoteCache : undefined,
+        minVramMib,minBalanceCu,idleTimeoutSec,maxSpendCu,autoStopMin, useDrive: typeof input.useDrive === 'boolean' ? input.useDrive : false, driveSubdir, idempotencyKey,
       },
     };
   },

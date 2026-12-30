@@ -8,6 +8,7 @@ import {readStorageSettings,resolveTargetSession} from './runtimeContext.js';
 import {sanitizeSecretText} from './urlGuard.js';
 import type {Transfers} from './transfers.js';
 import type {CacheOps} from './cacheOperations.js';
+import {remotePath} from './verifiedTransfer.js';
 import {held} from './transferQueue.js';
 
 export function safeRoutes(ctx:PluginContext){
@@ -47,11 +48,11 @@ export function registerTransfers(ctx:PluginContext,library:ModelLibrary,service
     return provider.checkSourceAccess({...toModelAssetSource(source(r)),...q,signal:r.signal});
   });
   api('POST','/sources/:id/enqueue',async r=>{
-    const body=session.extend({preferMirror:z.boolean().optional()}).strict().parse(r.body);
+    const body=session.extend({preferMirror:z.boolean().optional(),forceRefresh:z.boolean().optional()}).strict().parse(r.body);
     const active=await target(body);
     const entry=source(r);
     return service.enqueueDownloads({session:active,assets:[toModelAssetSource(entry)],remoteTargetDir:'/content/models',
-      preferMirror:body.preferMirror},[entry.id]);
+      preferMirror:body.preferMirror},[entry.id],body.forceRefresh);
   });
   api('GET','/queue',()=>{
     const tasks=service.list().map(({anchor,plan,...t})=>({...t,kind:plan.kind,sessionId:anchor.sessionId,
@@ -69,7 +70,8 @@ export function registerTransfers(ctx:PluginContext,library:ModelLibrary,service
     const data=session.extend({localPath:z.string().min(1).max(2000),expectedSha256:z.string().regex(/^[a-f0-9]{64}$/i).optional(),
       remoteTargetPath:z.string().min(1).max(2048).optional()}).strict().parse(r.body);
     const s=await target(data),dest=data.remoteTargetPath??'/content/models/'+path.basename(data.localPath);
-    if(!dest.startsWith('/content/models/'))throw new Error('本机直传仅接受云端模型目录');
+    remotePath(dest);
+    if(/^\/content\/(?:drive|gdrive|\.stelaxis\/(?:parts|transfers|model-cache))(?:\/|$)/i.test(dest))throw new Error('本机直传请选择会话工作目录');
     return service.enqueueUpload({session:s,localPath:data.localPath,remoteTargetPath:dest,
       expectedSha256:data.expectedSha256,signal:r.signal});
   });

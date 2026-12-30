@@ -149,7 +149,7 @@ export function checkLocalDiskPreflight(
     if (freeBytes < LOCAL_DISK_WARNING_BYTES) {
       return {
         ...base, ok: true, severity: 'warning', code: 'LOCAL_DISK_LOW', metrics,
-        detail: `本机产物目录剩余空间偏低（${formatBytes(freeBytes, 'floor')}，建议至少保留 ${formatBytes(LOCAL_DISK_WARNING_BYTES, 'ceil')}）`,
+        detail: `本机产物目录剩余空间偏低（剩余 ${formatBytes(freeBytes, 'floor')}，安全余量阈值 ${formatBytes(LOCAL_DISK_WARNING_BYTES, 'ceil')}）`,
       };
     }
     return { ...base, ok: true, severity: 'ok', code: 'LOCAL_DISK_OK', metrics, detail: `本机产物目录可用空间充足（剩余 ${formatBytes(freeBytes, 'floor')}）` };
@@ -216,7 +216,7 @@ export async function checkRemoteDiskPreflight(opts: RemoteDiskPreflightOptions)
     };
   }
   if (freeBytes < REMOTE_DISK_WARNING_BYTES) {
-    return { ...base, ok: true, severity: 'warning', code: 'REMOTE_DISK_LOW', metrics, detail: `云端 ${remoteDir} 剩余空间偏低（${formatBytes(freeBytes, 'floor')}，建议至少 ${formatBytes(REMOTE_DISK_WARNING_BYTES, 'ceil')}）` };
+    return { ...base, ok: true, severity: 'warning', code: 'REMOTE_DISK_LOW', metrics, detail: `云端 ${remoteDir} 剩余空间偏低（剩余 ${formatBytes(freeBytes, 'floor')}，安全余量阈值 ${formatBytes(REMOTE_DISK_WARNING_BYTES, 'ceil')}）` };
   }
   return { ...base, ok: true, severity: 'ok', code: 'REMOTE_DISK_OK', metrics, detail: `云端 ${remoteDir} 剩余空间充足（${formatBytes(freeBytes, 'floor')}，预计需 ${formatBytes(requiredBytes, 'ceil')}）` };
 }

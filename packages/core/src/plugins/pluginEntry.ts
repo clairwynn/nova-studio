@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { Disposable, PluginDescriptor, PluginManifest, PluginRouteDefinition, PluginServerModule } from '@stelaxis/plugin-sdk';
 import type { snapshotExternalServerRoot } from './pluginRuntimePath.js';
 
-export type RuntimeSnapshot = ReturnType<typeof snapshotExternalServerRoot>;
+export type RuntimeSnapshot = Awaited<ReturnType<typeof snapshotExternalServerRoot>>;
 
 export interface PreviousActivation {
   module: PluginServerModule | null;

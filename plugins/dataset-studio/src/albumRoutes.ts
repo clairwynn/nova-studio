@@ -14,7 +14,8 @@ import type {DatasetStoreHelpers} from './datasetRoutes.js';
 import {getImageMime,resolveSingleSegmentChild} from './utils.js';
 import {trash, removed, restore} from './recycle.js';
 import {whiten} from './whiteBackground.js';
-import {CaptionBatchPayloadSchema, undoLastCaptionBatch, type CaptionUndoStore} from './captionBatch.js';
+import {CaptionBatchPayloadSchema, type CaptionUndoStore} from './captionBatch.js';
+import {undoLastCaptionBatchAsync} from './captionBatchAsync.js';
 
 const name=z.string().trim().min(1).max(512);
 const picks=z.array(name).min(1).max(10000);
@@ -38,7 +39,7 @@ function fail(e:unknown):PluginHttpResponse{
     return {status:404,body:{error:'数据集或素材不存在'}};
   if(code==='INVALID_UTF8'||e instanceof Error&&/标注读取失败|片段时间超出|只读/.test(e.message))
     return {status:422,body:{error:e instanceof Error?e.message:'无法处理素材'}};
-  if(e instanceof Error&&/路径无效|路径不可用|标识无效|链接或异常/.test(e.message))
+  if(e instanceof Error&&/路径无效|路径不可用|标识无效|链接或异常|文件夹名|名称无效/.test(e.message))
     return {status:400,body:{error:e.message}};
   const text=e instanceof Error && !('errno'in e)?e.message:'文件访问失败';
   return {status:409,body:{error:text}};
@@ -49,8 +50,11 @@ export function guardDatasetRoutes(ctx:PluginContext){
     const protectedWrite=route.method==='DELETE'||route.path==='/:name/caption'||route.path.startsWith('/:name/captions/');
     const wrapped:PluginRouteDefinition={...route,async handler(req){
       try{
-        const batch=route.path==='/:name/captions/batch'?CaptionBatchPayloadSchema.safeParse(req.body):undefined;
-        const readOnlyPreview=batch?.success&&batch.data.dryRun===true;
+        let readOnlyPreview=false;
+        if(route.path==='/:name/captions/batch'){
+          const batch=CaptionBatchPayloadSchema.safeParse(req.body);
+          if(batch.success)readOnlyPreview=batch.data.dryRun===true;
+        }
         if(protectedWrite&&!readOnlyPreview)await writable(ctx,name.parse(req.params.name));
         if(route.path==='/import-folder')z.object({sourcePath:name,datasetName:z.string().optional(),
           mode:z.enum(['link','copy']).optional()}).strict().parse(req.body);
@@ -92,8 +96,9 @@ export function registerAlbum(ctx:PluginContext,store:DatasetStoreHelpers,undo:C
       if(!dir)throw new Error('请输入有效的文件夹名');
       await writable(ctx,title);
       if(req.signal.aborted)throw new Error('已取消');
-      if(fs.lstatSync(dir,{throwIfNoEntry:false}))throw new Error('同名相册已存在');
-      fs.mkdirSync(dir);
+      const exists=await fs.promises.lstat(dir).then(()=>true,(err:NodeJS.ErrnoException)=>{if(err.code==='ENOENT')return false;throw err;});
+      if(exists)throw new Error('同名相册已存在');
+      await fs.promises.mkdir(dir);
       service.changed(dir);
       return {status:201,body:{id:title}};
     }catch(e){return fail(e);}
@@ -111,9 +116,9 @@ export function registerAlbum(ctx:PluginContext,store:DatasetStoreHelpers,undo:C
     }catch(error){return fail(error);}
   }});
   route('GET','/datasets/:id',async(_,id,root)=>({body:{
-    dataset:store.readDatasetRecord(store.getRoot(),id,true,true),summary:summarize(await service.list(id)),
+    dataset:await store.readDatasetRecord(store.getRoot(),id,true,true),summary:summarize(await service.list(id)),
     references:ctx.registry.listResourceRefs?[...new Set((await ctx.registry.listResourceRefs('dataset',id)).map(r=>r.refLabel))]:[],
-    undoAvailable:undo.hasUndo(root),removed:removed(root),
+    undoAvailable:undo.hasUndo(root),removed:await removed(root),
   }}));
   route('GET','/datasets/:id/items',async(req,id)=>{
     const {offset,limit}=z.object({offset:z.coerce.number().int().nonnegative().default(0),
@@ -122,7 +127,7 @@ export function registerAlbum(ctx:PluginContext,store:DatasetStoreHelpers,undo:C
     return {body:{total:rows.length,items:rows.slice(offset,offset+limit)}};
   });
   route('GET','/datasets/:id/health',async(_,id,root)=>({body:{
-    ...(await getDatasetHealthCached(root)).report,removed:removed(root),undoAvailable:undo.hasUndo(root),
+    ...(await getDatasetHealthCached(root)).report,removed:await removed(root),undoAvailable:undo.hasUndo(root),
   }}));
   route('PUT','/datasets/:id/items/:file/caption',async(req,id)=>{
     const b=z.object({caption:z.string(),revision:z.string().length(64)}).strict().parse(req.body);
@@ -140,7 +145,7 @@ export function registerAlbum(ctx:PluginContext,store:DatasetStoreHelpers,undo:C
   route('POST','/datasets/:id/batch-caption/undo',async(req,id,root)=>{
     empty.parse(req.body??{});
     await service.guard(id,root);
-    const result=undoLastCaptionBatch(root,undo);
+    const result=await undoLastCaptionBatchAsync(root,undo);
     if(result)service.changed(root);
     return result?{body:result}:{status:404,body:{error:'没有可撤销的修改'}};
   });
@@ -177,8 +182,8 @@ export function registerAlbum(ctx:PluginContext,store:DatasetStoreHelpers,undo:C
     if(!item?.duration||end>item.duration||start>=end)throw new Error('片段时间超出视频范围');
     await service.guard(id,root);
     const target=mediaFile(root,filename+'.clip.json'),stage=target+'.'+randomUUID()+'.part';
-    try{fs.writeFileSync(stage,JSON.stringify({start,end}),{flag:'wx'});fs.renameSync(stage,target);}
-    finally{fs.rmSync(stage,{force:true});}
+    try{await fs.promises.writeFile(stage,JSON.stringify({start,end}),{flag:'wx'});await fs.promises.rename(stage,target);}
+    finally{await fs.promises.rm(stage,{force:true});}
     service.changed(root);
     return {body:{ok:true,start,end}};
   });
@@ -202,7 +207,7 @@ export function registerAlbum(ctx:PluginContext,store:DatasetStoreHelpers,undo:C
     const key=name.parse(req.query.file);
     const item=await service.cache.preview(root,key);
     if(!item||item.corrupted)return {status:404,body:{error:'素材不可读'}};
-    const file=mediaFile(root,key),size=fs.statSync(file).size,ext=path.extname(file).toLowerCase();
+    const file=mediaFile(root,key),size=(await fs.promises.stat(file)).size,ext=path.extname(file).toLowerCase();
     const headers:Record<string,string>={'Content-Type':videoMimes[ext]??getImageMime(ext),
       'Accept-Ranges':'bytes','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'};
     const range=req.headers?.range;

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { optimizerNames, validateOptimizerArgs } from './optimizerRegistry.js';
 import { count, filename, modelSource, nonnegative, pattern, positive, probability, required } from './fields.js';
 
 const precision = z.enum(['bf16', 'fp16', 'fp32']);
@@ -48,11 +49,6 @@ export const NetworkSchema = z.object({
   extraArgs: z.record(z.unknown()).default({}),
 }).strict();
 
-const optimizerNames = new Set([
-  'adamw', 'adamw8bit', 'adam8bit', 'adafactor', 'prodigy', 'prodigy8bit', 'lion', 'lion8bit',
-  'came', 'ademamix8bit', 'automagic', 'dadapt_adam', 'dadapt_lion', 'adamw_schedulefree', 'prodigy_schedulefree',
-]);
-
 export const OptimizerSchema = z.object({
   type: shortName.refine((name) => optimizerNames.has(name) ||
     /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$/u.test(name), '优化器名称或类路径无效').default('adamw8bit'),
@@ -63,11 +59,12 @@ export const OptimizerSchema = z.object({
   loraPlusLrRatio: positive.nullable().default(null),
   weightDecay: nonnegative.default(0.01),
   maxGradNorm: nonnegative.default(1),
+  gradExplodeThreshold: positive.default(10),
   args: z.record(z.unknown()).default({}),
-}).strict();
+}).strict().superRefine(validateOptimizerArgs);
 
 export const SchedulerSchema = z.object({
-  type: z.enum(['constant', 'constant_with_warmup', 'linear', 'cosine', 'cosine_with_restarts',
+  type: z.enum(['constant', 'constant_with_warmup', 'cosine_with_warmup', 'linear', 'cosine', 'cosine_with_restarts',
     'polynomial', 'inverse_sqrt', 'rex', 'piecewise']).default('constant'),
   warmupSteps: count.default(0),
   warmupRatio: probability.nullable().default(null),
@@ -81,8 +78,15 @@ export const SchedulerSchema = z.object({
 export const DiffusionSchema = z.object({
   noiseScheduler: shortName.optional(),
   timestepSampling: z.enum(['uniform', 'sigmoid', 'shift', 'flux_shift', 'weighted', 'linear', 'sigma',
-    'truncated_logit_normal', 'lognorm_blend']).default('uniform'),
+    'truncated_logit_normal', 'lognorm_blend', 'mode']).default('uniform'),
   discreteFlowShift: positive.default(3.1582),
+  timeProfile: z.object({
+    tokens: count.min(1).optional(), baseTokens: count.min(1).optional(), maxTokens: count.min(1).optional(),
+    baseShift: z.number().min(-60).max(60).optional(), maxShift: z.number().min(-60).max(60).optional(),
+    logSigmaMean: z.number().min(-60).max(60).optional(), logSigmaStd: positive.optional(),
+    logitLimit: positive.optional(), logitBlend: probability.optional(),
+    density: z.array(nonnegative).min(1).max(16384).refine(x=>x.some(n=>n>0)).optional(),
+  }).strict().refine(p=>(p.baseTokens??256)<(p.maxTokens??4096),'时间分布的上界必须大于下界').optional(),
   weightingScheme: shortName.default('none'),
   minSnrGamma: positive.nullable().default(null),
   noiseOffset: z.number().finite().default(0),
@@ -91,17 +95,22 @@ export const DiffusionSchema = z.object({
   ipNoiseGamma: nonnegative.default(0),
   vParameterization: z.boolean().default(false),
   zeroTerminalSnr: z.boolean().default(false),
+  regLossWeight: nonnegative.default(1),
   lossType: z.enum(['l2', 'l1', 'huber', 'smooth_l1']).default('l2'),
   huberC: positive.default(0.1),
   huberSchedule: z.enum(['constant', 'snr', 'exponential']).default('snr'),
   debiasedEstimation: z.boolean().default(false),
   scaleVPredLoss: z.boolean().default(false),
-  distilledGuidanceScale: nonnegative.nullable().default(null),
 }).strict();
 
 export const RuntimeSchema = z.object({
   mixedPrecision: precision.default('bf16'),
+  loraPrecision: precision.default('fp32'),
+  numWorkers: count.max(16).default(4),
+  pinMemory: z.boolean().default(true),
+  prefetchFactor: count.min(1).max(16).default(2),
   savePrecision: z.enum(['bf16', 'fp16', 'fp32', 'fp8']).default('bf16'),
+  quantizeBackend: z.enum(['auto','torchao','bitsandbytes','emulated']).default('auto'),
   quantizeMode: shortName.default('qfloat8'),
   quantizeGranularity: z.enum(['tensor', 'row', 'channel']).default('tensor'),
   quantizeTextEncoder: z.boolean().default(false),
@@ -111,6 +120,7 @@ export const RuntimeSchema = z.object({
   layerOffload: z.boolean().default(false),
   attentionBackend: z.enum(['sdpa', 'flash', 'sage', 'xformers', 'math']).default('sdpa'),
   allowTf32: z.boolean().default(true),
+  persistCompileCache: z.boolean().default(true),
   torchCompile: z.boolean().default(false),
   vaeTiling: z.boolean().default(false),
   vaeSlicing: z.boolean().default(false),

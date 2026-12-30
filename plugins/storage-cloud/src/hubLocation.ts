@@ -20,6 +20,26 @@ export function hubLocation(input: Source, kind: 'huggingface' | 'modelscope', e
   if (!hosts.includes(url.hostname.toLowerCase()) || (url.port && url.port !== '443')) {
     throw new SourceValidationError(ms ? 'ModelScope 地址域名必须为 modelscope.cn' : 'HuggingFace 地址域名不受信任');
   }
+  if(ms&&url.pathname.startsWith('/api/v1/models/')){
+    const match=/^\/api\/v1\/models\/([^/]+\/[^/]+)(\/repo)?\/?$/.exec(url.pathname);
+    if(!match)throw new SourceValidationError('无法识别 ModelScope 模型接口地址');
+    const repoOrUrl=validateRepoId(decodeURIComponent(match[1]!),'ModelScope 仓库');
+    const parameters=[...url.searchParams.keys()];
+    if(new Set(parameters).size!==parameters.length||parameters.some(key=>key!=='Revision'&&key!=='FilePath'))
+      throw new SourceValidationError('ModelScope 文件查询参数无效');
+    const linkedRevision=url.searchParams.get('Revision');
+    if(linkedRevision){
+      const resolved=validateRevision(linkedRevision);
+      if(revision!=='main'&&revision!==resolved)throw new SourceValidationError('链接中的版本与填写的版本不一致');
+      revision=resolved;
+    }
+    if(match[2]||url.searchParams.has('FilePath')){
+      const linked=validateSafeRelPath(url.searchParams.get('FilePath')??'','filename');
+      if(!match[2]||!linked||filename&&filename!==linked)throw new SourceValidationError('ModelScope 文件路径不一致或缺失');
+      filename=linked;
+    }
+    return {repoOrUrl,filename,revision};
+  }
   const repoOrUrl = extractRepoFromUrl(url, ms ? 'models' : undefined);
   const path = url.pathname.replace(/^\/|\/$/g, '').split('/');
   if (ms && path[0] === 'models') path.shift();

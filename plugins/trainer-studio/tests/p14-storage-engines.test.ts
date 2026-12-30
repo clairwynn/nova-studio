@@ -1035,10 +1035,10 @@ describe('P14-18-1: Storage 缓存命中（零字节下载 + cacheHits > 0 + 底
         sourcePath: string;
         entryFileRelPath: string;
         name: string;
-      }) => { written: boolean; cacheKey: string };
+      }) => Promise<{ written: boolean; cacheKey: string }>;
     }>('storage-cloud', 'cacheIndex.ts');
 
-    const written = cacheIndexMod.writeCacheEntryAtomic({
+    const written = await cacheIndexMod.writeCacheEntryAtomic({
       cacheRoot: cacheVol,
       keyInput: { sourceType: 'direct_url', repoOrUrl: assetUrl, revision: 'main' },
       mode: 'file',
@@ -1080,6 +1080,7 @@ describe('P14-18-1: Storage 缓存命中（零字节下载 + cacheHits > 0 + 底
             STELAXIS_DL_TASK_ID: parseEnvVarFromScript(script, 'STELAXIS_DL_TASK_ID') ?? 'p14_cache_task',
             STELAXIS_DL_TASKS_B64: tasksB64,
             STELAXIS_DL_CONCURRENCY: '1',
+            STELAXIS_DL_PARTS_ROOT: path.join(fs.realpathSync.native(pySandboxDir), 'parts'),
             STELAXIS_DL_SECRET_FILE: path.join(pySandboxDir, 'missing-secrets.json'),
             STELAXIS_DL_ARIA_CONF: path.join(pySandboxDir, 'aria.conf'),
             STELAXIS_DL_CACHE_ENABLED: parseEnvVarFromScript(script, 'STELAXIS_DL_CACHE_ENABLED') ?? '0',
@@ -1513,10 +1514,10 @@ describe('P14-18-2: 损坏缓存 / 缺失文件 / 非法越界路径（.. 等）
         sourcePath: string;
         entryFileRelPath: string;
         name: string;
-      }) => { written: boolean; cacheKey: string; entryDir: string };
+      }) => Promise<{ written: boolean; cacheKey: string; entryDir: string }>;
     }>('storage-cloud', 'cacheIndex.ts');
 
-    const written = cacheIndexMod.writeCacheEntryAtomic({
+    const written = await cacheIndexMod.writeCacheEntryAtomic({
       cacheRoot: cacheVol,
       keyInput: { sourceType: 'direct_url', repoOrUrl: assetUrl, revision: 'main' },
       mode: 'file',
@@ -1558,6 +1559,7 @@ describe('P14-18-2: 损坏缓存 / 缺失文件 / 非法越界路径（.. 等）
             STELAXIS_DL_TASK_ID: parseEnvVarFromScript(script, 'STELAXIS_DL_TASK_ID') ?? 'p14_corrupt_task',
             STELAXIS_DL_TASKS_B64: tasksB64,
             STELAXIS_DL_CONCURRENCY: '1',
+            STELAXIS_DL_PARTS_ROOT: path.join(fs.realpathSync.native(pySandboxDir), 'parts'),
             STELAXIS_DL_SECRET_FILE: path.join(pySandboxDir, 'missing-secrets.json'),
             STELAXIS_DL_ARIA_CONF: path.join(pySandboxDir, 'aria.conf'),
             STELAXIS_DL_CACHE_ENABLED: parseEnvVarFromScript(script, 'STELAXIS_DL_CACHE_ENABLED') ?? '0',
@@ -1710,6 +1712,7 @@ describe('P14-18-2: 损坏缓存 / 缺失文件 / 非法越界路径（.. 等）
             STELAXIS_DL_TASK_ID: parseEnvVarFromScript(script, 'STELAXIS_DL_TASK_ID') ?? 'p14_recover_task',
             STELAXIS_DL_TASKS_B64: tasksB64,
             STELAXIS_DL_CONCURRENCY: '1',
+            STELAXIS_DL_PARTS_ROOT: path.join(fs.realpathSync.native(pySandboxDir), 'parts'),
             STELAXIS_DL_SECRET_FILE: path.join(pySandboxDir, 'missing-secrets.json'),
             STELAXIS_DL_ARIA_CONF: path.join(pySandboxDir, 'aria.conf'),
             STELAXIS_DL_CACHE_ENABLED: parseEnvVarFromScript(script, 'STELAXIS_DL_CACHE_ENABLED') ?? '0',

@@ -65,8 +65,8 @@ import {
   STALE_RUN_FEEDBACK_TITLE,
   startComfyRun,
 } from '../src/ui/comfyActions.js';
-import { ComfyRunningPanel, type ComfyRunningPanelProps } from '../src/ui/ComfyRunningPanel.js';
-import { ComfySyncStopModals, type ComfySyncStopModalsProps } from '../src/ui/ComfySyncStopModals.js';
+import { ComfyRunningPanel, type ComfyRunningPanelProps } from './fixtures/ComfyRunningPanel.js';
+import { ComfySyncStopModals, type ComfySyncStopModalsProps } from './fixtures/ComfySyncStopModals.js';
 import {
   buildCloudModelOptions,
   makeIdempotencyKey,
@@ -482,6 +482,7 @@ function createHarness(options: MockHarnessOptions = {}): MockHarness {
   };
 
   const plugin = createComfyServerPlugin({
+    launchCompatibility:'legacy',
     isPortOccupied: async () => false,
     probeLocal: async () => true,
     probeAttempts: 3,
@@ -1040,6 +1041,7 @@ describe('workload-comfyui localDesktopReader strict read-only and symlink isola
       entryCount: 1,
       basePath: 'D:\\MockComfy',
       version: '0.4.12',
+      entries: [{ basePath: 'D:\\MockComfy', version: '0.4.12' }],
     });
 
     // Strict read-only proof: mtimeMs and SHA-256 unchanged byte-for-byte
@@ -1416,7 +1418,7 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
       },
     });
 
-    // Attempt 1: uploadComfySecrets runs, then ComfyUI start script fails -> must clean /content/comfy_secrets.env, releaseCalls === 0
+    // Attempt 1: ComfyUI start script fails -> must NEVER upload global HF_TOKEN to /content/comfy_secrets.env (Doc 10 §1 #1), releaseCalls === 0
     const r1 = await h.call('POST', '/start', {
       body: { hardware: 'L4', presetId: 'standard-image', localPort: 8188 },
     });
@@ -1424,8 +1426,8 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
     const run1Id = (r1.body.run as RunRecord).id;
     const failed1 = await h.waitForRun(run1Id, (r) => r.status === 'failed');
     expect(failed1.metrics.autoStopped).toBe(false);
-    expect(compute.uploadedFiles.some((u) => u.remotePath === '/content/comfy_secrets.env')).toBe(true);
-    expect(compute.execScripts.some((s) => s.includes('rm -f /content/comfy_secrets.env'))).toBe(true);
+    expect(compute.uploadedFiles.some((u) => u.remotePath === '/content/comfy_secrets.env')).toBe(false);
+    expect(compute.execScripts.some((s) => s.includes('hf_mock_secret_token_do_not_leak'))).toBe(false);
     expect(compute.releaseCalls).toBe(0);
 
     // Attempt 2: start script succeeds, port forward opens, but /system_stats probe fails -> must close port forward, releaseCalls === 0
@@ -1774,12 +1776,13 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
     expect(cloudModelAssets.filter(a => a.role === 'text_encoder')).toHaveLength(3);
     expect(cloudModelAssets.filter(a => a.role === 'vae')).toHaveLength(2);
     for (const asset of cloudModelAssets) {
+      expect(asset.sourceType).toBe('huggingface');
+      expect(asset.requiresAuth).toBe(false);
       expect(asset.sha256).toMatch(/^[a-f0-9]{64}$/);
       expect(asset.approxBytes).toBeGreaterThan(0);
       expect(asset.revision).toMatch(/^[a-f0-9]{40}$/);
-      expect(asset.filename).toMatch(/^[\w.-]+\.safetensors$/);
-      expect(asset.repoOrUrl).toMatch(/^https:\/\/huggingface\.co\/(Comfy-Org\/(Krea-2|MOSS-Image)|circlestone-labs\/Anima)\/resolve\//);
-      expect(asset.repoOrUrl.endsWith('/' + asset.targetSubdir + '/' + asset.filename)).toBe(true);
+      expect(asset.filename).toMatch(/^(?:split_files\/)?(diffusion_models|text_encoders|vae)\/[\w.-]+\.safetensors$/);
+      expect(asset.repoOrUrl).toMatch(/^(Comfy-Org\/(Krea-2|MOSS-Image)|circlestone-labs\/Anima)$/);
     }
     const key = makeIdempotencyKey();
     expect(
@@ -1923,25 +1926,18 @@ describe('workload-comfyui lifecycle: failure retry, reuseSession, concurrency, 
     expect(compute.acquireCalls).toBe(0);
     compute.activeForwards = [];
 
-    // 2. Partial uploadComfySecrets failure (uploadFile succeeded, chmod 600 failed) must rm -f secrets with ignoreCancel:true
+    // 2. Doc 10 §1 #1: global HF_TOKEN must NEVER be written to /content/comfy_secrets.env on public start
     failChmod = true;
-    const secretFail = await h.call('POST', '/start', {
-      body: { hardware: 'L4', presetId: 'standard-image', localPort: 8188 },
-    });
-    expect(secretFail.status).toBe(200);
-    const secretFailRunId = (secretFail.body.run as RunRecord).id;
-    await h.waitForRun(secretFailRunId, (r) => r.status === 'failed');
-    expect(execCallsWithOpts.some((c) => c.script.includes('rm -f /content/comfy_secrets.env') && c.ignoreCancel === true)).toBe(true);
-    expect(compute.releaseCalls).toBe(0);
-
-    // 3. Start cleanly so we have an active running ComfyUI
-    failChmod = false;
     const okStart = await h.call('POST', '/start', {
-      body: { hardware: 'L4', presetId: 'standard-image', localPort: 8188, reuseSession: 'stelaxis-comfy-mock-1' },
+      body: { hardware: 'L4', presetId: 'standard-image', localPort: 8188 },
     });
     expect(okStart.status).toBe(200);
     const runningId = (okStart.body.run as RunRecord).id;
     await h.waitForRun(runningId, (r) => r.status === 'running');
+    expect(compute.uploadedFiles.some((u) => u.remotePath === '/content/comfy_secrets.env')).toBe(false);
+    expect(execCallsWithOpts.some((c) => c.script.includes('comfy_secrets.env') || c.script.includes('hf_partial_secret_cleanup_test'))).toBe(false);
+    expect(compute.releaseCalls).toBe(0);
+    failChmod = false;
 
     // 4. Global grab-lock contention returns 409 WITHOUT tearing down the running ComfyUI or closing its forward
     const otherLock = h.ctx.runs.acquireGlobalGrabLock('trainer-other-run');

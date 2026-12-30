@@ -65,15 +65,17 @@ export function readHistoryLog(row: Row): RunEventRecord {
 }
 
 // Only copy display fields. Never import a previous session, credentials, launch parameters or settings.
-export function copyHistoryRows(source: DatabaseSync, target: DatabaseSync): { runs: number; events: number } {
+export function copyHistoryRows(source: DatabaseSync, target: DatabaseSync): { runs: number; events: number; orphanEvents?: number } {
   const readRuns = source.prepare(`SELECT id, plugin_id, kind, title, status, provider_id, engine_id, metrics_json,
     started_at, updated_at, finished_at FROM runs`);
-  const readEvents = source.prepare(`SELECT seq, level, message, step, loss, created_at
-    FROM run_events WHERE run_id = ? ORDER BY seq, id`);
+  const readEvents = source.prepare(`SELECT run_id, seq, level, message, step, loss, created_at
+    FROM run_events ORDER BY run_id, seq, id`);
   const insertRun = target.prepare(`INSERT INTO legacy_history_runs (plugin_id, kind, title, original_status,
     provider_id, engine_id, metrics_json, started_at, updated_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const insertEvent = target.prepare(`INSERT INTO legacy_history_events (run_id, seq, level, message, step, loss, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)`);
+  const runIds = new Map<string, number | bigint>();
+  let orphanEvents = 0;
   let runs = 0;
   let events = 0;
   for (const row of readRuns.iterate()) {
@@ -83,19 +85,19 @@ export function copyHistoryRows(source: DatabaseSync, target: DatabaseSync): { r
       row.engine_id === null ? null : text(row.engine_id), JSON.stringify(safeMetrics(row.metrics_json)),
       integer(row.started_at), integer(row.updated_at), row.finished_at === null ? null : integer(row.finished_at),
     );
+    runIds.set(row.id, imported.lastInsertRowid);
     runs++;
-    for (const event of readEvents.iterate(row.id)) {
-      insertEvent.run(
-        imported.lastInsertRowid, integer(event.seq), eventLevel(event.level), text(event.message),
+  }
+  for (const event of readEvents.iterate()) {
+    const importedId = typeof event.run_id === 'string' ? runIds.get(event.run_id) : undefined;
+    if (importedId === undefined) { orphanEvents++; continue; }
+    insertEvent.run(
+        importedId, integer(event.seq), eventLevel(event.level), text(event.message),
         event.step === null ? null : integer(event.step),
         typeof event.loss === 'number' && Number.isFinite(event.loss) ? event.loss : null,
         integer(event.created_at),
       );
-      events++;
-    }
+    events++;
   }
-  if (source.prepare('SELECT COUNT(*) AS count FROM run_events').get()?.count !== events) {
-    throw new Error('旧版历史中存在未关联的日志');
-  }
-  return { runs, events };
+  return { runs, events, ...(orphanEvents ? { orphanEvents } : {}) };
 }

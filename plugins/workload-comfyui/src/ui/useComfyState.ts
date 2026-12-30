@@ -4,19 +4,15 @@ import type { GpuTier, ModelAssetSource, PluginClientHost, RunEventRecord, RunRe
 import type { ComfyLinkedSelection, DeliverySelection } from '../comfySelectionTypes.js';
 import { canUseComfyLinks, isComfyPluginAvailable } from './useComfyLinkedSelection.js';
 import {
-  extractControlError, fetchLatestComfyRun, isCrossTaskControlResponse,
-  isInvalidOrStaleControlError, normalizeOptionalRunId, resolveRestartFeedback, resolveStopFeedback,
-  restartComfyService, shouldAcceptRunSnapshot, STALE_RUN_FEEDBACK_TITLE, startComfyRun, stopComfyRun,
-  syncComfyLoras, type ControlOutcomeFeedback,
+  extractControlError, fetchLatestComfyRun, isCrossTaskControlResponse, isInvalidOrStaleControlError,
+  normalizeOptionalRunId, resolveRestartFeedback, resolveStopFeedback, restartComfyService,
+  shouldAcceptRunSnapshot, STALE_RUN_FEEDBACK_TITLE, startComfyRun, stopComfyRun, syncComfyLoras, type ControlOutcomeFeedback,
 } from './comfyActions.js';
+import { buildRetryLaunchPayload, buildStartLaunchPayload, extractLaunchPayloadFromRun, makeFreshIdempotencyKey, mergeDeliveredTrainedLoras, resolveRunReadyUrl } from './comfyPayload.js';
 import {
-  buildRetryLaunchPayload, buildStartLaunchPayload, extractLaunchPayloadFromRun,
-  makeFreshIdempotencyKey, mergeDeliveredTrainedLoras, resolveRunReadyUrl,
-} from './comfyPayload.js';
-import {
-  isActiveComfyStatus, isTunnelClosePendingRun, validateLocalPortInput,
-  type ComfyCustomNodeSpec, type ComfyLaunchPayload, type ComfyMetaResponse, type ComfyPreset,
-  type PortCheckResponse, type RecentTrainedLora, type RestartComfyResponse, type StopComfyResponse,
+  isActiveComfyStatus, isTunnelClosePendingRun, validateLocalPortInput, type ComfyCustomNodeSpec,
+  type ComfyLaunchPayload, type ComfyMetaResponse, type ComfyPreset, type PortCheckResponse,
+  type RecentTrainedLora, type RestartComfyResponse, type StopComfyResponse,
 } from './comfyTypes.js';
 
 const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -28,11 +24,13 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
   const [metaError, setMetaError] = useState(false);
   const [presets, setPresets] = useState<ComfyPreset[]>([]);
   const [presetId, setPresetId] = useState('standard-image'); const [customNodes, setCustomNodes] = useState<ComfyCustomNodeSpec[]>([]);
-  const [providerId, setProviderId] = useState(''); const [hardware, setHardware] = useState<GpuTier>('L4');
+  const [providerId, setProviderId] = useState(''); const [hardware, setHardwareRaw] = useState<GpuTier>('L4');
+  const [fallbackTiers, setFallbackTiers] = useState<GpuTier[]>([]);
+  const setHardware = useCallback((next: GpuTier) => { setHardwareRaw(next); setFallbackTiers([]); }, []);
   const [reuseSession, setReuseSession] = useState(''); const [localPort, setLocalPort] = useState('8188');
   const [portCheck, setPortCheck] = useState<PortCheckResponse | null>(null); const [checkingPort, setCheckingPort] = useState(false);
   const [selectedWorkflows, setSelectedWorkflows] = useState<string[]>([]); const [selectedLoras, setSelectedLoras] = useState<string[]>([]);
-  const [useDrive, setUseDrive] = useState(false); const [driveSubdir, setDriveSubdir] = useState('ai-toolkit');
+  const [useDrive, setUseDrive] = useState(false); const [driveSubdir, setDriveSubdir] = useState('stelaxis');
   const [selectedCloudAssetIds, setSelectedCloudAssetIds] = useState<string[]>([]);
   const [activeRun, setActiveRun] = useState<RunRecord | null>(null); const [readyUrl, setReadyUrl] = useState<string | null>(null);
   const [logs, setLogs] = useState<RunEventRecord[]>([]); const [recentTrainedLoras, setRecentTrainedLoras] = useState<RecentTrainedLora[]>([]);
@@ -69,7 +67,7 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
     }
     if (restored || switchedRun) setLastPayload((prev) => mergePayload(prev, restored));
     if (!hydrateForm || !restored) return true;
-    setHardware(restored.hardware); setPresetId(restored.presetId); setLocalPort(String(restored.localPort));
+    setHardwareRaw(restored.hardware); setFallbackTiers(restored.fallbackTiers ?? []); setPresetId(restored.presetId); setLocalPort(String(restored.localPort));
     if (restored.providerId) setProviderId(restored.providerId); if (restored.reuseSession) setReuseSession(restored.reuseSession);
     if (restored.customNodes) setCustomNodes(restored.customNodes);
     if (typeof restored.useDrive === 'boolean') setUseDrive(restored.useDrive); if (restored.driveSubdir) setDriveSubdir(restored.driveSubdir);
@@ -149,10 +147,9 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
           setDismissedBanner(false);
         }
         void loadMetaAndPresets();
-      } else if (
-        ev.type === 'compute.changed' ||
-        (ev.type === 'settings.changed' && (ev.scope === pluginId || ev.scope === 'core'))
-      ) { void loadMetaAndPresets(); }
+      } else if (ev.type === 'compute.changed' || (ev.type === 'settings.changed' && (ev.scope === pluginId || ev.scope === 'core'))) {
+        void loadMetaAndPresets();
+      }
     });
     return () => { unsubscribe(); clearTimeout(timer); };
   }, [host, pluginId, loadMetaAndPresets, applyRunSnapshot]);
@@ -192,7 +189,7 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
     const curRun = activeRunRef.current ?? activeRun;
     const oldRunKey = typeof curRun?.config?.idempotencyKey === 'string' ? curRun.config.idempotencyKey : undefined;
     void executeLaunch(buildStartLaunchPayload({
-      meta, providerId, hardware, reuseSession, presetId, localPort: portRes.port, customNodes,
+      meta, providerId, hardware, fallbackTiers, reuseSession, presetId, localPort: portRes.port, customNodes,
       selectedWorkflows, selectedLoras, cloudAssets, useDrive, driveSubdir, links,
       avoidKeys: [lastPayload?.idempotencyKey, oldRunKey, meta?.latestRetryableRun?.idempotencyKey],
     }));
@@ -200,7 +197,7 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
 
   const handleRetry = () => void executeLaunch(buildRetryLaunchPayload({
     activeRun: activeRunRef.current ?? activeRun, lastPayload, retryableSummary: meta?.latestRetryableRun,
-    fallback: { providerId, hardware, reuseSession, presetId, localPort, customNodes, selectedWorkflows, selectedLoras, useDrive, driveSubdir },
+    fallback: { providerId, hardware, fallbackTiers, reuseSession, presetId, localPort, customNodes, selectedWorkflows, selectedLoras, useDrive, driveSubdir },
   }));
 
   const handleBackToLauncher = () => {
@@ -288,12 +285,12 @@ export function useComfyState(host: PluginClientHost, pluginId: string, links?: 
   const showRunningPanel = Boolean(activeRun && (isActiveComfyStatus(activeRun.status) || (activeRun.status === 'failed' && dismissedFailedRunId !== activeRun.id)));
   return {
     meta, metaError, presets, presetId, setPresetId, customNodes, setCustomNodes, providerId, setProviderId,
-    hardware, setHardware, reuseSession, setReuseSession, localPort, setLocalPort, portCheck, checkingPort, checkPort,
+    hardware, setHardware, fallbackTiers, setFallbackTiers, reuseSession, setReuseSession, localPort, setLocalPort, portCheck, checkingPort, checkPort,
     selectedWorkflows, setSelectedWorkflows, selectedLoras, setSelectedLoras, useDrive, setUseDrive,
-    driveSubdir, setDriveSubdir, selectedCloudAssetIds, setSelectedCloudAssetIds,
-    activeRun, readyUrl: effectiveReadyUrl, dismissedFailedRun, logs, recentTrainedLoras, dismissedBanner, setDismissedBanner,
-    setDismissedFailedRunId, busy, syncing, restarting, savingPreset, confirmingDrive, launchingDesktop,
-    showRunningPanel, loadMetaAndPresets, handleStart, handleRetry, handleBackToLauncher, handleReopenFailedRun,
-    handleSavePreset, handleDeletePreset, handleSyncLoras, handleRestartService, handleStop, handleConfirmDrive, handleLaunchDesktop,
+    driveSubdir, setDriveSubdir, selectedCloudAssetIds, setSelectedCloudAssetIds, activeRun, readyUrl: effectiveReadyUrl,
+    dismissedFailedRun, logs, recentTrainedLoras, dismissedBanner, setDismissedBanner, setDismissedFailedRunId, busy, syncing,
+    restarting, savingPreset, confirmingDrive, launchingDesktop, showRunningPanel, loadMetaAndPresets, handleStart, handleRetry,
+    handleBackToLauncher, handleReopenFailedRun, handleSavePreset, handleDeletePreset, handleSyncLoras, handleRestartService,
+    handleStop, handleConfirmDrive, handleLaunchDesktop,
   };
 }

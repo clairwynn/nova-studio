@@ -26,6 +26,23 @@ def _run(closure):
         return closure() if closure is not None else None
 
 
+def _load_fp32_slots(optimizer, loader, checkpoint, slot_names):
+    """PyTorch casts optimizer tensors to parameter dtype; FP32 slots are bound separately."""
+    states = checkpoint["state"]
+    tensors = {index: {key: value for key, value in row.items() if key in slot_names}
+               for index, row in states.items()}
+    filtered = {index: {key: value for key, value in row.items() if key not in slot_names}
+                for index, row in states.items()}
+    result = loader({**checkpoint, "state": filtered})
+    for group, saved in zip(optimizer.param_groups, checkpoint["param_groups"], strict=True):
+        for param, index in zip(group["params"], saved["params"], strict=True):
+            for name, tensor in tensors.get(index, {}).items():
+                if not isinstance(tensor, torch.Tensor):
+                    raise ValueError("invalid FP32 optimizer slot")
+                optimizer.state[param][name] = tensor.to(device=param.device, dtype=torch.float32, copy=True)
+    return result
+
+
 class Lion(Optimizer):
     def __init__(self, params, lr=1e-4, betas=(0.9, 0.99), weight_decay=0):
         super().__init__(params, dict(lr=lr, betas=_betas(betas, 2), weight_decay=weight_decay))
@@ -49,11 +66,12 @@ class Lion(Optimizer):
         return loss
 
 
-def _factor_rms(state, prefix, values, beta):
+def _factor_rms(state, prefix, values, beta, step):
+    correction = 1 - beta ** step if step > 0 else 1.
     if values.ndim < 2:
         if prefix not in state:
             state[prefix] = torch.zeros_like(values)
-        return state[prefix].lerp_(values, 1 - beta).rsqrt()
+        return (state[prefix].lerp_(values, 1 - beta) / correction).rsqrt()
     row, col = prefix + "_row", prefix + "_col"
     if row not in state:
         state[row] = values.new_zeros(values.shape[:-1])
@@ -61,7 +79,8 @@ def _factor_rms(state, prefix, values, beta):
     r = state[row].lerp_(values.mean(dim=-1), 1 - beta)
     c = state[col].lerp_(values.mean(dim=-2), 1 - beta)
     a = (r / r.mean(dim=-1, keepdim=True)).rsqrt().unsqueeze(-1)
-    return a * c.rsqrt().unsqueeze(-2)
+    # Row normalization cancels its own correction; the column still supplies the scale.
+    return a * (c / correction).rsqrt().unsqueeze(-2)
 
 
 class CAME(Optimizer):
@@ -74,6 +93,11 @@ class CAME(Optimizer):
                         threshold=number(clip_threshold, "clip_threshold"), weight_decay=weight_decay)
         super().__init__(params, settings)
 
+    def load_state_dict(self, checkpoint):
+        return _load_fp32_slots(self, super().load_state_dict, checkpoint, {
+            "exp_avg", "second", "second_row", "second_col", "residual_row", "residual_col",
+        })
+
     @torch.no_grad()
     def step(self, closure=None):
         loss = _run(closure)
@@ -85,14 +109,20 @@ class CAME(Optimizer):
                     continue
                 grad = _gradient(p)
                 state = self.state[p]
-                if not state:
+                if "exp_avg" not in state:
                     state["exp_avg"] = torch.zeros_like(grad)
-                update = grad * _factor_rms(state, "second", grad.square() + e1, b2)
+                    state["step"] = 0
+                # Older receipts have moments but no counter. Keep their warmed statistics.
+                count = state.get("step", -1)
+                state["step"] = count = count + 1 if count >= 0 else -1
+                update = grad * _factor_rms(state, "second", grad.square() + e1, b2, count)
                 update.div_((update.square().mean().sqrt() / group["threshold"]).clamp(min=1))
-                mean = state["exp_avg"].lerp_(update, 1 - b1)
+                accumulated = state["exp_avg"].lerp_(update, 1 - b1)
+                mean = accumulated / (1 - b1 ** count if count > 0 else 1.)
                 if grad.ndim > 1:
-                    residual = (update - mean).square() + e2
-                    update = mean * _factor_rms(state, "residual", residual, b3)
+                    # The confidence signal is the innovation against the uncorrected EMA.
+                    residual = (update - accumulated).square() + e2
+                    update = mean * _factor_rms(state, "residual", residual, b3, count)
                 else:
                     update = mean
                 lr = group["lr"]
@@ -103,15 +133,24 @@ class CAME(Optimizer):
 class ScheduleFreeAdamW(Optimizer):
     """Keep interpolation weights during training and expose averaged weights for export."""
     def __init__(self, params, lr=0.0025, betas=(0.9, 0.999), eps=1e-8, weight_decay=0,
-                 warmup_steps=0, r=0.0, weight_lr_power=2.0):
+                 warmup_steps=0, r=0.0, weight_lr_power=2.0, external_warmup_steps=0):
         pair = _betas(betas, 2)
         if not pair[0] or not math.isfinite(r):
             raise ValueError("invalid schedule-free momentum or averaging power")
         options = dict(lr=lr, betas=pair, eps=number(eps, "eps"), weight_decay=weight_decay,
                        warmup_steps=positive_int(warmup_steps, "warmup_steps", 0), r=r,
+                       external_warmup_steps=positive_int(external_warmup_steps, "external_warmup_steps", 0),
                        weight_lr_power=number(weight_lr_power, "weight_lr_power", zero=True),
                        k=0, lr_max=0.0, total_weight=0.0, training=True)
         super().__init__(params, options)
+
+    def configure_external_warmup(self, steps):
+        count = positive_int(steps, "external_warmup_steps", 0)
+        for group in self.param_groups:
+            group["external_warmup_steps"] = count
+
+    def load_state_dict(self, checkpoint):
+        return _load_fp32_slots(self, super().load_state_dict, checkpoint, {"z", "exp_avg_sq"})
 
     @torch.no_grad()
     def _mode(self, training: bool):
@@ -141,7 +180,8 @@ class ScheduleFreeAdamW(Optimizer):
                 raise RuntimeError("schedule-free step called while evaluating")
             beta, second = group["betas"]
             k = group["k"] + 1
-            rate = group["lr"] * min(1, k / max(1, group["warmup_steps"]))
+            warmup = 0 if group.get("external_warmup_steps", 0) else group["warmup_steps"]
+            rate = group["lr"] * min(1, k / max(1, warmup))
             group["lr_max"] = max(group["lr_max"], rate)
             weight = k ** group["r"] * group["lr_max"] ** group["weight_lr_power"]
             group["total_weight"] += weight

@@ -1,7 +1,89 @@
-import AdmZip from 'adm-zip';
+import fs from 'node:fs/promises';
 import os from 'node:os';
+import { promisify } from 'node:util';
+import zlib from 'node:zlib';
+import { logFactFromLine } from './logFacts.js';
 import type { LocalComputeTools, PluginDescriptor } from '@stelaxis/plugin-sdk';
 import type { StelaxisDatabase } from './db/database.js';
+
+const deflateRawAsync = promisify(zlib.deflateRaw);
+
+interface ZipInputEntry {
+  name: string;
+  data: Buffer;
+}
+
+function encodeZipArchive(entries: readonly { name: string; data: Buffer; compressed: Buffer; method: 0 | 8 }[]): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const nameBytes = Buffer.from(entry.name, 'utf8');
+    const crc = zlib.crc32(entry.data) >>> 0;
+    const local = Buffer.alloc(30 + nameBytes.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(entry.method, 8);
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0x0021, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(entry.compressed.length, 18);
+    local.writeUInt32LE(entry.data.length, 22);
+    local.writeUInt16LE(nameBytes.length, 26);
+    local.writeUInt16LE(0, 28);
+    nameBytes.copy(local, 30);
+    localParts.push(local, entry.compressed);
+
+    const central = Buffer.alloc(46 + nameBytes.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(entry.method, 10);
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(0x0021, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(entry.compressed.length, 20);
+    central.writeUInt32LE(entry.data.length, 24);
+    central.writeUInt16LE(nameBytes.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    nameBytes.copy(central, 46);
+    centralParts.push(central);
+    offset += local.length + entry.compressed.length;
+  }
+  const cdSize = centralParts.reduce((sum, part) => sum + part.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([...localParts, ...centralParts, eocd]);
+}
+
+function buildStoredZip(entries: readonly ZipInputEntry[]): Buffer {
+  return encodeZipArchive(entries.map((entry) => ({ ...entry, compressed: entry.data, method: 0 as const })));
+}
+
+async function buildDeflatedZipAsync(entries: readonly ZipInputEntry[]): Promise<Buffer> {
+  const prepared = await Promise.all(
+    entries.map(async (entry) => ({
+      ...entry,
+      compressed: await deflateRawAsync(entry.data),
+      method: 8 as const,
+    })),
+  );
+  return encodeZipArchive(prepared);
+}
 
 export interface DesktopEnvironment extends LocalComputeTools {
   version: string;
@@ -33,10 +115,10 @@ function category(message: unknown) {
 
 // Export an allowlisted projection. Free text may contain an unlabelled secret,
 // an account name or a file path in any language, even inside an error message.
-export function diagnosticBundle(db: StelaxisDatabase, plugins: readonly PluginDescriptor[], env: DesktopEnvironment) {
-  const archive = new AdmZip();
+function buildArchiveEntries(db: StelaxisDatabase, plugins: readonly PluginDescriptor[], env: DesktopEnvironment): ZipInputEntry[] {
+  const entries: ZipInputEntry[] = [];
   const add = (name: string, value: unknown) => {
-    archive.addFile(name, Buffer.from(JSON.stringify(value, null, 2) + '\n', 'utf8'));
+    entries.push({ name, data: Buffer.from(JSON.stringify(value, null, 2) + '\n', 'utf8') });
   };
   add('system.json', {
     schema: 1, version: cleanVersion(env.version), node: cleanVersion(env.node),
@@ -52,6 +134,7 @@ export function diagnosticBundle(db: StelaxisDatabase, plugins: readonly PluginD
     return {
       id, version: cleanVersion(item.manifest.version), api: oneOf(item.manifest.apiVersion, ['1','2','3']),
       status: oneOf(item.status, ['active','disabled','error']), enabled: flags(item.enabled),
+      ...(item.lastError ? { failure: category(item.lastError) } : {}),
     };
   }));
   const rows = db.db.prepare(
@@ -69,5 +152,45 @@ export function diagnosticBundle(db: StelaxisDatabase, plugins: readonly PluginD
       level: oneOf(row.level, ['info','metric','warn','error']), event: category(row.excerpt),
     };
   }));
-  return archive.toBuffer();
+  return entries;
+}
+
+export function diagnosticBundle(db: StelaxisDatabase, plugins: readonly PluginDescriptor[], env: DesktopEnvironment): Buffer {
+  return buildStoredZip(buildArchiveEntries(db, plugins, env));
+}
+
+async function logTail(filename: string | undefined) {
+  if (!filename) return [];
+  const lines: Array<NonNullable<ReturnType<typeof logFactFromLine>>> = [];
+  for (let index = 0; index < 5 && lines.length < 500; index++) {
+    const name = index === 0 ? filename : `${filename}.${index}`;
+    try {
+      if (!(await fs.lstat(name)).isFile()) continue;
+      const file = await fs.open(name, 'r');
+      try {
+        const { size } = await file.stat();
+        const bytes = Buffer.alloc(Math.min(size, 256 * 1024));
+        const start = size - bytes.length;
+        const { bytesRead } = await file.read(bytes, 0, bytes.length, start);
+        const candidates = bytes.toString('utf8', 0, bytesRead).split('\n');
+        if (start !== 0) candidates.shift();
+        const safe = candidates.map(logFactFromLine).filter(item => item !== null);
+        lines.unshift(...safe.slice(-(500 - lines.length)));
+      } finally { await file.close(); }
+    } catch { /* A missing or rotating file may be skipped. */ }
+  }
+  return lines;
+}
+
+export async function diagnosticBundleWithLogs(
+  db: StelaxisDatabase, plugins: readonly PluginDescriptor[], env: DesktopEnvironment,
+  logs: { kernel?: string; server: string },
+): Promise<Buffer> {
+  const entries = buildArchiveEntries(db, plugins, env);
+  const [kernel, server] = await Promise.all([logTail(logs.kernel), logTail(logs.server)]);
+  entries.push(
+    { name: 'kernel-log.json', data: Buffer.from(JSON.stringify(kernel), 'utf8') },
+    { name: 'server-log.json', data: Buffer.from(JSON.stringify(server), 'utf8') },
+  );
+  return buildDeflatedZipAsync(entries);
 }

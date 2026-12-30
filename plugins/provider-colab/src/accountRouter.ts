@@ -31,11 +31,11 @@ export interface AccountRoutingCandidate {
 export interface AccountRoutingInput {
   accounts: AccountRoutingCandidate[];
   minBalanceCu: number;
+  estimatedCu?: number;
   maxConcurrentPerAccount: number;
   preferredAccountId?: string;
   nowMs?: number;
   excludeAccountIds?: readonly string[];
-  allowUnknownBalance?: boolean;
   stickyPreferred?: boolean;
 }
 
@@ -54,7 +54,7 @@ export interface AccountRoutingResult {
 const REJECT_LABELS: Record<AccountRejectCode, string> = {
   excluded: '已尝试过且本次跳过',
   auth_invalid: '凭据失效',
-  cooldown: '处于 412/503 冷却期',
+  cooldown: '处于冷却期',
   concurrency_full: '已达并发会话上限',
   balance_unknown: 'CU 余额未知或已过期',
   balance_insufficient: 'CU 余额低于或等于保底下限',
@@ -118,6 +118,12 @@ export function parseAccountRoutingInput(raw: unknown): AccountRoutingInput {
 
   const minBalanceCu = Number(obj.minBalanceCu);
   if (!Number.isFinite(minBalanceCu) || minBalanceCu < 0) throw new Error('minBalanceCu 必须是非负有限数字');
+  let estimatedCu: number | undefined;
+  if (obj.estimatedCu !== undefined) {
+    const parsedEst = Number(obj.estimatedCu);
+    if (!Number.isFinite(parsedEst) || parsedEst < 0) throw new Error('estimatedCu 必须是非负有限数字');
+    estimatedCu = parsedEst;
+  }
   const maxConcurrentPerAccount = Number(obj.maxConcurrentPerAccount);
   if (!Number.isInteger(maxConcurrentPerAccount) || maxConcurrentPerAccount < 1 || maxConcurrentPerAccount > 8) {
     throw new Error('maxConcurrentPerAccount 必须是 1-8 的整数');
@@ -141,11 +147,11 @@ export function parseAccountRoutingInput(raw: unknown): AccountRoutingInput {
   return {
     accounts,
     minBalanceCu,
+    estimatedCu,
     maxConcurrentPerAccount,
     preferredAccountId,
     nowMs,
     excludeAccountIds,
-    allowUnknownBalance: typeof obj.allowUnknownBalance === 'boolean' ? obj.allowUnknownBalance : undefined,
     stickyPreferred: typeof obj.stickyPreferred === 'boolean' ? obj.stickyPreferred : undefined,
   };
 }
@@ -160,6 +166,11 @@ export function selectBestAccount(input: AccountRoutingInput): AccountRoutingRes
     typeof input.minBalanceCu === 'number' && Number.isFinite(input.minBalanceCu) && input.minBalanceCu >= 0
       ? input.minBalanceCu
       : 0;
+  const estimatedCu =
+    typeof input.estimatedCu === 'number' && Number.isFinite(input.estimatedCu) && input.estimatedCu >= 0
+      ? input.estimatedCu
+      : 0;
+  const requiredBalanceCu = minBalanceCu + estimatedCu;
   const maxConcurrent =
     typeof input.maxConcurrentPerAccount === 'number' && Number.isFinite(input.maxConcurrentPerAccount)
       ? Math.floor(input.maxConcurrentPerAccount)
@@ -198,7 +209,7 @@ export function selectBestAccount(input: AccountRoutingInput): AccountRoutingRes
       rejected.push({ id: acc.id, code: 'balance_unknown' });
       continue;
     }
-    if (isKnownFiniteBalance(balance) && balance <= minBalanceCu) {
+    if (isKnownFiniteBalance(balance) && balance <= requiredBalanceCu) {
       rejected.push({ id: acc.id, code: 'balance_insufficient' });
       continue;
     }
@@ -227,8 +238,8 @@ export function selectBestAccount(input: AccountRoutingInput): AccountRoutingRes
     const aBal = isKnownFiniteBalance(a.balanceCu) ? a.balanceCu : null;
     const bBal = isKnownFiniteBalance(b.balanceCu) ? b.balanceCu : null;
     if ((aBal !== null) !== (bBal !== null)) return aBal !== null ? -1 : 1;
-    if (aBal !== null && bBal !== null && aBal !== bBal) return bBal - aBal;
     if (a.activeSessions !== b.activeSessions) return a.activeSessions - b.activeSessions;
+    if (aBal !== null && bBal !== null && aBal !== bBal) return bBal - aBal;
     const aPref = preferredId !== undefined && a.id === preferredId;
     const bPref = preferredId !== undefined && b.id === preferredId;
     if (aPref !== bPref) return aPref ? -1 : 1;

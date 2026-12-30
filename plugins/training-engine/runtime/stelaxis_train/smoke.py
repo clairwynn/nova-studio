@@ -107,7 +107,8 @@ def smoke_one_step(cfg: dict, *, model: nn.Module, target_modules: Targets, batc
     isolated_cfg = deepcopy(cfg)
     isolated_cfg["saving"] = {**isolated_cfg.get("saving", {}), "postExportCommand": ""}
     isolated_cfg["hooks"] = []
-    isolated_cfg["caching"] = {**isolated_cfg.get("caching", {}), "cacheLatentsToDisk": False}
+    isolated_cfg["caching"] = {**isolated_cfg.get("caching", {}), "cacheLatentsToDisk": False,
+                               "cacheTextEmbeddingsToDisk": False}
     options = prepare(isolated_cfg, batches)
     device = next(model.parameters()).device
     if device.type not in ("cpu", "cuda"):

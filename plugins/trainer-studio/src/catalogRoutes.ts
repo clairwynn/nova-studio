@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import {
   isActiveRunStatus, TrainingRecipeSchema,
   type DatasetRecord, type Disposable, type ModelProfile,
@@ -11,6 +12,12 @@ import { EstimateRequestSchema, evaluateTrainingEstimate, GPU_TIER_CATALOG, reci
 export { readDatasetHealth, resolveEngineProfile, type DatasetHealthSummary } from './datasetHealth.js';
 
 const COMFY_PLUGIN_ID = 'stelaxis.workload-comfyui';
+const EstimateBodySchema = z.record(z.string(), z.unknown());
+const PresetBodySchema = z.record(z.string(), z.unknown());
+const ProfileImportBodySchema = z.union([
+  z.string(), z.instanceof(Uint8Array),
+  z.object({ engineId: z.string().optional(), profile: z.unknown().optional(), raw: z.unknown().optional(), content: z.unknown().optional() }).passthrough(),
+]);
 
 type CatalogProfileWithSmoke = ModelProfile & {
   supportsOneStepSmoke: boolean;
@@ -127,7 +134,7 @@ export function registerCatalogRoutes(ctx: PluginContext, presetStore: UserPrese
         body: {
           engines, profiles, datasets, providers,
           presets: presetStore.list(),
-          smokeSeenProfileIds: listSmokeSeenProfileIds(ctx.dataDir),
+          smokeSeenProfileIds: await listSmokeSeenProfileIds(ctx.dataDir),
           hasDatasetProvider: dsProviders.length > 0,
           hasStorageCloud: ctx.registry.listStorageProviders().length > 0,
           hasWorkflowAutomation: ctx.registry.listWorkflowPorts().length > 0,
@@ -143,7 +150,9 @@ export function registerCatalogRoutes(ctx: PluginContext, presetStore: UserPrese
     method: 'POST',
     path: '/estimate',
     handler: async (req) => {
-      const parsed = EstimateRequestSchema.safeParse(req.body);
+      const rawBody = EstimateBodySchema.safeParse(req.body);
+      if (!rawBody.success) return { status: 400, body: { ok: false, error: '估算请求体必须为 JSON 对象' } };
+      const parsed = EstimateRequestSchema.safeParse(rawBody.data);
       if (!parsed.success) return { status: 400, body: { ok: false, error: parsed.error } };
       const engine = ctx.registry.getTrainingEngine(parsed.data.engineId);
       if (!engine) return { status: 404, body: { ok: false, error: `找不到或未启用训练器引擎：${parsed.data.engineId}` } };
@@ -166,15 +175,16 @@ export function registerCatalogRoutes(ctx: PluginContext, presetStore: UserPrese
     method: 'POST',
     path: '/profiles/import',
     handler: async (req) => {
-      const body = req.body;
+      const parsedBody = ProfileImportBodySchema.safeParse(req.body);
+      if (!parsedBody.success) return { status: 400, body: { ok: false, error: '模型画像必须为 JSON 对象、JSON 文本或 YAML 文本' } };
+      const body = parsedBody.data;
       let engineId = '';
       let rawProfile: unknown = body;
-      if (body && typeof body === 'object' && !Array.isArray(body)) {
-        const rec = body as Record<string, unknown>;
-        if (typeof rec.engineId === 'string') engineId = rec.engineId.trim();
-        if (rec.profile !== undefined) rawProfile = rec.profile;
-        else if (rec.raw !== undefined) rawProfile = rec.raw;
-        else if (rec.content !== undefined) rawProfile = rec.content;
+      if (typeof body !== 'string' && !(body instanceof Uint8Array)) {
+        if (typeof body.engineId === 'string') engineId = body.engineId.trim();
+        if (body.profile !== undefined) rawProfile = body.profile;
+        else if (body.raw !== undefined) rawProfile = body.raw;
+        else if (body.content !== undefined) rawProfile = body.content;
       }
       const engine = engineId
         ? ctx.registry.getTrainingEngine(engineId)
@@ -226,31 +236,23 @@ export function registerCatalogRoutes(ctx: PluginContext, presetStore: UserPrese
   ctx.registerRoute({ method: 'GET', path: '/presets', handler: () => ({ body: { ok: true, presets: presetStore.list() } }) });
 
   ctx.registerRoute({
-    method: 'POST',
-    path: '/presets',
+    method: 'POST', path: '/presets',
     handler: (req) => {
-      try {
-        return { body: { ok: true, preset: presetStore.save(req.body) } };
-      } catch (err) {
-        return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
-      }
+      const parsedBody = PresetBodySchema.safeParse(req.body);
+      if (!parsedBody.success) return { status: 400, body: { ok: false, error: '预设载荷必须为 JSON 对象' } };
+      try { return { body: { ok: true, preset: presetStore.save(parsedBody.data) } }; }
+      catch (err) { return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } }; }
     },
   });
-
   ctx.registerRoute({
-    method: 'DELETE',
-    path: '/presets/:id',
+    method: 'DELETE', path: '/presets/:id',
     handler: (req) => {
       const id = (req.params.id ?? '').trim();
       if (!isSafeEntityId(id)) return { status: 400, body: { ok: false, error: `非法预设 ID：${id}` } };
       try {
         const deleted = presetStore.remove(id);
-        return deleted
-          ? { body: { ok: true, deleted: true, id } }
-          : { status: 404, body: { ok: false, error: `未找到用户预设：${id}` } };
-      } catch (err) {
-        return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
-      }
+        return deleted ? { body: { ok: true, deleted: true, id } } : { status: 404, body: { ok: false, error: `未找到用户预设：${id}` } };
+      } catch (err) { return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } }; }
     },
   });
 

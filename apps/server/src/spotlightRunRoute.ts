@@ -16,10 +16,12 @@ interface RunSearchHit {
 function searchRuns(db: StelaxisDatabase, pluginId: string, query: string, limit: number): RunSearchHit[] {
   const words = query.split(/\s+/u).filter(Boolean);
   const matches = words.map(() => ' AND (instr(lower(title), lower(?)) > 0 OR instr(lower(id), lower(?)) > 0)').join('');
-  const sql = 'SELECT id, title, started_at AS startedAt FROM runs'
-    + " WHERE kind = 'train' AND plugin_id = ?" + matches
+  const sql = "WITH recent AS (SELECT id, title, started_at FROM runs WHERE kind = 'train' AND plugin_id = ?"
+    + ' ORDER BY started_at DESC LIMIT 2000), candidates AS (SELECT * FROM recent'
+    + " UNION SELECT id, title, started_at FROM runs WHERE id = ? AND kind = 'train' AND plugin_id = ?)"
+    + ' SELECT id, title, started_at AS startedAt FROM candidates WHERE 1=1' + matches
     + ' ORDER BY CASE WHEN id = ? THEN 0 WHEN title = ? COLLATE NOCASE THEN 1 ELSE 2 END, started_at DESC, id DESC LIMIT ?';
-  return db.db.prepare(sql).all(pluginId, ...words.flatMap((word) => [word, word]), query, query, limit) as unknown as RunSearchHit[];
+  return db.db.prepare(sql).all(pluginId, query, pluginId, ...words.flatMap((word) => [word, word]), query, query, limit) as unknown as RunSearchHit[];
 }
 
 export function registerRunSearchRoute({ app, db, plugins }: RunSearchDependencies): void {

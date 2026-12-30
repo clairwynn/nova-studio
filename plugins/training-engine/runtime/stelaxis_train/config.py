@@ -9,12 +9,14 @@ from pathlib import Path
 import re
 
 BASE = Path(__file__).resolve().parent
-FAMILIES = ("krea2", "moss_image", "anima")
+BUILTIN_PACK_IDS = frozenset(("krea2", "moss_image", "anima"))
 _KEY = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
+_FAMILY = re.compile(r"[a-z][a-z0-9_]{1,47}")
+_RESERVED = re.compile(r"(?:con|nul|prn|aux|com[1-9]|lpt[1-9])")
 _DENY = {"__proto__", "prototype", "constructor"}
 _FIELDS = set("""schemaVersion jobName mode outputFormat seed deterministic triggerWord horizonMode
-steps epochs batchSize gradAccum resumeStatePath initWeightsPath datasets hooks extraArgs modelPackId
-modelOverridePath assets packOptions network bucketing caching optimizer scheduler diffusion runtime
+steps epochs batchSize gradAccum resumeStatePath initWeightsPath datasets validationDataset hooks extraArgs modelPackId
+modelOverridePath assets packOptions resolution network bucketing caching optimizer scheduler diffusion runtime
 sampling saving""".split())
 
 
@@ -69,7 +71,7 @@ def validate(cfg: dict, *, inspect=False):
             or cfg.get("mode") != "engine" or set(cfg) - _FIELDS):
         raise ValueError("expected compiled engine configuration v3")
     pack = cfg.get("modelPackId")
-    if not isinstance(pack, str) or not _KEY.fullmatch(pack):
+    if not isinstance(pack, str) or not _KEY.fullmatch(pack) or pack in _DENY or _RESERVED.fullmatch(pack):
         raise ValueError("invalid model pack identifier")
     for section in ("optimizer", "runtime", "network", "diffusion", "scheduler", "bucketing",
                     "caching", "sampling", "saving", "packOptions"):
@@ -77,6 +79,8 @@ def validate(cfg: dict, *, inspect=False):
             raise ValueError(f"invalid {section}")
     if cfg.get("assets") or cfg.get("modelOverridePath"):
         raise ValueError("model locations must come from the host asset inventory")
+    if cfg.get("extraArgs"):
+        raise ValueError("extra arguments are available only for custom scripts")
     if cfg.get("hooks") or cfg.get("saving", {}).get("postExportCommand"):
         raise ValueError("hooks must run in the approved host executor")
     if cfg.get("initWeightsPath") and cfg.get("resumeStatePath"):
@@ -103,20 +107,35 @@ class Job:
     pack_dir: Path
     pack_digest: str
     decision: dict | None
+    pack_alignment: int = 16
+    modality: str = "image"
+    execution: str | None = None
 
 
 def pack_digest(folder: Path):
     result = []
+    total = 0
+    types = {".json", ".py", ".yaml", ".yml", ".toml", ".csv", ".txt", ".md", ".rst"}
     for item in sorted(folder.rglob("*")):
         rel = item.relative_to(folder)
         if item.is_symlink() or getattr(item, "is_junction", lambda: False)():
             raise ValueError("linked pack entry")
-        if item.is_dir() or "__pycache__" in rel.parts or item.suffix.lower() not in {
-                ".json", ".py", ".yaml", ".yml", ".toml", ".csv", ".txt"}:
+        if item.is_dir() or "__pycache__" in rel.parts:
             continue
-        if not item.is_file() or item.stat().st_size > 100 << 20:
+        before = item.stat()
+        total += before.st_size
+        if (not item.is_file() or before.st_nlink != 1 or total > 100 << 20 or len(result) >= 4096 or
+                item.suffix.lower() not in types and item.name.upper() not in {"LICENSE", "NOTICE"}):
             raise ValueError("invalid pack entry")
-        result.append((rel.as_posix(), sha256(item.read_bytes()).hexdigest()))
+        stamp = sha256()
+        with item.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                stamp.update(chunk)
+        after = item.stat()
+        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns, before.st_ino) != (
+                after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_ino):
+            raise ValueError("pack changed during verification")
+        result.append((rel.as_posix(), stamp.hexdigest()))
     result.sort(key=lambda pair: pair[0].encode("utf-8"))
     return sha256(json.dumps(result, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
@@ -133,13 +152,22 @@ def load_job(args):
     pack_id = cfg["modelPackId"]
     folder = local(BASE / "model_packs" / "builtin" / pack_id)
     manifest = read_object(folder / "pack.json")
-    family = manifest.get("family")
-    if (manifest.get("id") != pack_id or family not in FAMILIES or
-            (pack_id in FAMILIES and family != pack_id) or manifest.get("entryModule") not in ("adapter", "adapter.py")):
+    from .model_packs.sources import registered_family
+    declared = manifest.get("family")
+    execution = manifest.get("execution")
+    alignment = manifest.get("alignment", 16)
+    entry = manifest.get("entryModule", "adapter.py")
+    if (manifest.get("id") != pack_id or not isinstance(declared, str) or not _FAMILY.fullmatch(declared)
+            or declared in _DENY or execution not in (None, "catalog", "declarative", "adapter")
+            or (pack_id in BUILTIN_PACK_IDS and declared != pack_id)
+            or entry not in ("adapter", "adapter.py") or type(alignment) is not int or not 1 <= alignment <= 1024):
         raise ValueError("pack identity mismatch")
+    modality = manifest.get("modality")
+    family = registered_family(declared, modality, execution, manifest.get("adapterFamily"))
+    local(folder / "adapter.py", file=True)
     identity = pack_digest(folder)
     host_file = root / "_host_config.json"
-    if host_file.exists() or pack_id not in FAMILIES:
+    if host_file.exists() or pack_id not in BUILTIN_PACK_IDS:
         host = read_object(host_file)
         if host.get("mode") != "engine" or host.get("runtimePackSha256") != identity:
             raise ValueError("executable pack changed since host approval")
@@ -158,4 +186,4 @@ def load_job(args):
                     raise ValueError("resume files must be staged for this run")
     proof = root / "provenance.json"
     decision = read_object(proof, 65536) if proof.exists() or not inspect else None
-    return Job(root, cfg, assets, family, folder, identity, decision)
+    return Job(root, cfg, assets, family, folder, identity, decision, alignment, modality, execution)

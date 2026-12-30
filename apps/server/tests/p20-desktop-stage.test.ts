@@ -58,8 +58,9 @@ function fixture() {
     }
   }
   for (const location of ['plugins/provider-colab/scripts']) {
-    for (const file of fs.readdirSync(path.join(project, location))) {
-      const rel = location + '/' + file;
+    for (const entry of fs.readdirSync(path.join(project, location), { withFileTypes: true })) {
+      if (entry.isDirectory() && entry.name === '__pycache__') continue;
+      const rel = location + '/' + entry.name;
       write(rel, fs.readFileSync(path.join(project, rel), 'utf8'));
     }
   }
@@ -99,7 +100,7 @@ describe('P20 desktop runtime staging boundary', () => {
     }
     const provider = files.filter(name => name.includes('provider-colab/scripts/') && name.endsWith('.py'));
     expect(provider.map(name => path.posix.basename(name)).sort()).toEqual([
-      'patch_colab_cli.py', 'stelaxis_account_cloud.py', 'stelaxis_account_helper.py', 'stelaxis_account_ops.py',
+      'colab_patch_templates.py', 'patch_colab_cli.py', 'stelaxis_account_cloud.py', 'stelaxis_account_helper.py', 'stelaxis_account_ops.py',
       'stelaxis_account_vault.py', 'stelaxis_bound_alloc.py', 'stelaxis_drive_mount.py', 'stelaxis_proxy_guard.py',
       'stelaxis_watchdog.py', 'stelaxis_wsl_proxy_bridge.py',
     ]);

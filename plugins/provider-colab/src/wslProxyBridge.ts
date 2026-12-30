@@ -31,8 +31,9 @@ interface ResolveContext {
 export class WslProxyBridge {
   private activeChild: ActiveProxyChild | null = null;
   private customBridgeAlive = false;
+  private lastBridgeFailure = '';
   private cache: { ts: number; sig: string; data: ProxyResolution } | null = null;
-  private inflight: { sig: string; epoch: number; promise: Promise<ProxyResolution> } | null = null;
+  private inflight: { sig: string; epoch: number; forced: boolean; promise: Promise<ProxyResolution> } | null = null;
   private healingPromise: Promise<ProxyResolution | null> | null = null;
   private healingSig = '';
   private healAbort: AbortController | null = null;
@@ -108,6 +109,7 @@ export class WslProxyBridge {
     this.healingSig = '';
     this.inflight = null;
     this.cache = null;
+    this.lastBridgeFailure = '';
     this.teardownChild();
   }
 
@@ -136,11 +138,16 @@ export class WslProxyBridge {
     }
     if (this.healingPromise && this.healingSig === sig) {
       const healed = await this.healingPromise;
-      if (healed) return healed;
+      if (healed && !opts.forceProbe) return healed;
     }
-    // Single-flight merge for BOTH normal and forceProbe calls with matching signature
-    if (this.inflight && this.inflight.sig === sig) {
-      return this.inflight.promise;
+    if (this.inflight?.sig === sig) {
+      if (!opts.forceProbe || this.inflight.forced) return this.inflight.promise;
+      const waitEpoch = this.epoch;
+      await this.inflight.promise.catch(() => {});
+      if (this.epoch !== waitEpoch || this.lastContext?.distro !== opts.distro || this.lastContext.configuredProxyUrl !== rawCfg) {
+        return { effectiveProxyUrl: '', mode: 'unreachable', networkOk: false, detail: '代理配置已变更' };
+      }
+      return this.resolveEffectiveProxy(opts);
     }
     if (this.inflight && this.inflight.sig !== sig) {
       this.epoch += 1;
@@ -151,6 +158,9 @@ export class WslProxyBridge {
     const prev = this.cache?.data;
     const task = this.resolveImpl(opts.distro, opts.pluginRootDir, rawCfg, myEpoch)
       .then((data) => {
+        if (!data.networkOk && this.lastBridgeFailure && myEpoch === this.epoch) {
+          data = { ...data, detail: data.detail + '。代理桥日志：' + this.lastBridgeFailure };
+        } else if (data.networkOk) this.lastBridgeFailure = '';
         if (this.epoch === myEpoch) {
           this.cache = { ts: this.now(), sig, data };
           if (prev && (prev.mode !== data.mode || prev.networkOk !== data.networkOk || prev.effectiveProxyUrl !== data.effectiveProxyUrl)) {
@@ -162,7 +172,7 @@ export class WslProxyBridge {
       .finally(() => {
         if (this.inflight?.promise === task) this.inflight = null;
       });
-    this.inflight = { sig, epoch: myEpoch, promise: task };
+    this.inflight = { sig, epoch: myEpoch, forced: opts.forceProbe === true, promise: task };
     return task;
   }
 
@@ -245,6 +255,7 @@ export class WslProxyBridge {
       onUpstreamFailuresReached: () => {
         if (this.epoch === expectedEpoch) { this.cache = null; void this.triggerSelfHeal(); }
       },
+      onFailureDetail: (detail) => { this.lastBridgeFailure = detail; },
       onUnexpectedExit: () => {
         if (this.activeChild === spawned) {
           this.activeChild = null;

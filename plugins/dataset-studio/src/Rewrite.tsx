@@ -50,7 +50,7 @@ export function Rewrite({host,id,text,apply}:{host:PluginClientHost;id:string;te
             <option>润色</option><option>去掉冗词</option><option>精简</option>
           </Select>
         </div>
-        {choice==='精简'&&<label>最多字符<Input type="number" min={1} max={24000} value={max} onChange={e=>setMax(+e.target.value)}/></label>}
+        {choice==='精简'&&<label>最多字符<Input type="number" min={1} max={24000} value={max} onChange={e=>setMax(prev=>Number.isFinite(e.target.valueAsNumber)?e.target.valueAsNumber:prev)}/></label>}
         {remote&&dest&&<label className="block break-all"><input type="checkbox" checked={consent}
           onChange={e=>setConsent(e.target.checked)}/> 向 {dest} 发送当前文字，对方可能收费</label>}
         <Button disabled={!text.trim()||busy||remote&&(!consent||!dest)} size="sm" onClick={()=>void generate()}>生成候选</Button>

@@ -17,18 +17,24 @@ function targetsHistory(payload: unknown, depth = 0): boolean {
   return false;
 }
 
+export function writesLegacyPayload(
+  method: string, params: Record<string, string>, query: unknown, body: unknown,
+): boolean {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(method)) return false;
+  return Object.values(params).some(isLegacyRunId) || targetsHistory(query) || targetsHistory(body);
+}
+
 export function writesLegacyRun(req: FastifyRequest, params: Record<string, string>): boolean {
-  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return false;
-  return Object.values(params).some(isLegacyRunId) || targetsHistory(req.query) || targetsHistory(req.body);
+  return writesLegacyPayload(req.method, params, req.query, req.body);
 }
 
 export function registerRunRoutes(
-  app: FastifyInstance, runs: RunOrchestrator, history: LegacyRunHistory, status: LegacyImportResult,
+  app: FastifyInstance, runs: RunOrchestrator, history: LegacyRunHistory, status: () => Promise<LegacyImportResult>,
 ): void {
   app.get('/api/core/legacy/runs', async req => {
     const query = req.query as Record<string, unknown>;
     return {
-      status,
+      status: await status(),
       runs: history.listRuns({
         kind: typeof query.kind === 'string' ? query.kind : undefined,
         limit: Number(query.limit), offset: Number(query.offset),
@@ -71,8 +77,9 @@ export function registerRunRoutes(
     return { run, logs: runs.listLogs(runId, { limit: 400, tail: true }) };
   });
 
-  app.get('/api/core/runs/:runId/logs', async (req) => {
+  app.get('/api/core/runs/:runId/logs', async (req, reply) => {
     const { runId } = req.params as { runId: string };
+    if (!runs.getRun(runId)) return reply.code(404).send({ error: '找不到该运行记录' });
     const q = req.query as { sinceSeq?: string; limit?: string; tail?: string };
     const parsedSince = q.sinceSeq !== undefined ? Number(q.sinceSeq) : 0;
     const parsedLimit = q.limit !== undefined ? Number(q.limit) : 400;

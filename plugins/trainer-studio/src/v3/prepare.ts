@@ -1,10 +1,13 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import type {
-  PluginContext, PreflightCheckItem, TrainingEngine, TrainingPlanV3, VerifiedModelInventory,
+  ModelPackMeta, PluginContext, PreflightCheckItem, TrainingEngine, TrainingPlanV3, VerifiedModelInventory,
 } from '@stelaxis/plugin-sdk';
 import { checkLocalDiskPreflight } from '../preflightDisk.js';
 import { inspectTarget, record, text, tier, type Target } from './compute.js';
+import { TrainingHandoffSchema } from '@stelaxis/plugin-sdk';
+import { ArtifactId, verifyArtifactHandoff } from './artifactResume.js';
+import { cloudInventory, recheckCloudFiles } from './cloudModels.js';
 import { selectedFavorite, matchFavorite } from './favorite.js';
 import { resumeFiles, verifyLocal } from './checkpoints.js';
 import { modelLabel, versionNotice } from './modelVersions.js';
@@ -19,6 +22,7 @@ export interface Job {
   target: Target;
   sources: TrainingSource[];
   model?: VerifiedModelInventory;
+  pack?: ModelPackMeta;
   proofId?: string;
   resume?: ResumeInput;
   smoke: boolean;
@@ -68,7 +72,14 @@ export function readPlan(ctx: PluginContext, p: Body) {
 async function readResume(ctx: PluginContext, p: Body, plan: TrainingPlanV3, signal: AbortSignal) {
   const extra = record(p.extraConfig);
   if (extra.stelaxisHandoff) {
-    const { h, files } = await resumeFiles(ctx, extra.stelaxisHandoff, signal);
+    const existing=TrainingHandoffSchema.parse(extra.stelaxisHandoff);
+    const artifactId=extra.stelaxisArtifactId===undefined?undefined:ArtifactId.parse(extra.stelaxisArtifactId);
+    if(artifactId&&existing.handoffMode!=='resumeStatePath')throw new Error('成品证明需要完整训练状态');
+    const { h, files } = artifactId ? await verifyArtifactHandoff(ctx,{
+      id:artifactId,path:existing.weights.path,sha256:existing.weights.sha256,resumeStatePath:existing.state!.path,
+      modelPackId:plan.modelPackId,
+    },signal) : await resumeFiles(ctx,existing,signal);
+    if(JSON.stringify(h)!==JSON.stringify(existing))throw new Error('完整断点与成品证明不一致');
     const source = h.handoffMode === 'initWeightsPath' ? h.weights.path : h.state!.path;
     if (plan[h.handoffMode] !== source) throw new Error('来源任务与配置中的断点路径不一致');
     return { mode: h.handoffMode, files };
@@ -98,33 +109,44 @@ export async function prepare(ctx: PluginContext, p: Body, localOutput: string, 
     if (useDrive && (storage?.getCacheMode?.() !== 'remote_drive' ||
       !/^[\p{L}\p{N}_-][\p{L}\p{N} _.-]{0,79}$/u.test(driveSubdir))) throw new Error('备份位置不可用或云盘子目录无效');
     current = ['dataset', '数据集'];
+    const pack=initial.mode==='engine'?(await engine.listModelPacks?.())?.find(item=>item.id===initial.modelPackId):undefined;
+    signal.throwIfAborted();
+    if(pack?.modality==='video'||pack?.modality==='edit'){
+      throw new Error('当前训练传输尚未支持'+(pack.modality==='video'?'视频':'配对')+'模型包的数据');
+    }
     const sources = await datasetsFor(ctx, initial, text(p.datasetProviderId), signal);
     const count = sources.reduce((n, item) => n + item.count, 0);
     const missing = sources.reduce((n, item) => n + item.missing, 0);
-    add(...current, count + ' 张有效图片 · ' + missing + ' 张没有标注', missing ? 'warning' : 'ok');
+    add(...current, count + ' 项有效样本 · ' + missing + ' 项没有标注', missing ? 'warning' : 'ok');
     current = ['disk', '临时盘空间'];
     const disk = checkLocalDiskPreflight(localOutput);
     if (!disk.ok) throw new Error(disk.detail);
     add(...current, disk.detail + ' · 分配后复核远端空间', disk.severity);
     current = ['token', '源站权限'];
     const proofId = text(extra.stelaxisProofId) || undefined;
-    if (initial.mode === 'engine' && (!proofId || !engine.verifiedModel)) throw new Error('请先检查本机权重并确认来源、版本和衍生关系');
+    if (initial.mode === 'engine' && (!proofId || !engine.verifiedModel)) throw new Error('请先核对模型组件、来源与版本');
     const model = initial.mode === 'engine' ? await engine.verifiedModel!(proofId!, initial.modelPackId, signal) : undefined;
+    if(model&&(model.modelPackId!==initial.modelPackId||pack&&model.family!==pack.family))throw new Error('模型证明与训练模型包不一致');
+    const cloud = model ? cloudInventory(model,pack) : [];
+    if(model&&!model.files.length&&!cloud.length)throw new Error('模型证明没有可使用的文件');
     if (model) checkOverrides(initial, model);
-    const origin = model && (p.storageFavorite || p.storageFavoriteIdentity) ? await selectedFavorite(ctx,p) : undefined;
+    await recheckCloudFiles(ctx,storage,cloud,p.mirror===true,signal);
+    const origin = model && !cloud.length && (p.storageFavorite || p.storageFavoriteIdentity) ? await selectedFavorite(ctx,p) : undefined;
     const file = origin && model ? matchFavorite(origin,model) : undefined;
     const favorite = origin && file ? {id:origin.id,identity:origin.identity,hash:file.sha256,bytes:file.bytes,relative:file.relative} : undefined;
-    add(...current, model ? '本机文件已复验 · ' + modelLabel(model.family,model.variant,model.derivative) : '脚本由用户提供，外部权限由脚本管理');
+    add(...current, model ? (cloud.length?'云端组件已复验 · ':'本机文件已复验 · ') + modelLabel(model.family,model.variant,model.derivative) : '脚本由用户提供，外部权限由脚本管理');
     current = ['assets', '资产可达性'];
     const resume = await readResume(ctx, p, initial, signal);
-    const n = (model?.files.length ?? 0) + (resume?.files.length ?? 0);
-    add(...current, n ? n + ' 个本机文件的内容与来源一致' : '脚本运行时自行加载资产');
+    const n = (model?.files.length ?? 0) + (resume?.files.length ?? 0) + cloud.length;
+    add(...current, n ? n + ' 个文件与来源证明一致' : '脚本运行时自行加载资产');
     current = ['vram', '显存预算与账号'];
     const target = await inspectTarget(ctx, p, signal, expected, owner);
     if (useDrive && !target.provider.mountStorage) throw new Error('当前算力插件不支持备份挂载');
+    const primarySamples = sources.filter(item => !item.isReg).reduce((n, item) => n + item.count * item.repeats, 0);
+    const batchesPerEpoch = primarySamples > 0 ? Math.max(1, Math.ceil(primarySamples / Math.max(1, initial.batchSize))) : undefined;
     const plan = engine.prepareTraining!(extra.stelaxisV3, {
       hardware: target.hardware, availableVramGb: target.availableVramGb || undefined,
-      relayEnabled: p.autoRelayOnDisconnect === true,
+      batchesPerEpoch, pauseEnabled: initial.mode === 'engine', relayEnabled: p.autoRelayOnDisconnect === true,
     });
     const estimate = plan.estimate;
     const risk = [...plan.risks];
@@ -145,7 +167,7 @@ export async function prepare(ctx: PluginContext, p: Body, localOutput: string, 
     if (estimatedCu !== null && estimatedCu + target.minBalanceCu > target.balanceCu) throw new Error('预计消耗将超过可用余额');
     signal.throwIfAborted();
     const riskId = createHash('sha256').update(JSON.stringify([target.hardware, model?.artifactSha256, risk])).digest('hex');
-    return { engine, plan, target, favorite, sources, proofId, model, resume, useDrive, driveSubdir, prepareEnv, storageId: storage?.id,
+    return { engine, plan, target, favorite, sources, proofId, model, pack, resume, useDrive, driveSubdir, prepareEnv, storageId: storage?.id,
       cache: p.cache === true && !!storage, mirror: p.mirror === true && !!storage, smoke: p.smoke === true,
       report: { checks, risks: risk, estimate, riskId, estimatedCu, accountId: target.accountId, availableVramGb: target.availableVramGb } };
   } catch (e) {

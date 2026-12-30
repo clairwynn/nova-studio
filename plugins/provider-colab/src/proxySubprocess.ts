@@ -11,7 +11,7 @@ import {
   type DecodedBridgeFrame,
   type ParsedProxyEndpoint,
 } from './proxyDisplay.js';
-import { winPathToWsl } from './wslTransport.js';
+import { stripAnsi, winPathToWsl } from './wslTransport.js';
 
 export interface ActiveProxyChild {
   child: ChildProcess;
@@ -30,6 +30,7 @@ export interface SpawnProxyChildOpts {
   isEpochCurrent: () => boolean;
   onUpstreamFailuresReached: () => void;
   onUnexpectedExit: () => void;
+  onFailureDetail?: (detail: string) => void;
 }
 
 export async function spawnProxyBridgeChild(opts: SpawnProxyChildOpts): Promise<ActiveProxyChild | null> {
@@ -38,10 +39,21 @@ export async function spawnProxyBridgeChild(opts: SpawnProxyChildOpts): Promise<
   const scriptWsl = winPathToWsl(path.join(opts.pluginRootDir, 'scripts', 'stelaxis_wsl_proxy_bridge.py'));
   const child = spawn('wsl.exe', ['-d', opts.distro, '--', '/usr/bin/env', 'python3', '-u', scriptWsl], {
     windowsHide: true,
-    stdio: ['pipe', 'pipe', 'ignore'],
+    stdio: ['pipe', 'pipe', 'pipe'],
     env: { ...process.env, WSL_UTF8: '1' },
   });
   child.stdin?.on('error', () => {});
+  let stderr = '';
+  child.stderr?.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString('utf8')).slice(-2_048); });
+  const publishFailure = () => {
+    const safe = stripAnsi(stderr)
+      .replace(/:\/\/[^\s/@]+@/g, '://[已隐藏]@')
+      .replace(/([?&])(token|access_token|api_?key|key|secret|password|auth|sig)(=)[^&#\s]+/gi, '$1$2$3[已隐藏]')
+      .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [已隐藏]')
+      .replace(/(?:authorization|proxy-authorization|access[_-]?token|refresh[_-]?token|password|cookie)\s*[:=][^\n\r]+/gi, '[已隐藏]')
+      .replace(/\b(?:hf_|ghp_|sk-|AIza|ya29\.)[A-Za-z0-9._-]+/g, '[已隐藏]').trim();
+    if (safe) opts.onFailureDetail?.(safe.slice(-300));
+  };
 
   const sockets = new Map<number, net.Socket>();
   const decoder = new BridgeFrameDecoder();
@@ -134,6 +146,7 @@ export async function spawnProxyBridgeChild(opts: SpawnProxyChildOpts): Promise<
         for (const sock of sockets.values()) sock.destroy();
         sockets.clear();
         if (wasReady && opts.isEpochCurrent()) {
+          publishFailure();
           opts.onUnexpectedExit();
         }
       }
@@ -143,6 +156,7 @@ export async function spawnProxyBridgeChild(opts: SpawnProxyChildOpts): Promise<
   });
 
   if (!readyPort || !opts.isEpochCurrent()) {
+    if (opts.isEpochCurrent()) publishFailure();
     kill();
     return null;
   }

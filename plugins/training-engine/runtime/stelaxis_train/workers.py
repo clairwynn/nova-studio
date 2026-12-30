@@ -29,6 +29,9 @@ def strategy(runtime):
                   "deepspeed": {"zero_optimization", "steps_per_print", "wall_clock_breakdown"}}.get(mode, set())
     if mode != "single" and (set(options) - supported or options.get("backend", "auto") not in ("auto", "nccl", "gloo")):
         raise ValueError("unsupported distributed options")
+    if mode == "fsdp" and (runtime.get("quantizeMode", "none") != "none" or
+                           any(runtime.get(k) for k in ("layerOffload", "cpuOffload", "blocksToSwap"))):
+        raise ValueError("FSDP requires unquantized device-resident weights and optimizer states")
     if mode == "deepspeed":
         zero = options.get("zero_optimization", {"stage": 0})
         if zero != {"stage": 0} or runtime.get("mixedPrecision") == "fp16":

@@ -16,12 +16,12 @@ const entry=z.object({
 type Entry=z.infer<typeof entry>;
 
 const receipts=new Map<string,{revision:string;value:Entry}>();
-function read(root:string,id:string){
+async function read(root:string,id:string){
   const manifest=mediaFile(root,recycle+'/'+idSchema.parse(id)+'/receipt.json',true);
   const revision=token(manifest),cached=receipts.get(manifest);
   if(cached?.revision===revision)return cached.value;
-  if(fs.statSync(manifest).size>8*1024**2)throw new Error('移除记录过大');
-  const value=entry.parse(JSON.parse(fs.readFileSync(manifest,'utf8')));
+  if((await fs.promises.stat(manifest)).size>8*1024**2)throw new Error('移除记录过大');
+  const value=entry.parse(JSON.parse(await fs.promises.readFile(manifest,'utf8')));
   if(value.id!==id)throw new Error('移除记录不匹配');
   receipts.delete(manifest);
   receipts.set(manifest,{revision,value});
@@ -29,20 +29,24 @@ function read(root:string,id:string){
   return value;
 }
 
-export function removed(root:string){
+export async function removed(root:string){
   const folder=path.join(root,recycle);
-  const st=fs.lstatSync(folder,{throwIfNoEntry:false});
-  if(!st)return [];
+  let st:fs.Stats|undefined;
+  try{st=await fs.promises.lstat(folder);}
+  catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return [];throw error;}
   if(!st.isDirectory() || st.isSymbolicLink())throw new Error('移除目录无效');
-  return fs.readdirSync(folder).filter(k=>idSchema.safeParse(k).success)
-    .filter(k=>fs.existsSync(path.join(folder,k,'receipt.json'))).flatMap(k=>{
-      try{
-        const {id,created,titles}=read(root,k);
-        return [{id,created,titles}];
-      }catch{
-        return [{id:k,created:0,titles:['移除记录不可读']}];
-      }
-    }).sort((a,b)=>b.created-a.created);
+  const names=(await fs.promises.readdir(folder)).filter(k=>idSchema.safeParse(k).success);
+  const out:{id:string;created:number;titles:string[]}[]=[];
+  for(const k of names){
+    try{await fs.promises.access(path.join(folder,k,'receipt.json'));}catch{continue;}
+    try{
+      const {id,created,titles}=await read(root,k);
+      out.push({id,created,titles});
+    }catch{
+      out.push({id:k,created:0,titles:['移除记录不可读']});
+    }
+  }
+  return out.sort((a,b)=>b.created-a.created);
 }
 
 async function move(root:string, rows:Entry[], restore:boolean,
@@ -111,7 +115,7 @@ export async function trash(root:string,all:AlbumMedia[],selection:string[],guar
   const file=mediaFile(root,recycle+'/'+row.id+'/receipt.json',true);
   const bytes=Buffer.from(JSON.stringify(row));
   if(bytes.length>8*1024**2)throw new Error('一次移除数量过多');
-  publishNew(file,bytes);
+  await publishNew(file,bytes);
   try{await move(root,[row],false,guard,versions);}
   catch(error){
     if(row.files.every(f=>fs.existsSync(mediaFile(root,f.name))))fs.unlinkSync(file);
@@ -122,15 +126,15 @@ export async function trash(root:string,all:AlbumMedia[],selection:string[],guar
 
 export async function restore(root:string,id?:string,guard:()=>Promise<void>=async()=>{}){
   if(id){
-    const row=read(root,id);
+    const row=await read(root,id);
     await move(root,[row],true,guard);
     return {count:row.titles.length};
   }
   let count=0;
   const conflicts:{id:string;reason:string}[]=[];
-  for(const {id} of removed(root)){
+  for(const {id} of await removed(root)){
     try {
-      const row=read(root,id);
+      const row=await read(root,id);
       await move(root,[row],true,guard);
       count+=row.titles.length;
     }catch(error){

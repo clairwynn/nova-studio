@@ -1,47 +1,16 @@
-import {
-  VALID_GPU_TIERS,
-  type GpuTier,
-  type ModelProfile,
-  type TrainingRecipe,
-} from '@stelaxis/plugin-sdk';
-import {
-  DTYPE_SET,
-  parseSeedInput,
-  validateStartTopLevelFields,
-} from './fieldGuards.js';
+import { VALID_GPU_TIERS, type GpuTier, type ModelProfile, type TrainingRecipe } from '@stelaxis/plugin-sdk';
+import { DTYPE_SET, parseSeedInput, validateStartTopLevelFields } from './fieldGuards.js';
 import { isProtectedG4Hardware } from './sessionReleaseGuard.js';
 import { parseTrainingDatasetInput } from './trainingDatasetInput.js';
 import { parseTrainingFavoriteInput, type TrainingFavoriteInput } from './trainingFavoriteInput.js';
-
 export {
-  checkSafeOptionalString,
-  CONTROL_CHAR_RE,
-  DTYPE_SET,
-  MAX_SEED,
-  parseSeedInput,
-  validateRawQuantizeTypes,
-  validateStartExtraConfig,
-  type SeedParseResult,
+  checkSafeOptionalString, CONTROL_CHAR_RE, DTYPE_SET, MAX_SEED, parseSeedInput,
+  validateRawQuantizeTypes, validateStartExtraConfig, type SeedParseResult,
 } from './fieldGuards.js';
-
 export const GPU_VRAM_GB: Readonly<Record<GpuTier, number>> = Object.freeze({
-  T4: 15,
-  L4: 22.5,
-  G4: 96,
-  A100: 40,
-  H100: 80,
-  V5E1: 16,
-  V6E1: 32,
-  CPU: 0,
+  T4: 15, L4: 22.5, G4: 96, A100: 40, H100: 80, V5E1: 16, V6E1: 32, CPU: 0,
 });
-
-export interface GpuTierOption {
-  tier: GpuTier;
-  vramGb: number;
-  label: string;
-  isProtected?: boolean;
-}
-
+export interface GpuTierOption { tier: GpuTier; vramGb: number; label: string; isProtected?: boolean; }
 export const GPU_TIER_CATALOG: readonly GpuTierOption[] = Object.freeze([
   { tier: 'T4', vramGb: 15, label: 'T4 · 15 GB' },
   { tier: 'L4', vramGb: 22.5, label: 'L4 · 22.5 GB' },
@@ -49,14 +18,8 @@ export const GPU_TIER_CATALOG: readonly GpuTierOption[] = Object.freeze([
   { tier: 'A100', vramGb: 40, label: 'A100 · 40 GB' },
   { tier: 'H100', vramGb: 80, label: 'H100 · 80 GB' },
 ]);
-
 export interface EstimateRequest {
-  engineId: string;
-  profileId: string;
-  hardware: GpuTier;
-  gpuVramGb?: number;
-  highMem?: boolean;
-  config: Record<string, unknown>;
+  engineId: string; profileId: string; hardware: GpuTier; gpuVramGb?: number; highMem?: boolean; config: Record<string, unknown>;
 }
 
 export interface StartTrainPayload extends TrainingFavoriteInput {
@@ -69,6 +32,7 @@ export interface StartTrainPayload extends TrainingFavoriteInput {
   localDatasetPath?: string;
   providerId?: string;
   hardware: GpuTier;
+  fallbackTiers?: GpuTier[];
   highMem?: boolean;
   gpuVramGb?: number;
   minVramMib?: number;
@@ -222,6 +186,23 @@ export const StartTrainPayloadSchema = {
     if (input.enableSmokeTest !== undefined && typeof input.enableSmokeTest !== 'boolean') {
       return { success: false, error: '参数 enableSmokeTest 必须为布尔值' };
     }
+    let fallbackTiers: GpuTier[] | undefined;
+    if (input.fallbackTiers !== undefined) {
+      if (!Array.isArray(input.fallbackTiers)) return { success: false, error: 'fallbackTiers 必须为显卡档位数组' };
+      let prevGb = GPU_VRAM_GB[hw as GpuTier] ?? 0;
+      const minMibNum = typeof minVramMib === 'number' ? minVramMib : 0;
+      const list: GpuTier[] = [];
+      for (const rawItem of input.fallbackTiers) {
+        const item = typeof rawItem === 'string' ? rawItem.trim().toUpperCase() : '';
+        const gb = GPU_SET.has(item) ? (GPU_VRAM_GB[item as GpuTier] ?? 0) : 0;
+        if (!GPU_SET.has(item) || item === hw || item === 'G4' || item === 'V5E1' || item === 'V6E1' || gb <= 0 || gb >= prevGb || (minMibNum > 0 && gb * 1024 < minMibNum)) {
+          return { success: false, error: `不支持的降档备选显卡：${String(rawItem)}` };
+        }
+        prevGb = gb;
+        list.push(item as GpuTier);
+      }
+      if (list.length > 0) fallbackTiers = list;
+    }
     const dtype = typeof input.dtype === 'string' && input.dtype.trim() ? input.dtype.trim() : undefined;
     const str = (k: string): string | undefined => (typeof input[k] === 'string' ? (input[k] as string) : undefined);
     const bool = (k: string): boolean | undefined => (typeof input[k] === 'boolean' ? (input[k] as boolean) : undefined);
@@ -232,7 +213,7 @@ export const StartTrainPayloadSchema = {
         jobName: str('jobName'), engineId, profileId, recipeId: profileId, ...dataset.data,
         ...favorite.data,
         providerId: str('providerId')?.trim() || undefined,
-        hardware: hw as GpuTier, highMem: bool('highMem'), gpuVramGb: gpuVramGb as number | undefined,
+        hardware: hw as GpuTier, ...(fallbackTiers ? { fallbackTiers } : {}), highMem: bool('highMem'), gpuVramGb: gpuVramGb as number | undefined,
         minVramMib: minVramMib !== undefined ? Math.round(minVramMib as number) : undefined,
         reuseSession: str('reuseSession')?.trim() || undefined,
         autoRetry: bool('autoRetry'), retryIntervalSec: retryIntervalSec !== undefined ? Math.round(retryIntervalSec as number) : undefined,

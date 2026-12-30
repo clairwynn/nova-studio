@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { RunEventRecord, RunRecord } from '@stelaxis/plugin-sdk';
 import { failure, studioId, type Host } from './state.js';
 
@@ -9,14 +9,20 @@ export const statuses:Record<string,string>={
 };
 export const activeRun=(run:RunRecord)=>!run.legacyReadOnly&&!['completed','failed','stopped'].includes(run.status);
 export const runPath=(run:RunRecord)=>'/api/core/'+(run.legacyReadOnly?'legacy/':'')+'runs/'+encodeURIComponent(run.id);
+export function mergeLogs(first:RunEventRecord[],next:RunEventRecord[],id:string,limit=Infinity){
+  const bySeq=new Map<number,RunEventRecord>();
+  for(const row of [...first,...next])if(row.runId===id&&row.seq>0)bySeq.set(row.seq,row);
+  return [...bySeq.values()].sort((a,b)=>a.seq-b.seq).slice(-limit);
+}
 export function useRecords(host:Host){
   const [history,list]=useState<RunRecord[]>([]);
   const [selected,choose]=useState('');
   const [error,report]=useState('');
   const [loaded,ready]=useState(false);
   const [revision,refresh]=useState(0);
+  const [historyLimit,setHistoryLimit]=useState(25);
   const [recent,add]=useState<RunEventRecord[]>([]);
-  const watching=useRef(selected);watching.current=selected;
+  const watching=useRef(selected);
   const update=useCallback((run:RunRecord)=>list(prev=>{
     const existing=prev.find(r=>r.id===run.id);
     if(existing&&existing.updatedAt>run.updatedAt)return prev;
@@ -24,11 +30,21 @@ export function useRecords(host:Host){
   }),[]);
   useEffect(()=>{
     const task=new AbortController();
+    let frame:number|undefined;
+    let queued:RunEventRecord[]=[];
+    const drain=()=>{
+      frame=undefined;
+      const batch=queued;queued=[];
+      if(!batch.length)return;
+      const id=watching.current;
+      add(prev=>mergeLogs(prev,batch,id,1000));
+    };
     const stop=host.subscribe(event=>{
       if(event.type==='run.updated'&&event.run.pluginId===studioId&&event.run.kind==='train')update(event.run);
       if(event.type==='run.log'&&event.runId===watching.current){
         const entry=event.entry;
-        add(prev=>prev.some(e=>e.seq===entry.seq&&e.runId===entry.runId)?prev:[...prev.slice(-999),entry]);
+        queued.push(entry);
+        if(frame===undefined)frame=requestAnimationFrame(drain);
       }
     });
     const get=(path:string)=>host.fetchJson<{runs:RunRecord[]}>(path,{signal:task.signal});
@@ -45,11 +61,11 @@ export function useRecords(host:Host){
       });
       ready(true);
     });
-    return ()=>{task.abort();stop();};
+    return ()=>{task.abort();stop();if(frame!==undefined)cancelAnimationFrame(frame);};
   },[host,revision,update]);
   const run=history.find(item=>item.id===selected);
   const live=history.find(activeRun);
-  const select=useCallback((id:string)=>{watching.current=id;choose(id);},[]);
+  const select=useCallback((id:string)=>{watching.current=id;choose(id);add(prev=>prev.filter(item=>item.runId===id));},[]);
   const legacy=run?.legacyReadOnly;
   useEffect(()=>{
     if(!selected)return;
@@ -60,12 +76,12 @@ export function useRecords(host:Host){
       if(data.run.kind!=='train'||(!data.run.legacyReadOnly&&data.run.pluginId!==studioId))throw new Error('该记录不属于训练任务');
       report('');
       update(data.run);
-      add(prev=>[...new Map([...data.logs,...prev.filter(r=>r.runId===selected)].map(line=>[line.seq,line])).values()]
-        .sort((a,b)=>a.seq-b.seq).slice(-1000));
+      add(prev=>watching.current===selected?mergeLogs(data.logs,prev,selected,1000):prev);
     }).catch(e=>{if(!handle.signal.aborted)report(failure(e));});
     return ()=>handle.abort();
   },[host,selected,legacy,update]);
-  return {run,selected,select,history,live,logs:recent.filter(line=>line.runId===selected),
-    error,loaded,reload:()=>refresh(n=>n+1),update};
+  const logs=useMemo(()=>recent.filter(line=>line.runId===selected),[recent,selected]);
+  return {run,selected,select,history,live,logs,
+    error,loaded,historyLimit,moreHistory:()=>setHistoryLimit(n=>n+25),reload:()=>refresh(n=>n+1),update};
 }
 export type Records=ReturnType<typeof useRecords>;

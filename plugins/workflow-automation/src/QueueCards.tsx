@@ -49,16 +49,19 @@ export function QueueCards({state,act,busy,pipelines=false}:{state:WorkflowState
               {!!i.relayCount&&<Badge tone="warning">接力 {i.relayCount}/{i.maxAutoRelays}</Badge>}
             </div>
             <div className="flex gap-3 flex-wrap text-xs tabular-nums text-[var(--stelaxis-text-secondary)]">
+              {i.blockedReason?.includes('余额')&&<Badge tone="warning">{/未知|过期|不明/.test(i.blockedReason)?'余额待核对':'余额不足'}</Badge>}
               <span>预计 {amount(i.estimatedCu||null)} CU</span><span>实际 {amount(cost)} CU</span>
               {i.scheduleAt&&<span>{new Date(i.scheduleAt).toLocaleString()}</span>}
-              {i.latestCheckpointPath&&<span data-stelaxis-copy={i.latestCheckpointPath} role="button" tabIndex={0} aria-label="复制断点路径" title={i.latestCheckpointPath}>已回传断点 {i.lastCheckpointStep||''}</span>}
+              {i.latestCheckpointPath&&<button type="button" data-stelaxis-copy={i.latestCheckpointPath} aria-label="复制断点路径" title={i.latestCheckpointPath}>已回传断点 {i.lastCheckpointStep||''}</button>}
             </div>
           </div>
           <div className="flex gap-1.5 flex-wrap items-center">
             {at>=0&&<>{op('up','上移',at===0)}{op('down','下移',at===waiting.length-1)}</>}
             {i.status==='paused'&&!i.pendingDispatchKey?op('resume','恢复',state.paused):
               (at>=0||i.status==='running')&&op('pause','暂停')}
-            {['cancelled','failed'].includes(i.status)&&op('retry','重试')}
+            {(['cancelled','failed'].includes(i.status)
+              ||Boolean(i.blockedReason)&&['waiting_schedule','queued','relay_pending'].includes(i.status)&&!i.pendingDispatchKey&&!i.activeRunId)
+              &&op('retry','重试')}
             {canCancel(i)&&!i.pendingDispatchKey&&<Button size="sm" variant="ghost" data-testid={'workflow-cancel-'+i.id} disabled={busy}
               onClick={()=>setCancel(i.id)}>{i.status==='cancelling'?'重试取消':'取消'}</Button>}
             {!i.activeRunId&&!i.pendingDispatchKey&&<Button size="sm" variant="ghost" disabled={busy}

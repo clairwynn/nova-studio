@@ -3,14 +3,27 @@ import path from 'node:path';
 import type { ProxyMode, WslProxyBridge } from './wslProxyBridge.js';
 import { runWslScript, shellQuote, stripAnsi, superviseWslCommand, winPathToWsl } from './wslTransport.js';
 import {
-  buildColabResolveSnippet, isCliVersionSupported, listWslDistros, type CliInstallMethod, type EnvironmentReport, type PatchState,
+  buildColabResolveSnippet, isCliVersionSupported, listWslDistros, parseSemverTuple,
+  type CliInstallMethod, type EnvironmentReport, type PatchCommands, type PatchItemReport, type PatchState,
 } from './wslRuntime.js';
 export * from './wslRuntime.js';
+
+const PINNED_CLI_SPEC = "'google-colab-cli>=0.8.1,<0.9'";
+const PATCH_LABELS: Record<string, string> = { wsclient_connect: 'WebSocket 连接', exec_bootstrap: '执行超时', drive_fresh_xsrf: '云盘授权' };
+const PATCH_STATUSES: Record<string, string> = {
+  active: '已就绪', patched: '已修复', legacy_active: '旧补丁生效', missing: '缺少文件', needs_patch: '待修复',
+  unrecognized: '布局尚未适配', error: '处理失败', rolled_back: '已回退', untouched: '原文件', rollback_unavailable: '缺少完好原件',
+};
+const PATCH_IMPACTS: Record<string, string> = {
+  wsclient_connect: '缺少保活重连与旧连接隔离，长时训练或弱网下易握手超时断连',
+  exec_bootstrap: '引导命令缺少超时与失败释放，云端卡死时可能泄漏内核连接',
+  drive_fresh_xsrf: '挂载云盘前未刷新 XSRF 令牌，授权阶段可能被 403 拒绝',
+};
 
 const patchResult = z.object({
   ok: z.boolean(),
   state: z.enum(['active', 'legacy_active', 'degraded']),
-  results: z.array(z.object({ name: z.string(), status: z.string() })),
+  results: z.array(z.object({ name: z.string(), status: z.string(), impact: z.string().optional() })),
   versions: z.object({ cli: z.string().nullable(), kernel: z.string().nullable(), requiredKernel: z.string().nullable() }),
   dependencyMismatch: z.boolean(),
 });
@@ -22,6 +35,19 @@ export interface PatchCheck {
   state?: PatchState;
   versions?: { cli: string | null; kernel: string | null; requiredKernel: string | null };
   dependencyMismatch?: boolean;
+  items?: PatchItemReport[];
+  commands?: PatchCommands;
+}
+
+function buildPatchCommands(distro: string, patchScript: string, pythonPath?: string, dependencyMismatch = false): PatchCommands {
+  const py = shellQuote(pythonPath?.trim() || 'python3');
+  const script = shellQuote(patchScript);
+  const base = `wsl -d ${shellQuote(distro)} -- ${py} -B ${script}`;
+  return {
+    apply: `${base} --apply`,
+    rollback: `${base} --rollback`,
+    ...(dependencyMismatch ? { syncDeps: `wsl -d ${shellQuote(distro)} -- uv tool install --force --with keyrings.alt ${PINNED_CLI_SPEC}` } : {}),
+  };
 }
 
 export async function runPatchScript(
@@ -43,20 +69,26 @@ if [ -z "$STELAXIS_PY" ]; then exit 1; fi
     if (!line.trim().startsWith('{')) continue;
     try {
       const { ok, state, versions, results, dependencyMismatch } = patchResult.parse(JSON.parse(line));
-      const labels: Record<string, string> = { wsclient_connect: 'WebSocket 连接', exec_bootstrap: '执行超时', drive_fresh_xsrf: '云盘授权' };
-      const statuses: Record<string, string> = {
-        active: '已就绪', patched: '已修复', legacy_active: '旧补丁生效', missing: '缺少文件', needs_patch: '待修复',
-        unrecognized: '布局尚未适配', error: '处理失败', rolled_back: '已回退', untouched: '原文件',
-        rollback_unavailable: '缺少完好原件',
-      };
-      const report = results.map(({ name, status }) => `${labels[name] ?? name}：${statuses[status] ?? status}`).join('，');
+      const items: PatchItemReport[] = results.map(({ name, status, impact }) => ({
+        name,
+        label: PATCH_LABELS[name] ?? name,
+        status,
+        statusLabel: PATCH_STATUSES[status] ?? status,
+        impact: impact || PATCH_IMPACTS[name] || '',
+      }));
+      const report = items.map((item) => `${item.label}：${item.statusLabel}`).join('，');
       const mismatch = dependencyMismatch ? `；内核依赖实装 ${versions.kernel ?? '缺失'}，CLI 要求 ${versions.requiredKernel}` : '';
-      return { ok: ok && res.ok, degraded: state === 'degraded', state, versions, dependencyMismatch, summary: report + mismatch };
+      const commands = buildPatchCommands(distro, patchScript, pythonPath, dependencyMismatch);
+      return { ok: ok && res.ok, degraded: state === 'degraded', state, versions, dependencyMismatch, items, commands, summary: report + mismatch };
     } catch {
       // The wrapper may print unrelated login-shell output.
     }
   }
-  return { ok: false, degraded: true, state: 'degraded', summary: '无法读取 CLI 补丁状态' };
+  return {
+    ok: false, degraded: true, state: 'degraded',
+    commands: buildPatchCommands(distro, patchScript, pythonPath, false),
+    summary: '无法读取 CLI 补丁状态',
+  };
 }
 
 export async function probeWslEnvironment(opts: {
@@ -148,12 +180,10 @@ printf 'STELAXIS_ENV:%s|%s|%s|%s|%s|%s|%s|%s\\n' "$HAS_BASH" "$HAS_SSH" "$HAS_KE
 
   const missingTools = [!hasBash && 'bash', !hasSsh && 'ssh', !hasKeygen && 'ssh-keygen'].filter(Boolean);
   const shellToolsOk = missingTools.length === 0;
-  const cliVersionSupported = isCliVersionSupported(cliVersion);
-  const cliOk = Boolean(cliPath) && cliVersionSupported;
 
   const [patchRes, netRes] = await Promise.all([
     cliPath
-      ? runPatchScript(opts.distro, opts.pluginRootDir, opts.colabPath, opts.pythonPath)
+      ? runPatchScript(opts.distro, opts.pluginRootDir, opts.colabPath, opts.pythonPath || pythonPath || undefined)
       : Promise.resolve<PatchCheck>({ ok: false, degraded: true, state: 'degraded', summary: '尚未安装 google-colab-cli' }),
     opts.proxyBridge
       ? opts.proxyBridge.resolveEffectiveProxy({
@@ -170,6 +200,11 @@ printf 'STELAXIS_ENV:%s|%s|%s|%s|%s|%s|%s|%s\\n' "$HAS_BASH" "$HAS_SSH" "$HAS_KE
         }),
   ]);
 
+  const resolvedCliVersion =
+    cliVersion && parseSemverTuple(cliVersion) ? cliVersion : (patchRes.versions?.cli || cliVersion);
+  const cliVersionSupported = isCliVersionSupported(resolvedCliVersion);
+  const cliOk = Boolean(cliPath) && cliVersionSupported;
+
   return {
     wslOk: true,
     wslDistro: opts.distro,
@@ -177,7 +212,7 @@ printf 'STELAXIS_ENV:%s|%s|%s|%s|%s|%s|%s|%s\\n' "$HAS_BASH" "$HAS_SSH" "$HAS_KE
     shellToolsOk,
     shellToolsDetail: shellToolsOk ? 'bash / ssh / ssh-keygen 全部就绪' : `缺少：${missingTools.join(', ')}`,
     cliOk,
-    cliVersion,
+    cliVersion: resolvedCliVersion,
     cliPath,
     pythonPath,
     cliVersionSupported,
@@ -187,6 +222,8 @@ printf 'STELAXIS_ENV:%s|%s|%s|%s|%s|%s|%s|%s\\n' "$HAS_BASH" "$HAS_SSH" "$HAS_KE
     patchState: patchRes.state,
     patchVersions: patchRes.versions,
     patchDependencyMismatch: patchRes.dependencyMismatch,
+    patchItems: patchRes.items,
+    patchCommands: patchRes.commands,
     networkOk: netRes.networkOk,
     proxyMode: netRes.mode,
     networkDetail: netRes.detail,
@@ -203,11 +240,10 @@ export async function installColabCliInWsl(opts: {
   signal?: AbortSignal;
 }): Promise<{ ok: boolean; error?: string }> {
   const proxySnippet = buildColabResolveSnippet(undefined, undefined, opts.proxyUrl);
-  const requirements = "'google-colab-cli>=0.8.1,<0.9'";
-  const uv = `uv tool install --with keyrings.alt ${requirements}`;
+  const uv = `uv tool install --force --with keyrings.alt ${PINNED_CLI_SPEC}`;
   const command = opts.method === 'uv' ? uv
     : opts.method === 'uv_install' ? `curl -LsSf https://astral.sh/uv/install.sh | sh && ${uv}`
-    : `python3 -m pip install --user --break-system-packages ${requirements} keyrings.alt || python3 -m pip install --user ${requirements} keyrings.alt`;
+    : `python3 -m pip install --user --break-system-packages ${PINNED_CLI_SPEC} keyrings.alt || python3 -m pip install --user ${PINNED_CLI_SPEC} keyrings.alt`;
   const wrapped = superviseWslCommand(`set -euo pipefail\n${proxySnippet}\n${command}\ncolab version`, 180);
   const res = await runWslScript(opts.distro, wrapped, {
     timeoutMs: 191_000, signal: opts.signal, supervise: true,

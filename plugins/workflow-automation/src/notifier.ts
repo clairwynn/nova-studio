@@ -242,14 +242,16 @@ export function createWorkflowNotifier(opts: WorkflowNotifierOptions): WorkflowN
       const secrets = secret ? [secret] : [];
       const safeEvent = sanitizeEvent(event, secrets);
 
+      const desktopEnabled = override?.desktopNotify ?? cfg.desktopNotify !== false;
+      const webhookEnabled = override?.webhookEnabled ?? (override?.webhookUrl?.trim() ? true : cfg.webhookEnabled !== false);
       let desktopEmitted = false;
-      if(cfg.desktopNotify!==false)try {
+      if(desktopEnabled)try {
         opts.emitEvent({ type: 'notification', level: safeEvent.level, title: safeEvent.title, body: safeEvent.body });
         desktopEmitted = true;
       } catch {
         desktopEmitted = false;
       }
-      if (!rawUrl||cfg.webhookEnabled===false) return { desktopEmitted, webhookAttempted: false, webhookOk: false };
+      if (!rawUrl || !webhookEnabled) return { desktopEmitted, webhookAttempted: false, webhookOk: false };
       const errSecrets = [...secrets, ...collectUrlSecrets(rawUrl)];
       const checked = validateWebhookUrl(rawUrl);
       if (!checked.ok || !checked.normalizedUrl) {

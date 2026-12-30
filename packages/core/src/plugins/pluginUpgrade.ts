@@ -105,13 +105,13 @@ export async function upgradePlugin<T extends UpgradeEntry>(input: {
       old.descriptor.lastError = '插件升级后的恢复没有完成，请重启应用后检查';
       input.publish(old);
     }
-    try { directory.finish(restored ? 'rolled_back' : 'rollback_failed'); } catch { /* journal kept */ }
+    try { await directory.finish(restored ? 'rolled_back' : 'rollback_failed'); } catch { /* journal kept */ }
     throw new PluginUpgradeRollbackError(stage, restored, manifest.version);
   }
 
   // The DB transaction is the commit point. Cleanup failures are recoverable from the journal on restart.
   trial.release(true, () => input.publish(candidate));
-  try { directory.finish(enabled ? 'committed' : 'pending'); } catch { /* journal kept */ }
+  try { await directory.finish(enabled ? 'committed' : 'pending'); } catch { /* journal kept */ }
   return {
     plugin: candidate.descriptor,
     upgrade: {
@@ -160,11 +160,11 @@ export async function enablePendingUpgrade<T extends UpgradeEntry>(input: {
     } catch {
       // The persisted old configuration and restart journal are still available.
     }
-    try { pending.finish(restored ? 'rolled_back' : 'rollback_failed'); } catch { /* journal kept */ }
+    try { await pending.finish(restored ? 'rolled_back' : 'rollback_failed'); } catch { /* journal kept */ }
     throw new PluginUpgradeRollbackError(stage, restored, pending.previousVersion);
   }
 
   trial.release(true, () => input.publish(candidate));
-  try { pending.finish('committed'); } catch { /* journal kept */ }
+  try { await pending.finish('committed'); } catch { /* journal kept */ }
   return candidate.descriptor;
 }

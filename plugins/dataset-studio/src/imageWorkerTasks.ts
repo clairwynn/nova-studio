@@ -6,10 +6,13 @@ import { inspectImageFile, type ImageFormat, type ImageHeaderResult } from './im
 import { computeByteHistogram, computePngRgbFingerprint, extractJpegScanHash } from './imageFingerprint.js';
 
 export type ImageTask = { kind:'header'|'flatten';file:string }
+  | {kind:'headers';files:string[]}
   | {kind:'thumb';file:string;size:number;ffmpeg?:string}
   | {kind:'features';file:string;format:ImageFormat};
 export interface Features { rgb?:Uint8Array;scan?:string;hist?:Float64Array; }
-export type ImageResult = {header:ImageHeaderResult;alpha:boolean}|{bytes:Uint8Array}|{features:Features};
+export type ImageResult = {header:ImageHeaderResult;alpha:boolean}
+  | {headers:{header:ImageHeaderResult;alpha:boolean}[]}
+  | {bytes:Uint8Array}|{features:Features};
 
 async function stillThumb(file:string,size:number){
   const header=inspectImageFile(file);
@@ -20,7 +23,8 @@ async function stillThumb(file:string,size:number){
   const width=Math.max(1,Math.round(image.width*scale)),height=Math.max(1,Math.round(image.height*scale));
   const data=new Uint8ClampedArray(width*height*4);
   for(let y=0;y<height;y++)for(let x=0;x<width;x++){
-    const index=(Math.floor(y/scale)*image.width+Math.floor(x/scale))*4;
+    const sy=Math.min(image.height-1,Math.floor(y/scale)),sx=Math.min(image.width-1,Math.floor(x/scale));
+    const index=(sy*image.width+sx)*4;
     data.set(image.data.subarray(index,index+4),(y*width+x)*4);
   }
   return encodeWebp({data,width,height,colorSpace:'srgb'});
@@ -52,6 +56,12 @@ export async function execute(input:ImageTask):Promise<ImageResult>{
   if(input.kind==='header'){
     const header=inspectImageFile(input.file);
     return {header,alpha:header.ok&&hasAlpha(input.file)};
+  }
+  if(input.kind==='headers'){
+    return {headers:input.files.map(file=>{
+      const header=inspectImageFile(file);
+      return {header,alpha:header.ok&&hasAlpha(file)};
+    })};
   }
   if(input.kind==='flatten')return {bytes:await flatten(fs.readFileSync(input.file))};
   if(input.kind==='thumb'){

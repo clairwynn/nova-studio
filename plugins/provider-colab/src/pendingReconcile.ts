@@ -1,3 +1,4 @@
+import { classifyAllocationError, formatLocalPreHttpError, type AllocationErrorClass } from './allocErrorClassify.js';
 import type { ProvisionEvent } from '@stelaxis/plugin-sdk';
 import type { AccountStore } from './accountStore.js';
 import type { ColabLedgerStore } from './ledger.js';
@@ -91,6 +92,7 @@ export interface AllocFailureReconcileResult {
 
 export interface AllocAttemptFailureResult {
   ok: false;
+  classification?: AllocationErrorClass;
   is503: boolean;
   is412: boolean;
   fatalNoRetry: boolean;
@@ -184,12 +186,16 @@ export async function classifyAndReconcileAllocFailure(opts: {
   const baseErr = combined.slice(-300) || (opts.signal.aborted ? '开卡已取消' : 'colab new 执行失败');
   if (opts.exitCode === 77 || (opts.signal.aborted && /(?:^|\n)STELAXIS_COMMAND_(?:TERMINATED|CANCELLED_BEFORE_START)(?:\n|$)/.test(opts.stderr)
       && !opts.stderr.includes('STELAXIS_ASSIGNMENT_STARTED'))) {
-    return { ok: false, is503: false, is412: false, fatalNoRetry: true, suspendedPending: false, canRetryAfterFailure: false, error: baseErr };
+    return { ok: false, classification: 'local_pre_http', is503: false, is412: false, fatalNoRetry: true, suspendedPending: false, canRetryAfterFailure: false, error: baseErr };
   }
   if (opts.exitCode === 78 || ((opts.signal.aborted || opts.exitCode === 124 || opts.exitCode === 130) && opts.stderr.includes('STELAXIS_ASSIGNMENT_STARTED'))) {
     const error = '分配请求已进入云端受理阶段，结果待核对';
     opts.onRecordPending(extractStateEndpoint(opts.stdout), 'unknown_outcome', error);
-    return { ok: false, is503: false, is412: false, fatalNoRetry: true, suspendedPending: true, canRetryAfterFailure: false, error };
+    return { ok: false, classification: 'ambiguous_in_flight', is503: false, is412: false, fatalNoRetry: true, suspendedPending: true, canRetryAfterFailure: false, error };
+  }
+  const classification = classifyAllocationError(combined, opts.exitCode);
+  if (classification === 'local_pre_http' && !opts.signal.aborted && !extractStateEndpoint(opts.stdout)) {
+    return { ok: false, classification, is503: false, is412: false, fatalNoRetry: true, suspendedPending: false, canRetryAfterFailure: false, error: formatLocalPreHttpError(combined, baseErr) };
   }
   const is503 = isCapacityQueueError(combined), is412 = isHttp412LimitError(combined), nonRetryable = isNonRetryableAllocationError(combined);
   const definitelyRejected = is503 || is412 || nonRetryable || isDefiniteAllocationRejection(combined);
@@ -207,7 +213,7 @@ export async function classifyAndReconcileAllocFailure(opts: {
     ? `${baseErr}（${reap.reasonDetail || '受理状态不明'}，已挂起并保留待核对记录，未释放、重启或停卡且停止重试以防重复开卡；请点击「刷新」核对）`
     : reap.unverifiedNewFound ? `${baseErr}（${reap.reasonDetail || '检测到新增云端端点但无法核实归属'}，未释放无关实例并已停止重试以防重复开卡；请点击「刷新」核对）` : baseErr;
   const canRetryAfterFailure = !mustSuspend && !nonRetryable && !isG4Tier(opts.hardware) && Boolean(reap.provenNonG4Reaped);
-  return { ok: false, is503, is412, fatalNoRetry: mustSuspend || nonRetryable, suspendedPending: mustSuspend, canRetryAfterFailure, error: err };
+  return { ok: false, classification, is503, is412, fatalNoRetry: mustSuspend || nonRetryable, suspendedPending: mustSuspend, canRetryAfterFailure, error: err };
 }
 
 export interface PendingReconcileItem {
@@ -223,8 +229,8 @@ export interface PendingReconcileReport {
   items: PendingReconcileItem[];
 }
 
-function matchesPendingHardware(pendingHw: string, remoteAcc: string): boolean {
-  return isG4Tier(pendingHw) ? isG4Tier(remoteAcc, remoteAcc) : normalizeHardwareName(pendingHw) === normalizeHardwareName(remoteAcc);
+function matchesPendingHardware(pendingHw: string, remoteAcc: string, remoteVar?: string): boolean {
+  return isG4Tier(pendingHw) ? isG4Tier(remoteAcc, remoteVar ?? remoteAcc) : normalizeHardwareName(pendingHw) === normalizeHardwareName(remoteAcc, remoteVar);
 }
 
 /** Non-destructive refresh reconciliation for persisted pending allocations (never releases/stops/auto-clears). */
@@ -273,7 +279,7 @@ export async function reconcilePendingAllocations(opts: {
       continue;
     }
     const managedEps = new Set(opts.ledger.listManaged().filter((m) => !isPendingManagedSentinel(m) && m.accountId === current!.accountId && Boolean(m.endpoint)).map((m) => m.endpoint));
-    const candidates = remote.list.filter((a) => !managedEps.has(a.endpoint) && matchesPendingHardware(current!.hardware, a.accelerator)).map((a) => a.endpoint);
+    const candidates = remote.list.filter((a) => !managedEps.has(a.endpoint) && matchesPendingHardware(current!.hardware, a.accelerator, a.variant)).map((a) => a.endpoint);
     items.push({ record: current, state: candidates.length > 0 ? 'candidate_remote_found' : 'not_seen_remote', matchedEndpoint: null, candidateEndpoints: candidates, enrichedFromStateFile });
   }
   return { ok: allQueriesOk, items };

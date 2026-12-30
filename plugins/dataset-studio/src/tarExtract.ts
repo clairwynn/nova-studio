@@ -128,6 +128,7 @@ export async function extractTar(buffer: Buffer, dst: string, maxBytes: number, 
       await reader.buffer((BLOCK-size%BLOCK)%BLOCK);
     }
   }finally{
+    input.on('error',()=>{});
     input.destroy();
     source.destroy();
   }

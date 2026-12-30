@@ -1,8 +1,24 @@
+import type { ModelPackMeta } from '@stelaxis/plugin-sdk';
+
 export const versions: Record<string,Record<string,string>> = {
   krea2:{raw:'RAW'},
   moss_image:{base:'Base',sft:'SFT',fp16_healed:'FP16 Healed'},
   anima:{base:'Base',aesthetic:'Aesthetic',preview:'Preview'},
 };
+
+export function packVersions(pack:ModelPackMeta|undefined, family:string):Record<string,string> {
+  const variants=pack&&'variants' in pack?pack.variants:undefined;
+  if(Array.isArray(variants)&&variants.length){
+    const mapped=Object.fromEntries(variants.flatMap((entry:unknown)=>{
+      if(typeof entry==='string')return /^[a-zA-Z0-9._-]+$/u.test(entry)?[[entry,entry]]:[];
+      if(!entry||typeof entry!=='object'||!('id' in entry)||typeof entry.id!=='string'||!/^[a-zA-Z0-9._-]+$/u.test(entry.id))return [];
+      const label='label' in entry&&typeof entry.label==='string'&&entry.label.trim()?entry.label:'name' in entry&&typeof entry.name==='string'&&entry.name.trim()?entry.name:entry.id;
+      return [[entry.id,label]];
+    }));
+    if(Object.keys(mapped).length)return mapped;
+  }
+  return versions[family]??{base:'Base'};
+}
 
 const warnings = new Map([
   ['moss_image/sft','MOSS Image SFT 已做监督微调，本次从微调后的参数开始。'],
@@ -14,12 +30,12 @@ export function versionNotice(family:string,variant:string) {
   const fact = warnings.get(family+'/'+variant);
   return fact ? {field:'modelPackId',code:'MODEL_VARIANT',fact} : undefined;
 }
-export function modelLabel(family:string,variant:string,derivative:string) {
-  const familyLabel = family==='krea2'?'Krea 2':family==='moss_image'?'MOSS Image':family==='anima'?'Anima':'模型';
-  const label = versions[family]?.[variant];
+export function modelLabel(family:string,variant:string,derivative:string,pack?:ModelPackMeta) {
+  const familyLabel = family==='krea2'?'Krea 2':family==='moss_image'?'MOSS Image':family==='anima'?'Anima':pack?.name||'模型';
+  const label = packVersions(pack,family)[variant] ?? versions[family]?.[variant];
   const origin = derivative==='merge'?'同架构合并':derivative==='finetune'?'同架构特调':
     derivative==='original'?'原版':'来源待核对';
-  return familyLabel+' '+(typeof label==='string'?label:'待核对版本')+' · '+origin;
+  return familyLabel+' '+(typeof label==='string'?label:variant||'待核对版本')+' · '+origin;
 }
 
 export function modelReason(code:string){

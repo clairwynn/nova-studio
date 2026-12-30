@@ -121,7 +121,11 @@ def load_initial(source: Path, network: Network) -> None:
     if source.name == "pytorch_lora_weights.safetensors":
         from .interchange import restore_lora
         return restore_lora(source, network)
-    network.restore(load_file(native(source), device="cpu"))
+    tensors = load_file(native(source), device="cpu")
+    if any(key.startswith(("lora_unet_", "lora_te_", "lora_te1_", "lora_te2_")) for key in tensors):
+        from .interchange import restore_kohya
+        return restore_kohya(tensors, network)
+    network.restore(tensors)
 
 
 def _metadata(cfg: dict, step: int, network: Network, ema: bool) -> dict[str, str]:
@@ -145,7 +149,11 @@ def _metadata(cfg: dict, step: int, network: Network, ema: bool) -> dict[str, st
 def _export(path: Path, network: Network, cfg: dict, step: int, ema: dict | None = None) -> str:
     dtype = _PRECISIONS[cfg["runtime"]["savePrecision"]]
     source = network.state() if ema is None else ema
-    tensors = {k: v.to(device="cpu", dtype=dtype, copy=True).contiguous() for k, v in source.items()}
+    if cfg.get("outputFormat") == "kohya":
+        from .interchange import kohya_state
+        tensors = kohya_state(network, source, dtype)
+    else:
+        tensors = {k: v.to(device="cpu", dtype=dtype, copy=True).contiguous() for k, v in source.items()}
     if not tensors or not all(bool(torch.isfinite(v.float()).all()) for v in tensors.values()):
         raise FloatingPointError("nonfinite or empty export")
     metadata = _metadata(cfg, step, network, ema is not None)
@@ -193,7 +201,8 @@ def publish(output: Path, cfg: dict, step: int, network: Network, state: dict | 
     if cfg.get("outputFormat") == "diffusers":
         from .interchange import export_lora
         exports = directory(output / "exports")
-        export_lora(exports / stem, network, _PRECISIONS[cfg["runtime"]["savePrecision"]], step)
+        export_lora(exports / stem, network, _PRECISIONS[cfg["runtime"]["savePrecision"]], step,
+                    _metadata(cfg, step, network, False))
         export_digest = digest_file(exports / stem / "adapter_manifest.json")
     os.replace(staged, weights)
     if digest_file(weights) != digest:

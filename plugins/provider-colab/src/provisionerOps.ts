@@ -8,7 +8,7 @@ import {
 } from './pendingAllocStore.js';
 import {
   buildColabNewArgs, buildRoutingInputForAccounts, countAccountActiveSessions, evaluateAccountPreAlloc,
-  findDuplicateSessionConflict, formatActiveTunnelBlockMessage,
+  findDuplicateSessionConflict, formatActiveTunnelBlockMessage, isG4Tier,
   resolveEffectiveMinBalanceCu, validateSessionName,
   type ColabAcquireRequest, type ProvisionRouteSelector, type ProvisionTaskSummary,
 } from './provisionerGuards.js';
@@ -54,15 +54,9 @@ export type WslAllocDispatchResult =
   | { status: 'dispatched'; ok: boolean; exitCode: number | null; stdout: string; stderr: string };
 
 export async function dispatchWslAllocScript(opts: {
-  accounts: AccountStore;
-  activeId: string;
-  readBalance: () => AccountUsageSnapshot | null;
-  effectiveMinBalanceCu: number;
-  expectedAccountId?: string;
-  distro: string;
-  cmd: string;
-  signal: AbortSignal;
-  execWsl?: typeof runWslScript;
+  accounts: AccountStore; activeId: string; readBalance: () => AccountUsageSnapshot | null;
+  effectiveMinBalanceCu: number; refreshBalance?: () => Promise<void>; expectedAccountId?: string;
+  distro: string; cmd: string; signal: AbortSignal; execWsl?: typeof runWslScript;
 }): Promise<WslAllocDispatchResult> {
   return opts.accounts.slotLock.acquireRead<WslAllocDispatchResult>(async () => {
     if (opts.signal.aborted) return { status: 'cancelled_before_dispatch' };
@@ -70,7 +64,12 @@ export async function dispatchWslAllocScript(opts: {
       return { status: 'account_switched', error: '开卡期间活跃 Google 账号已切换，已安全中止本次申请' };
     }
     // An allocation can sit in the queue long past the initial fresh reading.
-    const latest = opts.readBalance();
+    let latest = opts.readBalance();
+    if ((!latest || latest.stale || latest.balanceCu === null) && opts.refreshBalance) {
+      await opts.refreshBalance().catch(() => {});
+      if (opts.signal.aborted) return { status: 'cancelled_before_dispatch' };
+      latest = opts.readBalance();
+    }
     if (!latest || latest.accountId !== opts.activeId || latest.stale !== false ||
         latest.balanceCu === null || !Number.isFinite(latest.balanceCu) || latest.balanceCu <= opts.effectiveMinBalanceCu) {
       throw new Error('派发前余额已过期、未知或触及保底下限，本次申请已中止');
@@ -94,11 +93,7 @@ export async function dispatchWslAllocScript(opts: {
   });
 }
 
-export function toReusedComputeSession(
-  providerId: string,
-  m: ManagedSessionRecord,
-  ownerAcc: SavedAccountMeta,
-): ComputeSession {
+export function toReusedComputeSession(providerId: string, m: ManagedSessionRecord, ownerAcc: SavedAccountMeta): ComputeSession {
   if (m.accountId !== ownerAcc.id) {
     throw new Error(`复用会话账号不一致：会话归属 ${m.accountId}，与核准账号 ${ownerAcc.id} 不匹配`);
   }
@@ -141,14 +136,10 @@ export async function readAccountUsageWithOptionalRefresh(
 }
 
 export interface RouteHelperDeps {
-  accounts: AccountStore;
-  ledger: ColabLedgerStore;
-  getAccountUsage?: (accountId: string) => AccountUsageSnapshot | null;
-  refreshUsage?: () => Promise<void>;
-  getRemoteAssignments?: (accountId: string) => RemoteAssignment[];
-  listActiveTunnels?: () => PortForwardInfo[];
-  cooldowns?: AccountCooldownTracker;
-  selectBestAccount?: ProvisionRouteSelector;
+  accounts: AccountStore; ledger: ColabLedgerStore;
+  getAccountUsage?: (accountId: string) => AccountUsageSnapshot | null; refreshUsage?: () => Promise<void>;
+  getRemoteAssignments?: (accountId: string) => RemoteAssignment[]; listActiveTunnels?: () => PortForwardInfo[];
+  cooldowns?: AccountCooldownTracker; selectBestAccount?: ProvisionRouteSelector;
   switchAccount?: (targetId: string) => Promise<SavedAccountMeta>;
 }
 
@@ -162,12 +153,24 @@ export function routeCandidateAccount(
 ): AccountRoutingResult {
   if (deps.selectBestAccount) return deps.selectBestAccount(opts);
   return selectBestAccount(buildRoutingInputForAccounts({
-    savedAccountIds: deps.accounts.listSaved().map((a) => a.id),
+    tier: opts.tier, savedAccountIds: deps.accounts.listSaved().map((a) => a.id),
     getAccountUsage: deps.getAccountUsage, getRemoteAssignments: deps.getRemoteAssignments,
     managed: deps.ledger.listManaged(), activeTasks, excludeTaskId: opts.excludeTaskId, cooldowns: deps.cooldowns,
     minBalanceCu: opts.minBalanceCu, maxConcurrentPerAccount: deps.ledger.getDefaults().maxConcurrentSessions,
     preferredAccountId: opts.preferredAccountId, excludeAccountIds: opts.excludeAccountIds, stickyPreferred: opts.stickyPreferred,
   }));
+}
+
+function conflictingAccountIds(
+  deps: RouteHelperDeps, activeTasks: readonly ProvisionTaskSummary[],
+  baseExcluded: ReadonlySet<string>, sessionName?: string, excludeTaskId?: string,
+): string[] {
+  const name = sessionName?.trim();
+  const managed = name ? deps.ledger.listManaged() : [];
+  return deps.accounts.listSaved().filter((account) => baseExcluded.has(account.id) || Boolean(
+    name && (findPendingAllocation(deps.ledger, { accountId: account.id, sessionName: name }) ||
+      findDuplicateSessionConflict(account.id, name, managed, activeTasks, excludeTaskId)),
+  )).map((account) => account.id);
 }
 
 export async function tryAutoSwitchAccount(
@@ -186,7 +189,8 @@ export async function tryAutoSwitchAccount(
   const routed = routeCandidateAccount(deps, activeTasks, {
     tier: opts.req.hardware, minBalanceCu: opts.minBalanceCu,
     preferredAccountId: opts.req.preferredAccountId ?? opts.currentId,
-    excludeAccountIds: Array.from(opts.attempted), stickyPreferred: false, excludeTaskId: opts.excludeTaskId,
+    excludeAccountIds: conflictingAccountIds(deps, activeTasks, opts.attempted, opts.req.sessionName, opts.excludeTaskId),
+    stickyPreferred: false, excludeTaskId: opts.excludeTaskId,
   });
   if (!routed.accountId || routed.accountId === opts.currentId) return null;
   if (opts.signal.aborted) throw new Error('开卡已取消');
@@ -232,13 +236,10 @@ export async function runValidateStartPreconditions(
     const idem = inspectIdempotency(activeId, idemKey);
     if (idem.status === 'pending') return { ok: false, status: 409, error: formatPendingAllocationBlockError(idem.record, activeId) };
     if (idem.status === 'account_mismatch' || (idem.status === 'match' && idem.ownerAccountId !== activeId)) {
-      return {
-        ok: false, status: 409,
-        error: formatIdempotencyConflictError({
-          key: idemKey, ownerAccountId: idem.ownerAccountId, activeAcc, savedAccounts: deps.accounts.listSaved(),
-          session: idem.status === 'account_mismatch' ? idem.session : undefined,
-        }),
-      };
+      return { ok: false, status: 409, error: formatIdempotencyConflictError({
+        key: idemKey, ownerAccountId: idem.ownerAccountId, activeAcc, savedAccounts: deps.accounts.listSaved(),
+        session: idem.status === 'account_mismatch' ? idem.session : undefined,
+      }) };
     }
     if (idem.status === 'match') return { ok: true };
   }
@@ -257,21 +258,27 @@ export async function runValidateStartPreconditions(
     const err = checkNameConflict(activeId);
     if (err) return err;
   }
-  const minBalanceCu = resolveEffectiveMinBalanceCu(req.minBalanceCu, defaults.minBalanceCu);
+  const minBalanceCu = resolveEffectiveMinBalanceCu(req.minBalanceCu, defaults.minBalanceCu) + (req.estimatedCu ?? 0);
   const usage = await readAccountUsageWithOptionalRefresh(activeId, deps.getAccountUsage, deps.refreshUsage);
+  const canRotate = Boolean(allowSwitch && !isG4Tier(req.hardware));
+  const cooldown = deps.cooldowns?.getCooldown(activeId, Date.now(), req.hardware);
+  if (cooldown && cooldown.kind !== '503_exhausted' && !canRotate) {
+    return { ok: false, status: 409, error: cooldown.kind === 'auth_invalid' ? '当前账号需要重新授权' : '当前账号处于云端限制冷却期' };
+  }
   const check = evaluateAccountPreAlloc({
     accountId: activeId, usage, effectiveMinBalanceCu: minBalanceCu,
     activeSessionsCount: countAccountActiveSessions(activeId, managed, deps.getRemoteAssignments?.(activeId) ?? [], activeTasks),
     maxConcurrentSessions: defaults.maxConcurrentSessions,
-    cooldownActive: Boolean(allowSwitch && deps.cooldowns?.getCooldown(activeId)),
+    cooldownActive: Boolean(canRotate && cooldown),
   });
   let targetAccountId = activeId;
   if (!check.ok) {
-    if (!allowSwitch || !check.switchable) return { ok: false, status: check.status, error: check.error || '当前账号暂不满足开卡条件' };
+    if (!canRotate || !check.switchable) return { ok: false, status: check.status, error: check.error || '当前账号暂不满足开卡条件' };
     const tunnels = deps.listActiveTunnels?.() ?? [];
     if (tunnels.length > 0) return { ok: false, status: 409, error: formatActiveTunnelBlockMessage(tunnels) };
     const routed = routeCandidateAccount(deps, activeTasks, {
-      tier: req.hardware, minBalanceCu, preferredAccountId: req.preferredAccountId ?? activeId, excludeAccountIds: [activeId], stickyPreferred: false,
+      tier: req.hardware, minBalanceCu, preferredAccountId: req.preferredAccountId ?? activeId,
+      excludeAccountIds: conflictingAccountIds(deps, activeTasks, new Set([activeId]), requestedName), stickyPreferred: false,
     });
     if (!routed.accountId) return { ok: false, status: check.status, error: routed.reason };
     targetAccountId = routed.accountId;

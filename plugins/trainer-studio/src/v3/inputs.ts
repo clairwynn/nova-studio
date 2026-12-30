@@ -1,8 +1,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { PluginContext, TrainingPlanV3, VerifiedModelInventory } from '@stelaxis/plugin-sdk';
+import { mediaModality, modalityProblem } from '../datasetModes.js';
 import { resolveTrainingDataset } from '../trainingDataset.js';
 import { record, text } from './compute.js';
+import { canonicalModelRole, normalizeModelRoles } from './modelRoles.js';
 
 const image = /\.(?:png|jpe?g|webp|bmp)$/i;
 const video = /\.(?:mp4|mkv|avi|mov|webm|gif|m4v)$/i;
@@ -74,16 +76,25 @@ export async function datasetsFor(ctx: PluginContext, plan: TrainingPlanV3, prov
       throw new Error('请使用标注文本扩展名');
     }
     const result = await resolveTrainingDataset(ctx, item.id
-      ? { datasetId: item.id, datasetProviderId: provider } : { localDatasetPath: item.localPath });
+      ? { datasetId: item.id, datasetProviderId: provider } : { localDatasetPath: item.localPath },{signal});
     if ('error' in result) throw new Error(result.error);
     const { dataset, provider: connection, health } = result;
     if (item.id && dataset.id !== item.id) throw new Error('数据集标识已变化，请重新选择');
+    if(health?.truncatedByDepth)throw new Error('相册目录过深，扫描未完成');
+    if(health?.unpairedCount)throw new Error('相册含 '+health.unpairedCount+' 个未配对素材');
+    const healthMismatch=modalityProblem(health?.modality);
+    if(healthMismatch)throw new Error(healthMismatch);
     if (health?.corruptedCount || health?.captionReadErrorCount) throw new Error('相册含损坏图片或无法读取的标注');
     if (connection?.listMedia) {
       const media = await connection.listMedia(dataset.id);
-      if (media.some(m => m.kind !== 'image' || m.corrupted || m.unpaired)) {
-        throw new Error('当前三家族需要单张静态图片，相册含视频、配对或损坏素材');
-      }
+      const unpaired=media.filter(item=>item.unpaired).length;
+      if(unpaired)throw new Error('相册含 '+unpaired+' 个未配对素材');
+      const mismatch=modalityProblem(mediaModality(media));
+      if(mismatch)throw new Error(mismatch);
+      if(media.some(item=>item.corrupted))throw new Error('相册含损坏素材');
+    }
+    if(health?.readyForTraining===false&&!health.missingCaptionCount&&!health.emptyCaptionCount&&!health.smallImageCount){
+      throw new Error('数据集插件报告素材尚不可训练');
     }
     const folder = await inspectFolder(dataset.localPath, item.captionExt, signal);
     if (sources.some(s => s.path === folder.path)) throw new Error('同一素材目录不能重复选择，请使用重复次数字段');
@@ -95,10 +106,17 @@ export async function datasetsFor(ctx: PluginContext, plan: TrainingPlanV3, prov
 
 export function checkOverrides(plan: Pick<TrainingPlanV3, 'config'>, model: VerifiedModelInventory) {
   const config = plan.config;
-  const primary = ['repo', 'transformer', 'unet'].find(key => model.roots[key]);
+  const roots = normalizeModelRoles(model.roots);
+  const primary = ['repo', 'transformer'].find(key => roots[key]);
   if (!primary) throw new Error('缺少已核实的主干文件');
+  if(model.cloudFiles?.length){
+    if(text(config.modelOverridePath)||Array.isArray(config.assets)&&config.assets.length){
+      throw new Error('参数含有独立模型覆盖，请在模型页重新核对同一来源');
+    }
+    return;
+  }
   const match = (role: string, file: string, digest?: string) => {
-    const base = model.roots[role];
+    const base = roots[canonicalModelRole(role)];
     const paths = model.files.filter(f => f.relative === base || f.relative.startsWith(base + '/'));
     if (!file || !base || !paths.length || !path.isAbsolute(file) || !paths.every(f => {
       // An ancestor folder may contain several models. The relative file layout must

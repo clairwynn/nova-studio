@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import type {ComputeProvider,ComputeSession,EnsureAssetsRequest,EnsureAssetsResult} from '@stelaxis/plugin-sdk';
 import {z} from 'zod';
-import {computeModelCacheKey,verifyCacheEntry,touchCacheHit,writeCacheEntryAtomic,CacheFileRecordSchema} from './cacheIndex.js';
+import {verifyCachedBytes} from './cacheFileChecks.js';
+import {computeModelCacheKey,touchCacheHit,writeCacheEntryAtomic,CacheFileRecordSchema} from './cacheIndex.js';
 import {resolveBatchDownloadTargets,type ResolvedBatchTargetEntry} from './downloadScript.js';
 import {resolveModelAssetSource} from './sources.js';
 import {pullVerified,pushVerified,remotePath} from './verifiedTransfer.js';
@@ -57,7 +58,7 @@ async function serve(entry:ResolvedBatchTargetEntry,cacheRoot:string,io:IO,repor
   const input=entry.plan.asset,key=computeModelCacheKey(input);
   if(!input.sha256&&(!/^[a-f0-9]{40,64}$/i.test(input.revision??'')||
     (input.sourceType!=='huggingface'&&input.sourceType!=='modelscope')))return false;
-  const hit=verifyCacheEntry(cacheRoot,key,{expectedSha256:input.sha256});
+  const hit=await verifyCachedBytes(cacheRoot,key,input.sha256,io.signal);
   if(!hit.valid||!hit.marker||hit.marker.mode!==entry.plan.downloadMode)return false;
   let done=0;
   for(const file of hit.marker.files){
@@ -92,9 +93,9 @@ async function retain(entry:ResolvedBatchTargetEntry,cacheRoot:string,io:IO,repo
       }
     }
     io.signal.throwIfAborted();
-    const stored=writeCacheEntryAtomic({cacheRoot,keyInput:input,mode,sourcePath,expectedSha256:input.sha256,
-      entryFileRelPath:mode==='file'?name:undefined});
-    if(!verifyCacheEntry(cacheRoot,stored.cacheKey,{expectedSha256:input.sha256}).valid)throw new Error('本机缓存未通过独立校验');
+    const stored=await writeCacheEntryAtomic({cacheRoot,keyInput:input,mode,sourcePath,expectedSha256:input.sha256,replaceExisting:true,
+      entryFileRelPath:mode==='file'?name:undefined,metadata:{role:input.role,targetSubdir:input.targetSubdir,requiresAuth:input.requiresAuth}});
+    if(!(await verifyCachedBytes(cacheRoot,stored.cacheKey,input.sha256,io.signal)).valid)throw new Error('本机缓存未通过独立校验');
   }finally{
     if(path.dirname(scratch)===path.resolve(cacheRoot)&&fs.realpathSync.native(scratch)===scratch)
       fs.rmSync(scratch,{recursive:true,force:true,maxRetries:3});

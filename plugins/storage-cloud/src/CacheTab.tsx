@@ -35,31 +35,40 @@ export interface CacheTabProps {
   pluginId: string;
   refreshSeq: number;
   disabled?: boolean;
+  forceRefresh?:boolean;onForceRefresh?:(value:boolean)=>void;
 }
 
-export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, disabled }) => {
+export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, disabled,forceRefresh,onForceRefresh }) => {
   const [cache, setCache] = useState<CacheStatusResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<CacheEntryItem | null>(null);
   const [evictingKey, setEvictingKey] = useState<string | null>(null);
-  const evictLockRef = useRef(false);
+  const evictLockRef=useRef(false);
+  const request=useRef<AbortController|null>(null);
+  const reqSeq=useRef(0);
 
-  const loadCache = useCallback(async () => {
+  const loadCache = useCallback(async (refresh=false) => {
+    const seq=++reqSeq.current;
+    request.current?.abort();
+    const controller=new AbortController();
+    request.current=controller;
     setLoading(true);
     try {
-      const res = await host.fetchJson<CacheStatusResponse>(`/api/plugins/${pluginId}/cache?live=1`);
+      const res = await host.fetchJson<CacheStatusResponse>(`/api/plugins/${pluginId}/cache?live=1${refresh?'&refresh=1':''}`,{signal:controller.signal});
+      if(controller.signal.aborted||seq!==reqSeq.current)return;
       setCache(res);
       setLoadError(null);
     } catch (err) {
-      setLoadError(errMsg(err));
+      if(!controller.signal.aborted&&seq===reqSeq.current)setLoadError(errMsg(err));
     } finally {
-      setLoading(false);
+      if(!controller.signal.aborted&&seq===reqSeq.current)setLoading(false);
     }
   }, [host, pluginId]);
 
   useEffect(() => {
     void loadCache();
+    return ()=>{reqSeq.current+=1;request.current?.abort();};
   }, [loadCache, refreshSeq]);
 
   const handleEvict = async () => {
@@ -83,11 +92,12 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
     }
   };
 
+  const entries=[...(cache?.entries??[]),...(cache?.staleEntries??[])];
   const isBusy = Boolean(disabled || loading || evictingKey !== null);
 
   return (
     <div className="space-y-4" data-testid="cache-tab-panel">
-      {cache&&<CacheControls host={host} pluginId={pluginId} cache={cache} refresh={loadCache}/>}
+      {cache&&<CacheControls host={host} pluginId={pluginId} cache={cache} refresh={loadCache} forceRefresh={forceRefresh} onForceRefresh={onForceRefresh}/>}
       <Card elevated>
         <CardContent className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -111,13 +121,18 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
               variant="secondary"
               size="sm"
               disabled={isBusy}
-              onClick={() => void loadCache()}
+              onClick={() => void loadCache(true)}
               data-testid="cache-refresh-btn"
             >
               {loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
               刷新
             </Button>
           </div>
+          {cache?.mode==='remote_drive'&&cache.sessions?.length?<ul aria-label="云盘会话状态" className="text-xs space-y-1">
+            {cache.sessions.map(s=><li key={s.id}>{s.name} · {{ready:'已挂载',drive_unmounted:'未挂载',
+              directory_missing:'已挂载，缓存目录未就绪',unavailable:'暂时无法核实'}[s.state]}</li>)}
+          </ul>:null}
+
           {cache ? (
             <div
               className="flex flex-wrap items-center justify-between gap-2 text-xs"
@@ -135,6 +150,7 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
         </CardContent>
       </Card>
 
+      {cache?.warning?<p role="status" className="text-xs text-[var(--stelaxis-text-secondary)]">{cache.warning}</p>:null}
       {loadError ? (
         <Card elevated>
           <CardContent className="flex items-center justify-between gap-3">
@@ -157,7 +173,7 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
         </Card>
       ) : null}
 
-      {cache && cache.entries.length === 0 ? (
+      {cache && entries.length === 0 ? (
         <Card elevated>
           <EmptyState
             title="暂无已缓存模型"
@@ -167,9 +183,9 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
         </Card>
       ) : null}
 
-      {cache && cache.entries.length > 0 ? (
+      {cache && entries.length > 0 ? (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {cache.entries.map((entry) => {
+          {entries.map((entry) => {
             const isRemoving = evictingKey === entry.key;
             return (
               <Card key={entry.key} elevated data-testid={`cache-card-${entry.key.slice(0, 12)}`}>
@@ -197,6 +213,7 @@ export const CacheTab: React.FC<CacheTabProps> = ({ host, pluginId, refreshSeq, 
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
+                    {cache.staleEntries?.some(e=>e.key===entry.key)?<Badge tone="warning">旧缓存目录</Badge>:null}
                     <Badge tone="neutral">{SOURCE_LABELS[entry.sourceType] ?? entry.sourceType}</Badge>
                     <Badge tone={entry.valid?'success':'danger'}>{entry.valid?'有效':'损坏'}</Badge>
                     <Badge tone="neutral">{entry.mode === 'repo' ? '完整仓库' : '单文件'}</Badge>

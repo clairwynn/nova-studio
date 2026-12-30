@@ -57,3 +57,24 @@ export function applyUsageResponse(
     });
   }
 }
+
+function isTransientRowError(row: unknown): boolean {
+  if (!record(row) || row.ok === true) return false;
+  const err = record(row.error) ? row.error : null;
+  const kind = err?.kind ?? err?.code;
+  return kind === 'network_error' || kind === 'timeout';
+}
+
+export async function readUsageWithRetry(
+  read: () => Promise<HelperResponse<unknown>>,
+): Promise<HelperResponse<unknown> | undefined> {
+  const pending = () => read().catch(() => undefined);
+  const first = await pending();
+  const envelopeTransient =
+    !first || first.error?.kind === 'network_error' || first.error?.kind === 'timeout' || (!first.ok && !first.error);
+  const rows = record(first?.data) && Array.isArray(first.data.accounts) ? first.data.accounts : [];
+  if (envelopeTransient || rows.some(isTransientRowError)) {
+    return pending();
+  }
+  return first;
+}

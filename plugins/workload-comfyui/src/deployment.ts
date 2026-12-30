@@ -6,20 +6,25 @@ import type {Channel} from './remote.js';
 
 export interface Lifecycle{
   preset?: ComfyPreset;
+  syncLocalModels?: boolean;
+  transferAssets?: import('@stelaxis/plugin-sdk').ModelAssetSource[];
+  favoriteAsset?: import('@stelaxis/plugin-sdk').ModelAssetSource;
   accountId:string;
   config:Record<string,unknown>;
-  prepare:(id:string,io:Channel,drive?:string)=>Promise<{reuse:boolean}>;
+  prepare:(id:string,io:Channel,drive:string|undefined,preserve:()=>void)=>Promise<{reuse:boolean}>;
   sync:(io:Channel,delivery?:PreparedComfyLinks['delivery'])=>Promise<void>;
   ready:(id:string,io:Channel,port:number,url:string)=>void;
   failed:(id:string)=>void;
 }
 
-export function balance(overview:ComputeOverview){
+export function balance(overview:ComputeOverview,floor=0){
   const active=overview.accounts.find(a=>a.id===overview.activeAccountId&&a.active);
   if(!overview.canMutate||!overview.connected||!active)throw new Error('算力账号未就绪');
   if(active.stale===true||active.usageStale===true)throw new Error('余额已过期，请先刷新');
   if(active.balanceCu==null||!Number.isFinite(active.balanceCu)||active.balanceCu<0)throw new Error('余额未知，请先刷新');
   if(active.balanceCu===0)throw new Error('余额为零');
+  if(active.balanceCu<=floor)throw new Error('余额已触及安全下限');
+  if(active.authInvalid||(active.cooldownUntilMs??0)>Date.now())throw new Error('算力账号处于冷却期或需要重新授权');
   return active.id;
 }
 export function claim(ctx:PluginContext,session:ComputeSession,id:string,required=false){
@@ -44,7 +49,7 @@ export async function prepareEnvironment(ctx:PluginContext,io:Channel,runId:stri
   ctx.runs.updateRun(runId,{status:'installing',metrics:{message:'正在核对 ComfyUI 环境 · '+preset.name}});
   const driveOutDir=toDriveOutDir(useDrive,subdir);
   if(hooks){
-    const prepared=await hooks.prepare(runId,io,driveOutDir);
+    const prepared=await hooks.prepare(runId,io,driveOutDir,()=>{ctrl.serviceObserved=true;});
     return {driveOutDir,reuse:prepared.reuse};
   }
   const install=buildInstallScript(comfyRef,req.customNodes??preset.customNodes,preset.extraPipPackages??[],driveOutDir);
@@ -55,6 +60,7 @@ export async function prepareEnvironment(ctx:PluginContext,io:Channel,runId:stri
 
 import {findBlockingPendingAllocation,findReusableOverviewSession,readProviderPendingAllocations} from './comfyProviderInspect.js';
 import {ensureLinksActive,refreshFavoriteSelection,type PreparedComfyLinks} from './comfySelections.js';
+import {normalizeComfyFallbacks} from './fallbackTiers.js';
 export async function acquireForDeploy(ctx:PluginContext,provider:ComputeProvider,runId:string,req:ComfyLaunchRequest,
   ctrl:ComfyControl,links:PreparedComfyLinks,verifyManualAssets:()=>void,ovBefore:ComputeOverview|null,
   effectiveIdempotencyKey:string,isDeployStale:()=>boolean,hooks?:Lifecycle){
@@ -64,7 +70,7 @@ export async function acquireForDeploy(ctx:PluginContext,provider:ComputeProvide
   // The preview may be minutes old. Resolve identity again while holding the global grab lock.
   const overview = await provider.getOverview({bypassCache:true});
   const bound = !!(hooks || provider.supportsAccountBoundAcquire || overview.activeAccountId);
-  const account = bound ? balance(overview) : undefined;
+  const account = bound ? balance(overview,req.minBalanceCu) : undefined;
   if (!overview.connected || !overview.canMutate || (bound && (!overview.sessionsFresh ||
       account !== (hooks?.accountId ?? ovBefore?.activeAccountId)))) throw new Error('算力账号或会话状态已变化，请重新核对');
   const pending = await readProviderPendingAllocations(provider, overview);
@@ -76,10 +82,15 @@ export async function acquireForDeploy(ctx:PluginContext,provider:ComputeProvide
     if (!shown || !selected || !sameComputeSession(shown, selected) || selected.hardware !== req.hardware ||
         ctx.runs.getSessionLockOwner?.(computeSessionKey(selected))) throw new Error('已选复用会话不可用，请重新选择');
   }
+  const allowedFallbackTiers = !req.reuseSession
+    ? normalizeComfyFallbacks(req.hardware, req.fallbackTiers, req.minVramMib ?? 0)
+    : [];
   const request: AcquireGpuRequest = {
     expectedAccountId: account, hardware: req.hardware, reuseSession: selected?.name || req.reuseSession || undefined,
+    ...(allowedFallbackTiers.length ? { fallbackTiers: allowedFallbackTiers } : {}),
     autoRetry: true, labelPrefix: 'stelaxis-comfy', idempotencyKey: effectiveIdempotencyKey,
     maxRuntimeSec: req.autoStopMin ? req.autoStopMin * 60 : undefined,
+    minVramMib:req.minVramMib,minBalanceCu:req.minBalanceCu,idleTimeoutSec:req.idleTimeoutSec,maxSpendCu:req.maxSpendCu,
   };
   checkAborted();
   const session = await provider.acquire(request, ev => {
@@ -87,12 +98,15 @@ export async function acquireForDeploy(ctx:PluginContext,provider:ComputeProvide
     ctx.runs.appendLog(runId, 'info', '[抢卡] ' + ev.message);
     ctx.runs.updateRun(runId, {metrics:{message: ev.message}});
   }, ctrl.abort.signal);
-  if (isDeployStale() || session.status !== 'running' || session.unmanaged || session.hardware !== req.hardware ||
+  const hardwareAllowed = session.hardware === req.hardware ||
+    (!req.reuseSession && allowedFallbackTiers.some((tier) => tier === session.hardware));
+  if (isDeployStale() || session.status !== 'running' || session.unmanaged || !hardwareAllowed ||
+      (req.minVramMib&&(!session.vramMib||session.vramMib<req.minVramMib)) ||
       session.providerId !== provider.id || (account && session.accountId !== account) ||
       (selected && (!sameComputeSession(selected, session) || session.watchdogArmed || session.autoStopAt)) ||
       (req.reuseSession && session.reused !== true)) {
-    await rollbackStartup(ctx, { provider, session, runId, accountId: account ?? '', hardware: req.hardware,
-      requestedReuse: !!req.reuseSession });
+    await rollbackStartup(ctx, { provider, session, runId, accountId: account ?? '',
+      hardware: hardwareAllowed ? session.hardware : req.hardware, requestedReuse: !!req.reuseSession });
     throw new Error(isDeployStale() ? '已取消' : '无法确认算力会话身份或复用保护，未启动部署');
   }
   return session;

@@ -1,3 +1,4 @@
+import {includesCredentials} from './urlCredentials.js';
 import { DEFAULT_HF_ENDPOINT, HF_MIRROR_ENDPOINT } from './types.js';
 
 const SHELL_META_RE = /[;|&$`><\n\r'"\u0000-\u001f\u007f]/;
@@ -212,10 +213,7 @@ export function validateHttpUrl(rawUrl: string, label = 'URL', signedRedirect = 
     throw new SourceValidationError(`${label} 格式无效`);
   }
   if (url.protocol !== 'https:') throw new SourceValidationError(label+' 仅允许 HTTPS');
-  if(!signedRedirect&&([...url.searchParams.keys()].some(key=>
-    /^(?:token|api_?key|auth(?:orization)?|access_token|accesskey|secret|sig|signature|key|policy|x-(?:amz|goog)-(?:signature|credential|security-token))$/i.test(key))||
-    /(?:hf_|ghp_|github_pat_)[a-z0-9_-]{6,}/i.test(decodeURIComponent(url.href))))
-    throw new SourceValidationError('禁止在 URL 中携带 token 或密钥');
+  if(!signedRedirect&&includesCredentials(url))throw new SourceValidationError('禁止在 URL 中携带 token 或密钥');
   if (url.username || url.password) {
     throw new SourceValidationError(`${label} 禁止内嵌用户名或密码凭据`);
   }

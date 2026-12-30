@@ -1,4 +1,4 @@
-import { VALID_GPU_TIERS, type ComputeConfirmedRelease, type ComputeProvider, type ComputeSession } from '@stelaxis/plugin-sdk';
+import { pendingForSession, VALID_GPU_TIERS, type ComputeConfirmedRelease, type ComputeProvider, type ComputeSession } from '@stelaxis/plugin-sdk';
 
 const PROVIDER_OVERVIEW_TIMEOUT_MS = 5_000;
 const unavailable = '无法读取算力会话';
@@ -24,7 +24,17 @@ async function readProvider(provider: ComputeProvider, bypassCache: boolean): Pr
   const overview = Promise.resolve().then(async (): Promise<ReadResult> => {
     try {
       const result = await provider.getOverview({ bypassCache });
-      const sessions = result.sessions.map((session) => ({ ...session, providerId: session.providerId || provider.id }));
+      const extraPending = provider.listPendingAllocations?.();
+      const mergedPending = [
+        ...(result.pendingAllocations ?? []),
+        ...(extraPending && extraPending !== result.pendingAllocations ? extraPending : []),
+      ];
+      const pendingView = mergedPending.length ? { ...result, pendingAllocations: mergedPending } : result;
+      const sessions = result.sessions.map((session) => ({
+        ...session,
+        providerId: session.providerId || provider.id,
+        ...(pendingForSession(pendingView, session) ? { releaseHold: 'pending' as const } : {}),
+      }));
       const knownEmpty = result.connected === false && result.canMutate === false &&
         Array.isArray(result.accounts) && result.accounts.length === 0 && sessions.length === 0;
       const complete = bypassCache && (result.connected === true || knownEmpty) && result.sessionsFresh === true && !result.error &&
@@ -55,10 +65,12 @@ function nonEmpty(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.trim() === value;
 }
 
-function normalizedIdentity(raw: unknown, providerId: string) {
+export function parseReleaseIdentity(raw: unknown, providerId: string, ignoreLockOwnerId?: string) {
   if (!raw || typeof raw !== 'object') return null;
   const session = raw as Partial<ComputeSession>;
-  if (session.providerId !== providerId || !nonEmpty(session.id) || !nonEmpty(session.name) ||
+  const ownLock = Boolean(ignoreLockOwnerId && session.lockOwner?.ownerRunId === ignoreLockOwnerId);
+  const ownBusy = ownLock && session.releaseHold === 'busy';
+  if ((session.releaseHold && !ownBusy) || (session.lockOwner && !ownLock) || session.providerId !== providerId || !nonEmpty(session.id) || !nonEmpty(session.name) ||
       !nonEmpty(session.accountId) || !nonEmpty(session.endpoint) || !nonEmpty(session.startedAt) ||
       !/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d\d:\d\d)$/i.test(session.startedAt) ||
       !nonEmpty(session.hardware) || session.status !== 'running' ||
@@ -72,10 +84,12 @@ function normalizedIdentity(raw: unknown, providerId: string) {
   return { id: session.id, name: session.name, accountId: session.accountId, endpoint: session.endpoint, startedAt, hardware, gpuName };
 }
 
-export async function confirmReleaseTarget(provider: ComputeProvider, submitted: unknown): Promise<
-  Pick<ComputeConfirmedRelease, 'session' | 'expectedActiveAccountId'> | null
-> {
-  const expected = normalizedIdentity(submitted, provider.id);
+export async function confirmReleaseTarget(
+  provider: ComputeProvider,
+  submitted: unknown,
+  ignoreLockOwnerId?: string,
+): Promise<Pick<ComputeConfirmedRelease, 'session' | 'expectedActiveAccountId'> | null> {
+  const expected = parseReleaseIdentity(submitted, provider.id);
   if (!expected) return null;
   const result = await readProvider(provider, true);
   if (!result.complete || result.canMutate !== true) return null;
@@ -83,11 +97,16 @@ export async function confirmReleaseTarget(provider: ComputeProvider, submitted:
     session.providerId === provider.id && (session.id === expected.id ||
       (session.accountId === expected.accountId && session.endpoint === expected.endpoint)));
   if (candidates.length !== 1) return null;
-  const actual = normalizedIdentity(candidates[0], provider.id);
+  const actual = parseReleaseIdentity(candidates[0], provider.id, ignoreLockOwnerId);
   if (!actual || Object.keys(expected).some((key) => actual[key as keyof typeof actual] !== expected[key as keyof typeof expected])) return null;
+  const base = { ...candidates[0]! };
+  if (ignoreLockOwnerId && base.lockOwner?.ownerRunId === ignoreLockOwnerId) {
+    delete base.lockOwner;
+    if (base.releaseHold === 'busy') delete base.releaseHold;
+  }
   return {
     session: {
-      ...candidates[0]!, accountId: actual.accountId, endpoint: actual.endpoint,
+      ...base, accountId: actual.accountId, endpoint: actual.endpoint,
       startedAt: new Date(actual.startedAt).toISOString(),
     },
     expectedActiveAccountId: result.activeAccountId,

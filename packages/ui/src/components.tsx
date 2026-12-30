@@ -1,6 +1,4 @@
 import {
-  useEffect,
-  useRef,
   type ButtonHTMLAttributes,
   type ComponentPropsWithoutRef,
   type CSSProperties,
@@ -126,14 +124,23 @@ export const Badge: FC<{
   </span>
 );
 
-export const Switch: FC<{ checked: boolean; onChange: (next: boolean) => void; disabled?: boolean; label?: string; ariaLabel?: string }> = ({
+type SwitchProps = Pick<ButtonHTMLAttributes<HTMLButtonElement>, 'id' | 'aria-invalid' | 'aria-describedby'> & {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  disabled?: boolean;
+  label?: string;
+  ariaLabel?: string;
+};
+export const Switch: FC<SwitchProps> = ({
   checked,
   onChange,
   disabled,
   label,
   ariaLabel,
+  ...accessibility
 }) => (
   <button
+    {...accessibility}
     type="button"
     role="switch"
     aria-label={ariaLabel ?? label}
@@ -238,40 +245,6 @@ export const ErrorState: FC<{ title?: string; description: string; onRetry: () =
     <EmptyState title={title} description={description} action={<Button type="button" onClick={onRetry}>重试</Button>} />
   </div>
 );
-
-export const TerminalLog: FC<{
-  lines: { seq?: number; level?: string; message: string; createdAt?: number }[];
-  maxHeightClass?: string;
-}> = ({ lines, maxHeightClass = 'max-h-[360px]' }) => {
-  const ref = useRef<HTMLDivElement>(null);
-  const pin = useRef(true);
-  useEffect(() => {
-    const el = ref.current;
-    if (el && pin.current) el.scrollTop = el.scrollHeight;
-  }, [lines.length, lines.at(-1)?.seq]);
-
-  return (
-    <div
-      ref={ref}
-      onScroll={(e) => {
-        const o = e.currentTarget;
-        pin.current = o.scrollHeight - o.scrollTop - o.clientHeight <= 40;
-      }}
-      style={{ background: 'var(--stelaxis-terminal-bg)', color: 'var(--stelaxis-terminal-fg)', borderColor: 'var(--stelaxis-border)' }}
-      className={cn('rounded-xl border p-3.5 font-mono text-xs leading-relaxed overflow-y-auto space-y-0.5', maxHeightClass)}
-    >
-      {lines.length ? (
-        lines.map((l, i) => (
-          <div key={l.seq ?? i} className={cn('whitespace-pre-wrap break-all', l.level === 'error' && 'text-red-400', l.level === 'warn' && 'text-amber-300')}>
-            {l.message}
-          </div>
-        ))
-      ) : (
-        <div>暂无日志输出...</div>
-      )}
-    </div>
-  );
-};
 
 export const PathPickerInput: FC<{
   value: string;

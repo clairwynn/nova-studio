@@ -15,6 +15,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageEnhance, ImageOps
 
+from .cache import dynamic_image
 from .index import Sample, build_index, digest, is_link, _integer
 
 
@@ -27,6 +28,8 @@ class MediaBatch:
     is_reg: torch.Tensor
     image_ids: list[str]
     group_ids: list[int]
+    cached_latents: torch.Tensor | None = None
+    cached_text: dict | None = None
 
 
 def _caption(caption, spec, trigger, rng):
@@ -46,7 +49,7 @@ def _caption(caption, spec, trigger, rng):
     return ", ".join(prefix + rest)
 
 
-def _pixels(sample: Sample, spec: dict, rng: random.Random):
+def _pixels(sample: Sample, spec: dict, rng: random.Random, *, fixed_flip=None):
     if is_link(sample.path):
         raise ValueError("image replaced by link")
     raw = sample.path.read_bytes()
@@ -61,7 +64,7 @@ def _pixels(sample: Sample, spec: dict, rng: random.Random):
     margins = [n - size for n, size in zip(image.size, sample.size)]
     left, top = [rng.randint(0, n) if spec.get("randomCrop") else n // 2 for n in margins]
     image = image.crop((left, top, left + width, top + height))
-    flip = bool(spec.get("flipAug")) and rng.random() < .5
+    flip = bool(spec.get("flipAug")) and rng.random() < .5 if fixed_flip is None else fixed_flip
     if flip:
         image = ImageOps.mirror(image)
     alpha = image.getchannel("A")
@@ -84,6 +87,22 @@ class ImageBatches:
 
     def __init__(self, config: dict, roots: dict[str, Path] | None = None, *, alignment=16):
         self.cfg = deepcopy(config)
+        self.features = None
+        self._queued = {}
+        self.workers = None
+        options = self.cfg.get("runtime", {})
+        threads = options.get("numWorkers", 4)
+        self.pin = options.get("pinMemory", True) and torch.cuda.is_available()
+        self.prefetch = options.get("prefetchFactor", 2)
+        if type(threads) is not int or not 0 <= threads <= 16 or type(self.prefetch) is not int or not 1 <= self.prefetch <= 16:
+            raise ValueError("invalid loader concurrency")
+        self._loader = None
+        # Feature reads share the RAM LRU in one process. Only raw image decoding
+        # is delegated to processes; no worker ever owns a model.
+        self.process_count = threads if not self.cfg.get("caching", {}).get("cacheLatents", True) else 0
+        if threads and not self.process_count:
+            from concurrent.futures import ThreadPoolExecutor
+            self.workers = ThreadPoolExecutor(max_workers=threads, thread_name_prefix="stelaxis-pixels")
         self.batch_size = _integer(self.cfg.get("batchSize", 1), "batch size")
         self.seed = self.cfg.get("seed")
         if self.seed is None:
@@ -121,24 +140,98 @@ class ImageBatches:
     def __iter__(self):
         return self
 
+    def _load(self, epoch, position, ix, item, reader, seed):
+        spec = self.cfg["datasets"][item.group]
+        rng = random.Random(digest([seed, epoch, position, ix, item.image_hash]))
+        if reader and reader.latents and not dynamic_image(spec):
+            flip = bool(spec.get("flipAug")) and rng.random() < .5
+            key, row = reader.cached_image(item, spec, flip)
+            # A cache miss may invoke a CUDA model. Defer it until the consumer requests the batch.
+            if row is None:
+                return None
+            pixels, mask = row["z"], row["mask"]
+        else:
+            pixels, mask, key = _pixels(item, spec, rng)
+        return pixels, mask, key, _caption(item.caption, spec, self.cfg.get("triggerWord", ""), rng)
+
+    def _plan(self, reader):
+        # Stay in the current epoch. Speculation must never advance the checkpoint cursor.
+        limit = min(self.batches_per_epoch, self.position + self.prefetch + 1)
+        budget = 128 * 1024**2
+        for pos in range(self.position, limit):
+            items = [self.items[i] for i in self._order[pos]]
+            if pos != self.position:
+                budget -= sum(w * h * 16 for w, h in (item.size for item in items))
+                if budget < 0:
+                    break
+            if pos not in self._queued:
+                self._queued[pos] = [
+                    self.workers.submit(self._load, self.epoch, pos, i, item, reader, self.seed)
+                    for i, item in enumerate(items)
+                ]
+
+    def _discard(self):
+        self._loader = None
+        for group in self._queued.values():
+            for future in group:
+                future.cancel()
+        self._queued.clear()
+
     def __next__(self):
         if self.position == self.batches_per_epoch:
+            self._discard()
             self.epoch += 1
             self.position = 0
             self._order = self._schedule(self.epoch)
         items = [self.items[i] for i in self._order[self.position]]
-        tensors, masks, keys, captions = [], [], [], []
-        for ix, item in enumerate(items):
+        reader = self.features
+        if self.process_count:
+            if self._loader is None:
+                from .pixel_loader import pixel_loader
+                self._loader = pixel_loader(self)
+            results = next(self._loader)
+        elif self.workers:
+            self._plan(reader)
+            futures = self._queued.pop(self.position)
+            results = [future.result() for future in futures]
+        else:
+            results = [self._load(self.epoch, self.position, i, sample, reader, self.seed)
+                       for i, sample in enumerate(items)]
+        for i, value in enumerate(results):
+            if value is not None:
+                if reader and reader.latents and dynamic_image(self.cfg["datasets"][items[i].group]):
+                    pixels, mask, key, caption = value
+                    z, reduced = reader.uncached_image(pixels, mask)
+                    results[i] = z, reduced, key, caption
+                continue
+            item = items[i]
             spec = self.cfg["datasets"][item.group]
-            rng = random.Random(digest([self.seed, self.epoch, self.position, ix, item.image_hash]))
-            pixels, mask, key = _pixels(item, spec, rng)
-            tensors.append(pixels)
-            masks.append(mask)
-            keys.append(key)
-            captions.append(_caption(item.caption, spec, self.cfg.get("triggerWord", ""), rng))
+            rng = random.Random(digest([self.seed, self.epoch, self.position, i, item.image_hash]))
+            flip = bool(spec.get("flipAug")) and rng.random() < .5
+            key, row = reader.image(item, spec, flip)
+            caption = _caption(item.caption, spec, self.cfg.get("triggerWord", ""), rng)
+            results[i] = row["z"], row["mask"], key, caption
+        tensors, masks, keys, captions = zip(*results)
+        text = None
+        if reader and reader.text:
+            from .features import combine_text
+            text = combine_text([reader.caption(s, self.cfg["datasets"][item.group])
+                                 for s, item in zip(captions, items)]).tensors()
+        data = torch.stack(tensors)
+        if self.pin:
+            data = data.pin_memory()
         self.position += 1
-        return MediaBatch(torch.stack(tensors), captions, torch.tensor([s.weight for s in items], dtype=torch.float32),
-                          torch.stack(masks), torch.tensor([s.is_reg for s in items]), keys, [s.group for s in items])
+        encoded = reader and reader.latents
+        return MediaBatch(torch.empty(0) if encoded else data, list(captions),
+                          torch.tensor([s.weight for s in items], dtype=torch.float32),
+                          torch.stack(masks), torch.tensor([s.is_reg for s in items]), list(keys), [s.group for s in items],
+                          data if encoded else None, text)
+
+    def close(self):
+        self._discard()
+        if self.workers:
+            self.workers.shutdown(wait=True, cancel_futures=True)
+            self.workers = None
 
     def state_dict(self):
         return {"version": 1, "seed": self.seed, "epoch": self.epoch, "position": self.position,
@@ -152,5 +245,6 @@ class ImageBatches:
                 raise ValueError(f"invalid dataset cursor {field}")
         if self.cfg.get("seed") is not None and state["seed"] != self.seed:
             raise ValueError("configured seed changed")
+        self._discard()
         self.seed, self.epoch, self.position = state["seed"], state["epoch"], state["position"]
         self._order = self._schedule(self.epoch)

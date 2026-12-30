@@ -84,7 +84,7 @@ export function parseRawConfig(content: string, format: ConfigFormat): Record<st
 // TOML has no null. Only suppress values that the typed engine schema restores as null.
 const NULL_DEFAULTS = new Set([
   'seed', 'optimizer.unetLr', 'optimizer.textEncoderLr', 'optimizer.textEncoder2Lr',
-  'optimizer.loraPlusLrRatio', 'scheduler.warmupRatio', 'diffusion.minSnrGamma', 'diffusion.distilledGuidanceScale',
+  'optimizer.loraPlusLrRatio', 'scheduler.warmupRatio', 'diffusion.minSnrGamma',
 ]);
 function assertTomlValues(input: unknown, engine: boolean, path: string[] = []): void {
   if (input === null) {

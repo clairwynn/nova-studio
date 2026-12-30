@@ -6,7 +6,7 @@ import type {
 import { trainingDiagnostic } from './telemetry/diagnostics.js';
 import { createTelemetryParser, parseLogLine, parseTelemetryLine } from './telemetry/parser.js';
 import { buildControlCommandScript, buildGracefulStopScript, buildSampleScript } from './control/controlCommands.js';
-import { buildInstallScript, buildLaunchScript, buildProbeScript } from './runtime/launchScript.js';
+import { buildInstallScript, buildLaunchBundle, buildLaunchScript, buildProbeScript } from './runtime/launchScript.js';
 import { buildJobFiles, type RuntimeServices } from './runtime/jobFiles.js';
 import { checkedContext, ENGINE_ID, ENGINE_VERSION } from './runtime/security.js';
 import { prepareTraining } from './runtime/plan.js';
@@ -74,6 +74,7 @@ export function createTrainingEngine(services: RuntimeServices): Engine {
     },
     async importRecipe() { throw new Error('训练引擎只接受 V3 模型包'); },
     resolveCheckpointRemoteDir: (_spec, ctx) => checkedContext(ctx).remoteRunDir + '/resume',
+    buildLaunchBundle: (spec, ctx) => buildLaunchBundle(spec, ctx, services),
     buildJobFiles: (spec, ctx) => buildJobFiles(spec, ctx, services),
     buildInstallScript: (ctx, spec) => buildInstallScript(ctx, spec, services),
     buildLaunchScript: (spec, ctx) => buildLaunchScript(spec, ctx, services),

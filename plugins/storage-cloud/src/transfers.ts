@@ -45,12 +45,13 @@ export function createTransfers(ctx:PluginContext,library:ModelLibrary){
         onProgress:p=>{
           if(signal.aborted)return;
           report({done:p.downloadedBytes,total:p.totalBytes,speed:p.speedBytesPerSec,cacheHit:p.cacheHit,
+            ...(p.sourceLabel.endsWith(' · 单线程流式')?{transferMode:'stream' as const}:p.stage==='downloading'?{transferMode:'segments' as const}:{}),
             stage:p.stage==='checking_cache'?'checking_cache':p.stage==='verifying'||p.stage==='done'?'verifying':'transferring'});
           cfg?.onProgress?.({...p,taskId:task.id});
         }};
       const fetch=(request:EnsureAssetsRequest)=>executeRemoteDownload({
         computeProvider:provider,request,taskId:task.id,hfEndpoint:settings.hfEndpoint,modelscopeToken:request.assets.some(a=>a.sourceType==='modelscope'&&a.requiresAuth)?settings.modelscopeToken||undefined:undefined,
-        concurrency:concurrency??settings.downloadConcurrency,maxMBps:settings.maxMBps,
+        concurrency:concurrency??settings.downloadConcurrency,maxMBps:settings.maxMBps,forceRefresh:plan.forceRefresh,
         remoteCacheEnabled:settings.cacheMode!=='local',remoteCacheDir:settings.cacheMode==='ephemeral'?fastCache:settings.remoteCacheDir,
         remoteCacheWriteBack:settings.cacheMode==='ephemeral'||settings.cacheMode==='remote_drive'&&settings.remoteCacheWriteBack,logger:ctx.logger,
       });
@@ -61,13 +62,13 @@ export function createTransfers(ctx:PluginContext,library:ModelLibrary){
     };
   }
   const queue=transferQueue(ctx,makeWorker());
-  const sources=(req:EnsureAssetsRequest,ids?:string[]):Request=>{
+  const sources=(req:EnsureAssetsRequest,ids?:string[],forceRefresh?:boolean):Request=>{
     const batch=planAssets(req,readStorageSettings(ctx));
     const first=batch.entries[0]!.plan;
     const sourceIds=ids??library.list().filter(row=>req.assets.some(a=>computeModelCacheKey(a)===computeModelCacheKey(row))).map(s=>s.id);
     return {anchor:sessionAnchor(req.session),role:first.asset.role,
       label:batch.entries.length===1?path.posix.basename(first.targetRelPath):batch.entries.length+' 个模型文件',
-      plan:{kind:'download',sourceIds,assets:req.assets,target:batch.targetDir,preferMirror:req.preferMirror,cache:req.useRemoteCache}};
+      plan:{kind:'download',sourceIds,assets:req.assets,target:batch.targetDir,preferMirror:req.preferMirror,cache:req.useRemoteCache,forceRefresh}};
   };
   async function input(req:UploadLocalToSessionRequest):Promise<Request>{
     const label=path.basename(req.localPath);
@@ -79,10 +80,10 @@ export function createTransfers(ctx:PluginContext,library:ModelLibrary){
     return {anchor:sessionAnchor(req.session),role:'本机直传',label,
       plan:{kind:'upload',local:req.localPath,target,expected:source.sha256,cache:req.useVerifiedCache}};
   }
-  const ensureAssetsOnSession=async(req:EnsureAssetsRequest,concurrency?:number):Promise<EnsureAssetsResult>=>{
+  const ensureAssetsOnSession=async(req:EnsureAssetsRequest,concurrency?:number,forceRefresh?:boolean):Promise<EnsureAssetsResult>=>{
     const at=Date.now();
     try{
-      return await queue.track(sources(req),makeWorker({session:req.session,download:req},concurrency),req.signal);
+      return await queue.track(sources(forceRefresh?{...req,useRemoteCache:false}:req,undefined,forceRefresh),makeWorker({session:req.session,download:req},concurrency),req.signal);
     }catch(e){
       return {ok:false,resolvedPaths:{},cacheHits:0,downloadedBytes:0,elapsedMs:Date.now()-at,error:fail(e)};
     }
@@ -96,7 +97,8 @@ export function createTransfers(ctx:PluginContext,library:ModelLibrary){
       plan:{kind:'return',source:remotePath(req.remotePath),local:req.localPath,expected:req.expected}};
     return queue.track<ReturnedFile>(request,makeWorker({session:req.session}),req.signal);
   }
-  const enqueueDownloads=async(req:EnsureAssetsRequest,ids?:string[])=>({taskIds:[queue.add(sources(req,ids))]});
+  const enqueueDownloads=async(req:EnsureAssetsRequest,ids?:string[],forceRefresh?:boolean)=>
+    ({taskIds:[queue.add(sources(forceRefresh?{...req,useRemoteCache:false}:req,ids,forceRefresh))]});
   const enqueueUpload=async(req:UploadLocalToSessionRequest)=>({taskIds:[queue.add(await input(req))]});
   function refs(t:Transfer):ResourceReference[]{
     const {plan}=t;

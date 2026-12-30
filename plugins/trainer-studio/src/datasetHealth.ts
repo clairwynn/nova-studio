@@ -4,30 +4,38 @@ import type {
   TrainingEngine,
   TrainingRecipe,
 } from '@stelaxis/plugin-sdk';
+import { datasetModality, type DatasetModality } from './datasetModes.js';
 import { recipeToSyntheticProfile } from './requestSchemas.js';
 
 export interface DatasetHealthSummary {
   totalImages: number;
+  modality?:DatasetModality;
   captionedCount: number;
   missingCaptionCount: number;
   emptyCaptionCount: number;
   captionReadErrorCount: number;
   corruptedCount: number;
   smallImageCount: number;
+  unpairedCount?:number;
+  truncatedByDepth?:boolean;
   suggestedResolution: number;
-  readyForTraining: boolean;
+  readyForTraining?: boolean;
   captionCoverage: number;
   status: 'ready' | 'warning' | 'error' | 'empty';
 }
 
 interface RawDatasetHealthReport {
   totalImages?: number;
+  modality?:unknown;
+  kind?:unknown;
   captionedCount?: number;
   missingCaptionFiles?: unknown[];
   emptyCaptionFiles?: unknown[];
   captionReadErrorFiles?: unknown[];
   corruptedFiles?: unknown[];
   smallImageFiles?: unknown[];
+  unpairedFiles?:unknown[];
+  truncatedByDepth?:boolean;
   readyForTraining?: boolean;
   captionCoverage?: number;
 }
@@ -60,6 +68,9 @@ export function summarizeDatasetHealth(report: RawDatasetHealthReport | null): D
   const captionReadErrorCount = Array.isArray(report.captionReadErrorFiles) ? report.captionReadErrorFiles.length : 0;
   const corruptedCount = Array.isArray(report.corruptedFiles) ? report.corruptedFiles.length : 0;
   const smallImageCount = Array.isArray(report.smallImageFiles) ? report.smallImageFiles.length : 0;
+  const unpairedCount=Array.isArray(report.unpairedFiles)?report.unpairedFiles.length:0;
+  const truncatedByDepth=report.truncatedByDepth===true;
+  const modality=datasetModality(report.modality??report.kind);
   const suggestedResolution =
     totalImages > 0 && smallImageCount * 2 >= totalImages && smallImageCount > 0
       ? 512
@@ -69,7 +80,7 @@ export function summarizeDatasetHealth(report: RawDatasetHealthReport | null): D
   const status: DatasetHealthSummary['status'] =
     totalImages === 0
       ? 'empty'
-      : corruptedCount > 0 || captionReadErrorCount > 0
+      : corruptedCount > 0 || captionReadErrorCount > 0 || unpairedCount>0 || truncatedByDepth
         ? 'error'
         : missingCaptionCount > 0 || smallImageCount > 0
           ? 'warning'
@@ -82,14 +93,17 @@ export function summarizeDatasetHealth(report: RawDatasetHealthReport | null): D
         : 0;
   return {
     totalImages,
+    ...(modality?{modality}:{}),
     captionedCount,
     missingCaptionCount,
     emptyCaptionCount,
     captionReadErrorCount,
     corruptedCount,
     smallImageCount,
+    ...(unpairedCount?{unpairedCount}:{}),
+    ...(truncatedByDepth?{truncatedByDepth}:{}),
     suggestedResolution,
-    readyForTraining: Boolean(report.readyForTraining),
+    ...(typeof report.readyForTraining==='boolean'?{readyForTraining:report.readyForTraining}:{}),
     captionCoverage,
     status,
   };

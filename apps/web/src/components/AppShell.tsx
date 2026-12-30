@@ -6,24 +6,26 @@ import { useQuery } from '@tanstack/react-query';
 import type { PluginClientHost, PluginDescriptor, PluginGroupSummary, SidebarNavItem } from '@stelaxis/plugin-sdk';
 import { StatusDot, cn, hasActiveOverlay, hasLockedOverlay } from '@stelaxis/ui';
 import { apiFetch } from '../lib/api.js';
-import { closeOrHideWindow, isTauriDesktop, minimizeWindow, toggleMaximizeWindow } from '../lib/desktopBridge.js';
+import { closeOrHideWindow, isTauriDesktop, minimizeWindow, setCloseToTray, toggleMaximizeWindow } from '../lib/desktopBridge.js';
 import { useEventStream } from '../lib/eventStream.js';
 import { resolveSidebarGroups } from '../lib/hostDiscovery.js';
-import { HOST_ICONS, PluginTopbarSlot } from '../lib/pluginHost.js';
+import { PluginTopbarSlot } from '../lib/pluginHost.js';
+import { useSidebarIcons } from '../lib/useSidebarIcons.js';
 import { shortcutDestination, spotlightDestinations } from '../lib/spotlightSearch.js';
 import { useTheme } from '../lib/theme.js';
-import { QuitGuardModal } from './QuitGuardModal.js';
-import { SpotlightModal } from './SpotlightModal.js';
+import { QuitGuardEntry } from './QuitGuardEntry.js';
 import { ShellFeedback } from './ShellFeedback.js';
-import { SidebarVisitor, type Visitor } from './SidebarVisitor.js';
-
+import type { Visitor } from './SidebarVisitor.js';
+const SidebarVisitor = React.lazy(() => import('./SidebarVisitor.js').then(({ SidebarVisitor }) => ({ default: SidebarVisitor })));
+const SpotlightModal = React.lazy(() => import('./SpotlightModal.js').then(({ SpotlightModal }) => ({ default: SpotlightModal })));
 type IconCmp = React.ComponentType<{ className?: string }>;
 type VisitorPress = { kind: Visitor; pointerId: number; at: number; x: number; y: number };
 type VisitorSequence = { kind?: Visitor; clicks: number[]; press?: VisitorPress };
 
 function hasVisitorSpace(nav: HTMLElement | null): boolean {
-  if (!nav?.lastElementChild || nav.scrollHeight > nav.clientHeight + 1) return false;
-  return nav.getBoundingClientRect().bottom - nav.lastElementChild.getBoundingClientRect().bottom >= 78;
+  const bottom = nav?.lastElementChild, above = bottom?.previousElementSibling;
+  return Boolean(nav && bottom && above && nav.scrollHeight <= nav.clientHeight + 1
+    && bottom.getBoundingClientRect().top - above.getBoundingClientRect().bottom >= 78);
 }
 
 const BDR = '1px solid var(--stelaxis-border)', SIDE = 'var(--stelaxis-sidebar)', MUTED: React.CSSProperties = { color: 'var(--stelaxis-text-muted)' }, DRAG = <div data-tauri-drag-region className="flex-1 h-full min-w-1" />, I35 = 'w-3.5 h-3.5';
@@ -61,6 +63,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   const clearVisitorSequence = React.useCallback(() => {
     visitorSequence.current = { clicks: [] };
   }, []);
+  const hideVisitor = React.useCallback(() => setVisitorVisible(false), []);
   const visitorBlocked = () => collapsed || spot || qRef.current || hasActiveOverlay() || visitorVisible;
 
   useEffect(() => {
@@ -82,18 +85,15 @@ export const AppShell: React.FC<AppShellProps> = ({
     const checkSpace = () => {
       if (!hasVisitorSpace(sidebarNav.current)) setVisitorVisible(false);
     };
-    const timer = window.setTimeout(() => setVisitorVisible(false), 4_000);
     const nav = sidebarNav.current;
     const observer = typeof MutationObserver === 'undefined' ? undefined : new MutationObserver(checkSpace);
     if (nav) observer?.observe(nav, { childList: true, subtree: true });
     window.addEventListener('resize', checkSpace);
     return () => {
-      window.clearTimeout(timer);
       observer?.disconnect();
       window.removeEventListener('resize', checkSpace);
     };
   }, [visitorVisible]);
-
   const rememberVisitorPress = (event: React.PointerEvent<HTMLDivElement>) => {
     const sequence = visitorSequence.current;
     if (!event.isTrusted || event.target !== versionLabel.current || event.button !== 0 || event.buttons !== 1 || event.pointerType !== 'mouse' ||
@@ -151,11 +151,13 @@ export const AppShell: React.FC<AppShellProps> = ({
     if (destination) host.navigate(destination.nav.path);
   };
   const isDesk = isTauriDesktop();
-  const closeToTray = useQuery({
+  const coreSettings = useQuery({
     queryKey: ['settings'],
-    queryFn: () => apiFetch<{ scopes: { scope: string; values: Record<string, unknown> }[] }>('/api/core/settings'),
+    queryFn: ({ signal }) => apiFetch<{ scopes: { scope: string; values: Record<string, unknown> }[] }>('/api/core/settings', { signal }),
     enabled: isDesk,
-  }).data?.scopes.find((s) => s.scope === 'core')?.values?.closeToTray !== false;
+  }).data?.scopes.find((s) => s.scope === 'core')?.values;
+  const closeToTray = coreSettings?.closeToTray !== false;
+  useEffect(() => { if (isDesk) void setCloseToTray(closeToTray); }, [isDesk, closeToTray]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => keyHandler.current(event);
@@ -165,7 +167,6 @@ export const AppShell: React.FC<AppShellProps> = ({
     window.addEventListener('keydown', onKey);
     return () => { window.removeEventListener('keydown', onKey); mq?.removeEventListener('change', onMq); };
   }, []);
-
   const groups = useMemo(() => resolveSidebarGroups(plugins, navigation), [plugins, navigation]);
   const hit = (b: string) => pathname === b || pathname.startsWith(b + '/');
   const visible = groups.flatMap(g => g.items);
@@ -173,6 +174,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   const own = new Set(plugins.filter(p => p.sourceType === 'builtin').map(p => p.manifest.id));
   const official = visible.filter(n => own.has(n.pluginId));
   const extensions = visible.filter(n => !own.has(n.pluginId));
+  const iconFor = useSidebarIcons(extensions);
   const train = official.find(n => n.category === 'workload' && n.group === 'training');
   const dataset = official.find(n => n.category === 'dataset');
   const comfy = official.find(n => n.category === 'workload' && n.group === 'comfyui');
@@ -248,27 +250,28 @@ export const AppShell: React.FC<AppShellProps> = ({
             <ul className="space-y-1">
               {ni('/', '总控台', LayoutGrid, pathname === '/')}
               {mainLinks.map(([item, label, icon, group], i) => ni(
-                item?.path ?? '/plugins?group=' + group, label, (HOST_ICONS as Record<string, IconCmp>)[icon] ?? Puzzle,
+                item?.path ?? '/plugins?group=' + group, label, iconFor(icon),
                 i === 4 ? inCompute : !!item && activeNav === item, 'primary-' + group + '-' + i,
               ))}
             </ul>
             {extensions.length > 0 && <div>
               {!collapsed && <div className="px-2.5 mb-1.5 text-xs font-medium" style={MUTED}>扩展</div>}
               <ul className="space-y-0.5">
-                {extensions.map(n => ni(n.path, n.label, (HOST_ICONS as Record<string, IconCmp>)[n.icon] ?? Puzzle,
+                {extensions.map(n => ni(n.path, n.label, iconFor(n.icon),
                   activeNav === n, n.pluginId + '-' + n.id))}
               </ul>
             </div>}
-            <ul className="mt-auto space-y-0.5 pt-3" style={{ borderTop: BDR }}>
-              {ni('/plugins', '插件', Puzzle, hit('/plugins'))}
-              {ni('/settings', '设置', Settings, hit('/settings'))}
-            </ul>
+            <div className="relative mt-auto pt-3" style={{ borderTop: BDR }}>
+              {!collapsed && visitorVisible && !spot && !quit && (
+                <div className="absolute -inset-x-1.5 bottom-full flex justify-center pointer-events-none pb-1">
+                  <React.Suspense fallback={null}><SidebarVisitor visitor={visitorVisible} index={spoken.current[visitorVisible]} onDismiss={hideVisitor} /></React.Suspense>
+                </div>
+              )}
+              <ul className="space-y-0.5">{ni('/plugins', '插件', Puzzle, hit('/plugins'))}{ni('/settings', '设置', Settings, hit('/settings'))}</ul>
+            </div>
           </nav>
           {!collapsed && (
-            <div style={{ borderTop: BDR, ...MUTED }} className="relative pt-2.5 px-2.5 flex items-center justify-between gap-2 text-[11px]">
-              {visitorVisible && !spot && !quit && (
-                <div className="absolute inset-x-0 bottom-full flex justify-center pointer-events-none pb-1"><SidebarVisitor visitor={visitorVisible} index={spoken.current[visitorVisible]} /></div>
-              )}
+            <div style={{ borderTop: BDR, ...MUTED }} className="pt-2.5 px-2.5 flex items-center justify-between gap-2 text-[11px]">
               <span ref={versionLabel} data-shell-version className="tabular-nums shrink-0 select-none"
                 onPointerUp={finishVisitorPress} onPointerLeave={() => { if (visitorSequence.current.press) clearVisitorSequence(); }}>v{appVersion}</span>
               <Link to="/plugins" className="hover:underline tabular-nums [overflow-wrap:anywhere]">{pluginsError ? '加载失败' : pluginsLoading ? '加载中' : act.length + ' 活跃'}</Link>
@@ -287,9 +290,10 @@ export const AppShell: React.FC<AppShellProps> = ({
           {children}
         </main>
       </div>
-      <SpotlightModal open={spot} onClose={() => setSpot(false)} plugins={plugins} navigation={navigation}
-        host={host} readPluginVersion={readPluginVersion} onNavigate={host.navigate} onScanPlugins={onScanPlugins} />
-      <QuitGuardModal onActiveChange={(n) => { qRef.current = n; setQuit(n); if (n) setSpot(false); }} />
+      {spot && <React.Suspense fallback={null}><SpotlightModal open onClose={() => setSpot(false)}
+        plugins={plugins} navigation={navigation} host={host} readPluginVersion={readPluginVersion}
+        onNavigate={host.navigate} onScanPlugins={onScanPlugins} /></React.Suspense>}
+      <QuitGuardEntry onActiveChange={(n) => { qRef.current = n; setQuit(n); if (n) setSpot(false); }} />
     </div>
   );
 };

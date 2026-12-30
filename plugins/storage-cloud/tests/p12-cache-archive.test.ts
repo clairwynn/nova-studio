@@ -365,6 +365,7 @@ async function runRemoteCacheSandbox(opts: {
         STELAXIS_DL_TASK_ID: opts.taskId ?? 'p12_box_01',
         STELAXIS_DL_TASKS_B64: tasksB64,
         STELAXIS_DL_CONCURRENCY: '1',
+        STELAXIS_DL_PARTS_ROOT: path.join(cwd, 'parts'),
         STELAXIS_DL_SECRET_FILE: path.join(cwd, 'missing-secrets.json'),
         STELAXIS_DL_ARIA_CONF: path.join(cwd, 'aria.conf'),
         STELAXIS_DL_CACHE_ENABLED: cacheEnabledEnv,
@@ -532,7 +533,7 @@ describe('P12-2: persistent volume cache hit (0 network), fallback & P11 batch g
       repoOrUrl: 'https://example.org/flux-dev.bin',
       sha256: sha256Text(singleContent),
     });
-    const writtenSingle = writeCacheEntryAtomic({
+    const writtenSingle = await writeCacheEntryAtomic({
       cacheRoot: cacheVol,
       keyInput: { sourceType: 'direct_url', repoOrUrl: singleAsset.repoOrUrl, revision: 'main' },
       mode: 'file',
@@ -580,7 +581,7 @@ describe('P12-2: persistent volume cache hit (0 network), fallback & P11 batch g
       repoOrUrl: 'org/sharded-flux',
       revision: 'b'.repeat(40),
     });
-    const writtenRepo = writeCacheEntryAtomic({
+    const writtenRepo = await writeCacheEntryAtomic({
       cacheRoot: cacheVol,
       keyInput: { sourceType: 'huggingface', repoOrUrl: 'org/sharded-flux', revision: 'b'.repeat(40) },
       mode: 'repo',
@@ -671,7 +672,7 @@ describe('P12-3: corrupt markers, missing shards, 0B weights & explicit atomic w
     // Healthy entry (must remain listed despite broken peers)
     const healthyFile = path.join(seedDir, 'healthy.bin');
     fs.writeFileSync(healthyFile, 'HEALTHY_BYTES', 'utf8');
-    const healthy = writeCacheEntryAtomic({
+    const healthy = await writeCacheEntryAtomic({
       cacheRoot: cacheVol,
       keyInput: { sourceType: 'direct_url', repoOrUrl: 'https://example.org/healthy.bin' },
       mode: 'file',
@@ -680,7 +681,7 @@ describe('P12-3: corrupt markers, missing shards, 0B weights & explicit atomic w
       name: 'Healthy Model',
     });
     // Preserves existing valid cache on duplicate write
-    const dupWrite = writeCacheEntryAtomic({
+    const dupWrite = await writeCacheEntryAtomic({
       cacheRoot: cacheVol,
       keyInput: { sourceType: 'direct_url', repoOrUrl: 'https://example.org/healthy.bin' },
       mode: 'file',
@@ -710,7 +711,7 @@ describe('P12-3: corrupt markers, missing shards, 0B weights & explicit atomic w
     fs.mkdirSync(shardSeed, { recursive: true });
     fs.writeFileSync(path.join(shardSeed, 'model-00001-of-00002.bin'), 'S1', 'utf8');
     fs.writeFileSync(path.join(shardSeed, 'model-00002-of-00002.bin'), 'S2', 'utf8');
-    const shardRes = writeCacheEntryAtomic({
+    const shardRes = await writeCacheEntryAtomic({
       cacheRoot: cacheVol,
       keyInput: { sourceType: 'huggingface', repoOrUrl: 'org/missing-shard', revision:'c'.repeat(40) },
       mode: 'repo',
@@ -736,7 +737,7 @@ describe('P12-3: corrupt markers, missing shards, 0B weights & explicit atomic w
     // Corrupt case E: tampered file bytes (SHA mismatch)
     const tamperSeed = path.join(seedDir, 'tamper.bin');
     fs.writeFileSync(tamperSeed, 'ORIGINAL_1234', 'utf8');
-    const tamperRes = writeCacheEntryAtomic({
+    const tamperRes = await writeCacheEntryAtomic({
       cacheRoot: cacheVol,
       keyInput: { sourceType: 'direct_url', repoOrUrl: 'https://example.org/tamper.bin' },
       mode: 'file',
@@ -856,7 +857,7 @@ describe('P12-4: cache eviction, traversal defense, provider & REST GET /cache /
     fs.writeFileSync(f2, 'B'.repeat(512), 'utf8');
     const urlA = 'https://example.org/model-a.bin';
     const urlB = 'https://example.org/model-b.bin';
-    const e1 = writeCacheEntryAtomic({
+    const e1 = await writeCacheEntryAtomic({
       cacheRoot: cacheVol,
       keyInput: { sourceType: 'direct_url', repoOrUrl: urlA },
       mode: 'file',
@@ -865,7 +866,7 @@ describe('P12-4: cache eviction, traversal defense, provider & REST GET /cache /
       name: 'Model A',
       nowMs: 1_700_000_010_000,
     });
-    const e2 = writeCacheEntryAtomic({
+    const e2 = await writeCacheEntryAtomic({
       cacheRoot: cacheVol,
       keyInput: { sourceType: 'direct_url', repoOrUrl: urlB },
       mode: 'file',
@@ -1714,7 +1715,7 @@ describe('P12-7: 0025 strict archive manifest ownership, disk verification, part
     expect(replayA.skippedTargets.sort()).toEqual(['cloudDriveSubdir', 'comfyLoraDir', 'localOutputDir']);
   });
 
-  it('evicts distinct cache revisions independently and atomically repairs equal-length corrupted cache entries', () => {
+  it('evicts distinct cache revisions independently and atomically repairs equal-length corrupted cache entries', async () => {
     const root = makeTmp('stelaxis-p12-0025-cache-repair-');
     const cacheRoot = path.join(root, 'cache');
     const srcA = path.join(root, 'srcA');
@@ -1730,8 +1731,8 @@ describe('P12-7: 0025 strict archive manifest ownership, disk verification, part
         sourcePath: srcA,
       });
 
-    const revA = writeRev('a');
-    const revB = writeRev('b');
+    const revA = await writeRev('a');
+    const revB = await writeRev('b');
     expect(revA.written).toBe(true);
     expect(revB.written).toBe(true);
     expect(revA.cacheKey).not.toBe(revB.cacheKey);
@@ -1749,7 +1750,7 @@ describe('P12-7: 0025 strict archive manifest ownership, disk verification, part
     expect(fs.statSync(weightB).size).toBe('payload one'.length);
     expect(verifyCacheEntry(cacheRoot, revB.cacheKey).valid).toBe(false);
 
-    const repaired = writeRev('b');
+    const repaired = await writeRev('b');
     expect(repaired.written).toBe(true);
     expect(repaired.preservedExisting).toBe(false);
     expect(verifyCacheEntry(cacheRoot, revB.cacheKey).valid).toBe(true);

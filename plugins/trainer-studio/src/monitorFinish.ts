@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ComputeProvider, ComputeSession, PluginContext, RunRecord, TrainingEngine } from '@stelaxis/plugin-sdk';
 import {
-  classifyArtifactPath, DELIVERABLE_WEIGHT_EXTS, resolveResumeInputFingerprint,
+  classifyArtifactFile, DELIVERABLE_WEIGHT_EXTS, resolveResumeInputFingerprint,
 } from './artifactPolicy.js';
 import { executeDeliveryTransaction, recordBlockedDelivery, type ExecuteDeliveryTransactionOptions } from './delivery.js';
 import { buildGracefulWeightPolicy } from './deliveryRequirements.js';
@@ -37,45 +37,45 @@ export interface LocalArtifactCheckResult { checkedOnDisk: boolean; nonEmptyFile
 const normCmp = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
 const withSep = (p: string): string => (p.endsWith(path.sep) ? p : p + path.sep);
 
-export function verifyDownloadedOutputDir(localOutputDir: string): LocalArtifactCheckResult {
+export async function verifyDownloadedOutputDir(localOutputDir: string): Promise<LocalArtifactCheckResult> {
   const empty: LocalArtifactCheckResult = { checkedOnDisk: false, nonEmptyFileCount: 0, loraFiles: [] };
   if (!localOutputDir) return empty;
   let rootLstat: fs.Stats;
-  try { rootLstat = fs.lstatSync(localOutputDir); } catch { return empty; }
+  try { rootLstat = await fs.promises.lstat(localOutputDir); } catch { return empty; }
   if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) return { ...empty, checkedOnDisk: true };
   let realRoot: string;
-  try { realRoot = fs.realpathSync(localOutputDir); } catch { return { ...empty, checkedOnDisk: true }; }
+  try { realRoot = await fs.promises.realpath(localOutputDir); } catch { return { ...empty, checkedOnDisk: true }; }
   const rootPrefix = withSep(normCmp(realRoot));
   const visitedDirs = new Set<string>([normCmp(realRoot)]);
   const loraFiles: string[] = [];
   let nonEmptyFileCount = 0;
 
-  const walk = (dir: string, relPrefix: string, depth: number): void => {
+  const walk = async (dir: string, relPrefix: string, depth: number): Promise<void> => {
     if (depth > MAX_SCAN_DEPTH) return;
     let entries: fs.Dirent[];
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return; }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const ent of entries) {
       if (ent.isSymbolicLink()) continue;
       const [full, rel] = [path.join(dir, ent.name), relPrefix ? `${relPrefix}/${ent.name}` : ent.name];
       try {
         if (ent.isDirectory()) {
-          const subCmp = normCmp(fs.realpathSync(full));
+          const subCmp = normCmp(await fs.promises.realpath(full));
           if (!subCmp.startsWith(rootPrefix) || visitedDirs.has(subCmp)) continue;
           visitedDirs.add(subCmp);
-          walk(full, rel, depth + 1);
+          await walk(full, rel, depth + 1);
         } else if (ent.isFile()) {
-          const st = fs.lstatSync(full);
-          if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || !normCmp(fs.realpathSync(full)).startsWith(rootPrefix)) continue;
+          const st = await fs.promises.lstat(full);
+          if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || !normCmp(await fs.promises.realpath(full)).startsWith(rootPrefix)) continue;
           nonEmptyFileCount += 1;
-          const cls = classifyArtifactPath(rel, { fullPath: full });
+          const cls = await classifyArtifactFile(rel, { fullPath: full });
           if (cls.ok) loraFiles.push(rel);
           else if (cls.kind === 'excluded_dir' && DELIVERABLE_WEIGHT_EXTS.has(path.extname(ent.name).toLowerCase())) continue;
         }
       } catch { continue; }
     }
   };
-  walk(localOutputDir, '', 0);
+  await walk(localOutputDir, '', 0);
   return { checkedOnDisk: true, nonEmptyFileCount, loraFiles };
 }
 
@@ -169,7 +169,7 @@ export async function finishCompletedOrGracefulRun(opts: FinishMonitorOptions): 
   }
 
   const latestRun = typeof ctx.runs.getRun === 'function' ? (ctx.runs.getRun(run.id) ?? run) : run;
-  const resumeFp = resolveResumeInputFingerprint(latestRun, ctrl.resumeInputFingerprint) ?? resolveResumeInputFingerprint(run, ctrl.resumeInputFingerprint);
+  const resumeFp = (await resolveResumeInputFingerprint(latestRun, ctrl.resumeInputFingerprint)) ?? (await resolveResumeInputFingerprint(run, ctrl.resumeInputFingerprint));
   const txOptions: ExecuteDeliveryTransactionOptions = {
     ctx, run: latestRun, ctrl, provider, session,
     remoteOutputDir, remoteRunDir: opts.remoteRunDir ?? ctrl.remoteRunDir ?? latestRun.remoteRunDir ?? undefined,
@@ -189,7 +189,7 @@ export async function finishCompletedOrGracefulRun(opts: FinishMonitorOptions): 
     },
   };
   const tx = opts.checkpointSyncTimedOut
-    ? recordBlockedDelivery(txOptions, '检查点同步未在限时内完成，已保留云卡，可重试完整交付')
+    ? await recordBlockedDelivery(txOptions, '检查点同步未在限时内完成，已保留云卡，可重试完整交付')
     : await executeDeliveryTransaction(txOptions);
 
   if (ctrl.pluginDisposing) return;

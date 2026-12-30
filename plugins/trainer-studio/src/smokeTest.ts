@@ -241,7 +241,7 @@ export async function executeCloudSmokeTest(opts: ExecuteCloudSmokeTestOptions):
   if (oomDetected) {
     const autoFixPatch = buildLowVramSmokeAutoFix(opts.profile, opts.engine, opts.hardware, gpuVramGb, cfg);
     const action: PreflightActionHint = autoFixPatch ? { kind: 'apply_autofix', label: '自动开启低显存策略', autoFixPatch } : { kind: 'switch_gpu', label: '更换更高显存显卡' };
-    const detail = autoFixPatch ? `1 步冒烟触发显存不足（CUDA OOM），建议${describeFix(autoFixPatch)}后重试` : '1 步冒烟触发显存不足（CUDA OOM），当前参数已达最低显存档位，建议更换更大显存显卡';
+    const detail = autoFixPatch ? `1 步冒烟触发显存不足（CUDA OOM），可${describeFix(autoFixPatch)}后重试` : '1 步冒烟触发显存不足（CUDA OOM），当前参数已达最低显存档位，需更换更大显存显卡';
     return emitErr({
       ok: false, executed: true, oomDetected: true, probeId, code: isContradictory ? 'SMOKE_RECORD_CONTRADICTORY' : 'SMOKE_OOM', detail,
       ...(parsed.peakVramGb !== undefined ? { peakVramGb: parsed.peakVramGb } : {}), ...(parsed.stepDurationSec !== undefined ? { stepDurationSec: parsed.stepDurationSec } : {}),

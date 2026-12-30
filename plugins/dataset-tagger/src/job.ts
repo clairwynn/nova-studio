@@ -98,7 +98,19 @@ export function truncateCaption(text:string,max:number){
     if(total>max)break;
     out+=segment;
   }
-  return out.trimEnd();
+  return out.trimEnd() || [...text].slice(0,max).join('');
+}
+
+export function composeCaption(prefix:string|undefined,existing:string,generated:string,mode:'skip'|'append'|'overwrite'){
+  const cleanPrefix=prefix?.trim()??'';
+  const prior=mode==='append'?existing.trim():'';
+  const hasPrefix=Boolean(cleanPrefix&&prior&&(
+    prior.toLowerCase()===cleanPrefix.toLowerCase()||
+    prior.toLowerCase().startsWith(cleanPrefix.toLowerCase()+',')||
+    prior.toLowerCase().startsWith(cleanPrefix.toLowerCase()+'，')||
+    /^\s/.test(prior.slice(cleanPrefix.length))&&prior.toLowerCase().startsWith(cleanPrefix.toLowerCase())
+  ));
+  return [hasPrefix?'':cleanPrefix,prior,generated].filter(Boolean).join(', ');
 }
 
 export function tagJobs(ctx:PluginContext) {
@@ -130,7 +142,7 @@ export function tagJobs(ctx:PluginContext) {
           if(!text)throw new Error('后端未生成有效内容');
           signal.throwIfAborted();
           if(ctx.registry.getDatasetProvider()!==album)throw new Error('素材库已更换');
-          const caption=[task.triggerPrefix,task.overwriteMode==='append'?item.caption.trim():'',text].filter(Boolean).join(', ');
+          const caption=composeCaption(task.triggerPrefix,item.caption,text,task.overwriteMode);
           await album.saveCaption!(state.datasetId,item.filename,caption,item.revision,signal);
         }catch(e){
           if(signal.aborted)break;

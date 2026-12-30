@@ -2,6 +2,7 @@ import type { SmokeCompletionKind, SmokeCompletionRecord, SmokeCompletionStatus,
 
 const SMOKE_RESULT_PREFIX = '__STELAXIS_SMOKE_RESULT__';
 const HEADLESS_ENGINE_ID = 'stelaxis.engine-headless-lora';
+const COLAB_DRIVE_MOUNT_ROOT = '/content/drive';
 const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 const OK_MARKER_RE = /\bSTELAXIS_SMOKE_TEST_OK\b/;
 const FAIL_MARKER_RE = /\bSTELAXIS_SMOKE_TEST_(?:FAIL(?:ED)?|ERR(?:OR)?)\b/;
@@ -85,6 +86,17 @@ function pathsOverlap(isoRaw: string, forbiddenRaw: string): boolean {
   if (b === '.' && !a.startsWith('/') && !/^[a-z]:/.test(a) && a !== '..' && !a.startsWith('../')) return true;
   const aP = a.endsWith('/') ? a : `${a}/`, bP = b.endsWith('/') ? b : `${b}/`;
   return a.startsWith(bP) || b.startsWith(aP);
+}
+
+function overlapsDriveStorage(isoRaw: string, driveDir: string): boolean {
+  const isoLower = normalizePath(isoRaw).toLowerCase();
+  if (!isoLower) return false;
+  if (pathsOverlap(isoLower, COLAB_DRIVE_MOUNT_ROOT)) return true;
+  if (!driveDir) return false;
+  if (pathsOverlap(isoRaw, driveDir)) return true;
+  const driveLower = normalizePath(driveDir).toLowerCase();
+  const mountMatch = /^(.*\/drive)(?:\/(?:mydrive|shareddrives)(?:\/|$))/.exec(driveLower);
+  return mountMatch ? pathsOverlap(isoLower, mountMatch[1]!) : false;
 }
 
 function parseEntry(payload: string, stream: 'stdout' | 'stderr'): ParsedEntry | null {
@@ -228,7 +240,7 @@ export function parseAndVerifySmokeCompletion(opts: ParseSmokeCompletionOptions)
   }
   if (first.invalidSavedCheckpoints) return fail('SMOKE_ISOLATION_VIOLATION', '1 步冒烟违规落盘权重检查点（savedCheckpoints 必须为 0），拒绝判定通过', rec);
   const formalDir = opts.formalOutputDir?.trim() ?? '', driveDir = opts.driveOutputDir?.trim() ?? '';
-  if (first.invalidIsoDir || (rec.isolatedOutputDir && ((formalDir && pathsOverlap(rec.isolatedOutputDir, formalDir)) || (driveDir && pathsOverlap(rec.isolatedOutputDir, driveDir))))) {
+  if (first.invalidIsoDir || (rec.isolatedOutputDir && ((formalDir && pathsOverlap(rec.isolatedOutputDir, formalDir)) || overlapsDriveStorage(rec.isolatedOutputDir, driveDir)))) {
     return fail('SMOKE_ISOLATION_VIOLATION', '1 步冒烟隔离目录与正式输出目录或 Drive 输出目录重叠，存在产物污染风险', rec);
   }
   return { ok: true, record: rec, records };

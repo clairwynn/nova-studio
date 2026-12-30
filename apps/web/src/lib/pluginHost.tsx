@@ -1,55 +1,19 @@
 import React, { useEffect, useState } from 'react';
-import * as jsxRuntime from 'react/jsx-runtime';
-import * as ReactDOM from 'react-dom';
-import * as ui from '@stelaxis/ui';
-import {
-  Cpu, Cloud, Play, Square, RefreshCw, Plus, Trash2, FolderOpen, FolderPlus,
-  Upload, UploadCloud, Download, Check, X, AlertTriangle, Settings, Terminal,
-  ExternalLink, Sparkles, Database, Layers, Sliders, Puzzle, Search, ChevronLeft,
-  ChevronRight, ChevronDown, Clock, HardDrive, Shield, ShieldCheck, Zap, Copy,
-  RotateCcw, RotateCw, Eye, FileCode, Image, Images, Pause, ArrowRight, ArrowLeft,
-  Info, Key, Link2, CheckCircle2, XCircle, Loader2, Activity, Globe, Wrench,
-  Monitor, Flame, SlidersHorizontal, LayoutGrid, Save, Sun, Moon, Server, Package,
-} from 'lucide-react';
+import { Button, Card } from '@stelaxis/ui';
+import { AlertTriangle } from 'lucide-react';
 import type {
   PluginClientHandoff, PluginClientHost, PluginClientModule, PluginDescriptor, PluginSlotProps,
 } from '@stelaxis/plugin-sdk';
 import { getApiBase } from './desktopBridge.js';
 import { scopePluginHost, type ReadPluginVersion } from './pluginRequests.js';
 
-export const HOST_ICONS = {
-  Cpu, Cloud, Play, Square, RefreshCw, Plus, Trash2, FolderOpen, FolderPlus,
-  Upload, UploadCloud, Download, Check, X, AlertTriangle, Settings, Terminal,
-  ExternalLink, Sparkles, Database, Layers, Sliders, Puzzle, Search, ChevronLeft,
-  ChevronRight, ChevronDown, Clock, HardDrive, Shield, ShieldCheck, Zap, Copy,
-  RotateCcw, RotateCw, Eye, FileCode, Image, Images, Pause, ArrowRight, ArrowLeft,
-  Info, Key, Link2, CheckCircle2, XCircle, Loader2, Activity, Globe, Wrench,
-  Monitor, Flame, SlidersHorizontal, LayoutGrid, Save, Sun, Moon, Server, Package,
-};
-
-declare global {
-  // eslint-disable-next-line no-var
-  var __STELAXIS_HOST__:
-    | {
-        React: typeof React;
-        jsxRuntime: typeof jsxRuntime;
-        ReactDOM: typeof ReactDOM;
-        ui: typeof ui;
-        icons: typeof HOST_ICONS;
-        defineClientPlugin: (mod: PluginClientModule) => PluginClientModule;
-      }
-    | undefined;
-}
-
-export function installPluginHostGlobals(): void {
-  globalThis.__STELAXIS_HOST__ = {
-    React,
-    jsxRuntime,
-    ReactDOM,
-    ui,
-    icons: HOST_ICONS,
-    defineClientPlugin: (mod) => mod,
-  };
+let runtime: Promise<void> | undefined;
+export function installPluginHostGlobals(): Promise<void> {
+  if (globalThis.__STELAXIS_HOST__) return Promise.resolve();
+  runtime ??= import('./pluginRuntimeGlobals.js').then(({ makePluginRuntimeGlobals }) => {
+    globalThis.__STELAXIS_HOST__ = makePluginRuntimeGlobals();
+  }).finally(() => { runtime = undefined; });
+  return runtime;
 }
 
 type Bundle = { default?: PluginClientModule & { retired?: true } };
@@ -69,7 +33,7 @@ export function retainActivePluginClients(plugins: readonly PluginDescriptor[]):
 
 /** Coalesce parallel page, slot and topbar imports for the same activation. */
 export function loadPluginClientModule(
-  pluginId: string, loadedAt: number, load: (url: string) => Promise<Bundle> = (url) => import(/* @vite-ignore */ url),
+  pluginId: string, loadedAt: number, load?: (url: string) => Promise<Bundle>,
 ): Promise<PluginClientModule | null> {
   const key = `${pluginId}@${loadedAt}`;
   const cached = moduleCache.get(key);
@@ -77,9 +41,12 @@ export function loadPluginClientModule(
   for (const k of moduleCache.keys()) if (k.startsWith(`${pluginId}@`)) moduleCache.delete(k);
   const entry: ClientEntry = {};
   moduleCache.set(key, entry);
-  entry.promise = Promise.resolve().then(() => {
+  entry.promise = Promise.resolve().then(async () => {
     if (moduleCache.get(key) !== entry) return null;
-    return load(`${getApiBase()}/api/core/plugins/${encodeURIComponent(pluginId)}/client.mjs?v=${loadedAt}`);
+    if (!load) await installPluginHostGlobals();
+    if (moduleCache.get(key) !== entry) return null;
+    const importClient = load ?? ((url: string) => import(/* @vite-ignore */ url) as Promise<Bundle>);
+    return importClient(`${getApiBase()}/api/core/plugins/${encodeURIComponent(pluginId)}/client.mjs?v=${loadedAt}`);
   }).then((bundle) => {
     if (moduleCache.get(key) !== entry) return null;
     if (bundle?.default?.retired) { moduleCache.delete(key); return null; }
@@ -173,7 +140,7 @@ export class PluginErrorBoundary extends React.Component<BoundaryProps, Boundary
       );
     }
     return (
-      <ui.Card elevated className="p-6 max-w-xl mx-auto mt-10">
+      <Card elevated className="p-6 max-w-xl mx-auto mt-10">
         <div className="text-[15px] font-semibold mb-1.5">插件界面异常</div>
         <p className="text-xs mb-3" style={{ color: 'var(--stelaxis-text-secondary)' }}>
           插件 <code className="font-mono">{this.props.pluginId}</code> 渲染失败，其余功能正常。
@@ -181,8 +148,8 @@ export class PluginErrorBoundary extends React.Component<BoundaryProps, Boundary
         <pre style={{ background: 'var(--stelaxis-surface)', border: '1px solid var(--stelaxis-border)' }} className="text-xs p-3 rounded-xl overflow-x-auto mb-4">
           {err.message}
         </pre>
-        <ui.Button variant="primary" onClick={retry}>重新加载</ui.Button>
-      </ui.Card>
+        <Button variant="primary" onClick={retry}>重新加载</Button>
+      </Card>
     );
   }
 }

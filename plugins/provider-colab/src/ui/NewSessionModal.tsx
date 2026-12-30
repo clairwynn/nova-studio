@@ -1,3 +1,5 @@
+import { allowedFallbacks } from '../allocationPolicy.js';
+import { SESSION_NAME_RE } from '../validators.js';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Play } from 'lucide-react';
 import type { GpuTier, PluginClientHost } from '@stelaxis/plugin-sdk';
@@ -23,6 +25,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
 }) => {
   const [sessionName, setSessionName] = useState('');
   const [hardware, setHardware] = useState<GpuTier>(defaults.accelerator);
+  const [fallbackTiers, setFallbackTiers] = useState<GpuTier[]>([]);
+  const [idleTimeoutMin, setIdleTimeoutMin] = useState(defaults.idleTimeoutSec ? String(defaults.idleTimeoutSec / 60) : '');
+  const [inlineError, setInlineError] = useState('');
   const [highMem, setHighMem] = useState(defaults.highMem);
   const [autoSwitchAccount, setAutoSwitchAccount] = useState(false);
   const [minVramGb, setMinVramGb] = useState(Math.round(defaults.minVramMib / 1024));
@@ -38,6 +43,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     wasOpenRef.current = open;
     if (!justOpened) return;
     setSessionName('');
+    setFallbackTiers([]);
+    setIdleTimeoutMin(defaults.idleTimeoutSec ? String(defaults.idleTimeoutSec / 60) : '');
+    setInlineError('');
     setHardware(defaults.accelerator);
     setHighMem(defaults.highMem);
     setAutoSwitchAccount(false);
@@ -72,7 +80,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const runtimeVal = runtimeTrim ? Number(runtimeTrim) : null;
   const runtimeErr = runtimeVal !== null && (!Number.isFinite(runtimeVal) || runtimeVal < 5 || runtimeVal > 1440) ? '需在 5–1440 分钟之间' : null;
 
-  const spendTrim = maxSpendCu.trim();
+  const spendTrim = hardware === 'G4' ? '' : maxSpendCu.trim();
   const spendVal = spendTrim ? Number(spendTrim) : null;
   const spendErr = spendVal !== null && (!Number.isFinite(spendVal) || spendVal < 0.1 || spendVal > 10_000) ? '需在 0.1–10000 之间' : null;
 
@@ -82,10 +90,18 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const delayVal = Number(retryDelaySec.trim());
   const delayErr = !Number.isFinite(delayVal) || delayVal < 5 || delayVal > 300 ? '需在 5–300 秒之间' : null;
 
-  const formInvalid = Boolean(runtimeErr || spendErr || attemptsErr || delayErr);
+  const idleVal = idleTimeoutMin.trim() ? Number(idleTimeoutMin) : null;
+  const idleErr = idleVal !== null && (!Number.isFinite(idleVal) || idleVal < 5 || idleVal > 720) ? '需在 5–720 分钟之间' : null;
+  const nameErr = sessionName.trim() && !SESSION_NAME_RE.test(sessionName.trim()) ? '名称需以字母或数字开头，仅可用字母、数字、点、下划线和连字符' : null;
+  const eligibleFallbacks = HARDWARE_CHOICES.filter(({ value }) => allowedFallbacks(
+    { hardware, fallbackTiers: [value], highMem: hwMeta.supportsHighMem && highMem }, presetToMib(minVramGb),
+  ).length > 0);
+  const selectedFallbacks = allowedFallbacks({ hardware, fallbackTiers, highMem: hwMeta.supportsHighMem && highMem }, presetToMib(minVramGb));
+  const formInvalid = Boolean(runtimeErr || spendErr || attemptsErr || delayErr || nameErr || (hardware !== 'G4' && idleErr));
 
   const handleSubmit = async () => {
     if (busy || formInvalid) return;
+    setInlineError('');
     setBusy(true);
     try {
       await host.fetchJson(`/api/plugins/${pluginId}/sessions/start`, {
@@ -96,7 +112,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
           highMem: hwMeta.supportsHighMem ? highMem : false,
           minVramMib: isGpuTier ? presetToMib(minVramGb) : 0,
           maxRuntimeSec: runtimeVal !== null ? Math.round(runtimeVal * 60) : null,
-          maxSpendCu: spendVal,
+          maxSpendCu: hardware === 'G4' ? defaults.maxSpendCu : spendVal,
+          idleTimeoutSec: hardware !== 'G4' && idleVal !== null ? Math.round(idleVal * 60) : null,
+          fallbackTiers: selectedFallbacks,
           maxAttempts: attemptsVal,
           retryIntervalSec: Math.round(delayVal),
           autoSwitchAccount,
@@ -106,7 +124,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
       onStarted();
       onClose();
     } catch (err) {
-      host.toast('error', '开卡失败', err instanceof Error ? err.message : String(err));
+      setInlineError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -124,7 +142,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
               </span>
               <span className="tabular-nums text-[11px]" style={{ color: 'var(--stelaxis-text-muted)' }}>{hwMeta.rate}</span>
             </div>
-            <Select value={hardware} onChange={(e) => setHardware(e.target.value as GpuTier)}>
+            <Select value={hardware} onChange={(e) => { setHardware(e.target.value as GpuTier); setFallbackTiers([]); }}>
               {HARDWARE_CHOICES.map((h) => (
                 <option key={h.value} value={h.value}>{h.value} · {h.rate}</option>
               ))}
@@ -136,7 +154,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
               <span>会话名称</span>
               <InfoTooltip content="留空自动生成唯一名称" />
             </div>
-            <Input value={sessionName} onChange={(e) => setSessionName(e.target.value)} placeholder="stelaxis-l4-dev" className="font-mono" />
+            <Input aria-invalid={Boolean(nameErr)} value={sessionName} onChange={(e) => setSessionName(e.target.value)} placeholder="stelaxis-l4-dev" className="font-mono" />
+            {nameErr && <p role="alert" className="text-xs">{nameErr}</p>}
           </div>
 
           <div className="flex items-end gap-4 pb-1.5 flex-wrap">
@@ -146,7 +165,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
             </span>
             <span className="inline-flex items-center gap-1.5">
               <Switch checked={autoSwitchAccount} onChange={setAutoSwitchAccount} label="自动切号" />
-              <InfoTooltip content="余额不足或 412 且无活跃隧道时自动切换健康账号重试" />
+              <InfoTooltip content="开启后，在预检未通过、容量不足 (503)、账号限额 (412)、频率限制 (429)、额度不足或凭据失效 (401/403) 时冷却当前账号并轮换到下一健康账号；G4 与待核对异常 (exit 78) 不会切号。" />
             </span>
           </div>
 
@@ -156,17 +175,38 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                 <span>最小显存</span>
                 <InfoTooltip content="猎卡模式：如 A100 选 70G 专挑 80G 显卡" />
               </div>
-              <SegmentedControl value={String(minVramGb)} onChange={(v) => setMinVramGb(Number(v))} options={vramOptions} />
+              <SegmentedControl value={String(minVramGb)} onChange={(v) => { setMinVramGb(Number(v)); setFallbackTiers([]); }} options={vramOptions} />
             </div>
           ) : null}
 
+          {eligibleFallbacks.length > 0 && attemptsVal > 1 && (
+            <fieldset className="space-y-2 sm:col-span-2">
+              <legend className="text-xs font-medium">容量不足时的备选档位</legend>
+              <p className="text-xs">按勾选顺序尝试，每次只降档。{selectedFallbacks.length > 0 && [hardware, ...selectedFallbacks].join(' → ')}</p>
+              <div className="flex flex-wrap gap-3">
+                {eligibleFallbacks.map(({ value }) => (
+                  <label key={value} className="flex items-center gap-1 text-xs">
+                    <input type="checkbox" checked={selectedFallbacks.includes(value)}
+                      onChange={(event) => setFallbackTiers(event.target.checked ? [...selectedFallbacks, value] : selectedFallbacks.filter((tier) => tier !== value))} />
+                    {value}
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+          )}
           {hardware === 'G4' ? <p className="text-xs">G4 不自动停卡，达到上限时仅提醒。连接期间持续计费。</p> :
           <ModalNumField label="自动停卡" unit="分钟" tip="留空不限时，VM 看门狗独立生效" error={runtimeErr}>
             <Input type="number" min={5} className="tabular-nums" value={maxRuntimeMin} onChange={(e) => setMaxRuntimeMin(e.target.value)} placeholder="120" />
           </ModalNumField>}
 
+          {hardware !== 'G4' && isGpuTier && (
+            <ModalNumField label="空闲自停" unit="分钟" tip="留空关闭 GPU 空闲自停" error={idleErr}>
+              <Input type="number" min={5} max={720} value={idleTimeoutMin} onChange={(event) => setIdleTimeoutMin(event.target.value)} />
+            </ModalNumField>
+          )}
+
           <ModalNumField label="CU 上限" unit="CU" tip="单次估算消费上限，留空不限" error={spendErr}>
-            <Input type="number" step="0.5" className="tabular-nums" value={maxSpendCu} onChange={(e) => setMaxSpendCu(e.target.value)} placeholder="不限" />
+            <Input type="number" step="0.5" disabled={hardware === 'G4'} className="tabular-nums" value={maxSpendCu} onChange={(e) => setMaxSpendCu(e.target.value)} placeholder="不限" />
           </ModalNumField>
 
           <ModalNumField label="尝试次数" unit="次" tip="最大抢卡或猎卡次数（1–20）" error={attemptsErr}>
@@ -178,6 +218,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
           </ModalNumField>
         </div>
 
+        {inlineError && <p role="alert" className="text-xs" style={{ color: 'var(--stelaxis-red)' }}>{inlineError}</p>}
         <div className="flex justify-end gap-2 pt-1">
           <Button variant="secondary" disabled={busy} onClick={onClose}>取消</Button>
           <Button variant="primary" disabled={busy || formInvalid} onClick={() => void handleSubmit()}>

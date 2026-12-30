@@ -25,10 +25,12 @@ export function EnvPreview({form}:{form:Form}) {
     </pre>}
   </div>;
 }
-const secret=/(?:token|password|api_?key|secret|access_?key|private_?key|auth|cookie|credential)/i;
+const secret=/(?:^|[_-])(?:api[_-]?key|access[_-]?key|private[_-]?key|password|passwd|passphrase|token|secret|cookie|credentials?|authorization|bearer)$/iu;
 export function EnvEditor({form}:{form:Form}){
   const vars=obj(get(form.sheet.config,'scriptMode.env'));
   const [key,type]=useState('');
+  const [shown,show]=useState<string[]>([]);
+  const [expanded,expand]=useState(false);
   const [error,report]=useState('');
   const add=()=>{
     const name=key.trim();
@@ -40,23 +42,28 @@ export function EnvEditor({form}:{form:Form}){
   };
   return <Group title="环境变量">
     {Object.entries(vars).map(([name,v])=>{
-      const guarded=secret.test(name);
-      return <div className="grid grid-cols-[minmax(90px,1fr)_2fr_auto] gap-2 items-center" key={name}>
+      const guarded=secret.test(name.replace(/([a-z0-9])([A-Z])/g,'$1_$2'));
+      return <div className="grid grid-cols-[minmax(90px,1fr)_2fr_auto_auto] gap-2 items-center" key={name}>
         <code className="truncate text-xs" title={name}>{name}</code>
-        <Input type={guarded?'password':'text'} autoComplete="off" aria-label={name} disabled={form.disabled}
+        <Input type={guarded&&!shown.includes(name)?'password':'text'} autoComplete="off" aria-label={name} disabled={form.disabled}
           placeholder={guarded?'$变量名':'变量值'} value={value(v)}
           onChange={e=>form.set('scriptMode.env',{...vars,[name]:e.target.value})}/>
+        <div>{guarded&&<Button size="sm" variant="ghost" aria-label={(shown.includes(name)?'隐藏 ':'显示 ')+name}
+          onClick={()=>show(prev=>prev.includes(name)?prev.filter(k=>k!==name):[...prev,name])}>
+          {shown.includes(name)?'隐藏':'显示'}</Button>}</div>
         <Button size="sm" variant="ghost" disabled={form.disabled} aria-label={'移除变量 '+name} onClick={()=>{
-          const next={...vars};delete next[name];form.set('scriptMode.env',next);
+          const next={...vars};delete next[name];show(prev=>prev.filter(k=>k!==name));form.set('scriptMode.env',next);
         }}><X size={14}/></Button>
       </div>;
     })}
     <div className="flex items-center gap-2">
-      <Input placeholder="变量名" aria-label="新增变量名" value={key} disabled={form.disabled} onChange={e=>type(e.target.value)}/>
+      <Input placeholder="变量名" aria-label="新增变量名" value={key} disabled={form.disabled} onChange={e=>type(e.target.value)} onKeyDown={e=>{
+        if(e.key==='Enter'&&!e.nativeEvent.isComposing&&key.trim()&&!form.disabled)add();}}/>
       <Button disabled={!key.trim()||form.disabled} onClick={add}><Plus size={15}/>添加变量</Button>
     </div>
     {error&&<p role="alert" style={red}>{error}</p>}
     <p className="text-xs" style={quiet}>敏感项只填写目标会话已有的变量引用，例如 $ACCESS_TOKEN。</p>
-    <details><summary className="cursor-pointer">查看脱敏值</summary><EnvPreview form={form}/></details>
+    <details onToggle={e=>expand(e.currentTarget.open)}><summary className="cursor-pointer">查看脱敏值</summary>
+      {expanded&&<EnvPreview form={form}/>}</details>
   </Group>;
 }

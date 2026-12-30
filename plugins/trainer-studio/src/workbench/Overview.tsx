@@ -1,12 +1,13 @@
-import React,{useState} from 'react';
+import React,{useEffect,useState} from 'react';
 import type { RunRecord } from '@stelaxis/plugin-sdk';
 import { Button, Card, StatusDot, Tabs } from '@stelaxis/ui';
 import { border, quiet, red } from './Controls.js';
+import { trainingHistory } from '../trainingCurve.js';
 import { Curve } from './Metrics.js';
 import { localImages, Samples } from './Samples.js';
 import { Delivered } from './Delivered.js';
 import { statuses } from './useRecords.js';
-import { failure, post, readOnly, studio, type Host } from './state.js';
+import { failure, obj, post, readOnly, studio, type Host } from './state.js';
 
 export function duration(ms:number) {
   const s=Math.max(0,Math.floor(ms/1000));
@@ -14,6 +15,13 @@ export function duration(ms:number) {
 }
 const fmt=(n?:number)=>typeof n==='number'?String(Number(n.toPrecision(5))):'未知';
 function Ring({run}:{run:RunRecord}){
+  const [now,tick]=useState(Date.now);
+  useEffect(()=>{
+    if(run.status!=='running')return;
+    tick(Date.now());
+    const timer=setInterval(()=>tick(Date.now()),1000);
+    return ()=>clearInterval(timer);
+  },[run.status]);
   const {step,totalSteps,telemetry,loss,spentCu,estimatedRunCu}=run.metrics;
   const known=typeof step==='number'&&typeof totalSteps==='number'&&totalSteps>0;
   const ratio=known?Math.min(1,Math.max(0,step/totalSteps)):0;
@@ -36,18 +44,18 @@ function Ring({run}:{run:RunRecord}){
       </div>
     </div>
     <dl className="w-full max-w-60 text-xs space-y-2">
-      {[['Loss',fmt(loss)],['剩余时间',eta],['已用时间',duration((run.finishedAt??run.updatedAt)-run.startedAt)],
+      {[['Loss',fmt(loss)],['剩余时间',eta],['已用时间',duration((run.finishedAt??(run.status==='running'?Math.max(run.updatedAt,now):run.updatedAt))-run.startedAt)],
         [spentCu===undefined?'估算用量':'实际用量',cost===undefined?'未知':fmt(cost)+' CU']].map(([label,v])=>
         <div key={label} className="flex justify-between gap-2"><dt style={quiet}>{label}</dt><dd className="font-medium">{v}</dd></div>)}
     </dl>
   </div>;
 }
 interface Props {
-  host:Host;run:RunRecord;logs:()=>void;replay:()=>void;back:()=>void;resume:()=>void;
+  host:Host;run:RunRecord;logs:()=>void;replay:()=>void;back:()=>void;resume:()=>void;comfy?:string;
 }
-export function Overview({host,run,logs,replay,back,resume}:Props){
+export function Overview({host,run,logs,replay,back,resume,comfy}:Props){
   const images=localImages(run,host);
-  const history=run.metrics.lossHistory??[];
+  const history=trainingHistory(run.metrics);
   const [display,select]=useState('auto');
   const completed=run.status==='completed';
   const shown=display==='auto'?images.length&&!completed?'image':'loss':display;
@@ -63,6 +71,7 @@ export function Overview({host,run,logs,replay,back,resume}:Props){
     return p?[{item,loss:p.validationLoss??p.loss}]:[];
   }).sort((a,b)=>a.loss-b.loss);
   const best=rated[0]?.item;
+  const stopped=run.status==='stopped';
   return <div className="space-y-4">
     <Card className="p-5 lg:p-7">
       <div className="grid gap-6 items-center grid-cols-1 md:grid-cols-[232px_minmax(0,1fr)]">
@@ -75,24 +84,33 @@ export function Overview({host,run,logs,replay,back,resume}:Props){
         </div>
       </div>
       {run.metrics.message&&<p className="text-xs mt-5 border-t pt-4 break-words" style={{...border,...quiet}}>{run.metrics.message}</p>}
-      {run.status==='awaiting_auth'&&!legacy&&<div className="flex gap-2 mt-3">
+      {run.status==='awaiting_auth'&&!legacy&&<div className="flex items-center flex-wrap gap-2 mt-3">
+        {run.metrics.authAccountEmail&&<span className="text-xs" style={quiet}>{run.metrics.authAccountEmail}</span>}
         {run.metrics.authUrl&&/^https:\/\/(accounts|drive)\.google\.com\//.test(run.metrics.authUrl)&&
           <Button onClick={()=>void host.openExternal(run.metrics.authUrl!)}>打开授权页</Button>}
         <Button onClick={()=>void confirm()}>已完成授权</Button>
       </div>}
     </Card>
     {run.status==='failed'&&!legacy&&<Card className="p-5 space-y-3">
-      <div style={red} className="font-semibold">{diag?.code||run.metrics.failureKind||'训练失败'}</div>
+      <div style={red} className="font-semibold">{diag?.code??(statuses[run.status]??'训练失败')}</div>
       {diag?.fact&&<p>{diag.fact}</p>}
       <StatusDot tone={verified?'active':'idle'} label={verified?'第 '+verified.step+' 步断点已同步':'没有可核实的本机断点'}/>
       <div className="flex flex-wrap gap-2"><Button onClick={logs}>查看日志</Button><Button onClick={back}>回到参数页</Button>
         {verified&&<Button variant="primary" onClick={resume}>从断点续训</Button>}</div>
     </Card>}
-    {completed&&images.length>0&&<Card className="p-5 space-y-3">
+    {stopped&&!legacy&&verified&&<Card className="p-5 flex justify-between gap-4 items-center">
+      <span>{verified.state?'第 '+verified.step+' 步完整断点已同步':'第 '+verified.step+' 步已验证权重已同步'}</span>
+      <Button variant="primary" onClick={resume}>从断点续训</Button>
+    </Card>}
+    {run.status==='paused'&&<Card className="p-5 space-y-1"><strong>暂停断点</strong>
+      <p className="text-xs" style={quiet}>{verified?.state?'第 '+verified.step+' 步完整状态已同步 · 清单 '+verified.state.manifestSha256.slice(0,12):'等待完整状态同步'}</p>
+      <p className="text-xs" style={quiet}>{run.session?.status==='running'?'原会话仍运行 · '+(run.session.gpuName||run.session.hardware)+' ('+run.session.name+')':'会话已结束，恢复时需要选择显卡'}</p>
+    </Card>}
+    {completed&&shown!=='image'&&images.length>0&&<Card className="p-5 space-y-3">
       <h3 className="font-medium">{best?'最低 Loss 对应的采样':'最近采样'}</h3>
       <Samples host={host} run={best?{...run,metrics:{...run.metrics,samples:[best]}}:run} latest/>
     </Card>}
-    {(legacy||completed||run.status==='stopped'||run.status==='failed'&&run.metrics.localOutputPath)&&
-      <Delivered host={host} run={run} replay={replay}/>}
+    {(legacy||completed||run.status==='stopped'||run.status==='failed'&&Boolean(run.metrics.localOutputPath||run.config.localOutputDir||obj(run.metrics).deliveryState))&&
+      <Delivered host={host} run={run} replay={replay} comfy={comfy}/>}
   </div>;
 }

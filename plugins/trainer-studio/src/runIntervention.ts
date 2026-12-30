@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import type { PluginContext, PluginHttpRequest, PluginHttpResponse, RunRecord } from '@stelaxis/plugin-sdk';
 import { resolveEngineProfile } from './datasetHealth.js';
 import { CONTROL_CHAR_RE } from './fieldGuards.js';
@@ -16,7 +17,10 @@ const GRACEFUL_TIMEOUT_MSG = '优雅早停等待超时被迫终止，无法确�
 const GRACEFUL_SENT_MSG = '已发送优雅早停指令，正在等待训练进程落盘当前步权重...';
 const GRACEFUL_EXITED_MSG = '已发送优雅早停指令且远端进程已退出，正在回传并核验当前步权重...';
 
-const isPlainRecord = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const SampleNowBodySchema = z.object({
+  prompt: z.string().refine((v) => !CONTROL_CHAR_RE.test(v), '采样提示词包含非法控制字符').refine((v) => v.length <= MAX_SAMPLE_PROMPT_LEN, `采样提示词过长（上限 ${MAX_SAMPLE_PROMPT_LEN} 字符）`).nullish(),
+}).passthrough().nullish();
+const CancelBodySchema = z.object({ runId: z.unknown().optional(), stopSession: z.unknown().optional() }).passthrough().nullish();
 const isTerminalStatus = (s: string): boolean => s === 'completed' || s === 'stopped' || s === 'failed';
 const fail = (status: number, error: string): PluginHttpResponse => ({ status, body: { ok: false, error } });
 
@@ -42,11 +46,7 @@ async function execWithHardTimeout<T>(work: Promise<T>, timeoutMs: number): Prom
 }
 
 export type CancelTrainInternalResult =
-  | {
-      ok: true; status: 200; runId: string;
-      stopSessionRequested: boolean; sessionProtected: boolean;
-      protectedReason?: 'protected_gpu' | 'reused_session';
-    }
+  | { ok: true; status: 200; runId: string; stopSessionRequested: boolean; sessionProtected: boolean; protectedReason?: 'protected_gpu' | 'reused_session'; }
   | { ok: false; status: number; error: string };
 
 export function createCancelTrainingInternal(
@@ -203,13 +203,13 @@ export function registerInterventionRoutes(
     handler: async (req) => {
       const runId = (req.params.id ?? '').trim();
       if (!runId) return fail(400, '缺少任务 ID');
-      if (req.body !== undefined && req.body !== null && !isPlainRecord(req.body)) return fail(400, '请求体必须为 JSON 对象');
-      const rawPrompt = isPlainRecord(req.body) ? req.body.prompt : undefined;
-      if (rawPrompt !== undefined && rawPrompt !== null) {
-        if (typeof rawPrompt !== 'string') return fail(400, '采样提示词 prompt 必须为字符串');
-        if (CONTROL_CHAR_RE.test(rawPrompt)) return fail(400, '采样提示词包含非法控制字符');
-        if (rawPrompt.length > MAX_SAMPLE_PROMPT_LEN) return fail(400, `采样提示词过长（上限 ${MAX_SAMPLE_PROMPT_LEN} 字符）`);
+      const parsedBody = SampleNowBodySchema.safeParse(req.body);
+      if (!parsedBody.success) {
+        const issue = parsedBody.error.issues[0];
+        if (issue?.path[0] === 'prompt') return fail(400, issue.code === 'invalid_type' ? '采样提示词 prompt 必须为字符串' : issue.message);
+        return fail(400, '请求体必须为 JSON 对象');
       }
+      const rawPrompt = parsedBody.data?.prompt;
 
       const run = ctx.runs.getRun(runId);
       if (!run || run.pluginId !== ctx.pluginId) return fail(404, '找不到指定的训练任务');
@@ -276,7 +276,9 @@ export function registerInterventionRoutes(
   });
 
   const handleCancel = (req: PluginHttpRequest): PluginHttpResponse => {
-    const body = isPlainRecord(req.body) ? req.body : {};
+    const parsedBody = CancelBodySchema.safeParse(req.body);
+    if (!parsedBody.success) return fail(400, '请求体必须为 JSON 对象');
+    const body = parsedBody.data ?? {};
     const runId = (req.params.id ?? (typeof body.runId === 'string' ? body.runId : '')).trim();
     const res = cancelFn(runId, { stopSession: Boolean(body.stopSession) });
     if (!res.ok) return fail(res.status, res.error);

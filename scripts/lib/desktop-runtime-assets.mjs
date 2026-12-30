@@ -21,6 +21,7 @@ const PYTHON = Object.freeze([
   'stelaxis_account_helper.py', 'stelaxis_bound_alloc.py', 'stelaxis_drive_mount.py',
   'stelaxis_account_vault.py', 'stelaxis_account_ops.py', 'stelaxis_account_cloud.py',
   'stelaxis_proxy_guard.py', 'stelaxis_watchdog.py', 'stelaxis_wsl_proxy_bridge.py', 'patch_colab_cli.py',
+  'colab_patch_templates.py',
 ]);
 export const NODE_RELEASE = Object.freeze({
   version: '24.21.0',

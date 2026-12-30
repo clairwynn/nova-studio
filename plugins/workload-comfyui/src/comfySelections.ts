@@ -63,14 +63,14 @@ export function readDeliveryChoices(run: RunRecord, outputRoot: string): { relPa
   });
 }
 
-function existingOwnedFile(root: string, filename: string): string {
-  const real = fs.realpathSync(filename);
-  const stat = fs.lstatSync(filename);
+async function existingOwnedFile(root: string, filename: string): Promise<string> {
+  const real = await fs.promises.realpath(filename);
+  const stat = await fs.promises.lstat(filename);
   if (stat.isSymbolicLink() || !stat.isFile() || !within(root, real)) throw new Error('权重文件不可安全读取');
   return real;
 }
 
-function resolveDelivery(ctx: PluginContext, outputRoot: string, selection: DeliverySelection): VerifiedDelivery {
+async function resolveDelivery(ctx: PluginContext, outputRoot: string, selection: DeliverySelection): Promise<VerifiedDelivery> {
   if (!getTrainerWorkload(ctx)) throw new Error('训练插件未启用，请清除原交付选择');
   const run = ctx.runs.getRun(selection.runId);
   const state = run && deliveryState(run);
@@ -82,15 +82,15 @@ function resolveDelivery(ctx: PluginContext, outputRoot: string, selection: Deli
     : choices.find((item) => item.primary) ?? (choices.length === 1 ? choices[0] : undefined);
   if (!selected) throw new Error('未找到指定的交付权重，请返回训练重新选择');
   try {
-    const root = fs.realpathSync(outputRoot);
-    const out = fs.realpathSync(run.metrics.localOutputPath);
-    if (!within(root, out) || fs.lstatSync(run.metrics.localOutputPath).isSymbolicLink()) throw new Error();
+    const root = await fs.promises.realpath(outputRoot);
+    const out = await fs.promises.realpath(run.metrics.localOutputPath);
+    if (!within(root, out) || (await fs.promises.lstat(run.metrics.localOutputPath)).isSymbolicLink()) throw new Error();
     const lexical = path.resolve(root, ...selected.relPath.split('/'));
     if (!within(out, lexical)) throw new Error();
-    const localPath = existingOwnedFile(out, lexical);
-    const manifestPath = existingOwnedFile(out, path.join(out, 'run_manifest.json'));
-    if (fs.statSync(manifestPath).size > 16 * 1024 * 1024) throw new Error();
-    const manifestBytes = fs.readFileSync(manifestPath);
+    const localPath = await existingOwnedFile(out, lexical);
+    const manifestPath = await existingOwnedFile(out, path.join(out, 'run_manifest.json'));
+    if ((await fs.promises.stat(manifestPath)).size > 16 * 1024 * 1024) throw new Error();
+    const manifestBytes = await fs.promises.readFile(manifestPath);
     if (sha256(manifestBytes) !== state.manifestSha256.toLowerCase()) throw new Error();
     const manifest = JSON.parse(manifestBytes.toString('utf8')) as unknown;
     if (!isRecord(manifest) || (manifest.schemaVersion !== 2 &&
@@ -125,9 +125,9 @@ async function verifyBytes(filename: string, delivery: VerifiedDelivery, signal?
 }
 
 export async function prepareDeliveredLora(ctx: PluginContext, outputRoot: string, selection: DeliverySelection, signal?: AbortSignal): Promise<PreparedDelivery> {
-  const delivery = resolveDelivery(ctx, outputRoot, selection);
-  const temp = fs.realpathSync(os.tmpdir());
-  const scratch = fs.mkdtempSync(path.join(temp, 'stelaxis-comfy-handoff-'));
+  const delivery = await resolveDelivery(ctx, outputRoot, selection);
+  const temp = await fs.promises.realpath(os.tmpdir());
+  const scratch = await fs.promises.mkdtemp(path.join(temp, 'stelaxis-comfy-handoff-'));
   const dispose = () => {
     if (path.dirname(scratch) === temp && path.basename(scratch).startsWith('stelaxis-comfy-handoff-')) {
       try { fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 2 }); } catch { /* owned cache cleanup */ }
@@ -251,7 +251,7 @@ export async function previewComfyLinkedSelection(ctx: PluginContext, output: st
   if (!parsed.ok) return parsed;
   const { deliverySelection, storageFavorite, storageFavoriteIdentity } = parsed.selection;
   try {
-    const delivery = deliverySelection ? resolveDelivery(ctx, output, deliverySelection) : undefined;
+    const delivery = deliverySelection ? await resolveDelivery(ctx, output, deliverySelection) : undefined;
     if (delivery) await verifyBytes(delivery.localPath, delivery, signal);
     const storage = storageFavorite ? await resolveComfyFavorite(ctx, storageFavorite, storageFavoriteIdentity) : undefined;
     if (delivery && !getTrainerWorkload(ctx)) throw new Error('训练插件已停用，请清除原交付选择');

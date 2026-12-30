@@ -996,7 +996,8 @@ describe('SchemaForm secret wrapper stability & focus preservation (0019 Defect 
     expect(h.findLabelText(tree, 'timeout')).toBe('超时时间');
     const timeoutBase = h.inspectField(tree, 'timeout');
     expect(timeoutBase.slotType).toBe('div');
-    expect(timeoutBase.inputProps.type).toBe('number');
+    expect(timeoutBase.inputProps.type).toBe('text');
+    expect(timeoutBase.inputProps.inputMode).toBe('decimal');
     expect(String(timeoutBase.inputProps.className ?? '')).toContain('tabular-nums');
     expect(timeoutBase.renderedSiblingFibers).toHaveLength(1);
     expect(timeoutBase.renderedSiblingFibers[0]!.type).toBe('span');
@@ -1005,7 +1006,8 @@ describe('SchemaForm secret wrapper stability & focus preservation (0019 Defect 
 
     // Number without unit: clean single-row Input with no unit badge or clear button.
     const retriesBase = h.inspectField(tree, 'retries');
-    expect(retriesBase.inputProps.type).toBe('number');
+    expect(retriesBase.inputProps.type).toBe('text');
+    expect(retriesBase.inputProps.inputMode).toBe('decimal');
     expect(String(retriesBase.inputProps.className ?? '')).toContain('tabular-nums');
     if (retriesBase.slotType === 'div') {
       expect(retriesBase.slotWrapperClassName).toContain('flex');

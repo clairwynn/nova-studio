@@ -95,20 +95,46 @@ export function parseWeightStep(filePath: string): number | undefined {
 
 const corruptZip = (): PytorchZipInspection => ({ status: 'corrupt', reason: CORRUPT_ARCHIVE_REASON });
 
-function inspectPytorchZip(fullPath: string): PytorchZipInspection {
-  let fd = -1;
+async function readAt(fh: fs.promises.FileHandle, buf: Buffer, pos: number): Promise<number> {
+  let total = 0;
+  while (total < buf.length) {
+    const { bytesRead } = await fh.read(buf, total, buf.length - total, pos + total);
+    if (bytesRead <= 0) break;
+    total += bytesRead;
+  }
+  return total;
+}
+
+function inflateRawBounded(comp: Buffer, maxBytes: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const inflater = zlib.createInflateRaw({ maxOutputLength: maxBytes }), chunks: Buffer[] = [];
+    let [total, settled] = [0, false];
+    const done = (err: Error | null): void => {
+      if (settled) return;
+      settled = true;
+      if (err) { inflater.destroy(); reject(err); } else resolve(Buffer.concat(chunks, total));
+    };
+    inflater.on('data', (chunk: Buffer) => { total += chunk.length; if (total > maxBytes) { done(new Error('zip_entry_too_large')); return; } chunks.push(chunk); });
+    inflater.on('error', (err) => done(err instanceof Error ? err : new Error(String(err))));
+    inflater.on('end', () => done(null));
+    inflater.end(comp);
+  });
+}
+
+async function inspectPytorchZip(fullPath: string): Promise<PytorchZipInspection> {
+  let fh: fs.promises.FileHandle | undefined;
   try {
-    const lst = fs.lstatSync(fullPath);
+    const lst = await fs.promises.lstat(fullPath);
     if (lst.isSymbolicLink() || !lst.isFile() || lst.size < 4) return { status: 'not_zip' };
-    fd = fs.openSync(fullPath, 'r');
-    const st = fs.fstatSync(fd);
+    fh = await fs.promises.open(fullPath, 'r');
+    const st = await fh.stat();
     if (!st.isFile() || st.size < 4) return { status: 'not_zip' };
     const magic = Buffer.allocUnsafe(4);
-    if (fs.readSync(fd, magic, 0, 4, 0) < 4 || magic.readUInt32LE(0) !== 0x04034b50) return { status: 'not_zip' };
+    if (await readAt(fh, magic, 0) < 4 || magic.readUInt32LE(0) !== 0x04034b50) return { status: 'not_zip' };
     if (st.size < 22) return corruptZip();
     const tailLen = Math.min(st.size, 65_557);
     const [tailStart, tail] = [st.size - tailLen, Buffer.allocUnsafe(tailLen)];
-    if (fs.readSync(fd, tail, 0, tailLen, tailStart) < 22) return corruptZip();
+    if (await readAt(fh, tail, tailStart) < 22) return corruptZip();
     let eocd = -1;
     for (let i = tailLen - 22; i >= 0; i -= 1) {
       if (tail.readUInt32LE(i) === 0x06054b50 && i + 22 + tail.readUInt16LE(i + 20) === tailLen) { eocd = i; break; }
@@ -121,10 +147,10 @@ function inspectPytorchZip(fullPath: string): PytorchZipInspection {
     if (cdSize < 46 || totalEntries === 0 || cdOffset + cdSize > eocdOff) return corruptZip();
     if (cdSize > MAX_ZIP_CD_BYTES) {
       const probe = Buffer.allocUnsafe(4);
-      return fs.readSync(fd, probe, 0, 4, cdOffset) === 4 && probe.readUInt32LE(0) === 0x02014b50 ? { status: 'ok' } : corruptZip();
+      return await readAt(fh, probe, cdOffset) === 4 && probe.readUInt32LE(0) === 0x02014b50 ? { status: 'ok' } : corruptZip();
     }
     const cd = Buffer.allocUnsafe(cdSize);
-    if (fs.readSync(fd, cd, 0, cdSize, cdOffset) < cdSize) return corruptZip();
+    if (await readAt(fh, cd, cdOffset) < cdSize) return corruptZip();
 
     let [off, entries, inspectedPkl, sawModel, sawOptimizer] = [0, 0, 0, false, false];
     while (off < cdSize && entries < MAX_ZIP_ENTRIES) {
@@ -138,17 +164,17 @@ function inspectPytorchZip(fullPath: string): PytorchZipInspection {
       off = nextOff;
       const z64 = compSize === 0xffffffff || uncompSize === 0xffffffff || localOff === 0xffffffff;
       if (!z64 && (localOff + 30 > eocdOff || localOff + 30 + compSize > eocdOff)) return corruptZip();
-      if (entries === 1 && !z64) { const lfh0 = Buffer.allocUnsafe(4); if (fs.readSync(fd, lfh0, 0, 4, localOff) < 4 || lfh0.readUInt32LE(0) !== 0x04034b50) return corruptZip(); }
+      if (entries === 1 && !z64) { const lfh0 = Buffer.allocUnsafe(4); if (await readAt(fh, lfh0, localOff) < 4 || lfh0.readUInt32LE(0) !== 0x04034b50) return corruptZip(); }
       if (sawModel || !entryName.endsWith('.pkl') || inspectedPkl >= 4 || (method !== 0 && method !== 8) || z64) continue;
       if (compSize === 0 || compSize > MAX_PKL_COMP_BYTES || uncompSize > MAX_PKL_RAW_BYTES) continue;
       const lfh = Buffer.allocUnsafe(30);
-      if (fs.readSync(fd, lfh, 0, 30, localOff) < 30 || lfh.readUInt32LE(0) !== 0x04034b50) return corruptZip();
+      if (await readAt(fh, lfh, localOff) < 30 || lfh.readUInt32LE(0) !== 0x04034b50) return corruptZip();
       const dataStart = localOff + 30 + lfh.readUInt16LE(26) + lfh.readUInt16LE(28);
       if (dataStart + compSize > eocdOff) return corruptZip();
       const comp = Buffer.allocUnsafe(compSize);
-      if (fs.readSync(fd, comp, 0, compSize, dataStart) < compSize) return corruptZip();
+      if (await readAt(fh, comp, dataStart) < compSize) return corruptZip();
       let raw: Buffer;
-      try { raw = method === 0 ? comp : zlib.inflateRawSync(comp, { maxOutputLength: MAX_PKL_RAW_BYTES }); } catch { return corruptZip(); }
+      try { raw = method === 0 ? comp : await inflateRawBounded(comp, MAX_PKL_RAW_BYTES); } catch { return corruptZip(); }
       inspectedPkl += 1;
       const text = raw.toString('latin1');
       if (MODEL_PICKLE_KEY_RE.test(text)) { sawModel = true; continue; }
@@ -159,58 +185,53 @@ function inspectPytorchZip(fullPath: string): PytorchZipInspection {
     if (entries === 0 || (entries < MAX_ZIP_ENTRIES && (off !== cdSize || entries !== totalEntries))) return corruptZip();
     return !sawModel && sawOptimizer ? { status: 'pure_optimizer', reason: PURE_OPTIMIZER_REASON } : { status: 'ok' };
   } catch { return { status: 'not_zip' }; } finally {
-    if (fd >= 0) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+    if (fh) { try { await fh.close(); } catch { /* ignore */ } }
   }
 }
 
-export function inspectPytorchZipForPureOptimizer(fullPath: string): { isPureOptimizer: boolean; reason?: string } {
-  const res = inspectPytorchZip(fullPath);
+export async function inspectPytorchZipForPureOptimizer(fullPath: string): Promise<{ isPureOptimizer: boolean; reason?: string }> {
+  const res = await inspectPytorchZip(fullPath);
   return res.status === 'pure_optimizer' ? { isPureOptimizer: true, reason: res.reason } : { isPureOptimizer: false };
 }
-
-export function classifyArtifactPath(relOrPath: string, opts?: { fullPath?: string; isAbsoluteInput?: boolean }): ArtifactClassification {
+export function classifyArtifactPath(relOrPath: string, opts?: { isAbsoluteInput?: boolean }): ArtifactClassification {
   if (!relOrPath || relOrPath.includes('\0')) return { ok: false, kind: 'invalid_path', reason: '文件路径非法' };
   const [norm, allowAbs] = [normalizeArtifactRelPath(relOrPath), opts?.isAbsoluteInput === true];
   const segments = norm.split('/').filter(Boolean);
-  if (segments.length === 0 || (!allowAbs && (norm.startsWith('/') || /^[a-zA-Z]:\//.test(norm) || segments.includes('..')))) {
-    return { ok: false, kind: 'invalid_path', reason: '产物相对路径不合法或越界' };
-  }
+  if (segments.length === 0 || (!allowAbs && (norm.startsWith('/') || /^[a-zA-Z]:\//.test(norm) || segments.includes('..')))) return { ok: false, kind: 'invalid_path', reason: '产物相对路径不合法或越界' };
   const [base, dirSegments] = [segments[segments.length - 1]!, segments.slice(0, -1)];
-  if (!allowAbs) {
-    for (const seg of dirSegments) if (isExcludedArtifactDirName(seg)) return { ok: false, kind: 'excluded_dir', reason: `位于非交付目录：${seg}` };
-  } else {
-    const parent = dirSegments[dirSegments.length - 1];
-    if (parent && STRICT_INPUT_DIR_RE.test(parent)) return { ok: false, kind: 'excluded_dir', reason: `位于训练状态目录：${parent}` };
-  }
+  if (!allowAbs) { for (const seg of dirSegments) if (isExcludedArtifactDirName(seg)) return { ok: false, kind: 'excluded_dir', reason: `位于非交付目录：${seg}` }; }
+  else { const parent = dirSegments[dirSegments.length - 1]; if (parent && STRICT_INPUT_DIR_RE.test(parent)) return { ok: false, kind: 'excluded_dir', reason: `位于训练状态目录：${parent}` }; }
   const ext = path.posix.extname(base).toLowerCase();
   if (!DELIVERABLE_WEIGHT_EXTS.has(ext)) return { ok: false, kind: 'non_model_ext', reason: `非模型权重后缀：${ext || '(无后缀)'}` };
   if (isNonModelStateFileName(base)) return { ok: false, kind: 'non_model_state', reason: `非模型训练状态或临时文件：${base}` };
-  if (opts?.fullPath && ext === '.safetensors') { const st = validateSafetensorsFile(opts.fullPath); if (!st.ok) return { ok: false, kind: 'corrupt_safetensors', reason: st.reason }; }
-  if (opts?.fullPath && (ext === '.pt' || ext === '.ckpt')) {
-    const z = inspectPytorchZip(opts.fullPath);
+  return { ok: true, kind: 'model_weight' };
+}
+export async function classifyArtifactFile(relOrPath: string, opts: { fullPath: string; isAbsoluteInput?: boolean }): Promise<ArtifactClassification> {
+  const pathRes = classifyArtifactPath(relOrPath, { isAbsoluteInput: opts.isAbsoluteInput });
+  if (!pathRes.ok) return pathRes;
+  const ext = path.posix.extname(path.posix.basename(normalizeArtifactRelPath(relOrPath))).toLowerCase();
+  if (ext === '.safetensors') { const st = await validateSafetensorsFile(opts.fullPath); if (!st.ok) return { ok: false, kind: 'corrupt_safetensors', reason: st.reason }; }
+  if (ext === '.pt' || ext === '.ckpt') {
+    const z = await inspectPytorchZip(opts.fullPath);
     if (z.status === 'corrupt') return { ok: false, kind: 'corrupt_archive', reason: z.reason ?? CORRUPT_ARCHIVE_REASON };
     if (z.status === 'pure_optimizer') return { ok: false, kind: 'optimizer_archive', reason: z.reason };
   }
   return { ok: true, kind: 'model_weight' };
 }
-
-export const isDeliverableModelWeight = (relOrPath: string, fullPath?: string): boolean => classifyArtifactPath(relOrPath, fullPath ? { fullPath } : undefined).ok;
-
-export function computeFileSha256(fullPath: string): string {
-  const [hash, buf, fd] = [crypto.createHash('sha256'), Buffer.allocUnsafe(HASH_CHUNK_BYTES), fs.openSync(fullPath, 'r')];
-  try {
-    for (let n = fs.readSync(fd, buf, 0, buf.length, null); n > 0; n = fs.readSync(fd, buf, 0, buf.length, null)) hash.update(n === buf.length ? buf : buf.subarray(0, n));
-  } finally { fs.closeSync(fd); }
+export const isDeliverableModelWeight = (relOrPath: string): boolean => classifyArtifactPath(relOrPath).ok;
+export async function computeFileSha256(fullPath: string): Promise<string> {
+  const hash = crypto.createHash('sha256');
+  for await (const chunk of fs.createReadStream(fullPath, { highWaterMark: HASH_CHUNK_BYTES })) hash.update(chunk);
   return hash.digest('hex');
 }
 
-export function computeWeightFingerprint(fullPath: string, remoteRelPath?: string): WeightFingerprint | null {
+export async function computeWeightFingerprint(fullPath: string, remoteRelPath?: string): Promise<WeightFingerprint | null> {
   if (!fullPath || fullPath.includes('\0')) return null;
   try {
-    const lst = fs.lstatSync(fullPath);
+    const lst = await fs.promises.lstat(fullPath);
     if (lst.isSymbolicLink() || !lst.isFile() || lst.size <= 0) return null;
     const rel = remoteRelPath ? normalizeArtifactRelPath(remoteRelPath) : undefined;
-    return { size: lst.size, sha256: computeFileSha256(fullPath), baseName: path.basename(fullPath), ...(rel ? { remoteRelPath: rel } : {}) };
+    return { size: lst.size, sha256: await computeFileSha256(fullPath), baseName: path.basename(fullPath), ...(rel ? { remoteRelPath: rel } : {}) };
   } catch { return null; }
 }
 
@@ -228,7 +249,7 @@ const normalizeFp = (fp: WeightFingerprint): WeightFingerprint => ({
   ...(fp.remoteRelPath ? { remoteRelPath: normalizeArtifactRelPath(fp.remoteRelPath) } : {}),
 });
 
-export function resolveResumeInputFingerprint(run: { config?: Record<string, unknown> } | null | undefined, ctrlFp?: WeightFingerprint | null): WeightFingerprint | null {
+export async function resolveResumeInputFingerprint(run: { config?: Record<string, unknown> } | null | undefined, ctrlFp?: WeightFingerprint | null): Promise<WeightFingerprint | null> {
   if (isValidWeightFingerprint(ctrlFp)) return normalizeFp(ctrlFp);
   const cfg = run?.config && typeof run.config === 'object' && !Array.isArray(run.config) ? run.config : undefined;
   if (!cfg) return null;
@@ -240,17 +261,19 @@ export function resolveResumeInputFingerprint(run: { config?: Record<string, unk
   return rawPath ? computeWeightFingerprint(rawPath) : null;
 }
 
-export function isUnchangedResumeInput(candidate: { size?: number; sha256?: string; fullPath?: string }, resumeFp?: WeightFingerprint | null): boolean {
+export function isUnchangedResumeInput(candidate: { size?: number; sha256?: string }, resumeFp?: WeightFingerprint | null): boolean {
+  if (!isValidWeightFingerprint(resumeFp) || typeof candidate.sha256 !== 'string' || !SHA256_HEX_RE.test(candidate.sha256)) return false;
+  return (candidate.size === undefined || candidate.size === resumeFp.size) && candidate.sha256.toLowerCase() === resumeFp.sha256.toLowerCase();
+}
+
+export async function isUnchangedResumeInputFile(candidate: { size?: number; sha256?: string; fullPath?: string }, resumeFp?: WeightFingerprint | null): Promise<boolean> {
   if (!isValidWeightFingerprint(resumeFp)) return false;
-  const targetSha = resumeFp.sha256.toLowerCase();
-  if (typeof candidate.sha256 === 'string' && SHA256_HEX_RE.test(candidate.sha256)) {
-    return (candidate.size === undefined || candidate.size === resumeFp.size) && candidate.sha256.toLowerCase() === targetSha;
-  }
+  if (typeof candidate.sha256 === 'string' && SHA256_HEX_RE.test(candidate.sha256)) return isUnchangedResumeInput(candidate, resumeFp);
   if (!candidate.fullPath) return false;
   try {
-    const lst = fs.lstatSync(candidate.fullPath);
+    const lst = await fs.promises.lstat(candidate.fullPath);
     if (lst.isSymbolicLink() || !lst.isFile() || lst.size !== resumeFp.size) return false;
-    return computeFileSha256(candidate.fullPath).toLowerCase() === targetSha;
+    return (await computeFileSha256(candidate.fullPath)).toLowerCase() === resumeFp.sha256.toLowerCase();
   } catch { return false; }
 }
 
@@ -260,10 +283,10 @@ export function isResumeInputSameBaseName(relPath: string, resumeFp?: WeightFing
   return Boolean(base) && base === resumeFp.baseName.trim().toLowerCase();
 }
 
-export function validateResumeCheckpointFile(fullPath: string): { ok: true; fingerprint: WeightFingerprint } | { ok: false; error: string } {
-  const fp = computeWeightFingerprint(fullPath);
+export async function validateResumeCheckpointFile(fullPath: string): Promise<{ ok: true; fingerprint: WeightFingerprint } | { ok: false; error: string }> {
+  const fp = await computeWeightFingerprint(fullPath);
   if (!fp) return { ok: false, error: `找不到有效且非空的断点续训检查点文件：${fullPath}` };
-  const cls = classifyArtifactPath(fullPath, { fullPath, isAbsoluteInput: true });
+  const cls = await classifyArtifactFile(fullPath, { fullPath, isAbsoluteInput: true });
   if (!cls.ok) return { ok: false, error: `断点续训文件不是合法模型权重（${cls.reason || cls.kind}）：${fullPath}` };
   return { ok: true, fingerprint: fp };
 }

@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-from torch.nn.utils.rnn import pad_sequence
+from torch.nn import functional as F
 
 
 @dataclass
@@ -30,22 +30,34 @@ def _inputs(tokens, device):
 def moss(prompts, modules, maximum):
     encoder = modules.trainable.text_encoder
     device = next(encoder.parameters()).device
-    rows = []
-    for prompt in prompts:
-        # A padded input changes the recurrent layers of the Qwen3.5 language model.
-        chat = [{"role": "user", "content": prompt}]
-        text = modules.tokenizer.apply_chat_template(chat, tokenize=False, enable_thinking=True,
-                                                     add_generation_prompt=True)
-        ids, valid = _inputs(modules.tokenizer(text, max_length=maximum, padding=False,
-                                               truncation=True, return_tensors="pt"), device)
-        tokens = ids[valid.bool()]
-        if not tokens.numel():
-            raise ValueError("empty MOSS prompt encoding")
-        out = encoder(input_ids=tokens.unsqueeze(0), use_cache=False, return_dict=True)
-        rows.append(out.last_hidden_state[0])
-    padded = pad_sequence(rows, batch_first=True)
-    sizes = torch.tensor([len(row) for row in rows], device=device)
-    return TextCond(padded, torch.arange(padded.size(1), device=device)[None] < sizes[:, None])
+    if not prompts:
+        raise ValueError("empty MOSS prompt batch")
+    texts = [modules.tokenizer.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False,
+                                                    enable_thinking=True, add_generation_prompt=True) for prompt in prompts]
+    ids, valid = _inputs(modules.tokenizer(texts, max_length=maximum, padding="longest",
+                                           truncation=True, return_tensors="pt"), device)
+    if ids.size(0) != len(prompts):
+        raise ValueError("invalid MOSS tokenizer batch")
+    valid = valid.bool()
+    lengths = valid.sum(1)
+    if not bool((lengths > 0).all()):
+        raise ValueError("empty MOSS prompt encoding")
+    # Keep the recurrent text encoder unpadded; equal-length prompts share one forward.
+    ordered = (~valid).to(torch.int32).argsort(dim=1, stable=True)
+    tokens = ids.gather(1, ordered)
+    widest = int(lengths.max())
+    output = None
+    for length in lengths.unique(sorted=True).tolist():
+        rows = (lengths == length).nonzero(as_tuple=True)[0]
+        selected = tokens.index_select(0, rows)[:, :length]
+        hidden = encoder(input_ids=selected, use_cache=False, return_dict=True).last_hidden_state
+        if hidden.ndim != 3 or hidden.shape[:2] != selected.shape:
+            raise ValueError("invalid MOSS text encoder output")
+        if output is None:
+            output = hidden.new_zeros((len(prompts), widest, hidden.size(-1)))
+        padded = F.pad(hidden, (0, 0, 0, widest - length))
+        output = output.index_copy(0, rows, padded)
+    return TextCond(output, torch.arange(widest, device=device)[None] < lengths[:, None])
 
 
 # Krea's checkpoint was trained with a fixed instruction and 34-token prefix.

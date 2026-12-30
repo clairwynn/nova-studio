@@ -42,13 +42,10 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       if (showSpinner) setRefreshing(true);
       try {
         const suffix = fresh ? '?fresh=1' : '';
-        const [data, summary] = await Promise.all([
-          host.fetchJson<WorkspaceStateExt>(`/api/plugins/${pluginId}/state${suffix}`),
-          host.fetchJson<PoolSummaryView>(`/api/plugins/${pluginId}/pool-summary${suffix}`).catch(() => null),
-        ]);
+        const data = await host.fetchJson<WorkspaceStateExt>('/api/plugins/' + pluginId + '/state' + suffix);
         if (seq === reqSeqRef.current) {
           setState(data);
-          setPoolSummary(summary ?? data.poolSummary ?? null);
+          setPoolSummary(data.poolSummary ?? null);
           setLoadError(null);
         }
       } catch (err) {

@@ -39,7 +39,16 @@ export const SourceIdSchema = StorageFavoriteIdSchema;
 
 export const Sha256Schema = z.string().trim().regex(/^[0-9a-f]{64}$/i, 'SHA-256 必须为 64 位十六进制字符');
 
+const modelSummaryFields={
+  precision:z.string().trim().min(1).max(40).optional(),
+  family:z.string().trim().min(1).max(80).optional(),
+  variant:z.string().trim().min(1).max(80).optional(),
+  architecture:z.string().trim().min(1).max(80).optional(),
+  pairedAssets:z.array(ModelAssetSourceSchema).max(32).optional(),
+};
+
 export const ModelSourceEntrySchema = z.object({
+  ...modelSummaryFields,
   id: SourceIdSchema,
   name: z.string().trim().min(1, '模型名称不能为空').max(80, '模型名称不能超过 80 字符'),
   category: ModelSourceCategorySchema.default('base_model'),
@@ -52,6 +61,7 @@ export const ModelSourceEntrySchema = z.object({
   requiresAuth: z.boolean().default(false),
   sha256: Sha256Schema.optional(),
   approxBytes: z.number().nonnegative().finite().optional(),
+  fileCount: z.number().int().positive().max(1_000_000).optional(),
   tags: z.array(z.string().trim().min(1).max(32)).max(12).default([]),
   note: z.string().trim().max(240).optional(),
   createdAt: z.number().int().nonnegative(),
@@ -60,6 +70,7 @@ export const ModelSourceEntrySchema = z.object({
 export type ModelSourceEntry = z.infer<typeof ModelSourceEntrySchema>;
 
 export const CreateModelSourceInputSchema = z.object({
+  ...modelSummaryFields,
   id: emptyToUndefined(SourceIdSchema.optional()),
   name: z.string().trim().min(1, '请填写模型名称').max(80, '模型名称不能超过 80 字符'),
   category: ModelSourceCategorySchema.default('base_model'),
@@ -72,6 +83,7 @@ export const CreateModelSourceInputSchema = z.object({
   requiresAuth: z.boolean().optional(),
   sha256: emptyToUndefined(Sha256Schema.optional()),
   approxBytes: z.number().nonnegative().finite().optional(),
+  fileCount: z.number().int().positive().max(1_000_000).optional(),
   tags: z.array(z.string().trim().min(1).max(32)).max(12).optional(),
   note: emptyToUndefined(z.string().trim().max(240).optional()),
 });
@@ -101,6 +113,7 @@ export type CheckAccessRequest = z.infer<typeof CheckAccessRequestSchema>;
 
 export const DownloadToSessionRequestSchema = z
   .object({
+    forceRefresh:z.boolean().optional(),
     sessionId: emptyToUndefined(z.string().trim().min(1).max(128).optional()),
     sessionName: emptyToUndefined(z.string().trim().min(1).max(128).optional()),
     providerId: emptyToUndefined(z.string().trim().min(1).max(64).optional()),
@@ -133,12 +146,16 @@ export const ArchiveArtifactRequestSchema = z.object({
 export type ArchiveArtifactHttpRequest = z.infer<typeof ArchiveArtifactRequestSchema>;
 
 export interface CacheEntryItem {
+  role?:ModelAssetSource['role'];targetSubdir?:string;requiresAuth?:boolean;
   sourceKey?:string;
   key: string; sourceType: CloudSourceType; repoOrUrl: string; revision: string; filename: string;
   mode: 'file' | 'repo'; name: string; sizeBytes: number; location: string; fileCount: number;
   valid: boolean; totalBytes: number; sha256?: string; updatedAt: number; lastHitAt?: number;
 }
 export interface CacheStatusResponse {
+  staleEntries?:CacheEntryItem[];
+  warning?:string;
+  sessions?:{id:string;name:string;state:'ready'|'drive_unmounted'|'directory_missing'|'unavailable'}[];
   mode?:import('@stelaxis/plugin-sdk').CacheMode; maxMBps?:number;
   ok: true; enabled: boolean; mounted: boolean; cacheDir: string; writeBack: boolean;
   totalBytes: number; entryCount: number; invalidCount?: number; lastHitAt: number | null; entries: CacheEntryItem[];
@@ -159,7 +176,7 @@ export interface SourceProviderStatus {
   trainFavoritesAvailable?: boolean;
   remoteCacheEnabled?: boolean; remoteCacheWriteBack?: boolean;
 }
-export type ListedModelSource = ModelSourceEntry & { identity?: string;place?:'仅链接'|'本机'|'云盘'|'会话临时盘' };
+export type ListedModelSource = ModelSourceEntry & { identity?: string; place?: '仅云端链接' | '本机缓存' | '云盘缓存' | '会话临时盘' };
 export interface ListSourcesResponse { ok: true; sources: ListedModelSource[]; status: SourceProviderStatus; }
 export interface CreateSourceResponse { ok: true; source: ModelSourceEntry; }
 export interface DeleteSourceResponse { ok: true; id: string; }
@@ -204,6 +221,7 @@ export interface SourceCheckOptions extends SourceAccessCheckOptions {
 }
 
 export interface ParsedDownloadProgressEvent {
+  transferMode?: 'segments' | 'stream';
   role: string;
   downloadedBytes: number;
   totalBytes: number;

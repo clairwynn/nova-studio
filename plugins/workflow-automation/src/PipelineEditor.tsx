@@ -1,4 +1,4 @@
-import React,{useState} from 'react';
+import React,{useEffect,useState} from 'react';
 import {useDraftGuard,Button,Input,Modal,Select,Switch} from '@stelaxis/ui';
 import {configFor,object} from './queuePolicy.js';
 import {ConfigChoice,type ComposerProps} from './ConfigChoice.js';
@@ -13,7 +13,27 @@ export function PipelineEditor({host,state,busy,act,choices,close,datasets}:Comp
   const [notify,toggle]=useState(true),[push,publish]=useState(false),[relay,auto]=useState(state.defaultAutoRelay);
   const [target,append]=useState('');
   const [error,report]=useState('');
-  const guard=useDraftGuard(true,[name,steps,notify,push,relay,target],close,busy);
+  const [comfyTarget,setComfyTarget]=useState('');
+  const [comfyTargets,setComfyTargets]=useState<{id:string;label:string}[]>([]);
+  const [listing,setListing]=useState(false),[targetError,setTargetError]=useState('');
+  useEffect(()=>{
+    if(!push||target)return;
+    const controller=new AbortController();
+    const refresh=()=>{
+      setListing(true);setTargetError('');
+      void host.fetchJson<{items:{id:string;label:string}[]}>('/api/plugins/stelaxis.workflow-automation/comfy-targets',{signal:controller.signal})
+        .then(result=>{
+          if(controller.signal.aborted)return;
+          setComfyTargets(result.items);
+          setComfyTarget(prev=>result.items.some(x=>x.id===prev)?prev:result.items.length===1?result.items[0]!.id:'');
+        }).catch(()=>{if(!controller.signal.aborted)setTargetError('无法读取可用 ComfyUI 实例');})
+        .finally(()=>{if(!controller.signal.aborted)setListing(false);});
+    };
+    refresh();
+    const release=host.subscribe(event=>{if(event.type==='comfyui.instance.changed')refresh();});
+    return ()=>{controller.abort();release();};
+  },[push,target,host]);
+  const guard=useDraftGuard(true,[name,steps,notify,push,relay,target,comfyTarget],close,busy);
   const existing=state.items.filter(i=>!!i.pipeline&&!['failed','completed','cancelled','cancelling'].includes(i.status));
   const patch=(n:number,entry:Partial<Step>)=>setSteps(all=>all.map((s,i)=>n===i?{...s,...entry}:s));
   const setup=(step:Step,i:number)=>{
@@ -59,10 +79,15 @@ export function PipelineEditor({host,state,busy,act,choices,close,datasets}:Comp
   const submit=async()=>{
     try{
       report('');
+      if(push&&!target){
+        if(targetError)throw new Error(targetError);
+        if(listing)throw new Error('正在读取可用 ComfyUI 实例，请稍候');
+        if(comfyTargets.length>1&&!comfyTarget)throw new Error('请选择要接收权重的实例');
+      }
       const stages=steps.map(setup);
       const saved=target?await act('/pipelines/'+encodeURIComponent(target)+'/stages',stages[0],'已追加阶段'):
         await act('/pipelines',{title:name.trim(),stages,notifyOnFinish:notify,pushFinalToComfy:push,
-          autoRelayOnDisconnect:relay},'已创建流水线');
+          autoRelayOnDisconnect:relay,...(push&&comfyTarget?{comfyInstanceId:comfyTarget}:{})},'已创建流水线');
       if(saved)close();
     }catch(e){report(e instanceof Error?e.message:'请检查参数');}
   };
@@ -107,7 +132,13 @@ export function PipelineEditor({host,state,busy,act,choices,close,datasets}:Comp
       {!target&&choices.length>0&&<>
         <Button size="sm" onClick={()=>setSteps([...steps,make(steps.length+1)])} disabled={steps.length>=64}>添加阶段</Button>
         <div><Switch label="流水线结束后通知" checked={notify} onChange={toggle}/></div>
-        <div><Switch label="将最终权重推送到唯一在线的 ComfyUI 实例" checked={push} onChange={publish}/></div>
+        <div><Switch label="将最终权重推送到 ComfyUI" checked={push} onChange={publish}/></div>
+        {push&&listing&&<p className="text-xs">正在读取实例…</p>}
+        {push&&targetError&&<p className="text-xs" role="alert">{targetError}</p>}
+        {push&&comfyTargets.length>1&&<Select value={comfyTarget} aria-label="权重接收实例" onChange={e=>setComfyTarget(e.target.value)}>
+          <option value="">选择接收实例</option>
+          {comfyTargets.map(instance=><option key={instance.id} value={instance.id}>{instance.label}</option>)}
+        </Select>}
         <Switch label="完整断点回传后允许掉卡接力" checked={relay} onChange={auto}/>
       </>}
       {error&&<p role="alert" className="text-xs text-[var(--stelaxis-amber)]">{error}</p>}

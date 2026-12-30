@@ -65,7 +65,7 @@ export class PluginLifecycle {
     try {
       entry.snapshot = saved?.snapshot;
       if (!saved && entry.descriptor.sourceType === 'user' && (manifest.entry.server || manifest.entry.client)) {
-        entry.snapshot = snapshotExternalServerRoot(sourcePath, this.opts.userPluginsDir, manifest.id);
+        entry.snapshot = await snapshotExternalServerRoot(sourcePath, this.opts.userPluginsDir, manifest.id);
       }
       if (manifest.entry.server) {
         if (!entry.snapshot && saved?.module) {
@@ -78,7 +78,8 @@ export class PluginLifecycle {
               `找不到或非法越界的后端入口文件：${manifest.entry.server}`,
             );
           }
-          const modUrl = `${pathToFileURL(modulePath).href}?v=${Date.now()}-${seq}`;
+          const url = pathToFileURL(modulePath).href;
+          const modUrl = entry.snapshot ? url : `${url}?v=${Date.now()}-${seq}`;
           const imported = (await import(modUrl)) as { default?: PluginServerModule };
           if (!imported.default || typeof imported.default.activate !== 'function') {
             throw new PluginLifecycleKernelError('INVALID_SERVER_EXPORT', '插件后端入口必须默认导出 defineServerPlugin({ activate })');

@@ -49,6 +49,7 @@ export interface TrainJobSpec {
 }
 
 export interface RemoteTrainContext {
+  sampling?: Partial<Record<'steps' | 'guidanceScale' | 'width' | 'height', number>>;
   runId: string;
   remoteRunDir: string;
   remoteDatasetDir: string;

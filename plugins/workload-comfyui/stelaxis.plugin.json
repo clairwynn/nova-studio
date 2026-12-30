@@ -31,7 +31,7 @@
       {
         "key": "comfyDesktopExe",
         "label": "本机 Comfy Desktop 主程序路径（选填）",
-        "description": "仅用于一键拉起客户端，绝不读取或修改 Comfy Desktop installations.json",
+        "description": "用于启动本机 Comfy Desktop；安装配置仅从单独指定的路径只读解析",
         "type": "path",
         "placeholder": "选填，例如：C:\\Users\\<用户名>\\AppData\\Local\\Programs\\ComfyUI\\ComfyUI.exe"
       },

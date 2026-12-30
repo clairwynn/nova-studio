@@ -34,7 +34,7 @@ import {
   formatDownloadBannerFromMetrics,
   resolvePipelineStages,
   TRAIN_PIPELINE_STAGES,
-} from '../src/ui/monitorTypes.js';
+} from './compatibility-ui/monitorTypes.js';
 
 const TMP_PREFIX = 'stelaxis-p14-test20-';
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -1482,7 +1482,7 @@ describe('P14 adversarial verification: state sequence, live SSE download progre
     }));
 
     try {
-      const { useTrainerMonitor } = (await import('../src/ui/useTrainerMonitor.js')) as {
+      const { useTrainerMonitor } = (await import('./compatibility-ui/useTrainerMonitor.js')) as {
         useTrainerMonitor: (opts: {
           host: PluginClientHost;
           pluginId: string;
@@ -1866,8 +1866,8 @@ describe('P14 adversarial verification: state sequence, live SSE download progre
 
   it('enforces P14 frontend SSE/monitor hygiene (LF, no BOM, zero setInterval, zero zod)', () => {
     const uiFiles = [
-      path.join(TRAINER_PLUGIN_ROOT, 'src', 'ui', 'useTrainerMonitor.ts'),
-      path.join(TRAINER_PLUGIN_ROOT, 'src', 'ui', 'monitorTypes.ts'),
+      path.join(TRAINER_PLUGIN_ROOT, 'tests', 'compatibility-ui', 'useTrainerMonitor.ts'),
+      path.join(TRAINER_PLUGIN_ROOT, 'tests', 'compatibility-ui', 'monitorTypes.ts'),
     ];
     for (const filePath of uiFiles) {
       const src = fs.readFileSync(filePath, 'utf8');

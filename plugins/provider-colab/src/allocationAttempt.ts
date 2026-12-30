@@ -1,5 +1,5 @@
 import type { ProvisionEvent } from '@stelaxis/plugin-sdk';
-import { classifyAndReconcileAllocFailure } from './pendingReconcile.js';
+import { classifyAndReconcileAllocFailure, type AllocAttemptFailureResult } from './pendingReconcile.js';
 import { isPendingManagedSentinel, type PendingAllocationReason } from './pendingAllocStore.js';
 import { extractStateEndpoint, verifyAllocatedAssignment, type ColabAcquireRequest, type ProvisionerDeps } from './provisionerGuards.js';
 import { buildWslAllocationScript, dispatchWslAllocScript, fetchAccountAssignments, lookupEndpointInAccountStateFile } from './provisionerOps.js';
@@ -15,7 +15,7 @@ export async function runAllocationAttempt(deps: ProvisionerDeps, opts: {
   attempt: number;
   maxAttempts: number;
   recordPending: (sessionName: string, endpoint: string | null, reason: Extract<PendingAllocationReason, 'unknown_outcome' | 'unverified_ownership'>, detail: string) => unknown;
-}) {
+}): Promise<AllocAttemptFailureResult | { ok: true; assignment: RemoteAssignment; ownershipVerified: true }> {
   const { activeId, req, sessionName, effectiveMinBalanceCu, signal, emit, attempt, maxAttempts, recordPending } = opts;
   if (signal.aborted) throw new Error('开卡已取消');
   const before = await fetchAccountAssignments(deps.accounts, activeId).catch(() => ({ ok: false, list: [] as RemoteAssignment[] }));
@@ -26,6 +26,7 @@ export async function runAllocationAttempt(deps: ProvisionerDeps, opts: {
   });
   const res = await dispatchWslAllocScript({
     accounts: deps.accounts, activeId, expectedAccountId: req.expectedAccountId,
+    refreshBalance: deps.refreshUsage,
     readBalance: () => deps.getAccountUsage?.(activeId) ?? null, effectiveMinBalanceCu,
     distro: deps.getDistro(), cmd, signal, execWsl: deps.runWslScript,
   });

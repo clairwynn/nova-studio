@@ -1,7 +1,7 @@
 export * from './db/database.js';
 export { LegacyRunHistory, type LegacyImportResult } from './db/legacyRunHistory.js';
 export type { LegacyRunRecord } from './db/legacyRows.js';
-export { LegacyDatabaseOverlapError } from './db/legacySnapshot.js';
+export { assertSeparateDatabase, LegacyDatabaseOverlapError } from './db/legacySnapshot.js';
 export { isLegacyRunId, LegacyRunReadOnlyError } from './runs/legacyIdentity.js';
 export * from './db/settingsStore.js';
 export * from './events/eventBus.js';
@@ -15,3 +15,4 @@ export * from './plugins/settingsMigration.js';
 export { PluginUpgradeConflictError, PluginUpgradeRollbackError } from './plugins/pluginRelease.js';
 export { sanitizeLifecycleMessage } from './plugins/lifecycleError.js';
 export * from './diagnosticBundle.js';
+export { logFact } from './logFacts.js';

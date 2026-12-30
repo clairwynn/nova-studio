@@ -39,6 +39,10 @@ def _result(kind: str, family: str, gate: str, reasons: list[str], *, c: Catalog
         "evidence": {
             "filename_used_for_decision": False,
             "layout_variant": layout,
+            "moss_original_vae": bool(c and family == MOSS and
+                                      "encoder.down.0.block.0.conv1.weight" in c.tensors("vae")),
+            "moss_text_only": bool(c and family == MOSS and
+                                   "model.language_model.embed_tokens.weight" in c.tensors("text_encoder")),
             "layers": layers,
             "weight_files": c.files if c else 0,
             "indexed_shards": c.shards if c else 0,

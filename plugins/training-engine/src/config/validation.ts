@@ -44,18 +44,21 @@ function projectIssue(issue: ZodIssue): ConfigIssue {
 const builtInPacks = ['krea2', 'anima', 'moss_image'];
 function nativeChecks(cfg: EngineConfig, context: ValidationContext, block: AddIssue, risk: AddIssue): void {
   const { optimizer, network, packOptions, modelPackId, runtime } = cfg;
-  if (!builtInPacks.includes(modelPackId)) return;
-  const moss = modelPackId === 'moss_image';
+  const family=context.modelPack?.inspectionFamily??modelPackId;
+  if (!builtInPacks.includes(family)) return;
+  if (network.type === 'locon') block('network.type','LOCON_TARGET','当前主干没有可训练的 Conv2d 层，无法使用 LoCon');
+  const moss = family === 'moss_image';
   const { diffusion: noise, sampling } = cfg;
   if ((noise.noiseScheduler && noise.noiseScheduler !== 'flowmatch') || noise.vParameterization ||
       noise.scaleVPredLoss || noise.zeroTerminalSnr) {
     block('diffusion.noiseScheduler', 'FLOW_MATCHING', '当前家族使用 Flow Matching，请关闭 DDPM 与 v 预测专用选项');
   }
-  if (noise.distilledGuidanceScale !== null) {
-    block('diffusion.distilledGuidanceScale', 'DISTILLED_GUIDANCE', '当前家族不接收蒸馏引导参数');
+  if (noise.minSnrGamma !== null || noise.debiasedEstimation) {
+    block(noise.minSnrGamma !== null ? 'diffusion.minSnrGamma' : 'diffusion.debiasedEstimation',
+      'FLOW_LOSS', 'Flow Matching 不使用 DDPM 的 Min-SNR 或去偏权重，请关闭对应选项');
   }
   if (!['none','mode','logit_normal','sigma_sqrt','cosmap'].includes(noise.weightingScheme) ||
-      (noise.weightingScheme==='mode' && noise.timestepSampling!=='uniform') ||
+      (noise.weightingScheme==='mode' && !['uniform','mode'].includes(noise.timestepSampling)) ||
       (noise.weightingScheme==='logit_normal' && !['uniform','sigmoid'].includes(noise.timestepSampling))) {
     block('diffusion.weightingScheme','WEIGHTING','时间步采样与加权方案不兼容');
   }
@@ -67,8 +70,9 @@ function nativeChecks(cfg: EngineConfig, context: ValidationContext, block: AddI
     if (sampling.sampler && !['euler','flowmatch','flowmatch_euler'].includes(sampling.sampler)) {
       block('sampling.sampler', 'SAMPLER', '当前家族仅支持 Euler 积分采样');
     }
-    if (sampling.steps > 1000 || [sampling.width,sampling.height].some(n=>n%16 || n>8192)) {
-      block('sampling.width','SAMPLE_SIZE','采样尺寸应为 16 的倍数且不超过 8192，步数不超过 1000');
+    const align = context.modelPack?.alignment ?? 16;
+    if (sampling.steps > 1000 || [sampling.width,sampling.height].some(n=>n%align || n>8192)) {
+      block('sampling.width','SAMPLE_SIZE','采样尺寸应为 ' + align + ' 的倍数且不超过 8192，步数不超过 1000');
     }
   }
   if (network.trainTextEncoder2) block('network.trainTextEncoder2', 'NO_TE2', '当前家族不训练第二个文本编码器');
@@ -112,10 +116,19 @@ function engineChecks(
   const { network, caching, datasets, optimizer, runtime, bucketing, saving, sampling, scheduler } = cfg;
   const { modelPack, installedPackIds } = context;
   nativeChecks(cfg, context, block, risk);
+  if (cfg.extraArgs.length) block('extraArgs','SCRIPT_ONLY','额外命令行参数仅自定义脚本模式生效');
+  if (cfg.validationDataset) {
+    const matches = cfg.datasets.filter(item => item.id === cfg.validationDataset);
+    if (matches.length !== 1 || matches[0]?.isReg || !cfg.datasets.some(item => !item.isReg && item.id !== cfg.validationDataset))
+      block('validationDataset','VALIDATION_ALBUM','验证集需要单独选择一本非正则相册，并至少保留一本训练相册');
+  }
   if (modelPack && modelPack.id !== cfg.modelPackId) block('modelPackId', 'PACK_MISMATCH', '当前模型包与配置不一致');
   if (installedPackIds && !installedPackIds.includes(cfg.modelPackId)) block('modelPackId', 'PACK_NOT_FOUND', '模型包未安装');
   if (!network.trainMain && !network.trainTextEncoder && !network.trainTextEncoder2) {
     block('network', 'NO_TARGET', '没有选中可训练模块');
+  }
+  if (cfg.outputFormat === 'kohya' && !['lora','locon'].includes(network.type)) {
+    block('outputFormat','EXPORT_NETWORK','Kohya 导出需要 LoRA 或 LoCon');
   }
   if (cfg.outputFormat === 'diffusers' && network.type !== 'lora') block('outputFormat', 'EXPORT_NETWORK', 'Diffusers 导出需要线性 LoRA');
   if (network.convDim > 0 && network.convAlpha <= 0) block('network.convAlpha', 'CONV_SCALE', '卷积层缩放必须大于零');
@@ -131,10 +144,10 @@ function engineChecks(
   if (bucketing.enabled && bucketing.minRes > bucketing.maxRes) block('bucketing.maxRes', 'BUCKET_RANGE', '最大边长小于最小边长');
   for (const [i, ds] of datasets.entries()) {
     if (caching.cacheLatents && (ds.randomCrop || ds.colorAug)) {
-      block('datasets.' + i, 'LATENT_CACHE_AUGMENTATION', '随机裁剪或颜色增强与固定图像缓存冲突');
+      risk('datasets.' + i, 'LATENT_CACHE_AUGMENTATION', '此数据集启用了随机裁剪或颜色增强，每次读取时重新编码图像');
     }
     if (caching.cacheTextEmbeddings && (ds.shuffleTokens || ds.captionDropout > 0 || ds.tokenDropout > 0)) {
-      block('datasets.' + i, 'TEXT_CACHE_AUGMENTATION', '动态标注与固定文本缓存冲突');
+      risk('datasets.' + i, 'TEXT_CACHE_AUGMENTATION', '此数据集的标注随训练变化，每次读取时重新编码文本');
     }
     const common = context.supportedResolutions ?? (modelPack ? [modelPack.dominantResolution] : undefined);
     if (common?.length && ds.resolution.some((size) => !common.includes(size))) {
@@ -151,6 +164,16 @@ function engineChecks(
     if (!pts.length || pts.some((p, i) => i > 0 && p.step <= pts[i - 1]!.step)) {
       block('scheduler.piecewisePoints', 'STEP_ORDER', '分段锚点不能为空，步数必须严格递增');
     }
+  }
+  if (runtime.distributedMode === 'fsdp' && (runtime.quantizeMode !== 'none' || runtime.cpuOffload || runtime.layerOffload || runtime.blocksToSwap)) {
+    block('runtime.distributedMode','FSDP_STORAGE','FSDP 要求关闭量化、CPU 卸载和分层交换');
+  }
+  if (runtime.cpuOffload && (runtime.distributedMode === 'deepspeed' ||
+      !['adamw','adam','sgd','radam','rmsprop','automagic','lion','came','ademamix','cautious_adamw','compass','sophia','adafactor'].includes(optimizer.type))) {
+    block('runtime.cpuOffload','OPTIMIZER_PAGING','当前更新规则不支持分块卸载优化器状态');
+  }
+  if (runtime.mixedPrecision === 'fp16' && runtime.loraPrecision === 'fp16') {
+    block('runtime.loraPrecision','FP16_MASTER','FP16 梯度缩放需要 FP32 或 BF16 的可训练权重');
   }
   if (runtime.distributedMode === 'single' && runtime.numProcesses !== 1) {
     block('runtime.numProcesses', 'PROCESS_COUNT', '单进程模式的进程数必须为 1');

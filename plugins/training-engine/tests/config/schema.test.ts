@@ -157,7 +157,40 @@ describe('launch validation', () => {
     ]));
     expect(report.risks).toEqual([]);
     expect(validateTrainConfig({ ...engine, datasets: [{ id: 'd', isReg: true }] }).errors[0]?.code).toBe('NO_PRIMARY_DATASET');
-    expect(validateTrainConfig({ ...engine, datasets: [{ id: 'd', randomCrop: true }] }).ok).toBe(false);
+    const dynamicCrop = validateTrainConfig({ ...engine, datasets: [{ id: 'd', randomCrop: true }] });
+    expect(dynamicCrop.ok).toBe(true);
+    expect(dynamicCrop.risks.map((r) => r.code)).toContain('LATENT_CACHE_AUGMENTATION');
+  });
+
+  it('validates pack-declared sampling alignment, postTrainOn hook constraints, and script config filenames', () => {
+    const customPack = {
+      id: 'moss_image', name: 'MOSS', family: 'moss_image', version: '3.0.0', modality: 'image' as const,
+      alignment: 32, defaultHardware: 'A100' as const, dominantResolution: 1024, estimatedSecPerStepL4: 8.5,
+      entryModule: 'adapter.py', assets: [], defaults: {}, optionsSchema: {},
+      vram: { baseModelGb: 20, quantizedModelGb: 12, teOffloadSavingGb: 4, perBatch1024Gb: 2, rank32OverheadGb: 1, minVramGb: 16, targetVramGb: 24 },
+    };
+    expect(validateTrainConfig({
+      ...engine, sampling: { enabled: true, prompts: ['sunset'], width: 1040, height: 1024 },
+    }, { modelPack: customPack }).errors.map((e) => e.code)).toContain('SAMPLE_SIZE');
+    expect(validateTrainConfig({
+      ...engine, sampling: { enabled: true, prompts: ['sunset'], width: 1056, height: 1024 },
+    }, { modelPack: customPack }).ok).toBe(true);
+    expect(validateTrainConfig({
+      ...engine, hooks: [{ stage: 'post_train', language: 'powershell', script: 'Write-Output 1', postTrainOn: ['completed', 'failed'] }],
+    }).ok).toBe(true);
+    expect(validateTrainConfig({
+      ...engine, hooks: [{ stage: 'pre_train', language: 'python', script: 'print(1)', postTrainOn: ['completed'] }],
+    }).ok).toBe(false);
+    expect(validateTrainConfig({
+      ...script, scriptMode: { ...script.scriptMode, configFile: { filename: '_host_config.json', format: 'json', content: '{}' } },
+    }).ok).toBe(false);
+    expect(validateTrainConfig({
+      ...script, scriptMode: {
+        ...script.scriptMode,
+        configFile: { filename: 'train.json', format: 'json', content: '{}' },
+        auxiliaryConfigFiles: [{ filename: 'TRAIN.json', content: '{}' }],
+      },
+    }).ok).toBe(false);
   });
 
   it('does not block a launch merely because risks require explicit confirmation', () => {

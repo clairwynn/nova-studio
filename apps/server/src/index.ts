@@ -1,5 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { legacyImportInWorker, runLegacyImport } from './legacyImportWorker.js';
 import { createStelaxisServer, type StelaxisServerContext } from './app.js';
 import { attachRuntimeBenchIpc, trackRuntimeBenchTimers } from './runtimeBenchIpc.js';
 import { listenLoopback } from './listenLoopback.js';
@@ -22,7 +24,7 @@ const traceStartup = process.env.STELAXIS_RUNTIME_BENCH_TRACE === '1'
       process.stdout.write('STELAXIS_BENCH_PHASE ' + JSON.stringify({ phase, uptimeMs: process.uptime() * 1000 }) + '\n');
     }
   : undefined;
-traceStartup?.('entry');
+if (isMainThread) traceStartup?.('entry');
 const benchTimers = trackRuntimeBenchTimers();
 let context: StelaxisServerContext | undefined;
 let stopping = false;
@@ -55,7 +57,11 @@ async function main(): Promise<void> {
     process.stdin.resume();
   }
 
-  const ctx = await createStelaxisServer({ rootDir, dataDir, legacyDbPath: process.env.STELAXIS_LEGACY_DB_PATH, deferReady: true });
+  const ctx = await createStelaxisServer({
+    rootDir, dataDir, legacyDbPath: process.env.STELAXIS_LEGACY_DB_PATH,
+    legacyImporter: import.meta.url.endsWith('.js') ? paths => legacyImportInWorker(new URL(import.meta.url), paths) : undefined,
+    kernelLogPath: process.env.STELAXIS_DESKTOP_KERNEL_LOG, deferReady: true,
+  });
   context = ctx;
   traceStartup?.('server.configured');
   if (stopping) {
@@ -77,6 +83,7 @@ async function main(): Promise<void> {
   console.log('STELAXIS_KERNEL_READY ' + JSON.stringify({ ...ctx.instance, port: boundPort }));
   console.log(`[stelaxis-server] Stelaxis ${serverVersion} listening on http://${host.includes(':') ? '[' + host + ']' : host}:${boundPort}`);
 
+  ctx.importLegacyHistory();
   void ctx.runs.reconcileActiveRuns({ isPluginDisabled: (id) => ctx.plugins.isPluginDisabled(id) })
     .then(({ reattached, orphaned, deferred }) => {
       if (reattached || orphaned || deferred) {
@@ -88,7 +95,9 @@ async function main(): Promise<void> {
     });
 }
 
-main().catch(async (err: unknown) => {
+if (!isMainThread) {
+  void runLegacyImport(workerData).then(result => parentPort?.postMessage(result));
+} else main().catch(async (err: unknown) => {
   if (stopping) return;
   console.error('[stelaxis-server] startup failed:', err instanceof Error ? err.message : 'unknown');
   try {

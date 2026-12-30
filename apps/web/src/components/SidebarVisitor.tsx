@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import './SidebarVisitor.css';
 
 export type Visitor = 'gemini' | 'dragon';
@@ -30,7 +31,14 @@ const lines = {
   ],
 } as const;
 
-export function SidebarVisitor({ visitor, index }: { visitor: Visitor; index: number }) {
+export function SidebarVisitor({
+  visitor, index, onDismiss,
+}: { visitor: Visitor; index: number; onDismiss?: () => void }) {
+  useEffect(() => {
+    if (!onDismiss) return;
+    const timer = window.setTimeout(onDismiss, 4_000);
+    return () => window.clearTimeout(timer);
+  }, [visitor, index, onDismiss]);
   const pair = lines[visitor][index % lines[visitor].length]!;
   const cat = visitor === 'gemini';
   return (

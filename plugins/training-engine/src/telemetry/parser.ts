@@ -3,6 +3,7 @@ import {
   parseStelaxisTelemetryLine, type TrainProgressEvent, type TrainTelemetryEventV3,
 } from '@stelaxis/plugin-sdk';
 import { compileSafeRegex, parseWithCompiledRegex } from './safeRegex.js';
+import { readRuntimeDiagnosticLine } from './diagnostics.js';
 
 export function createTelemetryParser(patterns?: { stepRegex?: string; lossRegex?: string }) {
   const step = patterns?.stepRegex ? compileSafeRegex(patterns.stepRegex) : null;
@@ -11,7 +12,10 @@ export function createTelemetryParser(patterns?: { stepRegex?: string; lossRegex
   return (line: string): TrainTelemetryEventV3 | null => {
     if (typeof line !== 'string' || line.length > MAX_TRAIN_TELEMETRY_BYTES) return null;
     if (line.trimStart().startsWith(STELAXIS_TELEMETRY_PREFIX)) return parseStelaxisTelemetryLine(line);
-    if ((!step && !loss) || Buffer.byteLength(line) > MAX_TRAIN_TELEMETRY_BYTES) return null;
+    if (Buffer.byteLength(line) > MAX_TRAIN_TELEMETRY_BYTES) return null;
+    const diagnostic = readRuntimeDiagnosticLine(line);
+    if (diagnostic) return diagnostic;
+    if (!step && !loss) return null;
     const progress = parseWithCompiledRegex(line, step, loss);
     const parsed = TrainTelemetryEventV3Schema.safeParse(progress);
     return parsed.success ? parsed.data : null;

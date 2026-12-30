@@ -1,5 +1,5 @@
 import type { PluginContext, RunRecord } from '@stelaxis/plugin-sdk';
-import { findRunByDispatchKey, readWorkflowCapabilities } from './computeGate.js';
+import {exceedsCuBudget, findRunByDispatchKey, readWorkflowCapabilities } from './computeGate.js';
 import type { WorkflowQueueStore } from './queueStore.js';
 import {
   adoptDispatchedRun,processRunUpdated,reconcileInFlightItems,type RunLifecycleDeps,
@@ -99,7 +99,9 @@ export class WorkflowScheduler {
   enqueueGrid(req: GridSweepRequest, preview: GridPreviewResult): Promise<{ batch: GridExperimentBatch; items: WorkflowQueueItem[] }> {
     return this.runSerialized(async () => {
       this.activity.signal.throwIfAborted();
-      if(preview.exceedsCuBudget||preview.estimatedTotalCu+this.opts.store.getState().totalSpentCu+this.opts.store.heldCu()>this.opts.getSettings().maxTotalCuBudget)
+      const limit=this.opts.getSettings().maxTotalCuBudget;
+      const proposed=this.opts.store.getState().totalSpentCu+this.opts.store.heldCu()+preview.estimatedTotalCu;
+      if(preview.exceedsCuBudget||exceedsCuBudget(proposed,limit))
         throw new Error('对比实验预计消耗已超出可用预算');
       if(this.opts.store.getBatch(preview.batchId))throw new Error('本批已入队，请刷新');
       const res = this.opts.store.enqueueGridBatch(preview, req, this.opts.getSettings().defaultAutoRelay);
@@ -138,13 +140,16 @@ export class WorkflowScheduler {
     });
   }
 
+  private pendingPauses = 0;
+
   pause(reason = '已手动暂停队列'): Promise<WorkflowStateSnapshot> {
+    this.pendingPauses++;
     return this.runSerialized(async () => {
       this.activity.signal.throwIfAborted();
       this.opts.store.pauseAll(reason);
       this.emitQueueUpdated();
       return this.getSnapshot();
-    });
+    }).finally(() => { this.pendingPauses--; });
   }
 
   resume(resetCircuitBreaker = false): Promise<WorkflowStateSnapshot> {
@@ -251,6 +256,7 @@ export class WorkflowScheduler {
     if (state.paused || state.circuitBreaker.tripped || this.opts.store.listInFlightItems().length >= 1 || this.opts.store.hasUnconfirmedDispatch()) return;
     await dispatchNext(this.opts,deps,this.activity.signal,{
       retry:this.retry,block:(i,r)=>this.markBlocked(i,r),warn:(s,t,b)=>this.notifyOnce(s,t,b),
+      canDispatch:id=>!this.pendingPauses&&!this.pendingCancels.has(id),
       adopt:(i,r,d)=>this.adoptAndConverge(i,r,d),resetWarning:()=>{this.lastWarnSignature=null;},
     });
   }

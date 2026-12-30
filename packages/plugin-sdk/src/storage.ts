@@ -1,3 +1,5 @@
+import type { CatalogFileReadRequest, CatalogFileReadResult, CatalogListQuery, CatalogProofOptions,
+  CatalogProofRequest, CatalogShardIndexProof, CatalogSourceProof, CatalogVerificationListing } from './catalogProof.js';
 import type { ComputeSession } from './compute.js';
 import { z } from 'zod';
 import type { ModelAssetRole, ModelAssetSource } from './modelProfile.js';
@@ -13,6 +15,11 @@ export interface StorageFavorite {
   name: string;
   category: 'base_model' | 'vae' | 'lora' | 'text_encoder' | 'controlnet' | 'other';
   asset: ModelAssetSource;
+  precision?:string;
+  family?:string;
+  variant?:string;
+  architecture?:string;
+  pairedAssets?:ModelAssetSource[];
 }
 
 export type CloudDownloadStage =
@@ -104,6 +111,14 @@ export interface SourceAccessCheckResult {
   ok: boolean;
   detail: string;
   statusCode?: number;
+  metadata?: {
+    contentLength?:number;
+    linkedSize?:number;
+    repoCommit?:string;
+    etag?:string;
+    contentType?:string;
+    contentDisposition?:string;
+  };
 }
 
 export type CacheMode = 'ephemeral' | 'local' | 'remote_drive';
@@ -156,6 +171,11 @@ export interface ReturnFileRequest {
 }
 export interface ReturnedFile { path:string;bytes:number;sha256:string; }
 export interface StorageCloudV3Extensions {
+  listCatalogFiles(query: CatalogListQuery, options?: CatalogProofOptions): Promise<CatalogVerificationListing>;
+  readCatalogFile(request: CatalogFileReadRequest, options?: CatalogProofOptions): Promise<CatalogFileReadResult>;
+  resolveCivitaiModelForVersion(version: string, requiresAuth: boolean, options?: CatalogProofOptions): Promise<string>;
+  inspectCatalogShardIndex(asset: ModelAssetSource, options?: CatalogProofOptions): Promise<CatalogShardIndexProof>;
+  verifyCatalogSource(request: CatalogProofRequest, options?: CatalogProofOptions): Promise<CatalogSourceProof>;
   listModelSources():Promise<StorageFavorite[]>;
   returnFile(req:ReturnFileRequest):Promise<ReturnedFile>;
   uploadLocalToSession(req: UploadLocalToSessionRequest): Promise<UploadLocalToSessionResult>;

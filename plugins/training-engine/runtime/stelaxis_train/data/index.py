@@ -142,7 +142,7 @@ def build_index(cfg: dict, roots: dict[str, Path] | None = None, *, alignment: i
         base = spec.get("weight", 1)
         if type(base) not in (int, float) or base <= 0 or not math.isfinite(base):
             raise ValueError("dataset weight must be positive")
-        resolutions = spec.get("resolution", [1024])
+        resolutions = spec.get("resolution", [cfg.get("resolution", 1024)])
         if not isinstance(resolutions, list) or not resolutions:
             raise ValueError("missing resolution")
         entries = []
@@ -177,5 +177,5 @@ def build_index(cfg: dict, roots: dict[str, Path] | None = None, *, alignment: i
                 samples.append(Sample(path, i, checksum, caption, size, weight, is_reg, repeats))
     settings = [{k: v for k, v in spec.items() if k != "localPath"} for spec in groups]
     key = digest([identity, settings, cfg.get("bucketing", {}), cfg.get("triggerWord", ""),
-                  cfg.get("batchSize", 1), alignment])
+                  cfg.get("batchSize", 1), alignment, cfg.get("resolution", 1024)])
     return samples, key

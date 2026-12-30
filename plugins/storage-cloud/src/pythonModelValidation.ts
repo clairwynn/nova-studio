@@ -51,7 +51,7 @@ def shard_names(index):
     return names
 def sniff_file(fp):
     with open(fp,"rb") as source: head=source.read(512).lstrip(b"\xef\xbb\xbf \t\r\n").lower()
-    if head.startswith((b"<!doctype html",b"<html",b"<head",b"<body",b"<?xml")):
+    if head.startswith((b"<!doctype",b"<html",b"<head",b"<body",b"<script",b"<?xml")):
         raise RuntimeError("源站返回网页或登录内容，拒绝发布")
 def validate_model_file(fp,filename,expected_sha):
     sniff_file(fp)

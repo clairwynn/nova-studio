@@ -67,9 +67,13 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
     session = await provider.acquire(
       {
         hardware: body.hardware, highMem: body.highMem, minVramMib: body.minVramMib ?? 0,
+        idempotencyKey: body._idempotencyKey?.trim() || runId,
+        ...(body.fallbackTiers?.length ? { fallbackTiers: body.fallbackTiers } : {}),
         ...(expectedAcc ? { expectedAccountId: expectedAcc } : {}),
         reuseSession: body.reuseSession, autoRetry: body.autoRetry !== false,
-        retryIntervalSec: body.retryIntervalSec ?? 15, maxAttempts: body.maxAttempts ?? 20, labelPrefix: 'stelaxis-train',
+        ...(body.retryIntervalSec !== undefined ? { retryIntervalSec: body.retryIntervalSec } : {}),
+        ...(body.maxAttempts !== undefined ? { maxAttempts: body.maxAttempts } : {}),
+        labelPrefix: 'stelaxis-train',
       },
       (ev) => {
         const cleanMsg = redactSecretText(ev.message, secrets);
@@ -196,7 +200,7 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
         preflightReport: fullReport, preflightAction: smokeRes.action ?? smokeCheck.action, smokeSummary: smokeRes,
       });
     }
-    if (smokeRes.executed && smokeRes.ok && smokeRes.executedSteps === 1) markProfileSmokeSeen(ctx.dataDir, profile.id);
+    if (smokeRes.executed && smokeRes.ok && smokeRes.executedSteps === 1) await markProfileSmokeSeen(ctx.dataDir, profile.id);
     const smokeOkMetrics: TrainerPreflightRunMetrics = { preflightOk: true, preflightReport: fullReport, smokeSummary: smokeRes };
     ctx.runs.updateRun(runId, { metrics: smokeOkMetrics });
 

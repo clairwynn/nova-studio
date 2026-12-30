@@ -57,7 +57,7 @@ export function fakeCompute() {
   let reader: ((r: ExecResult) => void) | undefined;
   let directory = '', offset = 0, currentWeight = '';
   const state = {
-    uploadedAlbums: 0, uploadedModels: 0, installIssue: '',
+    uploadedAlbums: 0, uploadedModels: 0, installIssue: '', loseLaunchReceipt: false,
     releases: 0, wrongRelease: 0, launches: 0, acquired: 0, balance: 50 as number | null, stale: false, corrupt: '',
     session: null as ComputeSession | null, account: 'test-account', locked: false,
   };
@@ -135,9 +135,19 @@ export function fakeCompute() {
       }
       if (script.includes('setsid bash')) {
         directory = script.match(/(\/content\/runs\/[a-z0-9-]+)\/_run_train\.sh/)?.[1] ?? '';
-        if (!directory) throw new Error('invalid command');
+        if (!directory || !files.has(directory + '/_run_train.sh') || !script.includes('mkdir -- .launch-claimed') ||
+            !script.includes('test -s train.pid') || !script.trimEnd().endsWith('STELAXIS_LAUNCH_FOUND')) {
+          throw new Error('invalid detached launch');
+        }
+        if (files.has(directory + '/train.pid')) throw new Error('duplicate detached launch');
+        files.set(directory + '/train.pid', Buffer.from('1234'));
         offset = 0;
         state.launches++;
+        return ok(state.loseLaunchReceipt ? '' : 'STELAXIS_LAUNCH_FOUND\n');
+      }
+      if (script.includes('for f in train.pid train.exit') && script.includes('STELAXIS_LAUNCH_FOUND')) {
+        if (!directory || !script.includes(directory) || !files.has(directory + '/train.pid')) return { ...ok(), ok:false, exitCode:1 };
+        return ok('STELAXIS_LAUNCH_FOUND\n');
       }
       if (script.includes('df ')) return ok('disk 300000000000 1000000000 299000000000 1% /content');
       return ok();

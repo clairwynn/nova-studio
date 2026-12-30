@@ -2,9 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DatasetMedia } from '@stelaxis/plugin-sdk';
 import type { ImageHeaderResult } from './imageHeader.js';
-import { inspectCaptionReadResult, readCaptionFileAtPath, walkDatasetFiles, type WalkedImageFile, type CaptionInspection } from './utils.js';
+import { inspectCaptionReadResult, readCaptionFileAtPath, type WalkedImageFile, type CaptionInspection } from './utils.js';
+import { walkDatasetFilesAsync } from './captionIoAsync.js';
 import { checksum, mediaFile, token } from './albumPaths.js';
 import { runImageTask } from './imageWorker.js';
+import { inspectVideoMedia } from './albumVideo.js';
 
 export const stem = (f:string) => f.slice(0,-path.extname(f).length);
 export interface PairPart { key:string; side:'left'|'right'; caption:string; alternate?:string; }
@@ -31,13 +33,13 @@ export interface AlbumMedia extends DatasetMedia, CaptionInspection {
   rangeError?:string;
 }
 
-export function readEntryCaption(root:string,item:Pick<AlbumMedia,'captionFile'|'legacyCaptionFile'>){
+export function readEntryCaption(root:string,item:Pick<AlbumMedia,'captionFile'|'legacyCaptionFile'>,rootVerified=false){
   const canonical=path.join(root,item.captionFile);
   function read(key:string){
     const file=path.join(root,key);
-    const result=readCaptionFileAtPath(root,file);
+    const result=readCaptionFileAtPath(root,file,rootVerified);
     if(result.readError||result.unsafeSymlink)return result;
-    try{mediaFile(root,key);return result;}
+    try{mediaFile(root,key,false,rootVerified);return result;}
     catch{return {...result,exists:false,content:'',rawBytes:null,unsafeSymlink:true};}
   }
   let prior=read(item.captionFile);
@@ -74,10 +76,11 @@ export function committedCaption(root:string,item:AlbumMedia&{mediaRevision:stri
     revision:captionRevision(root,item,item.mediaRevision,item.captionFile,bytes)};
 }
 
-export function refreshCaption(root:string,item:AlbumMedia){
-  const {prior,captionReadFile}=readEntryCaption(root,item);
+export function refreshCaption(root:string,item:AlbumMedia,rootVerified=false){
+  const {prior,captionReadFile}=readEntryCaption(root,item,rootVerified);
   const mediaRevision=checksum(Buffer.from(JSON.stringify([
-    token(mediaFile(root,item.filename)),item.peer&&token(mediaFile(root,item.peer)),
+    token(mediaFile(root,item.filename,false,rootVerified)),
+    item.peer&&token(mediaFile(root,item.peer,false,rootVerified)),
   ])));
   const revision=captionRevision(root,item,mediaRevision,captionReadFile,prior.rawBytes);
   const {captionError:oldError,captionErrorCode:oldCode,...base}=item;
@@ -89,6 +92,16 @@ async function inspect(file:string){
   if(!('header'in result))throw new Error('读取图像信息失败');
   return result;
 }
+async function inspectBatch(files:string[]){
+  const out=new Map<string,{header:ImageHeaderResult;alpha:boolean}>();
+  for(let i=0;i<files.length;i+=64){
+    const chunk=files.slice(i,i+64);
+    const result=await runImageTask({kind:'headers',files:chunk});
+    if(!('headers'in result)||result.headers.length!==chunk.length)throw new Error('读取图像信息失败');
+    chunk.forEach((file,at)=>out.set(file,result.headers[at]!));
+  }
+  return out;
+}
 
 function blocked(root:string,row:AlbumMedia):AlbumMedia{
   try{return refreshCaption(root,row);}
@@ -96,7 +109,8 @@ function blocked(root:string,row:AlbumMedia):AlbumMedia{
     captionError:'素材或标注路径不能安全读取',captionErrorCode:'UNSAFE_MEDIA_PATH'};}
 }
 
-async function describe(root:string,f:WalkedImageFile,cap:string,peer?:WalkedImageFile,alternate?:string):Promise<AlbumMedia>{
+async function describe(root:string,f:WalkedImageFile,cap:string,peer?:WalkedImageFile,alternate?:string,
+  preloaded?:Map<string,{header:ImageHeaderResult;alpha:boolean}>):Promise<AlbumMedia>{
   const inspectSafe=async(file:WalkedImageFile)=>{
     let target:string;
     try{target=mediaFile(root,file.filename);}
@@ -104,7 +118,7 @@ async function describe(root:string,f:WalkedImageFile,cap:string,peer?:WalkedIma
       const header:ImageHeaderResult={ok:false,width:null,height:null,format:'unknown',reason:'素材路径不能安全读取'};
       return {header,alpha:false};
     }
-    return inspect(target);
+    return preloaded?.get(target)??inspect(target);
   };
   const left=await inspectSafe(f),right=peer?await inspectSafe(peer):undefined;
   const meta=left.header,other=right?.header;
@@ -120,56 +134,11 @@ async function describe(root:string,f:WalkedImageFile,cap:string,peer?:WalkedIma
 
 export async function indexCollected(root:string,key:string){
   const fullPath=mediaFile(root,key);
-  const {size,mtimeMs}=fs.statSync(fullPath);
+  const {size,mtimeMs}=await fs.promises.stat(fullPath);
   return describe(root,{filename:key,fullPath,size,mtimeMs,dirPath:root,ext:path.extname(key)},stem(key)+'.txt');
 }
 
-// Hot reload changes the entry URL. Keep the decoder module once per runtime, never a source or an open file.
-const decoderKey = Symbol.for('stelaxis.dataset-studio.mediabunny@1.66.8');
-type Decoder = Pick<typeof import('mediabunny'),'FilePathSource'|'Input'|'MP4'|'WEBM'|'QTFF'>;
-function videoDecoder() {
-  const environment = globalThis as typeof globalThis & { [decoderKey]?: Promise<Decoder> };
-  return environment[decoderKey] ??= import('mediabunny').then(({ FilePathSource,Input,MP4,WEBM,QTFF }) =>
-    ({ FilePathSource,Input,MP4,WEBM,QTFF })).catch((error:unknown) => {
-      delete environment[decoderKey];
-      throw error;
-    });
-}
-
-async function video(root:string,f:WalkedImageFile): Promise<AlbumMedia>{
-  const cap=stem(f.filename)+'.txt';
-  const item=blocked(root,{filename:f.filename,captionFile:cap,captionReadFile:cap,caption:'',
-    captionStatus:'missing',hasCaption:false,hasCaptionFile:false,captionEditable:false,revision:'',
-    kind:'video',size:f.size,width:null,height:null,lowRes:false,corrupted:false,transparent:false,
-    format:'unknown',components:[]});
-  if(item.corrupted)return item;
-  const { FilePathSource, Input, MP4, WEBM, QTFF } = await videoDecoder();
-  const input = new Input({formats:[MP4,WEBM,QTFF],source:new FilePathSource(f.fullPath,{maxCacheSize:2**20})});
-  try {
-    const track=await input.getPrimaryVideoTrack();
-    if(!track)throw new Error('无视频轨道');
-    const duration=await input.getDurationFromMetadata(undefined,{skipLiveWait:true}) ??
-      await input.computeDuration(undefined,{skipLiveWait:true});
-    const [width,height]=await Promise.all([track.getDisplayWidth(),track.getDisplayHeight()]);
-    if(!Number.isFinite(duration) || duration<=0 || !(width>0 && height>0))throw new Error('视频信息无效');
-    Object.assign(item,{width,height,duration,lowRes:Math.min(width,height)<512});
-  }catch{item.corrupted=true;}finally{input.dispose();}
-  if(!item.corrupted&&item.duration){
-    try{
-      const file=mediaFile(root,f.filename+'.clip.json');
-      const stat=fs.lstatSync(file,{throwIfNoEntry:false});
-      if(stat){
-        if(stat.size>2048)throw new Error('体积');
-        const data:unknown=JSON.parse(fs.readFileSync(file,'utf8'));
-        if(!data||typeof data!=='object'||!('start'in data)||!('end'in data)||
-          typeof data.start!=='number'||typeof data.end!=='number'||!Number.isFinite(data.start)||
-          !Number.isFinite(data.end)||data.start<0||data.start>=data.end||data.end>item.duration)throw new Error('区间');
-        item.range={start:data.start,end:data.end};
-      }
-    }catch{item.rangeError='片段记录无效，可重新选取片段';}
-  }
-  return item;
-}
+const video = (root: string, f: WalkedImageFile) => inspectVideoMedia(root, f, stem(f.filename) + '.txt', blocked);
 
 type IndexedAlbum={signature:string;items?:AlbumMedia[];byFile:Map<string,AlbumMedia>;
   descriptors:Map<string,string>;truncatedByDepth:boolean;hasReadErrors:boolean};
@@ -201,7 +170,7 @@ export function createAlbumReader(){
     while(albums.size>limit)albums.delete(albums.keys().next().value!);
   }
   async function build(dir:string,old:IndexedAlbum|undefined){
-    const contents=walkDatasetFiles(dir);
+    const contents=await walkDatasetFilesAsync(dir);
     if(old?.signature===contents.signature&&!old.hasReadErrors)return old;
     const grouped=new Map<string,{left:WalkedImageFile[];right:WalkedImageFile[]}>();
     for(const f of contents.images){
@@ -223,18 +192,29 @@ export function createAlbumReader(){
       const cached=old?.byFile.get(file);
       if(old?.descriptors.get(file)===key&&cached?.captionStatus!=='read_error')return cached;
     }
+    const pending:{f:WalkedImageFile;cap:string;peer?:WalkedImageFile;alternate?:string;unpaired:boolean;key:string}[]=[];
+    const toInspect=new Set<string>();
     for(const f of contents.images){
       const info=pairInfo(f.filename),group=info&&grouped.get(info.key);
-      const paired=info&&group?.left.length===1&&group.right.length===1;
-      if(paired&&info.side==='right')continue;
-      const peer=paired?group.right[0]:undefined;
-      const cap=paired?info.caption:stem(f.filename)+'.txt';
+      const paired=Boolean(info&&group?.left.length===1&&group.right.length===1);
+      if(paired&&info!.side==='right')continue;
+      const peer=paired?group!.right[0]:undefined;
+      const cap=paired?info!.caption:stem(f.filename)+'.txt';
       const tokens=[f.filename,cap,peer?.filename,paired?'pair':info?'unpaired':'image',
-        ...[f.filename,cap,peer?.filename,paired?info.alternate:undefined].flatMap(x=>x?[descriptorToken(path.join(dir,x))]:[])];
+        ...[f.filename,cap,peer?.filename,paired?info!.alternate:undefined].flatMap(x=>x?[descriptorToken(path.join(dir,x))]:[])];
       const key=JSON.stringify(tokens);
-      const item=reuse(f.filename,key)??await describe(dir,f,cap,peer,paired?info.alternate:undefined);
-      if(info&&!peer)item.unpaired=true;
-      remember(item,key);
+      const cached=reuse(f.filename,key);
+      if(cached){remember(cached,key);continue;}
+      pending.push({f,cap,peer,alternate:paired?info!.alternate:undefined,unpaired:Boolean(info&&!peer),key});
+      for(const file of peer?[f.filename,peer.filename]:[f.filename]){
+        try{toInspect.add(mediaFile(dir,file));}catch{/* Safe fallback inside describe */}
+      }
+    }
+    const preloaded=toInspect.size?await inspectBatch([...toInspect]):undefined;
+    for(const row of pending){
+      const item=await describe(dir,row.f,row.cap,row.peer,row.alternate,preloaded);
+      if(row.unpaired)item.unpaired=true;
+      remember(item,row.key);
     }
     for(const f of contents.videos){
       const key=JSON.stringify([f.filename,stem(f.filename)+'.txt',f.filename+'.clip.json']
@@ -265,15 +245,15 @@ export function createAlbumReader(){
     if(current.truncatedByDepth)throw new Error('子目录过深，无法完整检查');
     return current.items;
   }
-  async function preview(dir:string,key:string){
-    dir=normalized(dir);
+  async function preview(dir:string,key:string,resolved=false){
+    if(!resolved)dir=normalized(dir);
     const album=albums.get(dir)??await scan(dir);
     if(album.truncatedByDepth)throw new Error('子目录过深，无法完整检查');
     put(dir,album);
     return album.byFile.get(key);
   }
-  function update(dir:string,item:AlbumMedia){
-    dir=normalized(dir);
+  function update(dir:string,item:AlbumMedia,resolved=false){
+    if(!resolved)dir=normalized(dir);
     const album=albums.get(dir);
     flights.delete(dir);
     if(!album)return;

@@ -19,7 +19,7 @@ try:
         _parse_usage, op_assignments, op_unassign, op_unassign_confirmed, op_usage,
     )
     from stelaxis_account_ops import (
-        op_adopt, op_begin_add, op_clear_legacy, op_cli_sessions, op_finish_add, op_list,
+        op_adopt, op_begin_add, op_clear_legacy, op_cli_sessions, op_finish_add, op_commit_add, op_list,
         op_remove, op_rollback_add, op_status, op_use,
     )
     from stelaxis_account_vault import (
@@ -184,6 +184,7 @@ OPS = {
     "clear-legacy": op_clear_legacy,
     "begin-add": op_begin_add,
     "finish-add": op_finish_add,
+    "commit-add": op_commit_add,
     "rollback-add": op_rollback_add,
 }
 

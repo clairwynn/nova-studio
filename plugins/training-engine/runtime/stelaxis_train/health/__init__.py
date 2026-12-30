@@ -43,10 +43,14 @@ class Health:
         live = {k: v.tensor for k, v in network.members.items() if v.tensor.grad is not None}
         total = sum(t.numel() for t in live.values())
         self.stride = max(1, math.ceil(total / SNAPSHOT_ELEMENTS))
+        # Some optimizers discard or transform gradients during step().
+        # Snapshot one scalar per parameter before handing gradients to them.
+        self.grad_norms = {k: _sample(t.grad, self.stride).float().norm() for k, t in live.items()}
         return {k: _sample(t, self.stride).clone() for k, t in live.items()}
 
     @torch.no_grad()
-    def measure(self, step: int, network: Network, before: dict[str, torch.Tensor], grad_norm: float) -> dict:
+    def measure(self, step: int, network: Network, before: dict[str, torch.Tensor], grad_norm: float,
+                threshold: float = 10.) -> dict:
         if not before:
             raise RuntimeError("no gradient reached any training parameter")
         totals = {}
@@ -54,8 +58,8 @@ class Health:
             param = network.members[name].tensor
             layer = name.split(".lora_")[0] if ".lora_" in name else name.rpartition(".")[0] or name
             current = _sample(param, self.stride).float()
-            gradient = _sample(param.grad, self.stride).float()
-            metrics = torch.stack((old.float().norm(), (current - old.float()).norm(), gradient.norm()))
+            gradient = self.grad_norms[name]
+            metrics = torch.stack((old.float().norm(), (current - old.float()).norm(), gradient))
             totals[layer] = totals.get(layer, 0) + metrics.square()
         values = torch.stack(list(totals.values())).sqrt().cpu().tolist()
         if not all(math.isfinite(v) for row in values for v in row):
@@ -81,10 +85,10 @@ class Health:
         outcomes.sort(key=lambda row: row["updateRatio"], reverse=True)
         return {
             **({"sampled": True} if self.stride > 1 else {}),
-            "status": "grad_explode" if grad_norm > 10 else ("zero_grad" if stalled else "normal"),
+            "status": "grad_explode" if grad_norm > threshold else ("zero_grad" if stalled else "normal"),
             "maxUpdateRatio": outcomes[0]["updateRatio"],
             "minUpdateRatio": outcomes[-1]["updateRatio"],
             "zeroGradLayers": sum(row["gradNorm"] == 0 for row in outcomes),
-            "explodedLayers": sum(row["gradNorm"] > 10 for row in outcomes),
+            "explodedLayers": sum(row["gradNorm"] > threshold for row in outcomes),
             "topLayers": outcomes[:12],
         }

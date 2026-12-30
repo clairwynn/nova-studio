@@ -4,14 +4,15 @@ import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import type {PluginContext} from '@stelaxis/plugin-sdk';
 import type {LaunchPlan} from './launchPlan.js';
-import {resolveLocalLoraFile,resolveWorkflowFiles} from './localDesktopReader.js';
+import {resolveLocalLoraFile} from './localDesktopReader.js';
+import {resolveWorkflowFilesAsync} from './localDesktopAsync.js';
 import {digest} from './backup.js';
 import type {PreparedDelivery} from './comfySelections.js';
 import {commonPython,invoke,type Channel} from './remote.js';
-import {relative} from './workflowInspection.js';
+import {indexModels,relative,type ModelDir} from './workflowInspection.js';
 
 const publish=commonPython+String.raw`
-root=home/('user/default/workflows' if args['workflow'] else 'models/loras')
+root=home/('user/default/workflows' if args['workflow'] else 'models/'+args['folder'])
 parts=args['name'].split('/')
 if any(not part or part.startswith('.') for part in parts):raise ValueError('unsafe asset')
 target=root.joinpath(*parts)
@@ -23,7 +24,7 @@ source=Path(args['staging'])
 incoming=Path('/content/.stelaxis/incoming')
 if source.parent.parent!=incoming or source.resolve()!=source or source.name!=parts[-1]:raise ValueError('invalid staging')
 if args['check']:
-    if target.exists():
+    if os.path.lexists(target):
         if not regular(target) or sha256(target)!=args['sha']:refuse()
         finish(dict(exists=True))
     else:
@@ -59,10 +60,10 @@ export async function localChoices(ctx:PluginContext,names:string[],signal:Abort
 export async function syncLaunch(ctx:PluginContext,io:Channel,plan:LaunchPlan,delivery?:PreparedDelivery){
   const storage=ctx.registry.getStorageProvider();
   const schema=z.object({exists:z.boolean()});
-  async function send(local:string,name:string,sha:string,workflow=false){
+  async function send(local:string,name:string,sha:string,workflow=false,folder:ModelDir='loras'){
     io.signal.throwIfAborted();
     const staging='/content/.stelaxis/incoming/'+randomUUID()+'/'+path.posix.basename(relative(name));
-    const args={workflow,sha,name:relative(name),staging};
+    const args={workflow,folder,sha,name:relative(name),staging};
     const checked=await invoke(io,'sync-check',publish,{...args,check:true},schema,600000);
     if(checked.exists)return;
     if(!workflow&&storage?.uploadLocalToSession){
@@ -72,7 +73,7 @@ export async function syncLaunch(ctx:PluginContext,io:Channel,plan:LaunchPlan,de
     }else await io.provider.uploadFile(io.session,local,staging,{signal:io.signal});
     await invoke(io,'sync-commit',publish,{...args,check:false},schema,600000);
   }
-  const files=resolveWorkflowFiles(plan.folders.workflows,plan.report.workflowFiles);
+  const files=await resolveWorkflowFilesAsync(plan.folders.workflows,plan.report.workflowFiles);
   if(files.length!==plan.report.workflowFiles.length)throw new Error('工作流文件已变化');
   for(const f of files){
     const hash=plan.report.workflowHashes[f.relPath];
@@ -85,6 +86,14 @@ export async function syncLaunch(ctx:PluginContext,io:Channel,plan:LaunchPlan,de
     const file=resolveLocalLoraFile(item.label,roots(ctx));
     if(!file||!file.remotePath.startsWith(prefix))throw new Error('本机 LoRA 已变化');
     await send(file.fullPath,file.remotePath.slice(prefix.length),item.sha256);
+  }
+  if(plan.selectedModels.length){
+    const models=await indexModels(plan.folders.root,false,io.signal);
+    for(const model of plan.selectedModels){
+      const current=models.get(model.id);
+      if(!current||await digest(current.path,io.signal)!==model.sha256)throw new Error('已选本机模型内容变化');
+      await send(current.path,model.file,model.sha256,false,model.folder);
+    }
   }
   if(delivery){
     if(!delivery.remotePath.startsWith(prefix))throw new Error('无法定位交付的 LoRA');

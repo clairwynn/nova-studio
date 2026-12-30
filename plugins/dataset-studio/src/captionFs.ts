@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   isPathContainedOrEqualReal,
-  isPathContainedReal,
   normalizePathForCmp,
   resolveSingleSegmentChild,
   withTrailingSep,
@@ -67,27 +66,23 @@ function checkRealContainment(
   datasetDir: string,
   targetPath: string,
   allowEqual: boolean,
+  knownRealRoot?: string,
 ): { contained: boolean; targetMissing?: boolean; readError?: SafeCaptionReadErrorDetail } {
-  let realRoot: string;
-  try {
-    realRoot = fs.realpathSync(datasetDir);
-  } catch (err) {
-    const code = getErrCode(err);
-    return {
-      contained: false,
-      readError: { code: code || 'REALPATH_ERROR', message: formatErrMessage(err) },
-    };
+  let realRoot = knownRealRoot ?? '';
+  if (!realRoot) {
+    try { realRoot = fs.realpathSync.native(datasetDir); }
+    catch (err) {
+      const code = getErrCode(err);
+      return { contained: false, readError: { code: code || 'REALPATH_ERROR', message: formatErrMessage(err) } };
+    }
   }
   let realTarget: string;
   try {
-    realTarget = fs.realpathSync(targetPath);
+    realTarget = targetPath === realRoot || datasetDir === targetPath ? realRoot : fs.realpathSync.native(targetPath);
   } catch (err) {
     const code = getErrCode(err);
     if (code === 'ENOENT') return { contained: false, targetMissing: true };
-    return {
-      contained: false,
-      readError: { code: code || 'REALPATH_ERROR', message: formatErrMessage(err) },
-    };
+    return { contained: false, readError: { code: code || 'REALPATH_ERROR', message: formatErrMessage(err) } };
   }
   const rootCmp = normalizePathForCmp(realRoot);
   const targetCmp = normalizePathForCmp(realTarget);
@@ -96,10 +91,12 @@ function checkRealContainment(
     : targetCmp.startsWith(withTrailingSep(rootCmp));
   return { contained };
 }
-export function readCaptionFileAtPath(datasetDir: string, rawCapPath: string): SafeCaptionReadResult {
+export function readCaptionFileAtPath(datasetDir: string, rawCapPath: string, rootVerified = false): SafeCaptionReadResult {
   const parentDir = path.dirname(rawCapPath);
   const capPath = resolveSingleSegmentChild(parentDir, path.basename(rawCapPath));
   if (!capPath) return { exists: false, content: '', rawBytes: null, capPath: null, unsafeSymlink: true };
+  const sameAsVerifiedRoot = rootVerified && parentDir === datasetDir;
+  const knownRoot = rootVerified ? datasetDir : undefined;
 
   let lst: fs.Stats;
   try {
@@ -107,57 +104,34 @@ export function readCaptionFileAtPath(datasetDir: string, rawCapPath: string): S
   } catch (err) {
     const code = getErrCode(err);
     if (code === 'ENOENT') {
-      const parentCheck = checkRealContainment(datasetDir, parentDir, true);
-      if (parentCheck.readError) {
-        return { exists: false, content: '', rawBytes: null, capPath, unsafeSymlink: false, readError: parentCheck.readError };
-      }
-      if (!parentCheck.contained && !parentCheck.targetMissing) {
-        return { exists: false, content: '', rawBytes: null, capPath, unsafeSymlink: true };
+      if (!sameAsVerifiedRoot) {
+        const parentCheck = checkRealContainment(datasetDir, parentDir, true, knownRoot);
+        if (parentCheck.readError) {
+          return { exists: false, content: '', rawBytes: null, capPath, unsafeSymlink: false, readError: parentCheck.readError };
+        }
+        if (!parentCheck.contained && !parentCheck.targetMissing) {
+          return { exists: false, content: '', rawBytes: null, capPath, unsafeSymlink: true };
+        }
       }
       return { exists: false, content: '', rawBytes: null, capPath, unsafeSymlink: false };
     }
     return {
-      exists: false,
-      content: '',
-      rawBytes: null,
-      capPath,
-      unsafeSymlink: false,
+      exists: false, content: '', rawBytes: null, capPath, unsafeSymlink: false,
       readError: { code: code || 'STAT_ERROR', message: `检查标注文件 ${path.basename(capPath)} 状态失败（${code || 'STAT_ERROR'}）：${formatErrMessage(err)}` },
     };
   }
-  if (lst.isSymbolicLink()) {
-    return { exists: false, content: '', rawBytes: null, capPath, unsafeSymlink: true };
-  }
+  if (lst.isSymbolicLink()) return { exists: false, content: '', rawBytes: null, capPath, unsafeSymlink: true };
   if (lst.isDirectory()) {
-    return {
-      exists: false,
-      content: '',
-      rawBytes: null,
-      capPath,
-      unsafeSymlink: false,
-      readError: { code: 'EISDIR', message: `标注目标 ${path.basename(capPath)} 为目录而非文件` },
-    };
+    return { exists: false, content: '', rawBytes: null, capPath, unsafeSymlink: false, readError: { code: 'EISDIR', message: `标注目标 ${path.basename(capPath)} 为目录而非文件` } };
   }
   if (!lst.isFile()) {
-    return {
-      exists: false,
-      content: '',
-      rawBytes: null,
-      capPath,
-      unsafeSymlink: false,
-      readError: { code: 'ENOTFILE', message: `标注目标 ${path.basename(capPath)} 不是普通文件` },
-    };
+    return { exists: false, content: '', rawBytes: null, capPath, unsafeSymlink: false, readError: { code: 'ENOTFILE', message: `标注目标 ${path.basename(capPath)} 不是普通文件` } };
   }
-
-  const realCheck = checkRealContainment(datasetDir, capPath, false);
-  if (realCheck.readError) {
-    return { exists: false, content: '', rawBytes: null, capPath, unsafeSymlink: false, readError: realCheck.readError };
-  }
-  if (realCheck.targetMissing) {
-    return { exists: false, content: '', rawBytes: null, capPath, unsafeSymlink: false };
-  }
-  if (!realCheck.contained) {
-    return { exists: false, content: '', rawBytes: null, capPath, unsafeSymlink: true };
+  if (!sameAsVerifiedRoot) {
+    const realCheck = checkRealContainment(datasetDir, parentDir, true, knownRoot);
+    if (realCheck.readError) return { exists: false, content: '', rawBytes: null, capPath, unsafeSymlink: false, readError: realCheck.readError };
+    if (realCheck.targetMissing) return { exists: false, content: '', rawBytes: null, capPath, unsafeSymlink: false };
+    if (!realCheck.contained) return { exists: false, content: '', rawBytes: null, capPath, unsafeSymlink: true };
   }
 
   function tooLarge():SafeCaptionReadResult{
@@ -224,12 +198,13 @@ export function readSafeCaptionFile(datasetDir: string, imgFullPath: string): Sa
   if (!capPath) return { exists: false, content: '', rawBytes: null, capPath: null, unsafeSymlink: true };
   return readCaptionFileAtPath(datasetDir, capPath);
 }
-export function assertSafeCaptionTarget(datasetDir: string, capPath: string): void {
+export function assertSafeCaptionTarget(datasetDir: string, capPath: string, rootVerified = false): void {
   const parentDir = path.dirname(capPath);
   if (!resolveSingleSegmentChild(parentDir, path.basename(capPath))) {
     throw new UnsafeCaptionPathError('非法标注文件名', capPath);
   }
-  if (!isPathContainedOrEqualReal(datasetDir, parentDir)) {
+  if (!(rootVerified && parentDir === datasetDir) &&
+      !isPathContainedOrEqualReal(datasetDir, parentDir, rootVerified ? datasetDir : undefined)) {
     throw new UnsafeCaptionPathError('标注目录越出数据集根目录', capPath);
   }
   let lst: fs.Stats | null = null;
@@ -244,7 +219,7 @@ export function assertSafeCaptionTarget(datasetDir: string, capPath: string): vo
     if (lst.isSymbolicLink()) {
       throw new UnsafeCaptionPathError('检测到符号链接标注文件，已拒绝写入', capPath);
     }
-    if (!lst.isFile() || !isPathContainedReal(datasetDir, capPath)) {
+    if (!lst.isFile()) {
       throw new UnsafeCaptionPathError('标注目标越出数据集根目录或不是普通文件', capPath);
     }
   }

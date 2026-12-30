@@ -17,8 +17,9 @@ export async function handleFailedRun(
 ): Promise<void> {
   if (deps.signal?.aborted) return;
   const failReason = deps.notifier.redactSensitiveText(run.metrics.message?.trim() || '训练任务异常中断');
-  if(retryCapacity(deps,fresh,failReason,run))return;
-  const reason=run.metrics.diagnostics?.code||run.metrics.trainingDiagnostic?.code||failReason;
+  const diagCode = run.metrics.diagnostics?.code || run.metrics.trainingDiagnostic?.code;
+  if(retryCapacity(deps,fresh,failReason,run,diagCode))return;
+  const reason=diagCode||failReason;
   const breaker=deps.store.recordFailureAndCheckBreaker(deps.notifier.redactSensitiveText(reason),fresh.id,settings.failureThreshold);
   if (breaker.tripped) {
     deps.store.mutateItem(fresh.id, (t) => { t.status = 'failed'; t.lastError = failReason; t.finishedAt = ts; });

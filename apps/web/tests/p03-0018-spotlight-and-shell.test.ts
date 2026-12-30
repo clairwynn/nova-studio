@@ -471,6 +471,8 @@ function createSharedRuntime(options?: {
   };
 
   const react = {
+    lazy: () => 'LazyComponent',
+    Suspense: 'Suspense',
     useState<T>(init: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
       const inst = current!;
       const k = inst.si++;
@@ -599,6 +601,7 @@ function createSharedRuntime(options?: {
           onDesktopQuitRequested: async () => () => {},
         };
       }
+      if (id === '../lib/useSidebarIcons.js') return { useSidebarIcons: () => () => 'Puzzle' };
       if (id === '../lib/pluginHost.js') return { HOST_ICONS: {}, PluginTopbarSlot: 'PluginTopbarSlot' };
       if (id === '../lib/api.js') return { apiFetch: async () => ({ scopes: [] }) };
       if (id === './quitGuardCheck.js') return { createQuitGuardController };
@@ -1064,7 +1067,7 @@ describe('AppShell & QuitGuardModal Ctrl+K / Cmd+K blocking', () => {
       const rt = createSharedRuntime({
         onNavigate: navigate,
         overrideModule(id) {
-          if (id === './QuitGuardModal.js') return { QuitGuardModal: () => null };
+          if (id === './QuitGuardEntry.js') return { QuitGuardEntry: () => null };
           if (id === './SpotlightModal.js') return { SpotlightModal: () => null };
           return undefined;
         },
@@ -1099,11 +1102,9 @@ describe('AppShell & QuitGuardModal Ctrl+K / Cmd+K blocking', () => {
   it('blocks Ctrl+K, Cmd+K, and topbar search button while QuitGuardModal is active, and closes open Spotlight immediately', async () => {
     await withMockDom(({ win, doc, flushRaf }) => {
       const QuitStub = () => null;
-      const SpotStub = () => null;
       const rt = createSharedRuntime({
         overrideModule: (id) => {
-          if (id === './QuitGuardModal.js') return { QuitGuardModal: QuitStub };
-          if (id === './SpotlightModal.js') return { SpotlightModal: SpotStub };
+          if (id === './QuitGuardEntry.js') return { QuitGuardEntry: QuitStub };
           return undefined;
         },
       });
@@ -1121,7 +1122,7 @@ describe('AppShell & QuitGuardModal Ctrl+K / Cmd+K blocking', () => {
           );
         }, flushRaf);
       };
-      const getSpotOpen = () => findNodes(shellTree, (n) => n.type === SpotStub)[0]?.props?.open;
+      const getSpotOpen = () => findNodes(shellTree, (n) => n.type === 'LazyComponent' && typeof n.props?.onScanPlugins === 'function').length > 0;
       const getOnActiveChange = () =>
         findNodes(shellTree, (n) => n.type === QuitStub)[0]?.props?.onActiveChange as ((active: boolean) => void) | undefined;
 
@@ -1264,13 +1265,11 @@ describe('AppShell & QuitGuardModal Ctrl+K / Cmd+K blocking', () => {
   it('blocks Ctrl+K, Cmd+K, and topbar search button while a locked Modal is open on the overlay stack', async () => {
     await withMockDom(({ win, doc, flushRaf }) => {
       const QuitStub = () => null;
-      const SpotStub = () => null;
       let locked = true;
       let modalOpen = true;
       const rt = createSharedRuntime({
         overrideModule: (id) => {
-          if (id === './QuitGuardModal.js') return { QuitGuardModal: QuitStub };
-          if (id === './SpotlightModal.js') return { SpotlightModal: SpotStub };
+          if (id === './QuitGuardEntry.js') return { QuitGuardEntry: QuitStub };
           return undefined;
         },
       });
@@ -1301,7 +1300,7 @@ describe('AppShell & QuitGuardModal Ctrl+K / Cmd+K blocking', () => {
           syncDomTree(modalTree, doc, modalCache);
         }, flushRaf);
       };
-      const getSpotOpen = () => findNodes(shellTree, (n) => n.type === SpotStub)[0]?.props?.open;
+      const getSpotOpen = () => findNodes(shellTree, (n) => n.type === 'LazyComponent' && typeof n.props?.onScanPlugins === 'function').length > 0;
 
       renderAll();
 
@@ -1335,4 +1334,53 @@ describe('AppShell & QuitGuardModal Ctrl+K / Cmd+K blocking', () => {
       rt.unmountAll();
     });
   });
+});
+
+it('hands a quit request received during lazy loading to exactly one active modal consumer', async () => {
+  let receive: (() => void) | undefined;
+  let nativeSubscriptions = 0;
+  let current = 'first';
+  const ModalStub = () => null;
+  const toast = () => {};
+  const rt = createSharedRuntime({
+    overrideModule(id) {
+      if (id === './QuitGuardModal.js') return { QuitGuardModal: ModalStub };
+      if (id === '../lib/toast.js') return { useToast: () => ({ toast }) };
+      if (id === '../lib/desktopBridge.js') return {
+        getDesktopQuitRequest: () => current,
+        cancelDesktopQuit: async () => {},
+        onDesktopQuitRequested: async (handler: () => void) => {
+          nativeSubscriptions++;
+          receive = handler;
+          return () => { receive = undefined; };
+        },
+      };
+      return undefined;
+    },
+  });
+  const { QuitGuardEntry } = rt.loadFile(path.join(WEB_SRC, 'components/QuitGuardEntry.tsx')) as {
+    QuitGuardEntry: (props: { onActiveChange: (active: boolean) => void }) => VNode | null;
+  };
+  const active: boolean[] = [];
+  let output: VNode | null = null;
+  const render = () => rt.flush(() => {
+    output = rt.renderComponent('quit-entry', () => QuitGuardEntry({ onActiveChange: value => active.push(value) }));
+  }, () => {});
+  render();
+  expect(output).toBeNull();
+  receive?.();
+  current = 'replacement';
+  receive?.();
+  await tick();
+  render();
+  const view = output as VNode | null;
+  expect(view?.type).toBe(ModalStub);
+  const subscription = view?.props?.subscribeToQuit as (handler: () => void) => Promise<() => void>;
+  const received: string[] = [];
+  const unsubscribe = await subscription(() => received.push(current));
+  expect(received).toEqual(['replacement']);
+  expect(nativeSubscriptions).toBe(1);
+  expect(active).toContain(true);
+  unsubscribe();
+  rt.unmountAll();
 });

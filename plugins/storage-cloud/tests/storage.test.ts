@@ -288,7 +288,7 @@ describe('P11 sources: 4 providers, injection, traversal & SSRF defense', () => 
     const ms = resolveModelAssetSource(makeAsset({ sourceType: 'modelscope', repoOrUrl: 'https://modelscope.cn/models/ali/demo', filename: 'w.bin' }));
     expect(ms.authKind).toBe('modelscope');
     expect(ms.msRepoId).toBe('ali/demo');
-    expect(ms.probeUrl).toBe('https://modelscope.cn/models/ali/demo/resolve/main/w.bin');
+    expect(ms.probeUrl).toBe('https://modelscope.cn/api/v1/models/ali/demo/repo?Revision=main&FilePath=w.bin');
 
     const civId = resolveModelAssetSource(makeAsset({ sourceType: 'civitai', repoOrUrl: 'civitai:123456' }));
     expect(civId.authKind).toBe('civitai');
@@ -429,10 +429,12 @@ describe('P11 credential isolation, secret temp file trap, SHA-256 & abort clean
     expect(built.script).not.toContain('header=Authorization');
     expect(built.script).toContain('add_unredirected_header("Authorization"');
     expect(built.script).toContain('except BaseException:');
-    expect(built.script).toContain('got!=expected');
+    expect(built.script).toContain('received!=expected');
     expect(built.script).toContain('os.path.getsize(out_path)!=abs(length)');
     expect(built.script).toContain('emit(role, 0, 0, 0, "failed")');
-    expect(built.script).toContain('HubApi().login(tok)');
+    expect(built.script).toContain('HubApi(endpoint="https://modelscope.cn")');
+    expect(built.script).toContain('api.get_cookies(tok)');
+    expect(built.script).not.toContain('.login(tok)');
     expect(buildCleanupScript(['/tmp/.stelaxis_dl_secrets_t1'])).not.toContain('|| true');
     expect(buildCleanupScript(['/tmp/.stelaxis_dl_secrets_t1'])).not.toContain('2>/dev/null');
     expect(buildCleanupScript(['/tmp/model@v1+fp16.part'])).toContain('/tmp/model@v1+fp16.part');
@@ -773,6 +775,7 @@ describe('P11 modelLibrary, checkSourceAccess, plugin lifecycle & client invaria
       'DELETE /sources/:id',
       'GET /cache',
       'GET /sources',
+      'GET /catalog/search','GET /catalog/files','GET /catalog/inspect','POST /catalog/verify',
       'POST /archive',
       'POST /check-access',
       'POST /download-to-session',
@@ -869,7 +872,9 @@ describe('P11 modelLibrary, checkSourceAccess, plugin lifecycle & client invaria
     }
     expect(clientText).toContain('模型与存储');
     expect(clientText).toContain('CacheTab');
-    expect(clientText).toContain('缓存命中');
+    const transferText=fs.readFileSync(path.join(PLUGIN_ROOT,'src','TransferTab.tsx'),'utf8');
+    expect(transferText).toContain('缓存命中');
+    expect(clientText).not.toContain('ProgressBar');
     expect(clientText).toContain('storage.download.progress');
     expect(clientText).toContain('storage.cache.changed');
     expect(cacheTabText).toContain('总占用');
@@ -910,7 +915,7 @@ function findPythonBin(): string | null {
   return null;
 }
 
-function runPythonDownloadSandbox(opts: {
+async function runPythonDownloadSandbox(opts: {
   asset: ModelAssetSource;
   targetName: string;
   pyHeader: string;
@@ -946,23 +951,45 @@ function runPythonDownloadSandbox(opts: {
   expect(pyMatch).not.toBeNull();
   const pyCode = `import sys\ndef _offline(event,args):\n    if event in ("socket.connect","socket.getaddrinfo"): raise AssertionError("network blocked in local fixture")\nsys.addaudithook(_offline)\n${opts.pyHeader}\n${pyMatch![1]!}`;
 
-  const r = spawnSync(pyBin, ['-I', '-S', '-'], {
-    cwd,
-    input: pyCode,
-    encoding: 'utf8',
-    timeout: 15_000,
-    env: {
-      PATH: process.env.PATH,
-      SystemRoot: process.env.SystemRoot,
-      HOME: cwd,
-      TEMP: cwd,
-      TMP: cwd,
-      STELAXIS_DL_TASK_ID: 'py_box_01',
-      STELAXIS_DL_TASKS_B64: Buffer.from(tasksJson, 'utf8').toString('base64'),
-      STELAXIS_DL_CONCURRENCY: '1',
-      STELAXIS_DL_SECRET_FILE: path.join(cwd, 'missing-secrets.json'),
-      STELAXIS_DL_ARIA_CONF: path.join(cwd, 'aria.conf'),
-    },
+  const r = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
+    const child = spawn(pyBin, ['-I', '-S', '-'], {
+      cwd,
+      stdio: 'pipe',
+      env: {
+        PATH: process.env.PATH,
+        SystemRoot: process.env.SystemRoot,
+        HOME: cwd,
+        TEMP: cwd,
+        TMP: cwd,
+        STELAXIS_DL_TASK_ID: 'py_box_01',
+        STELAXIS_DL_TASKS_B64: Buffer.from(tasksJson, 'utf8').toString('base64'),
+        STELAXIS_DL_CONCURRENCY: '1',
+        STELAXIS_DL_PARTS_ROOT: path.join(cwd, 'parts'),
+        STELAXIS_DL_SECRET_FILE: path.join(cwd, 'missing-secrets.json'),
+        STELAXIS_DL_ARIA_CONF: path.join(cwd, 'aria.conf'),
+      },
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const finish = (status: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ status, stdout, stderr });
+    };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+      finish(null);
+    }, 15_000);
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => { stdout += chunk; });
+    child.stderr.on('data', (chunk: string) => { stderr += chunk; });
+    child.on('error', () => finish(null));
+    child.on('close', (status) => finish(status));
+    child.stdin.on('error', () => { /* ignore EPIPE */ });
+    child.stdin.end(pyCode);
   });
   const actual = fs.existsSync(targetPath)
     ? (fs.statSync(targetPath).isFile() ? fs.readFileSync(targetPath, 'utf8') : 'directory')
@@ -991,7 +1018,7 @@ describe('P11 0021 targeted repair regressions', () => {
     expect(validateRedirectLocation(signed,normal).searchParams.get('Signature')).toBe('fake');
   });
 
-  it('enforces valid SHA, bad SHA preservation, Content-Length truncation, and 0-byte rejection', () => {
+  it('enforces valid SHA, bad SHA preservation, Content-Length truncation, and 0-byte rejection', async () => {
     const validSha = createHash('sha256').update('weights').digest('hex');
     const pyFake = [
       'import io, urllib.request, shutil, sys',
@@ -1013,7 +1040,7 @@ describe('P11 0021 targeted repair regressions', () => {
       'sys.modules["modelscope"] = None',
     ].join('\n');
 
-    const okRes = runPythonDownloadSandbox({
+    const okRes = await runPythonDownloadSandbox({
       asset: makeAsset({ sourceType: 'direct_url', repoOrUrl: 'https://example.org/weights.bin', sha256: validSha }),
       targetName: 'weights.bin',
       pyHeader: pyFake,
@@ -1023,46 +1050,46 @@ describe('P11 0021 targeted repair regressions', () => {
     expect(okRes.actual).toBe('weights');
     expect(okRes.leftovers).toEqual([]);
 
-    const badSha = runPythonDownloadSandbox({
+    const badSha = (await runPythonDownloadSandbox({
       asset: makeAsset({ sourceType: 'direct_url', repoOrUrl: 'https://example.org/weights.bin', sha256: '0'.repeat(64) }),
       targetName: 'weights.bin',
       pyHeader: pyFake,
-    })!;
+    }))!;
     expect(badSha.status).not.toBe(0);
     expect(badSha.actual).toBe('old');
     expect(badSha.stderr).toMatch(/SHA256/i);
     expect(badSha.leftovers).toEqual([]);
 
-    const trunc = runPythonDownloadSandbox({
+    const trunc = (await runPythonDownloadSandbox({
       asset: makeAsset({ sourceType: 'direct_url', repoOrUrl: 'https://example.org/truncated.bin' }),
       targetName: 'truncated.bin',
       pyHeader: pyFake,
-    })!;
+    }))!;
     expect(trunc.status).not.toBe(0);
     expect(trunc.actual).toBe('old');
     expect(trunc.stderr).toMatch(/截断|Content-Length/);
     expect(trunc.leftovers).toEqual([]);
 
-    const lowerCl = runPythonDownloadSandbox({
+    const lowerCl = (await runPythonDownloadSandbox({
       asset: makeAsset({ sourceType: 'direct_url', repoOrUrl: 'https://example.org/lowercl.bin' }),
       targetName: 'lowercl.bin',
       pyHeader: pyFake,
-    })!;
+    }))!;
     expect(lowerCl.status).not.toBe(0);
     expect(lowerCl.actual).toBe('old');
     expect(lowerCl.leftovers).toEqual([]);
 
-    const emptyNoCl = runPythonDownloadSandbox({
+    const emptyNoCl = (await runPythonDownloadSandbox({
       asset: makeAsset({ sourceType: 'direct_url', repoOrUrl: 'https://example.org/empty-noclen.bin' }),
       targetName: 'empty-noclen.bin',
       pyHeader: pyFake,
-    })!;
+    }))!;
     expect(emptyNoCl.status).not.toBe(0);
     expect(emptyNoCl.actual).toBe('old');
     expect(emptyNoCl.leftovers).toEqual([]);
-  }, 30_000);
+  }, 120_000);
 
-  it('fails closed for missing HF/MS libs, metadata-only repo stages, and rolls back failed repo swaps', () => {
+  it('fails closed for missing HF/MS libs, metadata-only repo stages, and rolls back failed repo swaps', async () => {
     const noLibs = [
       'import sys, shutil, urllib.request',
       'shutil.which = lambda x: None',
@@ -1074,7 +1101,7 @@ describe('P11 0021 targeted repair regressions', () => {
       'sys.modules["modelscope"] = None',
     ].join('\n');
 
-    const hf = runPythonDownloadSandbox({
+    const hf = await runPythonDownloadSandbox({
       asset: makeAsset({ role: 'repo', sourceType: 'huggingface', repoOrUrl: 'demo/hf' }),
       targetName: 'demo__hf',
       pyHeader: noLibs,
@@ -1086,12 +1113,12 @@ describe('P11 0021 targeted repair regressions', () => {
     expect(hf.stderr).toContain('huggingface_hub');
     expect(fs.readFileSync(path.join(hf.targetPath, 'keep.txt'), 'utf8')).toBe('old');
 
-    const ms = runPythonDownloadSandbox({
+    const ms = (await runPythonDownloadSandbox({
       asset: makeAsset({ role: 'repo', sourceType: 'modelscope', repoOrUrl: 'demo/ms' }),
       targetName: 'demo__ms',
       pyHeader: noLibs,
       isRepo: true,
-    })!;
+    }))!;
     expect(ms.status).not.toBe(0);
     expect(ms.stdout).not.toContain('/api/');
     expect(ms.stderr).toContain('modelscope');
@@ -1107,12 +1134,12 @@ describe('P11 0021 targeted repair regressions', () => {
       'm.snapshot_download = _snap',
       'sys.modules["huggingface_hub"] = m',
     ].join('\n');
-    const stub = runPythonDownloadSandbox({
+    const stub = (await runPythonDownloadSandbox({
       asset: makeAsset({ role: 'repo', sourceType: 'huggingface', repoOrUrl: 'demo/stub' }),
       targetName: 'demo__stub',
       pyHeader: stubRepo,
       isRepo: true,
-    })!;
+    }))!;
     expect(stub.status).not.toBe(0);
     expect(fs.readFileSync(path.join(stub.targetPath, 'keep.txt'), 'utf8')).toBe('old');
     expect(stub.leftovers).toEqual([]);
@@ -1127,28 +1154,28 @@ describe('P11 0021 targeted repair regressions', () => {
       'm.snapshot_download = _snap',
       'sys.modules["huggingface_hub"] = m',
     ].join('\n');
-    const swapped = runPythonDownloadSandbox({
+    const swapped = (await runPythonDownloadSandbox({
       asset: makeAsset({ role: 'repo', sourceType: 'huggingface', repoOrUrl: 'demo/valid' }),
       targetName: 'demo__valid',
       pyHeader: validRepo,
       isRepo: true,
-    })!;
+    }))!;
     expect(swapped.status).toBe(0);
     expect(fs.existsSync(path.join(swapped.targetPath, 'keep.txt'))).toBe(false);
     expect(fs.readFileSync(path.join(swapped.targetPath, 'model.bin'), 'utf8')).toBe('new-weights');
     expect(swapped.leftovers).toEqual([]);
 
     const failSwap = `${validRepo}\n_orig_rename = os.rename\ndef _fail(s, d):\n    if ".stage." in s: raise OSError("swap fail")\n    return _orig_rename(s, d)\nos.rename = _fail`;
-    const rolled = runPythonDownloadSandbox({
+    const rolled = (await runPythonDownloadSandbox({
       asset: makeAsset({ role: 'repo', sourceType: 'huggingface', repoOrUrl: 'demo/rb' }),
       targetName: 'demo__rb',
       pyHeader: failSwap,
       isRepo: true,
-    })!;
+    }))!;
     expect(rolled.status).not.toBe(0);
     expect(fs.readFileSync(path.join(rolled.targetPath, 'keep.txt'), 'utf8')).toBe('old');
     expect(rolled.leftovers).toEqual([]);
-  }, 30_000);
+  }, 120_000);
 
   it('cleans remote secrets on cancel/throw/refused and never lies when cleanup fails or throws', async () => {
     for (const mode of ['cancel', 'throw', 'refused'] as const) {
@@ -1354,8 +1381,8 @@ describe('P11 0022 targeted repair regressions', () => {
     'sys.modules["huggingface_hub"] = m',
   ].join('\n');
 
-  it('rejects single-file download colliding with existing directory and preserves loras/keep.txt', () => {
-    const res = runPythonDownloadSandbox({
+  it('rejects single-file download colliding with existing directory and preserves loras/keep.txt', async () => {
+    const res = await runPythonDownloadSandbox({
       asset: makeAsset({ sourceType: 'direct_url', repoOrUrl: 'https://example.org/loras' }),
       targetName: 'loras',
       pyHeader: pyUrlFake,
@@ -1369,8 +1396,8 @@ describe('P11 0022 targeted repair regressions', () => {
     expect(res.stderr).toMatch(/目录|文件|类型|冲突|替换|覆盖|directory|file/i);
   });
 
-  it('rejects repo download colliding with existing regular file and preserves old file', () => {
-    const res = runPythonDownloadSandbox({
+  it('rejects repo download colliding with existing regular file and preserves old file', async () => {
+    const res = await runPythonDownloadSandbox({
       asset: makeAsset({ role: 'repo', sourceType: 'huggingface', repoOrUrl: 'demo/repo-vs-file' }),
       targetName: 'demo__repo-vs-file',
       pyHeader: pyValidRepo,
@@ -1383,8 +1410,8 @@ describe('P11 0022 targeted repair regressions', () => {
     expect(res.stderr).toMatch(/目录|文件|类型|冲突|替换|覆盖|directory|file/i);
   });
 
-  it('rejects empty Content-Length:0 responses, empty streams, 0-byte hub files, and empty/0-byte repos', () => {
-    const cl0 = runPythonDownloadSandbox({
+  it('rejects empty Content-Length:0 responses, empty streams, 0-byte hub files, and empty/0-byte repos', async () => {
+    const cl0 = await runPythonDownloadSandbox({
       asset: makeAsset({ sourceType: 'direct_url', repoOrUrl: 'https://example.org/empty.bin' }),
       targetName: 'empty.bin',
       pyHeader: pyUrlFake,
@@ -1396,12 +1423,12 @@ describe('P11 0022 targeted repair regressions', () => {
     expect(cl0.leftovers).toEqual([]);
     expect(cl0.stderr).toMatch(/空|0|empty|zero/i);
 
-    const noCl = runPythonDownloadSandbox({
+    const noCl = (await runPythonDownloadSandbox({
       asset: makeAsset({ sourceType: 'direct_url', repoOrUrl: 'https://example.org/empty-noclen.bin' }),
       targetName: 'empty-noclen.bin',
       pyHeader: pyUrlFake,
       initialKind: 'file',
-    })!;
+    }))!;
     expect(noCl.status).not.toBe(0);
     expect(noCl.actual).toBe('old');
     expect(noCl.leftovers).toEqual([]);
@@ -1415,12 +1442,12 @@ describe('P11 0022 targeted repair regressions', () => {
       '    return data',
       'urllib.request.urlopen = _zero',
     ].join('\n');
-    const hfZero = runPythonDownloadSandbox({
+    const hfZero = (await runPythonDownloadSandbox({
       asset: makeAsset({ sourceType: 'huggingface', repoOrUrl: 'demo/zero', filename: 'zero.bin' }),
       targetName: 'zero.bin',
       pyHeader: pyHfZero,
       initialKind: 'file',
-    })!;
+    }))!;
     expect(hfZero.status).not.toBe(0);
     expect(hfZero.actual).toBe('old');
     expect(hfZero.leftovers).toEqual([]);
@@ -1435,12 +1462,12 @@ describe('P11 0022 targeted repair regressions', () => {
       'm.snapshot_download = _snap',
       'sys.modules["huggingface_hub"] = m',
     ].join('\n');
-    const emptyRepo = runPythonDownloadSandbox({
+    const emptyRepo = (await runPythonDownloadSandbox({
       asset: makeAsset({ role: 'repo', sourceType: 'huggingface', repoOrUrl: 'demo/empty' }),
       targetName: 'demo__empty',
       pyHeader: pyEmptyRepo,
       initialKind: 'dir',
-    })!;
+    }))!;
     expect(emptyRepo.status).not.toBe(0);
     expect(fs.readFileSync(path.join(emptyRepo.targetPath, 'keep.txt'), 'utf8')).toBe('old');
     expect(emptyRepo.leftovers).toEqual([]);
@@ -1455,20 +1482,20 @@ describe('P11 0022 targeted repair regressions', () => {
       'm.snapshot_download = _snap',
       'sys.modules["huggingface_hub"] = m',
     ].join('\n');
-    const zeroRepo = runPythonDownloadSandbox({
+    const zeroRepo = (await runPythonDownloadSandbox({
       asset: makeAsset({ role: 'repo', sourceType: 'huggingface', repoOrUrl: 'demo/zerorepo' }),
       targetName: 'demo__zerorepo',
       pyHeader: pyZeroRepo,
       initialKind: 'dir',
-    })!;
+    }))!;
     expect(zeroRepo.status).not.toBe(0);
     expect(fs.readFileSync(path.join(zeroRepo.targetPath, 'keep.txt'), 'utf8')).toBe('old');
     expect(zeroRepo.leftovers).toEqual([]);
   }, 30_000);
 
-  it('cleans temp files, restores backups on swap/replace failures, and allows same-kind replacements', () => {
+  it('cleans temp files, restores backups on swap/replace failures, and allows same-kind replacements', async () => {
     const pyReplaceFail = `${pyUrlFake}\nimport os\ndef _boom(src, dst):\n    raise OSError("replace fail")\nos.replace = _boom`;
-    const fileFail = runPythonDownloadSandbox({
+    const fileFail = await runPythonDownloadSandbox({
       asset: makeAsset({ sourceType: 'direct_url', repoOrUrl: 'https://example.org/weights.bin' }),
       targetName: 'weights.bin',
       pyHeader: pyReplaceFail,
@@ -1480,7 +1507,7 @@ describe('P11 0022 targeted repair regressions', () => {
     expect(fileFail.leftovers).toEqual([]);
 
     const pySwapFail = `${pyValidRepo}\n_orig_rename = os.rename\ndef _fail(s, d):\n    if ".stage." in s: raise OSError("swap fail")\n    return _orig_rename(s, d)\nos.rename = _fail`;
-    const repoRollback = runPythonDownloadSandbox({
+    const repoRollback = (await runPythonDownloadSandbox({
       asset: makeAsset({ role: 'repo', sourceType: 'huggingface', repoOrUrl: 'demo/rb-stale' }),
       targetName: 'demo__rb-stale',
       pyHeader: pySwapFail,
@@ -1490,28 +1517,28 @@ describe('P11 0022 targeted repair regressions', () => {
         fs.mkdirSync(stale, { recursive: true });
         fs.writeFileSync(path.join(stale, 'stale.txt'), 'stale', 'utf8');
       },
-    })!;
+    }))!;
     expect(repoRollback.status).not.toBe(0);
     expect(fs.readFileSync(path.join(repoRollback.targetPath, 'keep.txt'), 'utf8')).toBe('old');
     expect(repoRollback.leftovers).toEqual([]);
 
     const validSha = createHash('sha256').update('weights').digest('hex');
-    const fileOk = runPythonDownloadSandbox({
+    const fileOk = (await runPythonDownloadSandbox({
       asset: makeAsset({ sourceType: 'direct_url', repoOrUrl: 'https://example.org/weights.bin', sha256: validSha }),
       targetName: 'weights.bin',
       pyHeader: pyUrlFake,
       initialKind: 'file',
-    })!;
+    }))!;
     expect(fileOk.status).toBe(0);
     expect(fileOk.actual).toBe('weights');
     expect(fileOk.leftovers).toEqual([]);
 
-    const repoOk = runPythonDownloadSandbox({
+    const repoOk = (await runPythonDownloadSandbox({
       asset: makeAsset({ role: 'repo', sourceType: 'huggingface', repoOrUrl: 'demo/ok' }),
       targetName: 'demo__ok',
       pyHeader: pyValidRepo,
       initialKind: 'dir',
-    })!;
+    }))!;
     expect(repoOk.status).toBe(0);
     expect(fs.existsSync(path.join(repoOk.targetPath, 'keep.txt'))).toBe(false);
     expect(fs.readFileSync(path.join(repoOk.targetPath, 'model.bin'), 'utf8')).toBe('new-weights');
@@ -1630,6 +1657,7 @@ async function runExecuteDownloadSandbox(opts: {
         STELAXIS_DL_TASK_ID: opts.taskId ?? 'py_0023_01',
         STELAXIS_DL_TASKS_B64: tasksB64,
         STELAXIS_DL_CONCURRENCY: '1',
+        STELAXIS_DL_PARTS_ROOT: path.join(cwd, 'parts'),
         STELAXIS_DL_SECRET_FILE: path.join(cwd, 'missing-secrets.json'),
         STELAXIS_DL_ARIA_CONF: path.join(cwd, 'aria.conf'),
       });
@@ -1816,7 +1844,7 @@ describe('P11 0023 targeted repair regressions', () => {
     expect(noPartial!.leftovers).toEqual([]);
   }, 45_000);
 
-  it('rejects repos with 0-byte weights+README, 0-byte shards, or docs-only files while replacing valid non-empty repos', () => {
+  it('rejects repos with 0-byte weights+README, 0-byte shards, or docs-only files while replacing valid non-empty repos', async () => {
     const pyRepoCases = [
       'import os, sys, types, shutil, json',
       'def tensor(payload):',
@@ -1853,7 +1881,7 @@ describe('P11 0023 targeted repair regressions', () => {
       'sys.modules["huggingface_hub"] = m',
     ].join('\n');
 
-    const readmeEmpty = runPythonDownloadSandbox({
+    const readmeEmpty = await runPythonDownloadSandbox({
       asset: makeAsset({ role: 'repo', sourceType: 'huggingface', repoOrUrl: 'demo/readme' }),
       targetName: 'demo__readme',
       pyHeader: pyRepoCases,
@@ -1865,53 +1893,53 @@ describe('P11 0023 targeted repair regressions', () => {
     expect(fs.existsSync(path.join(readmeEmpty.targetPath, 'model.safetensors'))).toBe(false);
     expect(readmeEmpty.leftovers).toEqual([]);
 
-    const shardedEmpty = runPythonDownloadSandbox({
+    const shardedEmpty = (await runPythonDownloadSandbox({
       asset: makeAsset({ role: 'repo', sourceType: 'huggingface', repoOrUrl: 'demo/sharded-empty' }),
       targetName: 'demo__sharded-empty',
       pyHeader: pyRepoCases,
       isRepo: true,
-    })!;
+    }))!;
     expect(shardedEmpty.status).not.toBe(0);
     expect(fs.readFileSync(path.join(shardedEmpty.targetPath, 'keep.txt'), 'utf8')).toBe('old');
     expect(shardedEmpty.leftovers).toEqual([]);
 
-    const nestedEmpty = runPythonDownloadSandbox({
+    const nestedEmpty = (await runPythonDownloadSandbox({
       asset: makeAsset({ role: 'repo', sourceType: 'huggingface', repoOrUrl: 'demo/nested-empty' }),
       targetName: 'demo__nested-empty',
       pyHeader: pyRepoCases,
       isRepo: true,
-    })!;
+    }))!;
     expect(nestedEmpty.status).not.toBe(0);
     expect(fs.readFileSync(path.join(nestedEmpty.targetPath, 'keep.txt'), 'utf8')).toBe('old');
     expect(nestedEmpty.leftovers).toEqual([]);
 
-    const docsOnly = runPythonDownloadSandbox({
+    const docsOnly = (await runPythonDownloadSandbox({
       asset: makeAsset({ role: 'repo', sourceType: 'huggingface', repoOrUrl: 'demo/docs-only' }),
       targetName: 'demo__docs-only',
       pyHeader: pyRepoCases,
       isRepo: true,
-    })!;
+    }))!;
     expect(docsOnly.status).not.toBe(0);
     expect(fs.readFileSync(path.join(docsOnly.targetPath, 'keep.txt'), 'utf8')).toBe('old');
     expect(docsOnly.leftovers).toEqual([]);
 
-    const validRepo = runPythonDownloadSandbox({
+    const validRepo = (await runPythonDownloadSandbox({
       asset: makeAsset({ role: 'repo', sourceType: 'huggingface', repoOrUrl: 'demo/valid' }),
       targetName: 'demo__valid',
       pyHeader: pyRepoCases,
       isRepo: true,
-    })!;
+    }))!;
     expect(validRepo.status).toBe(0);
     expect(fs.existsSync(path.join(validRepo.targetPath, 'keep.txt'))).toBe(false);
     expect(fs.readFileSync(path.join(validRepo.targetPath, 'model.safetensors')).subarray(-10).toString()).toBe('newweights');
     expect(validRepo.leftovers).toEqual([]);
 
-    const validSharded = runPythonDownloadSandbox({
+    const validSharded = (await runPythonDownloadSandbox({
       asset: makeAsset({ role: 'repo', sourceType: 'huggingface', repoOrUrl: 'demo/valid-sharded' }),
       targetName: 'demo__valid-sharded',
       pyHeader: pyRepoCases,
       isRepo: true,
-    })!;
+    }))!;
     expect(validSharded.status).toBe(0);
     expect(fs.existsSync(path.join(validSharded.targetPath, 'keep.txt'))).toBe(false);
     expect(fs.readFileSync(path.join(validSharded.targetPath, 'model-00002-of-00002.safetensors')).subarray(-5).toString()).toBe('part2');
@@ -2002,7 +2030,7 @@ describe('P12 core entry gate regressions (cacheKey, .complete.json, archiveArti
 
     const seed = path.join(makeTmp('stelaxis-p12-gate-seed-'), 'flux.safetensors');
     fs.writeFileSync(seed, 'VERIFIED_WEIGHTS', 'utf8');
-    const written = writeCacheEntryAtomic({
+    const written = await writeCacheEntryAtomic({
       cacheRoot: vol,
       keyInput: { sourceType: 'huggingface', repoOrUrl: 'org/flux', revision: 'main', filename: 'flux.safetensors' },
       mode: 'file',

@@ -22,7 +22,7 @@ import type {
   TrainingWorkloadPort,
   WorkflowAutomationPort,
 } from '@stelaxis/plugin-sdk';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { validateResumeCheckpointFile } from '../src/artifactPolicy.js';
 import {
   CHECKPOINT_OUTPUT_DIR_NAME,
@@ -354,7 +354,7 @@ async function createIntegratedRig(opts: {
       const parsed = StartTrainPayloadSchema.safeParse(payload);
       if (!parsed.success) return { accepted: false, error: parsed.error };
       if (parsed.data.resumeCheckpointPath) {
-        const ckptCheck = validateResumeCheckpointFile(parsed.data.resumeCheckpointPath);
+        const ckptCheck = await validateResumeCheckpointFile(parsed.data.resumeCheckpointPath);
         if (!ckptCheck.ok) return { accepted: false, error: ckptCheck.error };
       }
       runSeq += 1;
@@ -624,6 +624,11 @@ describe('P15 workflow-automation surgical alignment & resume relay integration'
     expect(rec1.mode).toBe('skipped');
     await rig.emitRunFailed(run1.id, { message: 'disconnect-no-verified' });
 
+    await vi.waitFor(async () => {
+      const st = await rig.getWorkflowState();
+      expect(st.items.find((i) => i.id === qNoVerified.id)?.status).toBe('failed');
+    }, { timeout: 5_000, interval: 15 });
+
     const st1 = await rig.getWorkflowState();
     const item1After = st1.items.find((i) => i.id === qNoVerified.id)!;
     expect(item1After.status).toBe('failed');
@@ -694,6 +699,13 @@ describe('P15 workflow-automation surgical alignment & resume relay integration'
     const updatedFailed2 = rig.ctx.runs.updateRun(run2.id, { status: 'failed', metrics: { message: 'disconnect-after-s200' } })!;
     rig.ctx.events.emit({ type: 'run.updated', run: updatedFailed2 });
     rig.ctx.events.emit({ type: 'run.updated', run: { ...failedRun2, status: 'failed', metrics: updatedFailed2.metrics } });
+    await vi.waitFor(async () => {
+      const st = await rig.getWorkflowState();
+      const item = st.items.find((i) => i.id === qPartial.id);
+      expect(item?.relayCount).toBe(1);
+      expect(item?.status).toBe('running');
+      expect(rig.dispatchedPayloads).toHaveLength(3);
+    }, { timeout: 5_000, interval: 15 });
     await flushAsync();
 
     const st2 = await rig.getWorkflowState();
@@ -763,6 +775,11 @@ describe('P15 workflow-automation surgical alignment & resume relay integration'
 
     expect(rig.dispatchedPayloads).toHaveLength(0);
     await rig.emitRunFailed(run.id, { message: 'confirmed-standalone-disconnect' });
+    await vi.waitFor(async () => {
+      const st = await rig.getWorkflowState();
+      expect(st.items[0]?.status).toBe('running');
+      expect(rig.dispatchedPayloads).toHaveLength(1);
+    }, { timeout: 5_000, interval: 15 });
     const wfState = await rig.getWorkflowState();
     expect(wfState.items).toHaveLength(1);
     expect(wfState.items[0]!.kind).toBe('train_resume');
@@ -842,6 +859,9 @@ describe('P15 workflow-automation surgical alignment & resume relay integration'
       const runId = item.activeRunId!;
       rig.ctx.events.emit({ type: 'train.checkpoint.saved', runId, step: 200, remotePath: verifiedRecord.remotePath, syncedLocalPath: ckptPath });
       await rig.emitRunFailed(runId, tc.metrics);
+      await vi.waitFor(async () => {
+        expect((await rig.getWorkflowState()).items.find((i) => i.id === item.id)?.status).toBe('failed');
+      }, { timeout: 5_000, interval: 15 });
       const after = (await rig.getWorkflowState()).items.find((i) => i.id === item.id)!;
       expect(after.status, tc.title).toBe('failed');
       expect(after.relayCount, tc.title).toBe(0);
@@ -861,7 +881,9 @@ describe('P15 workflow-automation surgical alignment & resume relay integration'
       remotePath: verifiedRecord.remotePath, syncedLocalPath: ckptPath,
     });
     await rig.invokeWorkflow('POST', '/queue/:id/cancel', { reason: 'user stopped' }, { id: cancelItem.id });
-    await flushAsync();
+    await vi.waitFor(async () => {
+      expect((await rig.getWorkflowState()).items.find((i) => i.id === cancelItem.id)?.status).toBe('cancelled');
+    }, { timeout: 5_000, interval: 15 });
     const cancelledAfter = (await rig.getWorkflowState()).items.find((i) => i.id === cancelItem.id)!;
     expect(cancelledAfter.status).toBe('cancelled');
     expect(cancelledAfter.relayCount).toBe(0);
@@ -965,6 +987,11 @@ describe('P15 workflow-automation surgical alignment & resume relay integration'
     // Relay #1 is running via queue (item.relayCount === 1); drops -> relay #2 -> drops -> relay #3 -> drops -> CAPPED!
     const qId = handoffRes.queueId!;
     await rig.emitRunFailed(handoffRun.id, { message: 'confirmed-handoff-disconnect' });
+    await vi.waitFor(async () => {
+      const item = (await rig.getWorkflowState()).items.find((i) => i.id === qId);
+      expect(item?.status).toBe('running');
+      expect(rig.dispatchedPayloads).toHaveLength(1);
+    }, { timeout: 5_000, interval: 15 });
     const sInit = (await rig.getWorkflowState()).items.find((i) => i.id === qId)!;
     expect(sInit.relayCount).toBe(1);
     expect(rig.dispatchedPayloads).toHaveLength(1);
@@ -977,6 +1004,12 @@ describe('P15 workflow-automation surgical alignment & resume relay integration'
         relayEligible: true,
         lastSyncedCheckpoint: { ...verifiedRecord, runId: curItem.activeRunId },
       });
+      await vi.waitFor(async () => {
+        const next = (await rig.getWorkflowState()).items.find((i) => i.id === qId);
+        expect(next?.relayCount).toBe(relayNum);
+        expect(next?.status).toBe('running');
+        expect(rig.dispatchedPayloads).toHaveLength(relayNum);
+      }, { timeout: 5_000, interval: 15 });
       const nextItem = (await rig.getWorkflowState()).items.find((i) => i.id === qId)!;
       expect(nextItem.relayCount).toBe(relayNum);
       expect(nextItem.status).toBe('running');
@@ -991,6 +1024,9 @@ describe('P15 workflow-automation surgical alignment & resume relay integration'
       relayEligible: true,
       lastSyncedCheckpoint: { ...verifiedRecord, runId: atCapItem.activeRunId },
     });
+    await vi.waitFor(async () => {
+      expect((await rig.getWorkflowState()).items.find((i) => i.id === qId)?.status).toBe('failed');
+    }, { timeout: 5_000, interval: 15 });
     const finalItem = (await rig.getWorkflowState()).items.find((i) => i.id === qId)!;
     expect(finalItem.status).toBe('failed');
     expect(finalItem.relayCount).toBe(MAX_AUTO_RELAYS);
@@ -1012,6 +1048,12 @@ describe('P15 workflow-automation surgical alignment & resume relay integration'
       latestCheckpointPath: '/content/stale-unverified-remote.safetensors',
       lastSyncedCheckpoint: { ...verifiedRecord, runId: overrideItem.activeRunId },
     });
+    await vi.waitFor(async () => {
+      const after = (await rig.getWorkflowState()).items.find((i) => i.id === overrideItem.id);
+      expect(after?.relayCount).toBe(1);
+      expect(after?.status).toBe('running');
+      expect(rig.dispatchedPayloads).toHaveLength(beforeOverrideDispatches + 2);
+    }, { timeout: 5_000, interval: 15 });
     const afterOverride = (await rig.getWorkflowState()).items.find((i) => i.id === overrideItem.id)!;
     expect(afterOverride.relayCount).toBe(1);
     expect(afterOverride.latestCheckpointPath).toBeNull();
@@ -1065,6 +1107,9 @@ describe('0036 automatic relay fails closed at the workflow and trainer boundari
         fs.rmSync(record.localPath);
       }
       await rig.emitRunFailed(run.id, { message: scenario, ...(variants[scenario] ?? completeEvidence) });
+      await vi.waitFor(async () => {
+        expect((await rig.getWorkflowState()).items.find((item) => item.id === queued.id)?.status).toBe('failed');
+      }, { timeout: 5_000, interval: 15 });
       const after = (await rig.getWorkflowState()).items.find((item) => item.id === queued.id)!;
       expect(after.status).toBe('failed');
       expect(rig.dispatchedPayloads).toHaveLength(1);

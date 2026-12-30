@@ -1,9 +1,11 @@
 import fs from 'node:fs';
+import files from 'node:fs/promises';
+import { validatePluginDirAsync } from './pluginValidation.js';
 import path from 'node:path';
 import type { PluginDescriptor, PluginManifest } from '@stelaxis/plugin-sdk';
 import type { LoadedPluginEntry, PreviousActivation } from './pluginEntry.js';
 import { PluginCatalog } from './pluginCatalog.js';
-import { stagePluginFromFolder, stagePluginFromZip, validatePluginDir, type StagedUserPlugin } from './pluginInstaller.js';
+import { stagePluginFolderAsync, stagePluginFromZip, stagePluginZipFile, type StagedUserPlugin } from './pluginInstaller.js';
 import { assertUpgradeAllowed, PluginUpgradeConflictError } from './pluginRelease.js';
 import { enablePendingUpgrade, pluginStateRecord, upgradePlugin, type ActivationFailure, type PluginInstallation, type PluginUpgradeTarget } from './pluginUpgrade.js';
 import { PluginUpgradeActivation } from './pluginUpgradeActivation.js';
@@ -61,7 +63,7 @@ export class PluginManager extends PluginCatalog {
       this.assertNotInUse(pluginId);
       let freshManifest: PluginManifest;
       try {
-        freshManifest = validatePluginDir(entry.descriptor.sourcePath);
+        freshManifest = await validatePluginDirAsync(entry.descriptor.sourcePath);
         if (freshManifest.id !== pluginId) {
           throw new PluginLifecycleKernelError(
             'RELOAD_ID_MISMATCH',
@@ -91,7 +93,7 @@ export class PluginManager extends PluginCatalog {
 
   installFromFolder(folderPath: string): Promise<PluginDescriptor> {
     return this.enqueue(async () => {
-      const staged = stagePluginFromFolder(folderPath, this.opts.userPluginsDir, this.getBuiltinIdSet());
+      const staged = await stagePluginFolderAsync(folderPath, this.opts.userPluginsDir, await this.getBuiltinIdSet());
       return (await this.installStaged(staged)).plugin;
     });
   }
@@ -101,8 +103,14 @@ export class PluginManager extends PluginCatalog {
   }
 
   installZipWithUpgrade(zipBuffer: Buffer, target: PluginUpgradeTarget = {}): Promise<PluginInstallation> {
-    return this.enqueue(() => this.installStaged(
-      stagePluginFromZip(zipBuffer, this.opts.userPluginsDir, this.getBuiltinIdSet()), target,
+    return this.enqueue(async () => this.installStaged(
+      stagePluginFromZip(zipBuffer, this.opts.userPluginsDir, await this.getBuiltinIdSet()), target,
+    ));
+  }
+
+  installZipFileWithUpgrade(filename: string, target: PluginUpgradeTarget = {}): Promise<PluginInstallation> {
+    return this.enqueue(async () => this.installStaged(
+      await stagePluginZipFile(filename, this.opts.userPluginsDir, await this.getBuiltinIdSet()), target,
     ));
   }
 
@@ -119,18 +127,15 @@ export class PluginManager extends PluginCatalog {
         throw new Error('内置官方插件不能卸载，请使用「停用」功能');
       }
       this.assertNotInUse(pluginId, opts?.force);
-      this.pendingDisabledUpgrade(entry)?.finish('discarded');
+      await this.pendingDisabledUpgrade(entry)?.finish('discarded');
       await this.lifecycle.deactivateEntry(entry);
       this.entries.delete(pluginId);
       this.storage.deletePluginState(pluginId);
       this.storage.deleteScopeSettings(pluginId);
       const pluginDataDir = path.join(this.opts.appDataRoot, 'plugin-data', pluginId);
-      if (fs.existsSync(pluginDataDir)) {
-        fs.rmSync(pluginDataDir, { recursive: true, force: true });
-      }
-      if (fs.existsSync(entry.descriptor.sourcePath)) {
-        fs.rmSync(entry.descriptor.sourcePath, { recursive: true, force: true });
-      }
+      const remove = (dir: string) => files.rm(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 40 });
+      await remove(pluginDataDir);
+      await remove(entry.descriptor.sourcePath);
       this.broadcastChange();
     });
   }
@@ -174,14 +179,14 @@ export class PluginManager extends PluginCatalog {
         throw new PluginUpgradeConflictError('PLUGIN_UPGRADE_TARGET_MISSING', '目标插件已不存在，请刷新后重试');
       }
       if (fs.lstatSync(installDir, { throwIfNoEntry: false })) throw new Error('插件安装位置已被占用');
-      fs.renameSync(staged.stagedDir, installDir);
+      await files.rename(staged.stagedDir, installDir);
       const entry = this.makeUserEntry(manifest, installDir, true);
       this.entries.set(manifest.id, entry);
       await this.lifecycle.activateEntry(entry);
       this.broadcastChange();
       return { plugin: entry.descriptor };
     } finally {
-      try { staged.dispose(); } catch { /* hidden staging cannot participate in plugin discovery */ }
+      try { await staged.dispose(); } catch { /* hidden staging cannot participate in plugin discovery */ }
     }
   }
 

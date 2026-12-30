@@ -998,6 +998,56 @@ function resolveRealPythonExecutable(): string {
 const BASH_EXE = resolveBashExecutable();
 const REAL_PYTHON = resolveRealPythonExecutable();
 
+function spawnAsync(
+  command: string,
+  args: readonly string[],
+  options: { env?: NodeJS.ProcessEnv; timeout?: number } = {},
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, [...args], {
+      env: options.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    let settled = false;
+    const timer = options.timeout
+      ? setTimeout(() => {
+          if (settled) return;
+          if (process.platform === 'win32' && child.pid) {
+            const killer = spawn(
+              path.join(process.env.SystemRoot ?? 'C:/Windows', 'System32', 'taskkill.exe'),
+              ['/PID', String(child.pid), '/T', '/F'],
+              { stdio: 'ignore', windowsHide: true },
+            );
+            killer.once('error', () => child.kill());
+          } else {
+            child.kill('SIGKILL');
+          }
+        }, options.timeout)
+      : undefined;
+    child.stdout.on('data', (chunk: Buffer) => out.push(chunk));
+    child.stderr.on('data', (chunk: Buffer) => err.push(chunk));
+    child.once('error', (error) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      reject(error);
+    });
+    child.once('close', (code) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({
+        status: code,
+        stdout: Buffer.concat(out).toString('utf8'),
+        stderr: Buffer.concat(err).toString('utf8'),
+      });
+    });
+  });
+}
+
 function createOfflineRuntime(label: string) {
   const root = createTempDir(label);
   const binDir = path.join(root, 'bin');
@@ -1129,18 +1179,17 @@ function createOfflineRuntime(label: string) {
     );
     return toSlashPath(stub);
   };
-  const runLaunchScript = (scriptContent: string, extraEnv: Record<string, string> = {}) => {
+  const runLaunchScript = async (scriptContent: string, extraEnv: Record<string, string> = {}) => {
     const scriptPath = path.join(runDir, `launch-${Date.now()}-${Math.random().toString(16).slice(2)}.sh`);
     fs.writeFileSync(scriptPath, scriptContent, 'utf8');
-    const res = spawnSync(BASH_EXE, [toSlashPath(scriptPath)], {
-      encoding: 'utf8',
+    const res = await spawnAsync(BASH_EXE, [toSlashPath(scriptPath)], {
       env: { ...baseEnv(), ...extraEnv },
       timeout: 15_000,
     });
     return {
       status: res.status,
-      stdout: res.stdout ?? '',
-      stderr: res.stderr ?? '',
+      stdout: res.stdout,
+      stderr: res.stderr,
       exitFile: fs.existsSync(path.join(runDir, 'train.exit'))
         ? fs.readFileSync(path.join(runDir, 'train.exit'), 'utf8').trim()
         : null,
@@ -1198,7 +1247,7 @@ describe('P07 0022 regression: real entrypoint templates, offline stubs & simula
     expect(`${debugTpl!.name} ${debugTpl!.description} ${debugTpl!.launchCommand}`).toMatch(/模拟|simulation/i);
   });
 
-  it('blocks Kohya and Diffusers templates with non-zero exit when entrypoint or dependency is missing', () => {
+  it('blocks Kohya and Diffusers templates with non-zero exit when entrypoint or dependency is missing', async () => {
     const rt = createOfflineRuntime('missing-deps');
     const h = createHarness(rt.root);
     const engine = h.getEngine();
@@ -1206,7 +1255,7 @@ describe('P07 0022 regression: real entrypoint templates, offline stubs & simula
     // Unconfigured entrypoints
     for (const templateId of ['diffusers-lora-standard', 'kohya-sd-scripts-lora'] as const) {
       const script = engine.buildLaunchScript(makeSpec({ extraConfig: { templateId } }), rt.runCtx);
-      const res = rt.runLaunchScript(script);
+      const res = await rt.runLaunchScript(script);
       expect(res.status, `${templateId} unconfigured`).not.toBe(0);
       expect(fs.readdirSync(rt.outputDir), `${templateId} output empty`).toEqual([]);
       expect(rt.parseTelemetryEvents(res.stdout).some((e) => e.checkpointPath)).toBe(false);
@@ -1217,7 +1266,7 @@ describe('P07 0022 regression: real entrypoint templates, offline stubs & simula
       makeSpec({ extraConfig: { templateId: 'diffusers-lora-standard', diffusersScript: toSlashPath(path.join(rt.stubDir, 'nope.py')) } }),
       rt.runCtx,
     );
-    const mdRes = rt.runLaunchScript(missingDiffusersScript);
+    const mdRes = await rt.runLaunchScript(missingDiffusersScript);
     expect(mdRes.status).not.toBe(0);
     expect(rt.parseTelemetryEvents(mdRes.stdout).some((e) => e.checkpointPath)).toBe(false);
 
@@ -1229,7 +1278,7 @@ describe('P07 0022 regression: real entrypoint templates, offline stubs & simula
       makeSpec({ extraConfig: { templateId: 'diffusers-lora-standard', diffusersScript: dStub } }),
       rt.runCtx,
     );
-    const depRes = rt.runLaunchScript(depMissScript, { STUB_RECORD_PATH: dRecord });
+    const depRes = await rt.runLaunchScript(depMissScript, { STUB_RECORD_PATH: dRecord });
     expect(depRes.status).not.toBe(0);
     expect(fs.existsSync(dRecord)).toBe(false);
     expect(rt.parseTelemetryEvents(depRes.stdout).some((e) => e.checkpointPath)).toBe(false);
@@ -1247,7 +1296,7 @@ describe('P07 0022 regression: real entrypoint templates, offline stubs & simula
       }),
       rt.runCtx,
     );
-    const mlRes = rt.runLaunchScript(missingLauncherScript, { STUB_RECORD_PATH: kRecord });
+    const mlRes = await rt.runLaunchScript(missingLauncherScript, { STUB_RECORD_PATH: kRecord });
     expect(mlRes.status).not.toBe(0);
     expect(fs.existsSync(kRecord)).toBe(false);
     expect(fs.readdirSync(rt.outputDir)).toEqual([]);
@@ -1255,7 +1304,7 @@ describe('P07 0022 regression: real entrypoint templates, offline stubs & simula
     h.dispose();
   }, 20_000);
 
-  it('forwards real args, propagates stub failures, verifies written artifacts & omits phantom paths', () => {
+  it('forwards real args, propagates stub failures, verifies written artifacts & omits phantom paths', async () => {
     const rt = createOfflineRuntime('stub-exec');
     const h = createHarness(rt.root);
     const engine = h.getEngine();
@@ -1279,7 +1328,7 @@ describe('P07 0022 regression: real entrypoint templates, offline stubs & simula
         baseModel: 'local/offline-base',
       },
     });
-    const dOk = rt.runLaunchScript(engine.buildLaunchScript(dSpec, rt.runCtx), {
+    const dOk = await rt.runLaunchScript(engine.buildLaunchScript(dSpec, rt.runCtx), {
       STUB_RECORD_PATH: dRecord,
       STUB_MODE: 'success',
     });
@@ -1309,7 +1358,7 @@ describe('P07 0022 regression: real entrypoint templates, offline stubs & simula
         baseModel: 'local/sdxl-offline',
       },
     });
-    const kOk = rt.runLaunchScript(engine.buildLaunchScript(kSpec, rt.runCtx), {
+    const kOk = await rt.runLaunchScript(engine.buildLaunchScript(kSpec, rt.runCtx), {
       STUB_RECORD_PATH: kRecord,
       STUB_MODE: 'success',
     });
@@ -1324,7 +1373,7 @@ describe('P07 0022 regression: real entrypoint templates, offline stubs & simula
     expect(fs.readFileSync(kCkpts[0]!, 'utf8')).toBe('REAL_OFFLINE_STUB_WEIGHTS_2026');
 
     // Stub non-zero exit propagation (42) without fake checkpoint telemetry
-    const kFail = rt.runLaunchScript(engine.buildLaunchScript(makeSpec({ jobName: 'kohya-fail-job', extraConfig: { templateId: 'kohya-sd-scripts-lora', kohyaScript: kStub, launcherBin } }), rt.runCtx), {
+    const kFail = await rt.runLaunchScript(engine.buildLaunchScript(makeSpec({ jobName: 'kohya-fail-job', extraConfig: { templateId: 'kohya-sd-scripts-lora', kohyaScript: kStub, launcherBin } }), rt.runCtx), {
       STUB_MODE: 'fail',
       STUB_EXIT_CODE: '42',
     });
@@ -1338,7 +1387,7 @@ describe('P07 0022 regression: real entrypoint templates, offline stubs & simula
         jobName: `kohya-${mode}`,
         extraConfig: { templateId: 'kohya-sd-scripts-lora', kohyaScript: kStub, launcherBin },
       });
-      const res = rt.runLaunchScript(engine.buildLaunchScript(noArtSpec, rt.runCtx), { STUB_MODE: mode });
+      const res = await rt.runLaunchScript(engine.buildLaunchScript(noArtSpec, rt.runCtx), { STUB_MODE: mode });
       expect(res.status, mode).toBe(0);
       expect(rt.parseTelemetryEvents(res.stdout).some((e) => e.checkpointPath), mode).toBe(false);
     }
@@ -1426,8 +1475,7 @@ describe('P07 0022 regression: real entrypoint templates, offline stubs & simula
       'utf8',
     );
     const driver = `bash ${shQuote(toSlashPath(termScript))} &\nBPID=$!\nfor _ in $(seq 1 160); do [ -f ${shQuote(toSlashPath(termReady))} ] && break; sleep 0.05; done\n[ -f ${shQuote(toSlashPath(path.join(termRunDir, 'train.pid')))} ]\nkill -TERM "$(cat ${shQuote(toSlashPath(path.join(termRunDir, 'train.pid')))})"\nwait "$BPID"\n`;
-    const termRes = spawnSync(BASH_EXE, ['-c', driver], {
-      encoding: 'utf8',
+    const termRes = await spawnAsync(BASH_EXE, ['-c', driver], {
       env: {
         ...rt.baseEnv(),
         STUB_MODE: 'wait',
@@ -1450,7 +1498,7 @@ describe('P07 0022 regression: real entrypoint templates, offline stubs & simula
     h.dispose();
   }, 25_000);
 
-  it('isolates python-debug-benchmark simulation output away from formal STELAXIS_OUTPUT_DIR', () => {
+  it('isolates python-debug-benchmark simulation output away from formal STELAXIS_OUTPUT_DIR', async () => {
     const rt = createOfflineRuntime('debug-sim');
     const h = createHarness(rt.root);
     const engine = h.getEngine();
@@ -1459,7 +1507,7 @@ describe('P07 0022 regression: real entrypoint templates, offline stubs & simula
       makeSpec({ steps: 3, extraConfig: { templateId: 'python-debug-benchmark' } }),
       rt.runCtx,
     );
-    const res = rt.runLaunchScript(script);
+    const res = await rt.runLaunchScript(script);
     expect(res.status, res.stderr).toBe(0);
     expect(res.stdout).toMatch(/simulation|模拟/i);
     expect(fs.readdirSync(rt.outputDir)).toEqual([]);
@@ -1482,7 +1530,7 @@ describe('P07 0022 regression: real entrypoint templates, offline stubs & simula
       }),
       rt.runCtx,
     );
-    const badRes = rt.runLaunchScript(badDebugScript);
+    const badRes = await rt.runLaunchScript(badDebugScript);
     expect(badRes.status).not.toBe(0);
     expect(fs.readdirSync(rt.outputDir)).toEqual([]);
     h.dispose();
@@ -1572,7 +1620,7 @@ describe('P07 0023 regression: template-aware weight detection & trainer state e
     return toSlashPath(stubPath);
   }
 
-  function runTemplateScenario(
+  async function runTemplateScenario(
     rt: ReturnType<typeof createOfflineRuntime>,
     engine: TrainingEngine,
     stubPath: string,
@@ -1613,7 +1661,7 @@ describe('P07 0023 regression: template-aware weight detection & trainer state e
       subCtx,
     );
     const ranMarker = path.join(subRoot, 'stub.ran');
-    const res = rt.runLaunchScript(script, {
+    const res = await rt.runLaunchScript(script, {
       STUB_KIND: kind,
       STUB_RAN_MARKER: toSlashPath(ranMarker),
     });
@@ -1633,7 +1681,7 @@ describe('P07 0023 regression: template-aware weight detection & trainer state e
     };
   }
 
-  it('never reports checkpointPath for optimizer, RNG, scheduler/scaler, or nested state-only outputs on both Kohya and Diffusers', () => {
+  it('never reports checkpointPath for optimizer, RNG, scheduler/scaler, or nested state-only outputs on both Kohya and Diffusers', async () => {
     const rt = createOfflineRuntime('0023-states');
     const h = createHarness(rt.root);
     const engine = h.getEngine();
@@ -1642,7 +1690,7 @@ describe('P07 0023 regression: template-aware weight detection & trainer state e
 
     for (const templateId of REAL_TEMPLATES) {
       for (const kind of ['optimizer.bin', 'random_states_0.pt', 'extra_states', 'nested_states'] as const) {
-        const res = runTemplateScenario(rt, engine, stubPath, templateId, kind.replace(/\./g, '_'), kind);
+        const res = await runTemplateScenario(rt, engine, stubPath, templateId, kind.replace(/\./g, '_'), kind);
         expect(res.status, `${templateId}/${kind} stderr=${res.stderr}`).toBe(0);
         expect(res.checkpoints, `${templateId}/${kind} must not report trainer state as checkpoint`).toEqual([]);
       }
@@ -1650,7 +1698,7 @@ describe('P07 0023 regression: template-aware weight detection & trainer state e
     h.dispose();
   }, 40_000);
 
-  it('reports real weights in mixed state+weight runs, normal runs & Diffusers nested checkpoints while excluding historical models', () => {
+  it('reports real weights in mixed state+weight runs, normal runs & Diffusers nested checkpoints while excluding historical models', async () => {
     const rt = createOfflineRuntime('0023-weights');
     const h = createHarness(rt.root);
     const engine = h.getEngine();
@@ -1659,30 +1707,30 @@ describe('P07 0023 regression: template-aware weight detection & trainer state e
 
     for (const templateId of REAL_TEMPLATES) {
       // Normal real model weight
-      const normal = runTemplateScenario(rt, engine, stubPath, templateId, 'normal', 'model.safetensors');
+      const normal = await runTemplateScenario(rt, engine, stubPath, templateId, 'normal', 'model.safetensors');
       expect(normal.status, `${templateId}/normal`).toBe(0);
       expect(normal.checkpoints.map((p) => path.basename(p)), `${templateId}/normal`).toEqual(['model.safetensors']);
 
       // Mixed scenario: model.safetensors written before newer optimizer.bin / random_states_0.pt / nested state
-      const mix = runTemplateScenario(rt, engine, stubPath, templateId, 'mix', 'mix');
+      const mix = await runTemplateScenario(rt, engine, stubPath, templateId, 'mix', 'mix');
       expect(mix.status, `${templateId}/mix`).toBe(0);
       expect(mix.checkpoints.map((p) => path.basename(p)), `${templateId}/mix`).toEqual(['model.safetensors']);
 
       // Pre-existing historical model must not be reported when run produces nothing or only optimizer.bin
-      const histEmpty = runTemplateScenario(rt, engine, stubPath, templateId, 'hist-empty', 'empty', {
+      const histEmpty = await runTemplateScenario(rt, engine, stubPath, templateId, 'hist-empty', 'empty', {
         historicalModel: 'historical_old_model.safetensors',
       });
       expect(histEmpty.status, `${templateId}/hist-empty`).toBe(0);
       expect(histEmpty.checkpoints, `${templateId}/hist-empty`).toEqual([]);
 
-      const histOpt = runTemplateScenario(rt, engine, stubPath, templateId, 'hist-opt', 'optimizer.bin', {
+      const histOpt = await runTemplateScenario(rt, engine, stubPath, templateId, 'hist-opt', 'optimizer.bin', {
         historicalModel: 'historical_old_model.safetensors',
       });
       expect(histOpt.status, `${templateId}/hist-opt`).toBe(0);
       expect(histOpt.checkpoints, `${templateId}/hist-opt`).toEqual([]);
 
       // Fresh model written alongside pre-existing historical model reports only the new weight
-      const histFresh = runTemplateScenario(rt, engine, stubPath, templateId, 'hist-fresh', 'fresh_model', {
+      const histFresh = await runTemplateScenario(rt, engine, stubPath, templateId, 'hist-fresh', 'fresh_model', {
         historicalModel: 'historical_old_model.safetensors',
       });
       expect(histFresh.status, `${templateId}/hist-fresh`).toBe(0);
@@ -1690,7 +1738,7 @@ describe('P07 0023 regression: template-aware weight detection & trainer state e
     }
 
     // Diffusers standard nested checkpoint-50/pytorch_lora_weights.safetensors alongside newer optimizer/RNG state
-    const diffusersNested = runTemplateScenario(
+    const diffusersNested = await runTemplateScenario(
       rt,
       engine,
       stubPath,
@@ -1705,7 +1753,7 @@ describe('P07 0023 regression: template-aware weight detection & trainer state e
     h.dispose();
   }, 40_000);
 
-  it('preserves exit code 42, empty, prestop, graceful stop saved_on_stop.safetensors & debug simulation isolation across templates', () => {
+  it('preserves exit code 42, empty, prestop, graceful stop saved_on_stop.safetensors & debug simulation isolation across templates', async () => {
     const rt = createOfflineRuntime('0023-lifecycle');
     const h = createHarness(rt.root);
     const engine = h.getEngine();
@@ -1713,21 +1761,21 @@ describe('P07 0023 regression: template-aware weight detection & trainer state e
     const stubPath = write0023Stub(rt.stubDir);
 
     for (const templateId of REAL_TEMPLATES) {
-      const fail = runTemplateScenario(rt, engine, stubPath, templateId, 'failure', 'failure');
+      const fail = await runTemplateScenario(rt, engine, stubPath, templateId, 'failure', 'failure');
       expect(fail.status, `${templateId}/failure`).toBe(42);
       expect(fail.exitFile, `${templateId}/failure exitFile`).toBe('42');
       expect(fail.checkpoints, `${templateId}/failure`).toEqual([]);
 
-      const empty = runTemplateScenario(rt, engine, stubPath, templateId, 'empty', 'empty');
+      const empty = await runTemplateScenario(rt, engine, stubPath, templateId, 'empty', 'empty');
       expect(empty.status, `${templateId}/empty`).toBe(0);
       expect(empty.checkpoints, `${templateId}/empty`).toEqual([]);
 
-      const prestop = runTemplateScenario(rt, engine, stubPath, templateId, 'prestop', 'prestop', { prestop: true });
+      const prestop = await runTemplateScenario(rt, engine, stubPath, templateId, 'prestop', 'prestop', { prestop: true });
       expect(prestop.status, `${templateId}/prestop`).toBe(0);
       expect(prestop.stubRan, `${templateId}/prestop must not launch stub`).toBe(false);
       expect(prestop.checkpoints, `${templateId}/prestop`).toEqual([]);
 
-      const stop = runTemplateScenario(rt, engine, stubPath, templateId, 'stop', 'stop');
+      const stop = await runTemplateScenario(rt, engine, stubPath, templateId, 'stop', 'stop');
       expect(stop.status, `${templateId}/stop`).toBe(0);
       expect(stop.checkpoints.map((p) => path.basename(p)), `${templateId}/stop`).toEqual(['saved_on_stop.safetensors']);
       expect(fs.readFileSync(path.join(stop.subOutDir, 'saved_on_stop.safetensors'), 'utf8')).toBe('STOP_REAL_WEIGHTS');
@@ -1746,7 +1794,7 @@ describe('P07 0023 regression: template-aware weight detection & trainer state e
       remoteOutputDir: toSlashPath(simOutDir),
       remoteSecretsPath: toSlashPath(path.join(simRunDir, '.secrets.env')),
     });
-    const simRes = rt.runLaunchScript(
+    const simRes = await rt.runLaunchScript(
       engine.buildLaunchScript(makeSpec({ steps: 2, extraConfig: { templateId: 'python-debug-benchmark' } }), simCtx),
     );
     expect(simRes.status, simRes.stderr).toBe(0);
@@ -1775,7 +1823,7 @@ describe('0029 P09 regression: graceful stop script status markers and exit code
     expect(buildCustomGracefulStopScript(runCtx, 999)).toContain('-lt 300');
   });
 
-  it('executes custom graceful stop script in real bash across not_running (exit 2), exited_gracefully (exit 0), and forced_kill (exit 124)', () => {
+  it('executes custom graceful stop script in real bash across not_running (exit 2), exited_gracefully (exit 0), and forced_kill (exit 124)', async () => {
     const root = createTempDir('0029-gstop');
     const makeCase = (label: string): { dir: string; ctx: RemoteTrainContext } => {
       const dir = path.join(root, label);
@@ -1803,7 +1851,7 @@ describe('0029 P09 regression: graceful stop script status markers and exit code
       if (pidContent !== null) fs.writeFileSync(path.join(dir, 'train.pid'), pidContent, 'utf8');
       const stopScript = path.join(dir, 'stop.sh');
       fs.writeFileSync(stopScript, buildCustomGracefulStopScript(ctx, 1), 'utf8');
-      const res = spawnSync(BASH_EXE, [toSlashPath(stopScript)], { encoding: 'utf8', timeout: 10_000 });
+      const res = await spawnAsync(BASH_EXE, [toSlashPath(stopScript)], { timeout: 10_000 });
       expect(res.status, label).toBe(2);
       expect(res.stdout, label).toContain('STELAXIS_GRACEFUL_STOP_STATUS=not_running');
       expect(fs.existsSync(path.join(dir, '.stelaxis_graceful_stop')), label).toBe(false);
@@ -1824,7 +1872,7 @@ describe('0029 P09 regression: graceful stop script status markers and exit code
         'wait "$DPID" 2>/dev/null || true',
         'exit "$RC"',
       ].join('\n');
-      const res = spawnSync(BASH_EXE, ['-c', driver], { encoding: 'utf8', timeout: 15_000 });
+      const res = await spawnAsync(BASH_EXE, ['-c', driver], { timeout: 15_000 });
       expect(res.status, res.stderr).toBe(0);
       expect(res.stdout).toContain('STELAXIS_GRACEFUL_STOP_STATUS=exited_gracefully');
       expect(fs.existsSync(path.join(dir, '.stelaxis_graceful_stop'))).toBe(false);
@@ -1846,7 +1894,7 @@ describe('0029 P09 regression: graceful stop script status markers and exit code
         'wait "$DPID" 2>/dev/null || true',
         'exit "$RC"',
       ].join('\n');
-      const res = spawnSync(BASH_EXE, ['-c', driver], { encoding: 'utf8', timeout: 15_000 });
+      const res = await spawnAsync(BASH_EXE, ['-c', driver], { timeout: 15_000 });
       expect(res.status, res.stderr).toBe(124);
       expect(res.stdout).toContain('STELAXIS_GRACEFUL_STOP_STATUS=forced_kill');
       expect(fs.existsSync(path.join(dir, '.stelaxis_graceful_stop'))).toBe(false);
@@ -2358,8 +2406,7 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
         // 1. Direct isolated python -I -S execution of embedded Python block (review-0032/smoke-check.cjs vector)
         const pyBlocks = extractPythonHeredocs(script);
         expect(pyBlocks.length, `${c.label}: has python block`).toBe(1);
-        const pyRes = spawnSync(REAL_PYTHON, ['-I', '-S', '-c', pyBlocks[0]!], {
-          encoding: 'utf8',
+        const pyRes = await spawnAsync(REAL_PYTHON, ['-I', '-S', '-c', pyBlocks[0]!], {
           env: {
             SystemRoot: process.env.SystemRoot ?? '',
             PATH: process.env.PATH ?? '',
@@ -2444,8 +2491,7 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
       // 1. Direct isolated python -I -S on first python block: missing torch -> exit 2, ModuleNotFoundError
       const pyBlocks = extractPythonHeredocs(script);
       expect(pyBlocks.length).toBeGreaterThanOrEqual(2);
-      const directPy = spawnSync(REAL_PYTHON, ['-I', '-S', '-c', pyBlocks[0]!], {
-        encoding: 'utf8',
+      const directPy = await spawnAsync(REAL_PYTHON, ['-I', '-S', '-c', pyBlocks[0]!], {
         env: {
           SystemRoot: process.env.SystemRoot ?? '',
           PATH: process.env.PATH ?? '',
@@ -2825,7 +2871,7 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
       const arbLaunch = engine.buildLaunchScript(arbSpec, rt.runCtx);
       expect(arbLaunch).not.toContain('STELAXIS_SMOKE_MODE');
       expect(arbLaunch).not.toContain('.stelaxis_smoke_');
-      const arbRes = rt.runLaunchScript(arbLaunch, { LAUNCH_CAPTURE_JSON: toSlashPath(launchCapture) });
+      const arbRes = await rt.runLaunchScript(arbLaunch, { LAUNCH_CAPTURE_JSON: toSlashPath(launchCapture) });
       expect(arbRes.status, arbRes.stderr).toBe(0);
       expect(arbRes.exitFile).toBe('0');
       const arbCaptured = JSON.parse(fs.readFileSync(launchCapture, 'utf8')) as {
@@ -2866,7 +2912,7 @@ describe('0033 P14 custom-script smoke capability, isolated python -I -S & Git B
         extraConfig: { templateId: 'ctrl-launch-intact-tpl' },
       });
       const ctrlLaunch = engine.buildLaunchScript(ctrlSpec, rt.runCtx);
-      const ctrlRes = rt.runLaunchScript(ctrlLaunch, { LAUNCH_CAPTURE_JSON: toSlashPath(ctrlLaunchCapture) });
+      const ctrlRes = await rt.runLaunchScript(ctrlLaunch, { LAUNCH_CAPTURE_JSON: toSlashPath(ctrlLaunchCapture) });
       expect(ctrlRes.status, ctrlRes.stderr).toBe(0);
       expect(fs.existsSync(smokeMarker), 'smokeCommand must not run during buildLaunchScript').toBe(false);
       const ctrlCaptured = JSON.parse(fs.readFileSync(ctrlLaunchCapture, 'utf8')) as {

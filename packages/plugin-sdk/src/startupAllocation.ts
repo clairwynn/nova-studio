@@ -1,10 +1,16 @@
-import { computeSessionKey, type ComputeProvider, type ComputeSession } from './compute.js';
+import { computeSessionKey, type ComputeOverview, type ComputeProvider, type ComputeSession } from './compute.js';
 import type { PluginContext } from './plugin.js';
 
 export function sameComputeSession(a: ComputeSession, b: ComputeSession): boolean {
   return !!a.accountId && !!a.startedAt && !!a.endpoint && !!a.id && a.providerId === b.providerId &&
     a.accountId === b.accountId && a.startedAt === b.startedAt && a.endpoint === b.endpoint &&
     a.id === b.id && a.name === b.name && a.hardware === b.hardware;
+}
+
+/** A receipt still under reconciliation cannot authorize an automatic release. */
+export function pendingForSession(overview: ComputeOverview, session: ComputeSession): boolean {
+  return overview.pendingAllocations?.some(item => item.endpoint === session.endpoint ||
+    ((!item.accountId || item.accountId === session.accountId) && item.sessionName === session.name)) ?? false;
 }
 
 const safeTier = (s: ComputeSession) => /^(?:T4|L4|A100|H100|CPU)$/.test(s.hardware)
@@ -42,8 +48,10 @@ export async function rollbackStartup(ctx: Pick<PluginContext, 'runs' | 'events'
     const overview = await provider.getOverview({ bypassCache: true });
     const live = overview.sessions.filter(s => s.endpoint === session.endpoint);
     const current = live[0];
+    const hasPending = pendingForSession(overview, session) ||
+      pendingForSession({ ...overview, pendingAllocations: provider.listPendingAllocations?.() }, session);
     if (!overview.connected || !overview.canMutate || overview.sessionsFresh !== true ||
-        overview.activeAccountId !== accountId || live.length !== 1 || !current || !sameComputeSession(session, current) ||
+        overview.activeAccountId !== accountId || hasPending || live.length !== 1 || !current || !sameComputeSession(session, current) ||
         current.status !== 'running' || current.reused || current.unmanaged || !owned(current) || !safeTier(current) ||
         !free()) return warn();
     await provider.releaseConfirmedSession({

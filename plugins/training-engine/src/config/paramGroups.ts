@@ -31,7 +31,7 @@ export const FullTrainPresetSchema = configTree.pipe(z.object({
   config: z.record(z.unknown()),
 }).strict().superRefine((preset, ctx) => {
   const data = preset.config;
-  if (Object.hasOwn(data, 'rawOverride') || Object.hasOwn(data, 'datasets')) {
+  if (Object.hasOwn(data, 'rawOverride') || Object.hasOwn(data, 'datasets') || Object.hasOwn(data, 'validationDataset')) {
     ctx.addIssue({ code: 'custom', path: ['config'], message: '整套预设不能包含数据集或源码锁' });
     return;
   }
@@ -79,6 +79,7 @@ export function createFullTrainPreset(
   current: StelaxisTrainConfig, header: PresetHeader, defaultHardware?: string,
 ): FullTrainPreset {
   const { datasets: _omitData, rawOverride: _omitRaw, ...config } = parseTrainConfig(current);
+  if ('validationDataset' in config) Reflect.deleteProperty(config, 'validationDataset');
   return FullTrainPresetSchema.parse({
     ...header, mode: config.mode,
     ...(config.mode === 'engine' ? { modelPackId: config.modelPackId } : {}),
@@ -90,7 +91,8 @@ export function applyFullTrainPreset(current: StelaxisTrainConfig, input: unknow
   if (current.rawOverride.locked) throw new Error('源码已锁定，预设不可写入');
   const preset = FullTrainPresetSchema.parse(input);
   if (current.mode !== preset.mode) throw new Error('预设与当前草稿模式不同');
-  return parseTrainConfig({ ...structuredClone(payload(preset)), datasets: structuredClone(current.datasets) });
+  return parseTrainConfig({ ...structuredClone(payload(preset)), datasets: structuredClone(current.datasets),
+    ...(current.mode === 'engine' ? {validationDataset: current.validationDataset} : {}) });
 }
 
 export function createParamGroupPreset(

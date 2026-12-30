@@ -28,7 +28,12 @@ describe('v3 control files', () => {
     for (const patch of [{}, { lr: 0 }, { lr: 1, optimizer: 'adam' }, { saveEverySteps: -1 }, { samplePrompts: [2] }]) {
       expect(TrainControlCommandSchema.safeParse({ requestId, kind: 'patch_params', ...patch }).success).toBe(false);
     }
-    expect(TrainControlCommandSchema.safeParse({ ...valid[3], width: 63 }).success).toBe(false);
+    for (const width of [63, 65, 8193, 16384]) {
+      expect(TrainControlCommandSchema.safeParse({ ...valid[3], width }).success).toBe(false);
+    }
+    expect(TrainControlCommandSchema.safeParse({ ...valid[3], width:8192, height:64 }).success).toBe(true);
+    expect(TrainControlCommandSchema.safeParse({ requestId,kind:'patch_params', textEncoder2Lr:0.01,
+      loraPlusLrRatio:2, maxGradNorm:0, weightDecay:0 }).success).toBe(true);
   });
 });
 

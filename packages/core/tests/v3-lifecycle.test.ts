@@ -60,6 +60,35 @@ describe('recoverable pause and exclusive local session binding', () => {
     expect(runs.getSessionLockOwner('other')?.ownerRunId).toBe('b');
   });
 
+  it('retains a pending launch when its handler is absent, disabled or fails', async () => {
+    runs.createRun({ ...fixture('pending'), status: 'uploading', config: { launchPending: true, launchAttempt: 1 } });
+    const deferred = { reattached: 0, orphaned: 0, deferred: 1 };
+    expect(await runs.reconcileActiveRuns()).toEqual(deferred);
+    const handler = vi.fn(async () => { throw new Error('no receipt'); });
+    runs.registerReattachHandler('ext.test', handler);
+    expect(await runs.reconcileActiveRuns({ isPluginDisabled: () => true })).toEqual(deferred);
+    expect(handler).not.toHaveBeenCalled();
+    expect(await runs.reconcileActiveRuns()).toEqual(deferred);
+    expect(handler).toHaveBeenCalledOnce();
+    expect(runs.getRun('pending')).toMatchObject({
+      status: 'uploading', session, config: { launchPending: true }, finishedAt: null,
+    });
+  });
+
+  it('ignores a stale failure after an endpoint or a launch attempt was replaced', async () => {
+    runs.createRun(fixture('live'));
+    for (const patch of [{ session: { ...session, endpoint: 'other' } }, { config: { launchAttempt: 2 } },
+      { config: { launchPending: true } }, { remoteRunDir: '/new' }]) {
+      runs.registerReattachHandler('ext.test', async () => {
+        runs.updateRun('live', patch);
+        throw new Error('old owner');
+      });
+      expect(await runs.reconcileActiveRuns()).toEqual({ reattached: 0, orphaned: 0, deferred: 0 });
+      expect(runs.getRun('live')?.status).toBe('running');
+    }
+    expect(runs.listLogs('live')).toEqual([]);
+  });
+
   it('checks pause state again before delayed reattachment and when handling stale failures', async () => {
     runs.createRun(fixture('a'));
     const old = vi.fn(async () => {});

@@ -1,3 +1,5 @@
+import { VALID_GPU_TIERS } from '@stelaxis/plugin-sdk';
+import { z } from 'zod';
 import type { AutoSelectAccountOptions } from './driverPool.js';
 import type { ColabAcquireRequest } from './provisionerGuards.js';
 import {
@@ -8,6 +10,13 @@ import {
   parseValidGpuTier,
 } from './validators.js';
 
+const startFields = z.object({
+  sessionName: z.string().optional(), reuseSession: z.string().optional(), labelPrefix: z.string().optional(),
+  highMem: z.boolean().optional(), autoRetry: z.boolean().optional(), autoSwitchAccount: z.boolean().optional(),
+  onExhausted: z.enum(['keep_last', 'stop_and_fail']).optional(),
+}).passthrough();
+const numericInput = z.union([z.number().finite(), z.string().trim().regex(/^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$/)]);
+
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 
 export function optionalAccountId(raw: unknown): string | undefined {
@@ -17,10 +26,9 @@ export function optionalAccountId(raw: unknown): string | undefined {
 
 function asPlainObject(raw: unknown): Record<string, unknown> {
   if (raw === undefined || raw === null) return {};
-  if (typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('请求体必须是 JSON 对象');
-  }
-  return raw as Record<string, unknown>;
+  const result = z.record(z.unknown()).safeParse(raw);
+  if (!result.success) throw new Error('请求体必须是 JSON 对象');
+  return result.data;
 }
 
 function optionalBoolean(obj: Record<string, unknown>, key: string): boolean | undefined {
@@ -68,7 +76,7 @@ export function parseAutoSelectPayload(raw: unknown): AutoSelectAccountOptions {
 }
 
 export function parseStartSessionPayload(rawInput: unknown): ColabAcquireRequest {
-  const raw = asPlainObject(rawInput);
+  const raw = startFields.parse(asPlainObject(rawInput));
   const hardware = parseValidGpuTier(raw.hardware);
   if (!hardware) {
     throw new Error('无效的目标显卡档位');
@@ -78,12 +86,12 @@ export function parseStartSessionPayload(rawInput: unknown): ColabAcquireRequest
     const v = raw[key];
     if (v === undefined) return undefined;
     if (v === null) return null;
-    return parseFiniteNumber(v, { min, max, integer, label });
+    return parseFiniteNumber(numericInput.parse(v), { min, max, integer, label });
   };
   const optInt = (key: string, min: number, max: number, label: string): number | undefined => {
     const v = raw[key];
     if (v === undefined || v === null) return undefined;
-    return parseFiniteNumber(v, { min, max, integer: true, label });
+    return parseFiniteNumber(numericInput.parse(v), { min, max, integer: true, label });
   };
 
   const sessionName = typeof raw.sessionName === 'string' && raw.sessionName.trim() ? raw.sessionName.trim() : undefined;
@@ -113,8 +121,10 @@ export function parseStartSessionPayload(rawInput: unknown): ColabAcquireRequest
     sessionName,
     reuseSession,
     labelPrefix,
-    highMem: typeof raw.highMem === 'boolean' ? raw.highMem : undefined,
-    autoRetry: typeof raw.autoRetry === 'boolean' ? raw.autoRetry : undefined,
+    highMem: optionalBoolean(raw, 'highMem'),
+    autoRetry: optionalBoolean(raw, 'autoRetry'),
+    fallbackTiers: z.array(z.enum(VALID_GPU_TIERS)).max(4).optional().parse(raw.fallbackTiers),
+    estimatedCu: z.number().finite().min(0).max(10_000).optional().parse(raw.estimatedCu),
     autoSwitchAccount: optionalBoolean(raw, 'autoSwitchAccount'),
     expectedAccountId: normalizeExpectedAccountId(raw.expectedAccountId),
     preferredAccountId,

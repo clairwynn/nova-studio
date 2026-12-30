@@ -536,29 +536,37 @@ describe('P18 dataset deletion identity', () => {
 });
 
 async function withSimulatedReadError<T>(targetPath: string, code: string, times: number, fn: () => Promise<T> | T): Promise<{ value?: T; error?: unknown; hits: number }> {
-  const orig = fs.openSync;
+  const origSync = fs.openSync;
+  const origAsync = fs.promises.open;
   const resolved = (() => {
     try { return fs.realpathSync(targetPath); } catch { return path.resolve(targetPath); }
   })();
   let hits = 0;
-  const wrapped = function (this: typeof fs, filePath: fs.PathLike, flags?: unknown, mode?: unknown) {
-    if (typeof filePath === 'string' && path.basename(filePath) === path.basename(resolved) && hits < times) {
-      let cand = path.resolve(filePath);
-      try { cand = fs.realpathSync(filePath); } catch { cand = path.resolve(filePath); }
-      if (cand === resolved) {
-        hits++;
-        throw Object.assign(new Error(`simulated ${code}`), { code });
-      }
-    }
-    return Reflect.apply(orig, this, [filePath, flags, mode]);
+  const shouldInject = (filePath: fs.PathLike): boolean => {
+    if (typeof filePath !== 'string' || path.basename(filePath) !== path.basename(resolved) || hits >= times) return false;
+    let cand = path.resolve(filePath);
+    try { cand = fs.realpathSync(filePath); } catch { cand = path.resolve(filePath); }
+    if (cand !== resolved) return false;
+    hits++;
+    return true;
   };
-  fs.openSync = wrapped as unknown as typeof fs.openSync;
+  const wrappedSync = function (this: typeof fs, filePath: fs.PathLike, flags?: unknown, mode?: unknown) {
+    if (shouldInject(filePath)) throw Object.assign(new Error(`simulated ${code}`), { code });
+    return Reflect.apply(origSync, this, [filePath, flags, mode]);
+  };
+  const wrappedAsync = async function (this: typeof fs.promises, filePath: fs.PathLike, flags?: unknown, mode?: unknown) {
+    if (shouldInject(filePath)) throw Object.assign(new Error(`simulated ${code}`), { code });
+    return Reflect.apply(origAsync, this, [filePath, flags, mode]);
+  };
+  fs.openSync = wrappedSync as unknown as typeof fs.openSync;
+  fs.promises.open = wrappedAsync as unknown as typeof fs.promises.open;
   try {
     return { value: await fn(), hits };
   } catch (error) {
     return { error, hits };
   } finally {
-    fs.openSync = orig;
+    fs.openSync = origSync;
+    fs.promises.open = origAsync;
   }
 }
 

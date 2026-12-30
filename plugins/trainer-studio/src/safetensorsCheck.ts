@@ -38,12 +38,12 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> =>
 
 const fail = (code: SafetensorsErrorCode, reason: string): SafetensorsCheckResult => ({ ok: false, code, reason });
 
-function readExact(fd: number, buf: Buffer, filePos: number): boolean {
+async function readExact(fh: fs.promises.FileHandle, buf: Buffer, filePos: number): Promise<boolean> {
   let offset = 0;
   while (offset < buf.length) {
-    const n = fs.readSync(fd, buf, offset, buf.length - offset, filePos + offset);
-    if (n <= 0) return false;
-    offset += n;
+    const { bytesRead } = await fh.read(buf, offset, buf.length - offset, filePos + offset);
+    if (bytesRead <= 0) return false;
+    offset += bytesRead;
   }
   return true;
 }
@@ -108,21 +108,21 @@ function validateTensorEntry(
   return { ok: true, span: { name, begin, end } };
 }
 
-export function validateSafetensorsFile(fullPath: string): SafetensorsCheckResult {
+export async function validateSafetensorsFile(fullPath: string): Promise<SafetensorsCheckResult> {
   if (!fullPath || fullPath.includes('\0')) return fail('io_error', 'safetensors 文件路径非法');
-  let fd = -1;
+  let fh: fs.promises.FileHandle | undefined;
   try {
-    const lst = fs.lstatSync(fullPath);
+    const lst = await fs.promises.lstat(fullPath);
     if (lst.isSymbolicLink() || !lst.isFile()) return fail('io_error', '拒绝符号链接或非普通文件作为 safetensors 模型');
-    fd = fs.openSync(fullPath, 'r');
-    const st = fs.fstatSync(fd, { bigint: true });
+    fh = await fs.promises.open(fullPath, 'r');
+    const st = await fh.stat({ bigint: true });
     if (!st.isFile()) return fail('io_error', '目标不是普通文件');
     const fileSize = st.size;
     if (fileSize === 0n) return fail('empty', 'safetensors 文件为空（0 字节）');
     if (fileSize < 10n) return fail('short_header', `safetensors 文件过短（${fileSize} 字节），不足最小头长度`);
 
     const lenBuf = Buffer.allocUnsafe(8);
-    if (!readExact(fd, lenBuf, 0)) return fail('short_header', '无法读取 safetensors 8 字节头长度前缀');
+    if (!await readExact(fh, lenBuf, 0)) return fail('short_header', '无法读取 safetensors 8 字节头长度前缀');
     const headerLen = lenBuf.readBigUInt64LE(0);
     if (headerLen < 2n) return fail('short_header', `safetensors 头部长度过短（${headerLen} 字节）`);
     if (headerLen > MAX_HEADER_BIGINT) {
@@ -133,7 +133,7 @@ export function validateSafetensorsFile(fullPath: string): SafetensorsCheckResul
     }
     const headerBytes = Number(headerLen);
     const headerBuf = Buffer.allocUnsafe(headerBytes);
-    if (!readExact(fd, headerBuf, 8)) return fail('short_header', 'safetensors 头部字节读取不完整');
+    if (!await readExact(fh, headerBuf, 8)) return fail('short_header', 'safetensors 头部字节读取不完整');
 
     let parsed: unknown;
     try { parsed = JSON.parse(UTF8_FATAL_DECODER.decode(headerBuf)) as unknown; }
@@ -170,7 +170,7 @@ export function validateSafetensorsFile(fullPath: string): SafetensorsCheckResul
   } catch (err) {
     return fail('io_error', `读取 safetensors 失败：${err instanceof Error ? err.message : String(err)}`);
   } finally {
-    if (fd >= 0) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+    if (fh) { try { await fh.close(); } catch { /* ignore */ } }
   }
 }
 

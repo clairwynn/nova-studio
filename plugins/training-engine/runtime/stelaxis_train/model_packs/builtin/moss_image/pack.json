@@ -3,7 +3,25 @@
   "name": "MOSS Image",
   "family": "moss_image",
   "modality": "image",
+  "alignment": 16,
   "version": "3.0.0",
+  "variants": [
+    {
+      "id": "base",
+      "label": "Base",
+      "description": "基础底模，用于起始训练"
+    },
+    {
+      "id": "sft",
+      "label": "SFT",
+      "description": "监督微调版，训练起点带有原有风格倾向"
+    },
+    {
+      "id": "fp16_healed",
+      "label": "FP16 Healed",
+      "description": "半精度修复权重，需核对配套配置与分片"
+    }
+  ],
   "defaultHardware": "A100",
   "dominantResolution": 1024,
   "vram": {
@@ -18,6 +36,47 @@
   "assets": [
     {
       "role": "repo",
+      "label": "MOSS Image Base 完整仓库",
+      "architecture": "MOSS-Image",
+      "precision": "bf16",
+      "approxBytes": 29807179428,
+      "required": true,
+      "sourceType": "huggingface",
+      "repoOrUrl": "OpenMOSS-Team/MOSS-Image-Base",
+      "requiresAuth": false
+    },
+    {
+      "role": "transformer",
+      "label": "主干权重",
+      "expectedFilename": "moss_image_base_bf16.safetensors",
+      "architecture": "MOSS-Image DiT",
+      "precision": "bf16",
+      "approxBytes": 10164655808,
+      "required": true,
+      "sourceType": "huggingface",
+      "repoOrUrl": "OpenMOSS-Team/MOSS-Image-Base",
+      "requiresAuth": false
+    },
+    {
+      "role": "text_encoder",
+      "label": "Qwen3.5 9B 文本编码器",
+      "expectedFilename": "qwen3.5_9b_bf16.safetensors",
+      "architecture": "Qwen3.5-9B",
+      "precision": "bf16",
+      "approxBytes": 19306312328,
+      "required": true,
+      "sourceType": "huggingface",
+      "repoOrUrl": "OpenMOSS-Team/MOSS-Image-Base",
+      "requiresAuth": false
+    },
+    {
+      "role": "vae",
+      "label": "FLUX.2 VAE",
+      "expectedFilename": "flux2-vae.safetensors",
+      "architecture": "FLUX.2 VAE",
+      "precision": "bf16",
+      "approxBytes": 336211292,
+      "required": true,
       "sourceType": "huggingface",
       "repoOrUrl": "OpenMOSS-Team/MOSS-Image-Base",
       "requiresAuth": false
@@ -70,6 +129,6 @@
     },
     "additionalProperties": false
   },
-  "estimatedSecPerStepL4": null,
+  "estimatedSecPerStepL4": 8.5,
   "entryModule": "adapter.py"
 }

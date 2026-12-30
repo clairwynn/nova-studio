@@ -1,15 +1,18 @@
-import fs from 'node:fs';
+import files from 'node:fs/promises';
+import { clearOrphanPluginSnapshots } from './pluginRuntimePath.js';
 import path from 'node:path';
 import type { PluginDescriptor, PluginGroupSummary, PluginManifest, PluginRouteDefinition, SidebarNavItem } from '@stelaxis/plugin-sdk';
 import { PluginLifecycle } from './pluginLifecycle.js';
 import { matchPathTemplate, resolveContainedRealFile, type LoadedPluginEntry, type RetiredActivation, type PluginManagerOptions } from './pluginEntry.js';
-import { validatePluginDir } from './pluginInstaller.js';
+import { validatePluginDirAsync } from './pluginValidation.js';
 import { recoverPendingUpgrades } from './pluginUpgradeFiles.js';
 import type { StelaxisDatabase } from '../db/database.js';
 import type { EventBus } from '../events/eventBus.js';
 import type { CoreCapabilityRegistry } from '../registry/capabilityRegistry.js';
 import type { RunOrchestrator } from '../runs/runOrchestrator.js';
 import { buildPluginGroupsView, buildSidebarNavigation } from './pluginGrouping.js';
+
+const missingActivePlugin = '插件文件已移除，正在运行的任务仍使用已加载版本';
 
 export class PluginInUseError extends Error {
   readonly code = 'PLUGIN_IN_USE';
@@ -26,6 +29,8 @@ export class PluginInUseError extends Error {
 export class PluginCatalog {
   protected readonly entries = new Map<string, LoadedPluginEntry>();
   private readonly retired = new Map<string, RetiredActivation[]>();
+  private cachedBuiltinIds = new Set<string>();
+  private builtinIdsScanned = false;
   private mutationQueue: Promise<unknown> = Promise.resolve();
   private catalogRevision = 0;
 
@@ -47,21 +52,15 @@ export class PluginCatalog {
     return task;
   }
 
-  protected getBuiltinIdSet(): Set<string> {
-    const ids = new Set<string>();
+  protected async getBuiltinIdSet(): Promise<Set<string>> {
+    if (!this.builtinIdsScanned) {
+      const found = await this.scanRoot(this.opts.builtinPluginsDir);
+      this.cachedBuiltinIds = new Set(found.map((item) => item.manifest.id));
+      this.builtinIdsScanned = true;
+    }
+    const ids = new Set<string>(this.cachedBuiltinIds);
     for (const [id, entry] of this.entries.entries()) {
       if (entry.descriptor.sourceType === 'builtin') ids.add(id);
-    }
-    if (fs.existsSync(this.opts.builtinPluginsDir)) {
-      for (const dirent of fs.readdirSync(this.opts.builtinPluginsDir, { withFileTypes: true })) {
-        if (!dirent.isDirectory() || dirent.name.startsWith('.')) continue;
-        try {
-          const m = validatePluginDir(path.join(this.opts.builtinPluginsDir, dirent.name));
-          ids.add(m.id);
-        } catch {
-          // ignore invalid dir
-        }
-      }
     }
     return ids;
   }
@@ -136,20 +135,28 @@ export class PluginCatalog {
 
   discoverAndLoadAll(trace?: (phase: string) => void): Promise<PluginDescriptor[]> {
     return this.enqueue(async () => {
-      const blocked = recoverPendingUpgrades(this.opts.userPluginsDir, this.opts.appDataRoot, this.storage);
-      const found = this.scanDirectories().filter((item) => !blocked.has(item.manifest.id));
+      await clearOrphanPluginSnapshots(this.opts.userPluginsDir);
+      const blocked = await recoverPendingUpgrades(this.opts.userPluginsDir, this.opts.appDataRoot, this.storage);
+      const found = (await this.scanDirectories()).filter((item) => !blocked.has(item.manifest.id));
       trace?.('plugins.scanned');
       const foundIds = new Set(found.map((f) => f.manifest.id));
       for (const [id, entry] of this.entries) {
-        if (!foundIds.has(id) && entry.descriptor.status === 'active') this.assertNotInUse(id);
-      }
-      for (const [id, entry] of this.entries) {
-        if (!foundIds.has(id)) {
-          if (entry.descriptor.status === 'active') {
-            await this.lifecycle.deactivateEntry(entry);
-          }
-          this.entries.delete(id);
+        if (foundIds.has(id)) {
+          if (entry.descriptor.lastError === missingActivePlugin) entry.descriptor.lastError = null;
+          continue;
         }
+        if (entry.descriptor.status === 'active') {
+          try {
+            this.assertNotInUse(id);
+          } catch (error) {
+            if (!(error instanceof PluginInUseError)) throw error;
+            // Keep the running scope and resources until its active jobs are finished.
+            entry.descriptor.lastError = missingActivePlugin;
+            continue;
+          }
+          await this.lifecycle.deactivateEntry(entry);
+        }
+        this.entries.delete(id);
       }
       for (const item of found) {
         const saved = this.storage.getPluginState(item.manifest.id);
@@ -225,40 +232,53 @@ export class PluginCatalog {
       void this.runs
         .reconcileActiveRuns({
           pluginId: entry.descriptor.manifest.id,
+          references: this.registry.referencesForRunDependency(entry.descriptor.manifest.id),
           isPluginDisabled: (id) => this.isPluginDisabled(id),
         })
         .catch(() => {});
     }
   }
 
-  private scanDirectories(): { manifest: PluginManifest; sourceType: 'builtin' | 'user'; sourcePath: string }[] {
+  private async scanRoot(dir: string) {
+    const found: { manifest: PluginManifest; sourcePath: string }[] = [];
+    const entries = await files.readdir(dir, { withFileTypes: true }).catch((error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return [];
+      throw error;
+    });
+    for (const dirent of entries) {
+      if (!dirent.isDirectory() || dirent.name.startsWith('.')) continue;
+      const full = path.join(dir, dirent.name);
+      if (!(await files.stat(path.join(full, 'stelaxis.plugin.json')).catch(() => undefined))?.isFile()) continue;
+      try {
+        found.push({ manifest: await validatePluginDirAsync(full), sourcePath: full });
+      } catch {
+        console.warn('[PluginManager] 跳过无效插件目录');
+      }
+    }
+    return found;
+  }
+
+  private async scanDirectories() {
     const out: { manifest: PluginManifest; sourceType: 'builtin' | 'user'; sourcePath: string }[] = [];
     const seen = new Set<string>();
+    const builtinIds = new Set<string>();
     const roots: { dir: string; type: 'builtin' | 'user' }[] = [
       { dir: this.opts.builtinPluginsDir, type: 'builtin' },
       { dir: this.opts.userPluginsDir, type: 'user' },
     ];
     for (const root of roots) {
-      if (!fs.existsSync(root.dir)) continue;
-      for (const dirent of fs.readdirSync(root.dir, { withFileTypes: true })) {
-        if (!dirent.isDirectory() || dirent.name.startsWith('.')) continue;
-        const full = path.join(root.dir, dirent.name);
-        if (!fs.existsSync(path.join(full, 'stelaxis.plugin.json'))) continue;
-        try {
-          const manifest = validatePluginDir(full);
-          if (seen.has(manifest.id)) {
-            console.warn(
-              `[PluginManager] 检测到重复插件 ID「${manifest.id}」，已跳过后扫描目录：${full}`,
-            );
-            continue;
-          }
-          seen.add(manifest.id);
-          out.push({ manifest, sourceType: root.type, sourcePath: full });
-        } catch (err) {
-          console.warn(`[PluginManager] 跳过无效插件目录 ${full}:`, err instanceof Error ? err.message : err);
+      for (const item of await this.scanRoot(root.dir)) {
+        if (root.type === 'builtin') builtinIds.add(item.manifest.id);
+        if (seen.has(item.manifest.id)) {
+          console.warn('[PluginManager] 检测到重复插件 ID，已跳过后扫描目录');
+          continue;
         }
+        seen.add(item.manifest.id);
+        out.push({ manifest: item.manifest, sourceType: root.type, sourcePath: item.sourcePath });
       }
     }
+    this.cachedBuiltinIds = builtinIds;
+    this.builtinIdsScanned = true;
     return out;
   }
 

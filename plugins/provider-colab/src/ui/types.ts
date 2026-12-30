@@ -62,6 +62,12 @@ export interface ActiveProvisionView {
   attempt: number;
   maxAttempts: number;
   startedAt: number;
+  accountEmail?: string;
+  lastError?: string;
+  nextRetryAtMs?: number;
+  cooldownUntilMs?: number;
+  attemptedAccounts?: string[];
+  fallbackFrom?: GpuTier;
 }
 
 export interface StoppedSessionView {
@@ -113,7 +119,7 @@ export interface ColabWorkspaceState {
 }
 
 export const HARDWARE_CHOICES: { value: GpuTier; label: string; rate: string; supportsHighMem: boolean }[] = [
-  { value: 'L4', label: 'NVIDIA L4 · 22.5 GB（推荐性价比）', rate: '≈ 1.54 CU/h', supportsHighMem: false },
+  { value: 'L4', label: 'NVIDIA L4 · 22.5 GB（24 GB 档）', rate: '≈ 1.54 CU/h', supportsHighMem: false },
   { value: 'T4', label: 'NVIDIA T4 · 15 GB（轻量）', rate: '≈ 1.07 CU/h', supportsHighMem: true },
   { value: 'A100', label: 'NVIDIA A100 · 40 / 80 GB（高速）', rate: '≈ 9.59–13.10 CU/h', supportsHighMem: true },
   { value: 'H100', label: 'NVIDIA H100 · 80 GB（旗舰）', rate: '≈ 18.05 CU/h', supportsHighMem: false },

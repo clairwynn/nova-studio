@@ -3,6 +3,7 @@ import type {
   ComputeProvider, ComputeSession, PluginContext, RemoteTrainContext, RunRecord, TrainingEngine, TrainTelemetryEventV3,
 } from '@stelaxis/plugin-sdk';
 import type { ActiveRunControl } from '../monitor.js';
+import { updateTrainingCurve } from '../trainingCurve.js';
 import { readTrainingSecrets, redactManifestText } from '../manifestRedaction.js';
 import { downloadAndRegisterSample } from '../monitorSamples.js';
 import { appendPartialLine, buildPollScript, sleepAbortableOrWake } from '../monitorPolling.js';
@@ -53,7 +54,7 @@ function validateExit(run: RunRecord, script: boolean, rc: number) {
   if (!last?.checkpointPath || !last.checkpointSha256 || last.status === 'failed') throw new Error('缺少终步权重回执');
   if (script) {
     if (rc !== 0) throw new Error('训练脚本未正常结束');
-    return 'completed';
+    return run.config.studioScriptStopRequested===true&&last.status==='stopped'?'stopped':'completed';
   }
   if (!handoff?.step || !sync || sync.runId !== run.id || sync.remotePath !== last.checkpointPath ||
       sync.sha256 !== last.checkpointSha256 || handoff.step !== last.step || handoff.step !== run.metrics.step ||
@@ -67,29 +68,49 @@ function validateExit(run: RunRecord, script: boolean, rc: number) {
   throw new Error('进程退出码、实际步数和训练器回执不一致');
 }
 
-async function onEvent(w: Watch, event: TrainTelemetryEventV3) {
+type ControlReceipt=NonNullable<TrainTelemetryEventV3['controlAck']>;
+const receiptRank=(status:ControlReceipt['status'])=>status==='applied'?3:
+  status==='duplicate'||status==='unconfirmed'?1:2;
+export function mergeControlReceipt(known:ControlReceipt[],next:ControlReceipt){
+  const existing=next.requestId?known.find(item=>item.requestId===next.requestId):undefined;
+  if(existing&&receiptRank(existing.status)>receiptRank(next.status))return known;
+  return [...known.filter(item=>!next.requestId||item.requestId!==next.requestId),next].slice(-64);
+}
+
+export async function onEvent(w: Watch, event: TrainTelemetryEventV3) {
   const { ctx, id, ctrl, session, provider, engine, remote } = w;
   const signal = ctrl.abort.signal;
   const current = ctx.runs.getRun(id)!;
   const metrics = current.metrics;
-  if (event.checkpointPath) event.checkpointPath = artifact(remote, event.checkpointPath);
-  if (event.statePath) event.statePath = artifact(remote, event.statePath);
-  if (event.samplePath) event.samplePath = artifact(remote, event.samplePath);
-  if (event.step !== undefined && event.step < (metrics.step ?? 0)) return;
+  const late=event.step!==undefined&&event.step<(metrics.step??0);
+  if(!late){
+    if(event.checkpointPath)event.checkpointPath=artifact(remote,event.checkpointPath);
+    if(event.statePath)event.statePath=artifact(remote,event.statePath);
+    if(event.samplePath)event.samplePath=artifact(remote,event.samplePath);
+  }
   const diag = engine.trainingDiagnostic?.(event);
-  const patch: RunRecord['metrics'] = {};
+  const patch: RunRecord['metrics'] & { patchedParams?: Record<string, unknown> } = {};
+  if(event.controlAck)patch.controls=mergeControlReceipt(metrics.controls??[],event.controlAck);
+  if (event.controlAck || event.paramPatched) ctrl.wakePoll?.();
+  if (event.paramPatched) {
+    patch.patchedParams = { ...record((metrics as RunRecord['metrics'] & { patchedParams?: unknown }).patchedParams), ...event.paramPatched };
+    ctx.events.emit({type:'train.param.patched',runId:id,patch:event.paramPatched,appliedAtStep:event.step});
+  }
+  if (event.alert) {
+    if (diag) patch.diagnostics = { code: diag.code, fact: diag.fact };
+    ctx.events.emit({type:'train.health.alert',runId:id,step:event.step??0,code:event.alert,
+      fact:diag?.fact??'训练器报告异常'});
+  }
+  if(late){
+    if(patch.controls||patch.patchedParams||patch.diagnostics)ctx.runs.updateRun(id,{metrics:patch});
+    return;
+  }
   if (diag) patch.diagnostics = { code: diag.code, fact: diag.fact };
   if (event.step !== undefined) patch.step = event.step;
   if (event.totalSteps !== undefined) patch.totalSteps = event.totalSteps;
   if (event.loss !== undefined) patch.loss = event.loss;
   if (event.speedText !== undefined) patch.speedText = event.speedText;
-  if (event.controlAck) patch.controls = [...(metrics.controls ?? []).filter(row =>
-    !row.requestId || row.requestId !== event.controlAck?.requestId), event.controlAck].slice(-64);
-  if (event.controlAck || event.paramPatched) ctrl.wakePoll?.();
-  if (event.paramPatched) ctx.events.emit({ type: 'train.param.patched', runId: id, patch: event.paramPatched, appliedAtStep: event.step });
   if (event.resumed && event.step) ctx.events.emit({ type: 'train.resumed', runId: id, fromStep: event.step });
-  if (event.alert) ctx.events.emit({ type: 'train.health.alert', runId: id, step: event.step ?? 0, code: event.alert,
-    fact: diag?.fact ?? '训练器报告异常' });
   if (event.loss !== undefined && event.step !== undefined) {
     if (metrics.lossHistory?.at(-1)?.step !== event.step || metrics.lossHistory.at(-1)?.loss !== event.loss) {
       ctx.runs.appendLog(id, 'metric', '步数 ' + event.step + ' · Loss ' + event.loss.toPrecision(6),
@@ -98,10 +119,10 @@ async function onEvent(w: Watch, event: TrainTelemetryEventV3) {
     const seconds = event.speedText?.match(/^(\d+(?:\.\d+)?)\s*(s\/it|it\/s)$/);
     const rate = seconds ? Number(seconds[1]) : undefined;
     const secondsPerStep = seconds?.[2]==='it/s' ? rate ? 1/rate : undefined : rate;
-    patch.lossHistory = [...(metrics.lossHistory ?? []).filter(p => p.step !== event.step),
-      { step: event.step, loss: event.loss, validationLoss: event.validationLoss, ts: Date.now(),
-        lr:event.lr, lrMap:event.lrMap, vramUsedGb:event.vramUsedGb,
-        gpuUtilPct:event.gpuUtilPct, gradNorm:event.gradNorm, secondsPerStep }].slice(-200);
+    const point={step:event.step,loss:event.loss,validationLoss:event.validationLoss,ts:Date.now(),
+      lr:event.lr,lrMap:event.lrMap,vramUsedGb:event.vramUsedGb,gpuUtilPct:event.gpuUtilPct,gradNorm:event.gradNorm,secondsPerStep};
+    patch.lossHistory=[...(metrics.lossHistory??[]).filter(p=>p.step!==event.step),point].slice(-200);
+    Object.assign(patch,updateTrainingCurve(metrics,point));
   }
   const merged = { ...metrics.telemetry, ...event };
   if (event.checkpointPath) {
@@ -125,7 +146,7 @@ async function onEvent(w: Watch, event: TrainTelemetryEventV3) {
     const r = await downloadAndRegisterSample({ ctx, provider, session, runId: id, signal, remotePath: event.samplePath,
       step: event.step ?? metrics.step ?? 0, dedupeSet: ctrl.sampleDedupeSet ??= new Set() });
     if (!r.ok) ctx.runs.appendLog(id, 'warn', '预览暂未回传，交付时将复核');
-    ctrl.sampleDedupeSet.add(event.samplePath);
+
   }
   signal.throwIfAborted();
   ctx.runs.updateRun(id, { metrics: patch });

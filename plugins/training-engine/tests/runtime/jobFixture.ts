@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import type { RemoteFilePayload, RemoteTrainContext, TrainJobSpec } from '@stelaxis/plugin-sdk';
 import { parseTrainConfig } from '../../src/config/index.js';
 import { createTrainingEngine } from '../../src/engine.js';
@@ -51,13 +51,33 @@ export function jobFixture() {
   return { ...env, context, sourceRoot: source, outputRoot: root, engine, services, make, approve, write };
 }
 
-export function runBash(script: string, cwd: string) {
+export function runBash(script: string, cwd: string, timeoutMs = 45_000): Promise<{ status: number; stdout: string; stderr: string }> {
   const bash = process.platform === 'win32' ? path.join(process.env.ProgramFiles ?? 'C:/Program Files', 'Git/bin/bash.exe') : 'bash';
   const env = { PATH: path.dirname(bash) + path.delimiter + process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, TEMP: process.env.TEMP, TMP: process.env.TMP,
     HOME: cwd, LANG: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1', PYTHONUTF8: '1' };
-  const result = spawnSync(bash, ['--noprofile', '--norc', '-s'], {
-    cwd, env, windowsHide: true, input: script, encoding: 'utf8', timeout: 30_000,
+  return new Promise((resolve, reject) => {
+    const child = spawn(bash, ['--noprofile', '--norc', '-s'], { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (process.platform === 'win32' && child.pid) {
+        const killer = spawn(path.join(process.env.SystemRoot ?? 'C:/Windows', 'System32', 'taskkill.exe'),
+          ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+        killer.once('error', () => child.kill());
+      } else { child.kill('SIGKILL'); }
+    }, timeoutMs);
+    child.stdout.on('data', (chunk: Buffer) => out.push(chunk));
+    child.stderr.on('data', (chunk: Buffer) => err.push(chunk));
+    child.stdin.on('error', () => {});
+    child.once('error', (error) => { clearTimeout(timer); reject(error); });
+    child.once('close', (code, signal) => {
+      clearTimeout(timer);
+      if (timedOut) return reject(new Error(`bash timed out after ${timeoutMs}ms`));
+      if (code === null) return reject(new Error(String(signal)));
+      resolve({ status: code, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') });
+    });
+    child.stdin.end(script, 'utf8');
   });
-  if (result.error || result.signal || result.status == null) throw result.error ?? new Error(String(result.signal));
-  return result;
 }

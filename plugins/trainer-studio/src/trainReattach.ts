@@ -150,7 +150,7 @@ export function createReattachHandler(
         : typeof run.config.recipeId === 'string' && run.config.recipeId.trim()
           ? run.config.recipeId.trim()
           : undefined;
-    const reattachedResumeFp = resolveResumeInputFingerprint(run) ?? undefined;
+    const reattachedResumeFp = (await resolveResumeInputFingerprint(run)) ?? undefined;
     const protectedLabel = detectProtectedG4Hardware({
       session: live,
       fallbackSession: run.session,

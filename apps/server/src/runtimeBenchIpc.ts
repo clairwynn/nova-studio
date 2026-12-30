@@ -103,6 +103,7 @@ export function attachRuntimeBenchIpc(context: StelaxisServerContext, timerCount
         return { ...stats(context, countTimers), gc: Boolean(gc) };
       }
       case 'result': {
+        context.runs.flushLogs();
         const row = context.db.db.prepare('SELECT COUNT(*) AS count, MIN(seq) AS first, MAX(seq) AS last FROM run_events WHERE run_id = ?')
           .get(benchRunId);
         return { logs, points, stored: row, lossHistory: context.runs.getRun(benchRunId)?.metrics.lossHistory ?? [] };

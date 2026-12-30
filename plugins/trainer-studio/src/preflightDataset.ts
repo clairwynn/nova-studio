@@ -1,4 +1,5 @@
 import type { DatasetProvider, DatasetRecord } from '@stelaxis/plugin-sdk';
+import { mediaModality, modalityProblem } from './datasetModes.js';
 import { readDatasetHealth, type DatasetHealthSummary } from './datasetHealth.js';
 import type { PreflightActionHint, TrainerPreflightCheckItem } from './preflightTypes.js';
 
@@ -77,7 +78,7 @@ export function evaluateDatasetHealthCheck(opts: {
   const action = buildOpenDatasetAction(opts.datasetRoute);
   const { health, datasetName } = opts;
 
-  // dataset-studio 的 totalImages 为扫描图片总数（已含 corruptedFiles），有效图 = totalImages - corruptedCount
+  // Providers keep totalImages for compatibility. It counts logical samples, including corrupt samples.
   const totalImages = toNonNegativeInt(health.totalImages);
   const corruptedCount = toNonNegativeInt(health.corruptedCount);
   const totalScanned = Math.max(totalImages, corruptedCount);
@@ -99,38 +100,51 @@ export function evaluateDatasetHealthCheck(opts: {
     emptyCaptionCount,
     captionReadErrorCount,
     smallImageCount,
+    unpairedCount:health.unpairedCount??0,truncatedByDepth:health.truncatedByDepth===true,
+    ...(health.modality?{modality:health.modality}:{}),
   };
+
+  if (health.truncatedByDepth||health.unpairedCount) {
+    const detail=health.truncatedByDepth?'数据集目录深度超过体检范围':'含 '+health.unpairedCount+' 个未配对素材';
+    return makeCheck('error',health.truncatedByDepth?'DATASET_SCAN_INCOMPLETE':'DATASET_UNPAIRED',detail,metrics,action);
+  }
+
+  const mismatch=modalityProblem(health.modality);
+  if(mismatch)return makeCheck('error','DATASET_MODALITY_UNSUPPORTED',mismatch,metrics,action);
 
   if (validImages <= 0) {
     const detail = corruptedCount > 0
-      ? `数据集「${datasetName}」没有有效图片（共 ${totalScanned} 张且全部损坏），请清理损坏图片后再训练`
-      : `数据集「${datasetName}」没有有效图片（0 张），请导入有效图片后再训练`;
+      ? `数据集「${datasetName}」没有有效样本（共 ${totalScanned} 项且全部损坏）`
+      : `数据集「${datasetName}」没有有效样本`;
     return makeCheck('error', 'DATASET_EMPTY', detail, metrics, action);
   }
 
   if (corruptRatio > maxCorruptRatio) {
     const ratioText = formatRatioPercent(corruptRatio, maxCorruptRatio);
     const limitText = formatRatioPercent(maxCorruptRatio);
-    const detail = `数据集「${datasetName}」损坏图片占比 ${ratioText}（${corruptedCount}/${totalScanned}），超过 ${limitText} 阈值，请先清理损坏图片`;
+    const detail = `数据集「${datasetName}」损坏样本占比 ${ratioText}（${corruptedCount}/${totalScanned}），超过 ${limitText} 阈值`;
     return makeCheck('error', 'DATASET_CORRUPT_RATIO_EXCEEDED', detail, metrics, action);
   }
 
   const warningParts: string[] = [];
   if (corruptedCount > 0) {
-    warningParts.push(`损坏图片 ${corruptedCount}/${totalScanned} 张（${formatRatioPercent(corruptRatio)}）`);
+    warningParts.push(`损坏样本 ${corruptedCount}/${totalScanned} 项（${formatRatioPercent(corruptRatio)}）`);
   }
   const missingOnlyCount = Math.max(0, missingCaptionCount - emptyCaptionCount);
-  if (missingOnlyCount > 0) warningParts.push(`缺少 .txt 标注 ${missingOnlyCount} 张`);
-  if (emptyCaptionCount > 0) warningParts.push(`空标注 ${emptyCaptionCount} 张`);
-  if (captionReadErrorCount > 0) warningParts.push(`标注读取失败 ${captionReadErrorCount} 张`);
+  if (missingOnlyCount > 0) warningParts.push(`缺少 .txt 标注 ${missingOnlyCount} 项`);
+  if (emptyCaptionCount > 0) warningParts.push(`空标注 ${emptyCaptionCount} 项`);
+  if (captionReadErrorCount > 0) warningParts.push(`标注读取失败 ${captionReadErrorCount} 项`);
   if (smallImageCount > 0) warningParts.push(`短边 < 512px 小图 ${smallImageCount} 张`);
 
+  if(health.readyForTraining===false&&!warningParts.length){
+    return makeCheck('error','DATASET_NOT_READY','数据集插件报告素材尚不可训练',metrics,action);
+  }
   if (warningParts.length > 0) {
-    const detail = `数据集「${datasetName}」含 ${validImages} 张有效图片，存在${warningParts.join('、')}，可继续训练但建议先整理`;
+    const detail = `数据集「${datasetName}」含 ${validImages} 项有效样本，存在${warningParts.join('、')}`;
     return makeCheck('warning', 'DATASET_WARNINGS', detail, metrics, action);
   }
 
-  return makeCheck('ok', 'DATASET_OK', `数据集「${datasetName}」健康（${validImages} 张有效图片，标注完整）`, metrics);
+  return makeCheck('ok', 'DATASET_OK', `数据集「${datasetName}」健康（${validImages} 项有效样本，标注完整）`, metrics);
 }
 
 export async function checkDatasetPreflight(
@@ -162,21 +176,27 @@ export async function checkDatasetPreflight(
       ? await readDatasetHealth(opts.datasetProvider, dataset.id)
       : null;
 
+  let modality=health?.modality;
+  if(!modality&&opts.datasetProvider?.listMedia){
+    try{modality=mediaModality(await opts.datasetProvider.listMedia(dataset.id));}catch{}
+  }
   if (health) {
     return evaluateDatasetHealthCheck({
       datasetName: dataset.name,
-      health,
+      health:{...health,modality},
       datasetRoute: opts.datasetRoute,
       maxCorruptRatio: opts.maxCorruptRatio,
     });
   }
 
+  const mismatch=modalityProblem(modality);
+  if(mismatch)return makeCheck('error','DATASET_MODALITY_UNSUPPORTED',mismatch,{modality:modality??''},action);
   const fileCount = toNonNegativeInt(dataset.fileCount);
   const hasImageCount = typeof dataset.imageCount === 'number' && Number.isFinite(dataset.imageCount);
   const imageCount = hasImageCount ? toNonNegativeInt(dataset.imageCount) : null;
 
   if (fileCount <= 0 || (imageCount !== null && imageCount <= 0)) {
-    const detail = `数据集「${dataset.name}」没有有效图片（0 张），请导入有效图片后再训练`;
+    const detail = `数据集「${dataset.name}」没有有效样本`;
     return makeCheck('error', 'DATASET_EMPTY', detail, { totalImages: 0, validImages: 0, corruptedCount: 0, fileCount }, action);
   }
 

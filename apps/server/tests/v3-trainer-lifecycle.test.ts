@@ -123,6 +123,28 @@ it('checks an opted-in environment before transferring data and keeps the GPU on
   expect(h.mock.state).toMatchObject({ releases: 0, launches: 0, uploadedAlbums: 0, uploadedModels: 0 });
 }, 30000);
 
+it('recovers a lost launch receipt after restart without a second allocation or launch', async () => {
+  const h = await boot();
+  h.mock.state.loseLaunchReceipt = true;
+  const r = await h.workload().startTraining(h.payload(), { idempotencyKey:'test:lost', expectedAccountId:h.mock.state.account });
+  expect(r.accepted).toBe(true);
+  const id = r.runId!;
+  await vi.waitFor(() => {
+    expect(h.read(id).config.launchPending).toBe(true);
+    expect(h.read(id).metrics.message).toContain('未确认');
+  }, {timeout:5000});
+  expect(h.mock.state).toMatchObject({acquired:1,launches:1,releases:0});
+  expect(h.mock.watching()).toBe(false);
+  await h.reopen();
+  await h.current().runs.reconcileActiveRuns();
+  const current = await h.wait(id,'running');
+  expect(current.config.launchPending).toBe(false);
+  expect(h.mock.state).toMatchObject({acquired:1,launches:1,releases:0});
+  h.mock.end('completed');
+  await h.wait(id,'completed');
+  expect(h.mock.state.wrongRelease).toBe(0);
+}, 20000);
+
 it('restores a paused run and its lock after restarting the real host, then checks full local delivery', async () => {
   const h = await boot(), r = await h.start();
   const k = computeSessionKey(r.session!);
@@ -148,7 +170,9 @@ it('restores a paused run and its lock after restarting the real host, then chec
   expect(await h.current().registry.listResourceRefs('model_pack', 'anima')).not.toHaveLength(0);
   await h.reopen();
   expect(h.current().runs.getSessionLockOwner(k)?.ownerRunId).toBe(r.id);
-  const next = await h.post('/v3/runs/' + r.id + '/resume-input', { resumeStatePath: 'ignored' });
+  expect((await h.post('/v3/runs/' + r.id + '/resume-input', { resumeStatePath: 'ignored' })).status).toBe(400);
+  const next = await h.post('/v3/runs/' + r.id + '/resume-input', {});
+  expect(next.status).toBe(200);
   expect(next.body).toMatchObject({ checkpointStep: 3, manifestSha256: paused.metrics.verifiedHandoff?.state?.manifestSha256,
     config: { resumeStatePath: paused.metrics.verifiedHandoff?.state?.path, initWeightsPath: '' } });
   const same = await h.workload().startTraining(h.payload(), { idempotencyKey: 'test:r0' });
@@ -205,8 +229,12 @@ it('selects the next session explicitly when the original one is gone, without d
   h.mock.state.session = null;
   const url = '/v3/runs/' + r.id + '/resume';
   expect((await h.post(url, {})).body).toMatchObject({ accepted: false, selectHardware: true, step: 3 });
+  expect((await h.post(url, { target: h.payload('A100', 'krea2') })).status).toBe(400);
   expect(h.mock.state.acquired).toBe(1);
-  const res = await h.post(url, { target: h.payload('A100', 'krea2') });
+  const res = await h.post(url, {
+    target: { providerId: h.mock.provider.id, hardware: 'A100', expectedAccountId: h.mock.state.account },
+  });
+  expect(res.status).toBe(200);
   expect(res.body).toMatchObject({ accepted: true });
   await h.wait(r.id, 'running');
   expect(h.mock.state.acquired).toBe(2);
@@ -247,7 +275,7 @@ it('launches four ordered stages via the installed queue and workload, with dist
   expect(h.mock.state.launches).toBe(4);
 },30000);
 
-it('uses the built-in engine via the host, requires proof or exact script approval, and revokes on reload', async () => {
+it('uses the built-in engine via the host, requires proof or exact script approval, persists approval across reload, and enforces revocation', async () => {
   const h = await boot(true);
   for (const family of ['krea2','moss_image','anima']) {
     const raw = h.payload('L4',family);
@@ -275,7 +303,24 @@ it('uses the built-in engine via the host, requires proof or exact script approv
   expect(done.metrics.verifiedHandoff).toBeUndefined();
   expect(done.metrics.delivered).toBe(true);
   await h.current().plugins.reloadPlugin(nativeId);
-  expect((await h.post('/v3/preflight',p)).status).toBe(409);
+  const listApprovals = async () => {
+    const response = await h.current().app.inject({ method: 'GET', headers: { host: '127.0.0.1:8675' },
+      url: '/api/plugins/' + nativeId + '/hooks/approvals' });
+    return { status: response.statusCode, body: response.json() as { approvals: Array<{ sha256: string; scope: string }> } };
+  };
+  const persisted = await listApprovals();
+  expect(persisted.status).toBe(200);
+  expect(persisted.body.approvals).toContainEqual(expect.objectContaining({ sha256: review.sha256, scope: 'script' }));
+  expect((await h.post('/v3/preflight', p)).status).toBe(200);
+  expect((await h.post('/v3/preflight', { ...p, extraConfig: { stelaxisV3: bad } })).status).toBe(409);
+  const revoked = await h.current().app.inject({ method: 'DELETE', headers: { host: '127.0.0.1:8675' },
+    url: '/api/plugins/' + nativeId + '/hooks/approvals/' + review.sha256 });
+  expect(revoked.statusCode).toBe(200);
+  expect(revoked.json()).toMatchObject({ ok: true, revoked: true });
+  expect((await listApprovals()).body.approvals).toEqual([]);
+  expect((await h.post('/v3/preflight', p)).status).toBe(409);
+  await h.current().plugins.reloadPlugin(nativeId);
+  expect((await h.post('/v3/preflight', p)).status).toBe(409);
 },30000);
 
 it('subtracts use before this task and the paused interval from a reused session meter',async()=>{

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { z } from 'zod';
 import { invalidateDatasetHealthCache } from './analyzer.js';
 import {
   executeCaptionUndo,
@@ -71,8 +72,6 @@ export interface CaptionBatchResult {
   snapshotId?: string;
 }
 
-const ALLOWED_ACTIONS = new Set<CaptionBatchAction>(['prepend_trigger', 'append_trigger', 'replace', 'replace_text', 'create_missing']);
-const ALLOWED_PAYLOAD_KEYS = new Set(['action', 'triggerWord', 'find', 'replaceWith', 'dryRun']);
 const MAX_TEXT_FIELD_LEN = 500;
 const MAX_PREVIEW_ITEMS = 5;
 
@@ -90,66 +89,28 @@ export function tokenizeCaption(raw: string): string[] {
   return tokens;
 }
 
-function validateOptionalText(
-  rec: Record<string, unknown>,
-  field: 'triggerWord' | 'find' | 'replaceWith',
-  issues: SchemaValidationIssue[],
-): string | undefined {
-  const val = rec[field];
-  if (val === undefined) return undefined;
-  if (typeof val !== 'string') {
-    issues.push({ path: [field], message: `${field} 必须为字符串` });
-    return undefined;
-  }
-  if (val.includes('\0')) {
-    issues.push({ path: [field], message: `${field} 禁止包含空字节` });
-    return undefined;
-  }
-  if (val.length > MAX_TEXT_FIELD_LEN) {
-    issues.push({ path: [field], message: `${field} 长度不能超过 ${MAX_TEXT_FIELD_LEN} 字符` });
-    return undefined;
-  }
-  return val;
-}
+const optionalBatchText = (field: 'triggerWord' | 'find' | 'replaceWith') =>
+  z.string({ invalid_type_error: `${field} 必须为字符串` })
+    .refine((val) => !val.includes('\0'), { message: `${field} 禁止包含空字节` })
+    .refine((val) => val.length <= MAX_TEXT_FIELD_LEN, { message: `${field} 长度不能超过 ${MAX_TEXT_FIELD_LEN} 字符` })
+    .optional();
 
-export const CaptionBatchPayloadSchema = {
-  safeParse(input: unknown): SchemaParseResult<CaptionBatchPayload> {
-    if (!input || typeof input !== 'object' || Array.isArray(input)) {
-      const msg = '请求体必须为 JSON 对象';
-      return { success: false, error: { message: msg, issues: [{ path: [], message: msg }] } };
-    }
-    const rec = input as Record<string, unknown>;
-    const issues: SchemaValidationIssue[] = [];
-    for (const key of Object.keys(rec)) {
-      if (!ALLOWED_PAYLOAD_KEYS.has(key) && rec[key] !== undefined) {
-        issues.push({ path: [key], message: `不支持的参数字段：${key}` });
-      }
-    }
-    const rawAction = rec.action;
-    if (typeof rawAction !== 'string' || !ALLOWED_ACTIONS.has(rawAction as CaptionBatchAction)) {
-      issues.push({ path: ['action'], message: 'action 必须为 prepend_trigger / append_trigger / replace / replace_text / create_missing' });
-    }
-    const triggerWord = validateOptionalText(rec, 'triggerWord', issues);
-    const find = validateOptionalText(rec, 'find', issues);
-    const replaceWith = validateOptionalText(rec, 'replaceWith', issues);
-    if (rec.dryRun !== undefined && typeof rec.dryRun !== 'boolean') {
-      issues.push({ path: ['dryRun'], message: 'dryRun 必须为布尔值' });
-    }
-    if (issues.length > 0) {
-      return { success: false, error: { message: issues[0]?.message ?? '参数校验失败', issues } };
-    }
-    const action = rawAction as CaptionBatchAction;
-    if ((action === 'prepend_trigger' || action === 'append_trigger') && tokenizeCaption(triggerWord ?? '').length === 0) {
-      const msg = '前置或后置操作必须提供非空触发词';
-      return { success: false, error: { message: msg, issues: [{ path: ['triggerWord'], message: msg }] } };
-    }
-    if ((action === 'replace' || action === 'replace_text') && !(find ?? '').trim()) {
-      const msg = '查找替换操作必须提供非空查找词 find';
-      return { success: false, error: { message: msg, issues: [{ path: ['find'], message: msg }] } };
-    }
-    return { success: true, data: { action, triggerWord, find, replaceWith, dryRun: rec.dryRun === true } };
-  },
-};
+export const CaptionBatchPayloadSchema = z.object({
+  action: z.enum(['prepend_trigger', 'append_trigger', 'replace', 'replace_text', 'create_missing'], {
+    errorMap: () => ({ message: 'action 必须为 prepend_trigger / append_trigger / replace / replace_text / create_missing' }),
+  }),
+  triggerWord: optionalBatchText('triggerWord'),
+  find: optionalBatchText('find'),
+  replaceWith: optionalBatchText('replaceWith'),
+  dryRun: z.boolean({ invalid_type_error: 'dryRun 必须为布尔值' }).default(false),
+}).strict().superRefine((data, ctx) => {
+  if ((data.action === 'prepend_trigger' || data.action === 'append_trigger') && tokenizeCaption(data.triggerWord ?? '').length === 0) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['triggerWord'], message: '前置或后置操作必须提供非空触发词' });
+  }
+  if ((data.action === 'replace' || data.action === 'replace_text') && !(data.find ?? '').trim()) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['find'], message: '查找替换操作必须提供非空查找词 find' });
+  }
+});
 
 export function transformCaptionTokens(
   rawCaption: string | null,

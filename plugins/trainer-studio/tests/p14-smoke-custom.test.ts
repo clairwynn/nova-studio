@@ -1,6 +1,6 @@
 import { compatibilityPath, manifestName } from './compatibilityPaths.js';
 import { provideMockDeliveryInventory } from './deliveryFixture.js';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -356,7 +356,7 @@ interface MockComputeHarness {
   launchExecCalls: SandboxExecRecord[];
   uploadedFiles: Map<string, string>;
   mapRemoteToLocal: (remotePath: string) => string;
-  runGeneratedScriptInSandbox: (script: string, extraEnv?: Record<string, string>) => ExecResult;
+  runGeneratedScriptInSandbox: (script: string, extraEnv?: Record<string, string>) => Promise<ExecResult>;
   setBehavior: (patch: Partial<MockComputeBehavior>) => void;
   resetCounters: () => void;
 }
@@ -485,33 +485,54 @@ function createSandboxComputeHarness(rootDir: string, initial: Partial<MockCompu
     return out;
   };
 
-  const runGeneratedScriptInSandbox = (script: string, extraEnv: Record<string, string> = {}): ExecResult => {
+  const runGeneratedScriptInSandbox = async (script: string, extraEnv: Record<string, string> = {}): Promise<ExecResult> => {
     scriptSeq += 1;
     const scriptFile = path.join(scriptTmpDir, `exec-${scriptSeq}.sh`);
     const rewritten = rewriteScriptToSandbox(script);
     fs.writeFileSync(scriptFile, rewritten, 'utf8');
     const mergedPath = `${binDir}${path.delimiter}${process.env.PATH ?? ''}`;
-    const res = spawnSync(BASH_EXE, [toSlashPath(scriptFile)], {
-      encoding: 'utf8',
-      env: {
-        ...process.env,
-        PATH: mergedPath,
-        STELAXIS_TEST_PY_MODE: behavior.pyMode,
-        ...(behavior.extraBashEnv ?? {}),
-        ...extraEnv,
-      },
-      timeout: 20_000,
+    return new Promise<ExecResult>((resolve) => {
+      const child = spawn(BASH_EXE, [toSlashPath(scriptFile)], {
+        env: {
+          ...process.env,
+          PATH: mergedPath,
+          STELAXIS_TEST_PY_MODE: behavior.pyMode,
+          ...(behavior.extraBashEnv ?? {}),
+          ...extraEnv,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      let rawOut = '';
+      let rawErr = '';
+      let timedOut = false;
+      let settled = false;
+      const done = (res: ExecResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(res);
+      };
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', (chunk: string) => { rawOut += chunk; });
+      child.stderr.on('data', (chunk: string) => { rawErr += chunk; });
+      const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, 20_000);
+      child.on('error', (err) => done({
+        ok: false, exitCode: null,
+        stdout: restoreRemotePathsInOutput(rawOut), stderr: restoreRemotePathsInOutput(rawErr), error: err.message,
+      }));
+      child.on('close', (code) => {
+        const exitCode = timedOut ? null : code;
+        done({
+          ok: !timedOut && exitCode === 0,
+          exitCode,
+          stdout: restoreRemotePathsInOutput(rawOut),
+          stderr: restoreRemotePathsInOutput(rawErr),
+          ...(timedOut ? { error: 'ETIMEDOUT' } : {}),
+        });
+      });
     });
-    const stdout = restoreRemotePathsInOutput(res.stdout ?? '');
-    const stderr = restoreRemotePathsInOutput(res.stderr ?? '');
-    const exitCode = res.status;
-    return {
-      ok: exitCode === 0 && !res.error,
-      exitCode,
-      stdout,
-      stderr,
-      ...(res.error ? { error: res.error.message } : {}),
-    };
   };
 
   const extractRunDirFromScript = (script: string): string | null => {
@@ -595,7 +616,7 @@ function createSandboxComputeHarness(rootDir: string, initial: Partial<MockCompu
           uploadedFiles.get(trainScriptRemote) ??
           fs.readFileSync(mapRemoteToLocal(trainScriptRemote), 'utf8');
         fs.rmSync(path.join(localRunDir, 'smoke_secrets.env'), { force: true });
-        const execRes = runGeneratedScriptInSandbox(trainScriptContent);
+        const execRes = await runGeneratedScriptInSandbox(trainScriptContent);
         const combinedLog = `${execRes.stdout}${execRes.stderr ? `\n${execRes.stderr}` : ''}`;
         fs.mkdirSync(localRunDir, { recursive: true });
         fs.writeFileSync(path.join(localRunDir, 'train.log'), combinedLog, 'utf8');
@@ -625,7 +646,7 @@ function createSandboxComputeHarness(rootDir: string, initial: Partial<MockCompu
             mapRemoteToLocal(`${remoteRunDir}/output`),
           );
         }
-        const res = runGeneratedScriptInSandbox(script);
+        const res = await runGeneratedScriptInSandbox(script);
         smokeExecCalls.push({
           script,
           exitCode: res.exitCode,
@@ -1473,7 +1494,7 @@ describe('0033 P14 custom-engine smoke E2E (isolated python -I -S + Git Bash)', 
         extraConfig: { [INTERNAL_SMOKE_PROBE_ID_KEY]: probeId },
       };
       const defaultScript = engine.buildSmokeTestScript!(defaultSpec, runCtx);
-      const bashRes = world.compute.runGeneratedScriptInSandbox(defaultScript);
+      const bashRes = await world.compute.runGeneratedScriptInSandbox(defaultScript);
       expect(bashRes.ok).toBe(false);
       expect(bashRes.exitCode).not.toBe(0);
       const records = parseSmokeCompletionLines(bashRes.stdout);
@@ -1607,7 +1628,7 @@ describe('0033 P14 custom-engine smoke E2E (isolated python -I -S + Git Bash)', 
           },
           runCtx,
         );
-        const rawRes = world.compute.runGeneratedScriptInSandbox(script);
+        const rawRes = await world.compute.runGeneratedScriptInSandbox(script);
         expect(rawRes.ok, tc.label).toBe(false);
         expect(rawRes.exitCode, tc.label).not.toBe(0);
         expect(fs.existsSync(tc.markerPath), `${tc.label}: marker must not exist after smoke script`).toBe(false);

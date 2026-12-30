@@ -4,6 +4,7 @@ import {
   type StorageFavorite, type VerifiedModelInventory,
 } from '@stelaxis/plugin-sdk';
 import { shQuote } from '../policy.js';
+import { normalizeModelRoles } from './modelRoles.js';
 import type { Stage } from './stageFiles.js';
 
 interface Choice {storageFavorite?:unknown;storageFavoriteIdentity?:unknown}
@@ -27,10 +28,11 @@ export function favoriteSummary(f:StorageFavorite) {
 export function matchFavorite(source:StorageFavorite,model:VerifiedModelInventory) {
   const digest=source.asset.sha256?.toLowerCase();
   if(!digest||!source.asset.filename)return undefined;
-  const primary=model.roots.transformer||model.roots.unet||model.roots.repo;
+  const roots=normalizeModelRoles(model.roots);
+  const primary=roots.transformer||roots.repo;
   const found=model.files.filter(f=>f.sha256===digest&&/\.safetensors$/i.test(f.relative)&&
     (f.relative===primary||f.relative.startsWith(primary+'/'))&&
-    (!model.roots.repo||!/(?:^|\/)(?:vae|text_encoder|text_conditioner|tokenizer)(?:\/|$)/i.test(f.relative)));
+    (!roots.repo||!/(?:^|\/)(?:vae|text_encoder|text_conditioner|llm_adapter|(?:t5_)?tokenizer)(?:\/|$)/i.test(f.relative)));
   if(found.length!==1)throw new Error('收藏文件摘要与本机检查的主权重不一致');
   return found[0];
 }

@@ -6,22 +6,17 @@
   transition: opacity 190ms ease; font-family: system-ui, sans-serif; user-select: none;
 }
 #launch[data-ready] { opacity: 0; pointer-events: none; }
-#launch svg { width: clamp(104px, 18vmin, 148px); height: auto; overflow: visible; }
+#launch .launch-brand { width: clamp(104px, 18vmin, 148px); height: auto; }
 #launch strong { font-size: 24px; font-weight: 500; letter-spacing: .095em; margin: 8px 0 0 .095em; }
 #launch button { margin-top: 20px; padding: 9px 17px; border: 1px solid currentColor; border-radius: 12px; font-size: 13px; }
 @media (prefers-reduced-motion: no-preference) {
-  #launch #orbit-draw ellipse { stroke-dasharray: 1; animation: reveal-orbit .35s ease-out both; }
-  #launch .brand-star { transform-origin: 512px 512px; animation: raise-star .6s .25s cubic-bezier(.22,1,.36,1) both; }
-  #launch .brand-sweep { animation: glint .5s .34s ease-out both; }
+
   #launch strong { animation: wordmark .4s .7s ease-out both; }
-  #launch svg { animation: live 2.5s 1.45s ease-in-out infinite; }
+  #launch .launch-brand { animation: live 2.5s 1.45s ease-in-out infinite; }
 }
 @media (prefers-reduced-motion: reduce) {
   #launch { transition-duration: 90ms; }
-  #launch .brand-sweep { display: none; }
+
 }
-@keyframes reveal-orbit { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
-@keyframes raise-star { from { transform: scale(.92); opacity: 0; } to { transform: scale(1); opacity: 1; } }
 @keyframes wordmark { from { transform: translateY(4px); opacity: 0; } }
-@keyframes glint { from { transform: translateX(-240px) skewX(-26deg); } to { transform: translateX(2030px) skewX(-26deg); } }
 @keyframes live { 50% { opacity: .84; } }

@@ -10,6 +10,7 @@ import {
   FullTrainPresetSchema, ParamGroupPresetSchema,
 } from './paramGroups.js';
 import { BUILTIN_TEMPLATES } from '../scriptMode/builtinTemplates.js';
+import { PackError } from '../packs/packSecurity.js';
 
 type Route = (method: PluginRouteDefinition['method'], path: string, fn: (r: PluginHttpRequest) => unknown) => void;
 const sheet = z.object({ config: z.record(z.unknown()), settings: z.record(z.unknown()) }).strict();
@@ -21,10 +22,22 @@ const entry = z.union([FullTrainPresetSchema, ParamGroupPresetSchema]);
 const shelf = z.array(entry);
 const slot = 'training-workbench-3';
 const presetsSlot = 'training-presets-3';
+const presetId = z.string().trim().min(1).max(128);
 const source = z.object({ config: z.unknown(), content: z.string(), format: formatSchema, unlock: z.boolean().optional() }).strict();
-const add = z.object({ config: z.unknown(), name: z.string().trim().min(1).max(48),
+const add = z.object({
+  config: z.unknown(), name: z.string().trim().min(1).max(48),
   group: z.enum(['basic','network_data','optim_loss','memory_speed','sample_save','hooks']).optional(),
-  hardware: z.string().max(48).optional() }).strict();
+  hardware: z.string().max(48).optional(),
+  replaceId: presetId.optional(),
+}).strict();
+const update = z.object({
+  name: z.string().trim().min(1).max(48).optional(),
+  config: z.unknown().optional(),
+  hardware: z.string().max(48).optional(),
+}).strict().refine(
+  (data) => data.name !== undefined || data.config !== undefined || data.hardware !== undefined,
+  '缺少需要更新的预设字段',
+);
 
 export function attachWorkbench(ctx: PluginContext, route: Route) {
   const settings = ctx.settings;
@@ -71,9 +84,45 @@ export function attachWorkbench(ctx: PluginContext, route: Route) {
   });
   route('POST', '/presets', ({ body }) => {
     const req = add.parse(body), cfg = parseTrainConfig(req.config);
-    const now = Date.now(), header = { name:req.name, id: randomUUID(), createdAt:now, updatedAt:now };
+    const list = presets(), now = Date.now();
+    if (req.replaceId !== undefined) {
+      const idx = list.findIndex((p) => p.id === req.replaceId);
+      if (idx < 0) throw new PackError('PRESET_NOT_FOUND', '预设不存在', 404);
+      const existing = list[idx]!;
+      const header = { name: req.name, id: existing.id, createdAt: existing.createdAt, updatedAt: now };
+      const next = req.group ? createParamGroupPreset(cfg, req.group, header) : createFullTrainPreset(cfg, header, req.hardware);
+      const updated = [...list];
+      updated[idx] = next;
+      return { ...save(updated), preset: next };
+    }
+    const header = { name:req.name, id: randomUUID(), createdAt:now, updatedAt:now };
     const result = req.group ? createParamGroupPreset(cfg, req.group, header) : createFullTrainPreset(cfg, header, req.hardware);
-    return save([...presets(), result]);
+    return save([...list, result]);
+  });
+  route('PATCH', '/presets/:id', ({ body, params }) => {
+    const id = presetId.parse(params.id), req = update.parse(body);
+    const list = presets(), idx = list.findIndex((p) => p.id === id);
+    if (idx < 0) throw new PackError('PRESET_NOT_FOUND', '预设不存在', 404);
+    const existing = list[idx]!, now = Date.now();
+    const header = { id: existing.id, name: req.name ?? existing.name, createdAt: existing.createdAt, updatedAt: now };
+    let next: z.infer<typeof entry>;
+    if (req.config !== undefined) {
+      const cfg = parseTrainConfig(req.config);
+      next = 'group' in existing
+        ? createParamGroupPreset(cfg, existing.group, header)
+        : createFullTrainPreset(cfg, header, req.hardware ?? existing.defaultHardware);
+    } else if (!('group' in existing) && req.hardware !== undefined) {
+      const { defaultHardware: _prev, ...rest } = existing;
+      next = entry.parse({
+        ...rest, name: header.name, updatedAt: now,
+        ...(req.hardware.trim() ? { defaultHardware: req.hardware.trim() } : {}),
+      });
+    } else {
+      next = entry.parse({ ...existing, name: header.name, updatedAt: now });
+    }
+    const updated = [...list];
+    updated[idx] = next;
+    return { ...save(updated), preset: next };
   });
   route('POST', '/presets/import', ({ body }) => {
     const preset = entry.parse(body), now = Date.now();

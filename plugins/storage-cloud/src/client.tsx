@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Download, Globe, HardDrive, Loader2, Plus, RefreshCw, Search, ShieldCheck, Trash2, XCircle, Zap } from 'lucide-react';
-import type { CloudDownloadProgress, ModelAssetRole, PluginClientHost } from '@stelaxis/plugin-sdk';
-import { useDraftGuard, Badge, Button, Card, CardContent, EmptyState, ErrorState, Input, Modal, ProgressBar, Select, Skeleton, Switch, Tabs } from '@stelaxis/ui';
+import { CheckCircle2, Download, Globe, HardDrive, Loader2, Plus, RefreshCw, Search, ShieldCheck, Trash2, XCircle } from 'lucide-react';
+import type { ModelAssetRole, PluginClientHost } from '@stelaxis/plugin-sdk';
+import { useDraftGuard, Badge, Button, Card, CardContent, EmptyState, ErrorState, Input, Modal, Select, Skeleton, Switch, Tabs } from '@stelaxis/ui';
+import {CatalogBrowser} from './CatalogBrowser.js';
 import {TransferTab} from './TransferTab.js';
 import {ArtifactsTab} from './ArtifactsTab.js';
 import { CacheTab, fmtBytes } from './CacheTab.js';
@@ -14,7 +15,6 @@ const HF_MIRROR_ENDPOINT = 'https://hf-mirror.com';
 const CATEGORY_LABELS: Record<ModelSourceCategory, string> = { base_model: '底模', vae: 'VAE', lora: 'LoRA', text_encoder: '文本编码器', controlnet: 'ControlNet', other: '其他' };
 const SOURCE_LABELS: Record<CloudSourceType, string> = { huggingface: 'HuggingFace', modelscope: 'ModelScope', civitai: 'Civitai', direct_url: '直链' };
 const ROLE_LABELS: Record<ModelAssetRole, string> = { transformer: 'Transformer', unet: 'UNet', vae: 'VAE', text_encoder: 'Text Encoder', text_encoder_2: 'Text Encoder 2', lora_base: 'LoRA', repo: '完整仓库', auxiliary: '辅助文件' };
-const STAGE_LABELS: Record<CloudDownloadProgress['stage'], string> = { checking_cache: '检查缓存', downloading: '下载中', verifying: '校验中', linking: '链接中', done: '已完成', failed: '失败' };
 const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 const renderOptions = (map: Record<string, string>) => Object.entries(map).map(([k, v]) => <option key={k} value={k}>{v}</option>);
 const Field: React.FC<{ label: string; children: React.ReactNode }> = ({ label, children }) => <div className="space-y-1"><label className="text-xs font-medium">{label}</label>{children}</div>;
@@ -28,12 +28,12 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const [category, setCategory] = useState('all');
   const [query, setQuery] = useState('');
   const [selectedSessionId, setSelectedSessionId] = useState('');
+  const [forceRefresh,setForceRefresh]=useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [form, setForm] = useState<DraftForm>(EMPTY_FORM);
   const [formTouched, setFormTouched] = useState(false);
   const [deleting, setDeleting] = useState<ModelSourceEntry | null>(null);
   const [accessMap, setAccessMap] = useState<Record<string, CheckAccessResponse>>({});
-  const [progressMap, setProgressMap] = useState<Record<string, CloudDownloadProgress>>({});
   const [cacheRefreshSeq, setCacheRefreshSeq] = useState(0);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const sourceRequest = useRef<AbortController | null>(null);
@@ -61,9 +61,12 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     void loadSources();
     const unsubscribe = host.subscribe((ev) => {
       if (ev.type === 'storage.download.progress') {
-        setProgressMap((prev) => ({ ...prev, [`${ev.progress.taskId}:${ev.progress.assetRole}`]: ev.progress }));
         if (ev.progress.stage === 'done' && ev.progress.cacheHit) setCacheRefreshSeq((n) => n + 1);
-      } else if (ev.type === 'storage.cache.changed') setCacheRefreshSeq((n) => n + 1);
+      } else if (ev.type === 'storage.cache.changed') {
+        setCacheRefreshSeq((n) => n + 1);
+        clearTimeout(refresh);
+        refresh=setTimeout(()=>void loadSources(),200);
+      }
       else if (ev.type === 'plugin.changed' || ev.type === 'compute.changed' || (ev.type === 'settings.changed' && ev.scope === pluginId)) {
         clearTimeout(refresh);
         if (ev.type === 'plugin.changed' && !ev.plugins.some((p) => p.manifest.id === pluginId && p.status === 'active')) { sourceRequest.current?.abort(); return; }
@@ -84,7 +87,6 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     const q = query.trim().toLowerCase();
     return sources.filter((e) => (category === 'all' || e.category === category) && (!q || [e.id, e.name, e.repoOrUrl, e.filename ?? '', ...e.tags].join(' ').toLowerCase().includes(q)));
   }, [sources, category, query]);
-  const progressList = useMemo(() => Object.values(progressMap).slice(-4), [progressMap]);
   const usingMirror = status?.usingMirror ?? false;
   const activeSessions = status?.activeSessions ?? [];
   const canDownload = Boolean(status?.computeAvailable && activeSessions.some(s=>s.id===selectedSessionId));
@@ -102,7 +104,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     try {
       const tags = form.tags.split(/[,，]/).map((t) => t.trim()).filter(Boolean).slice(0, 12);
       const res = await host.fetchJson<CreateSourceResponse>(`/api/plugins/${pluginId}/sources`, {
-        method: 'POST', body: JSON.stringify({ id: form.id.trim() || undefined, name: form.name.trim(), category: form.category, role: form.role, sourceType: form.sourceType, repoOrUrl: form.repoOrUrl.trim(), revision: form.revision.trim() || undefined, filename: form.filename.trim() || undefined, sha256: form.sha256.trim() || undefined, requiresAuth: form.requiresAuth, tags }),
+        method: 'POST', body: JSON.stringify({ id: form.id.trim() || undefined, name: form.name.trim(), category: form.category, role: form.role, sourceType: form.sourceType, repoOrUrl: form.repoOrUrl.trim(), revision: form.revision.trim() || undefined, filename: form.filename.trim() || undefined, approxBytes: form.approxBytes.trim() ? Number(form.approxBytes) : undefined, fileCount: form.fileCount.trim() ? Number(form.fileCount) : undefined, precision: form.precision || undefined, architecture: form.architecture || undefined, sha256: form.sha256.trim() || undefined, requiresAuth: form.requiresAuth, tags }),
       });
       host.toast('success', '模型源已添加', res.source.name); setForm(EMPTY_FORM); setFormTouched(false); setAddOpen(false); await loadSources();
     } catch (err) { host.toast('error', '添加模型源失败', errMsg(err)); }
@@ -132,7 +134,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     if (!sess) { host.toast('warning', '暂无活跃云端会话'); return; }
     try {
       await host.fetchJson('/api/plugins/'+pluginId+'/sources/'+encodeURIComponent(entry.id)+'/enqueue',
-        {method:'POST',body:JSON.stringify({providerId:sess.providerId,sessionId:sess.id,sessionName:sess.name,preferMirror:usingMirror})});
+        {method:'POST',body:JSON.stringify({providerId:sess.providerId,sessionId:sess.id,sessionName:sess.name,preferMirror:usingMirror,forceRefresh})});
       host.toast('success','已加入传输队列',entry.name);
       setTab('queue');
     } catch (err) { host.toast('error', '云端直下失败', errMsg(err)); }
@@ -159,7 +161,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       <Tabs value={tab} onChange={setTab} options={[{ value: 'sources', label: '模型源' }, {value:'queue',label:'传输队列'},{value:'cache',label:'缓存'},{value:'artifacts',label:'产物库'}]} />
       {tab==='queue'?<TransferTab host={host} pluginId={pluginId} refreshSeq={cacheRefreshSeq} sessions={activeSessions}/>:
         tab==='artifacts'?<ArtifactsTab host={host} pluginId={pluginId} refreshSeq={cacheRefreshSeq}/>:
-        tab === 'cache' ? <CacheTab host={host} pluginId={pluginId} refreshSeq={cacheRefreshSeq} disabled={isBusy} /> : (
+        tab === 'cache' ? <CacheTab host={host} pluginId={pluginId} refreshSeq={cacheRefreshSeq} disabled={isBusy} forceRefresh={forceRefresh} onForceRefresh={setForceRefresh} /> : (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
@@ -171,24 +173,12 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
               {activeSessions.length > 0 ? <Select value={selectedSessionId} onChange={(e) => setSelectedSessionId(e.target.value)} style={{ width: 'auto', minWidth: 190, maxWidth: 240, flexShrink: 0 }} aria-label="目标云端会话"><option value="">选择活跃会话</option>{activeSessions.map((s) => <option key={s.id} value={s.id}>{s.name} ({s.hardware})</option>)}</Select> : null}
             </div>
             <div className="flex items-center gap-3 flex-shrink-0">
+              <Switch checked={forceRefresh} onChange={setForceRefresh} label="跳过缓存，重新下载" />
               <Switch checked={usingMirror} disabled={isBusy || !status} onChange={handleToggleMirror} label="HF 国内镜像" />
               {status ? <span className="text-xs tabular-nums" style={{ color: 'var(--stelaxis-text-secondary)' }}>并发 {status.downloadConcurrency}</span> : null}
             </div>
           </div>
           {loadError ? <ErrorState description="暂时无法读取模型来源。" onRetry={() => void loadSources()} /> : !status ? <Skeleton label="正在加载模型来源" /> : null}
-          {progressList.length > 0 ? (
-            <Card elevated><CardContent className="space-y-3">
-              {progressList.map((p) => (
-                <div key={`${p.taskId}:${p.assetRole}`} className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-2 min-w-0"><Badge tone={p.stage === 'failed' ? 'danger' : p.stage === 'done' ? 'success' : 'accent'}>{STAGE_LABELS[p.stage]}</Badge>{p.cacheHit ? <Badge tone="success"><Zap className="w-3 h-3" />缓存命中</Badge> : null}<span className="font-medium truncate">{p.sourceLabel}</span></div>
-                    <span className="tabular-nums flex-shrink-0" style={{ color: 'var(--stelaxis-text-secondary)' }}>{p.cacheHit ? `${fmtBytes(p.totalBytes)} · 零流量复用` : `${fmtBytes(p.downloadedBytes)}${p.totalBytes > 0 ? ` / ${fmtBytes(p.totalBytes)} (${Math.min(100, Math.round((p.downloadedBytes / p.totalBytes) * 100))}%)` : ''} · ${fmtBytes(p.speedBytesPerSec)}/s`}</span>
-                  </div>
-                  <ProgressBar value={p.cacheHit && p.stage === 'done' ? 100 : (p.totalBytes > 0 ? p.downloadedBytes : (p.stage === 'done' ? 100 : 15))} max={p.cacheHit && p.stage === 'done' ? 100 : (p.totalBytes > 0 ? p.totalBytes : 100)} />
-                </div>
-              ))}
-            </CardContent></Card>
-          ) : null}
           {!status || loadError ? null : filteredSources.length === 0 ? (
             <Card elevated><EmptyState title={sources.length === 0 ? '暂无收藏的模型源' : '没有匹配的模型源'} action={<Button variant="primary" onClick={openAddModal}><Plus className="w-3.5 h-3.5" />添加模型源</Button>} /></Card>
           ) : (
@@ -206,7 +196,11 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Badge tone="accent">{CATEGORY_LABELS[entry.category]}</Badge><Badge tone="neutral">{SOURCE_LABELS[entry.sourceType]}</Badge><Badge tone="neutral">{entry.revision}</Badge>
-                      <Badge tone={entry.place&&entry.place!=='仅链接'?'success':'neutral'}>{entry.place??'仅链接'}</Badge>
+                      {entry.approxBytes!==undefined?<Badge tone="neutral">{fmtBytes(entry.approxBytes)}</Badge>:null}
+                      {entry.precision?<Badge tone="neutral">{entry.precision}</Badge>:null}
+                      {entry.role==='repo'||(['huggingface','modelscope'].includes(entry.sourceType)&&!entry.filename)?<Badge tone="danger">整仓模式{entry.fileCount?` · ${entry.fileCount} 个文件`:''}</Badge>:null}
+                      {entry.requiresAuth?<Badge tone="neutral">受限仓库仅使用官方源</Badge>:null}
+                      <Badge tone={entry.place&&entry.place!=='仅云端链接'?'success':'neutral'}>{entry.place??'仅云端链接'}</Badge>
                       {entry.tags.map((tag) => <Badge key={tag} tone="neutral">{tag}</Badge>)}
                     </div>
                     {check ? <div className="flex items-center gap-1.5 text-xs" style={{ color: check.ok ? 'var(--stelaxis-green)' : 'var(--stelaxis-red)' }}>{check.ok ? <CheckCircle2 className="w-3.5 h-3.5 flex-shrink-0" /> : <XCircle className="w-3.5 h-3.5 flex-shrink-0" />}<span className="min-w-0 tabular-nums [overflow-wrap:anywhere]" title={check.detail}>{check.statusCode ? `[${check.statusCode}] ` : ''}{check.detail}</span></div> : null}
@@ -224,13 +218,19 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       )}
       <Modal open={addOpen} title="添加模型源" closeDisabled={busyKey === 'create'} onClose={guard.requestClose}>
         {guard.prompt}
+        {addOpen?<CatalogBrowser host={host} pluginId={pluginId} onChoose={patchForm}/>:null}
         <div className="space-y-3">
           <div className="grid grid-cols-2 gap-3"><Field label="模型名称"><Input value={form.name} onChange={(e) => patchForm({ name: e.target.value })} placeholder="例如 MOSS Image Base" /></Field><Field label="自定义 ID（选填）"><Input value={form.id} onChange={(e) => patchForm({ id: e.target.value })} placeholder="moss-image-base" className="font-mono" /></Field></div>
           <div className="grid grid-cols-3 gap-3"><Field label="分类"><Select value={form.category} onChange={(e) => patchForm({ category: e.target.value as ModelSourceCategory })}>{renderOptions(CATEGORY_LABELS)}</Select></Field><Field label="资产角色"><Select value={form.role} onChange={(e) => patchForm({ role: e.target.value as ModelAssetRole })}>{renderOptions(ROLE_LABELS)}</Select></Field><Field label="源站"><Select value={form.sourceType} onChange={(e) => patchForm({ sourceType: e.target.value as CloudSourceType })}>{renderOptions(SOURCE_LABELS)}</Select></Field></div>
           <Field label="仓库 ID 或下载链接"><Input value={form.repoOrUrl} onChange={(e) => patchForm({ repoOrUrl: e.target.value })} placeholder={repoPlaceholder} className="font-mono" /></Field>
           <div className="grid grid-cols-2 gap-3"><Field label="分支 / 版本"><Input value={form.revision} onChange={(e) => patchForm({ revision: e.target.value })} placeholder="main" className="font-mono" /></Field><Field label="单文件筛选（选填）"><Input value={form.filename} onChange={(e) => patchForm({ filename: e.target.value })} placeholder="model.safetensors" className="font-mono" /></Field></div>
           <div className="grid grid-cols-2 gap-3"><Field label="SHA-256（选填）"><Input value={form.sha256} onChange={(e) => patchForm({ sha256: e.target.value })} placeholder="64 位十六进制" className="font-mono" /></Field><Field label="标签（逗号分隔）"><Input value={form.tags} onChange={(e) => patchForm({ tags: e.target.value })} placeholder="moss, bf16" /></Field></div>
+          <Field label="预计字节数（选填）"><Input inputMode="numeric" value={form.approxBytes} onChange={e=>patchForm({approxBytes:e.target.value})}/></Field>
+          {form.precision?<p className="text-xs">所选来源精度 {form.precision}</p>:null}
+          {(form.role==='repo'||(['huggingface','modelscope'].includes(form.sourceType)&&Boolean(form.repoOrUrl.trim())&&!form.filename.trim()&&!/\/(?:resolve|blob)\//i.test(form.repoOrUrl)&&!/FilePath=/i.test(form.repoOrUrl)))?
+            <div className="flex flex-wrap items-center gap-1.5 text-xs"><Badge tone="danger">整仓模式</Badge><span>将下载所选版本全部文件{form.fileCount?` · ${form.fileCount} 个文件`:''}{form.approxBytes?` · ${fmtBytes(Number(form.approxBytes))}`:''}</span></div>:null}
           <Switch checked={form.requiresAuth} onChange={(requiresAuth) => patchForm({ requiresAuth })} label="需要源站凭据" />
+          {form.requiresAuth&&form.sourceType==='huggingface'?<p className="text-xs" style={{ color: 'var(--stelaxis-text-secondary)' }}>受限仓库仅使用官方源，不通过镜像站转发凭据。</p>:null}
           {formTouched && formError ? <div className="text-xs" style={{ color: 'var(--stelaxis-red)' }}>{formError}</div> : null}
           <div className="flex justify-end gap-2 pt-2"><Button variant="secondary" disabled={busyKey === 'create'} onClick={guard.requestClose}>取消</Button><Button variant="primary" disabled={Boolean(formError) || isBusy} onClick={() => void handleCreate()}>{busyKey === 'create' ? '保存中...' : '保存'}</Button></div>
         </div>

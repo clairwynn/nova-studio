@@ -133,7 +133,7 @@ function makeMiniSafetensors(): Buffer {
 
 // The storage probe pins its HTTPS connection. Substitute that exact boundary, not the global network stack.
 vi.mock('../../storage-cloud/src/publicProbe.js', () => ({
-  head: (url: string, init?: RequestInit) => globalThis.fetch(url, init),
+  pinnedFetch: (url: string, init?: RequestInit) => globalThis.fetch(url, init),
 }));
 
 async function loadRealSiblingPlugin(dirName: string): Promise<{
@@ -872,8 +872,8 @@ describe('P17 storage favorite into actual trainer and headless compiler', () =>
       expect(world.compute.acquireCalls).toBe(1);
       expect(fetchMock).toHaveBeenCalledTimes(2);
       for (const [url, init] of fetchMock.mock.calls) {
-        expect(url).toBe('https://huggingface.co/fixtures/model-b/resolve/release/b2/weights/model-b.safetensors');
-        expect(init.headers).toMatchObject({ Authorization: `Bearer ${token}` });
+        expect(url).toBe('https://huggingface.co/fixtures/model-b/resolve/release%2Fb2/weights/model-b.safetensors');
+        expect(new Headers(init.headers).get('authorization')).toBe(`Bearer ${token}`);
       }
       const yaml = [...uploads.entries()].find(([key]) => key.endsWith('/job_config.yaml'))?.[1] ?? '';
       expect(yaml).toContain(`name_or_path: /content/models/anima/favorite-${identity}/specific-variant/weights/model-b.safetensors`);
@@ -1377,9 +1377,14 @@ describe('P14 pre-acquire adversarial token/auth checks (zero CU waste)', () => 
   });
 
   it('enforces DEFAULT_SOURCE_CHECK_TIMEOUT_MS (8s) when checkSourceAccess hangs indefinitely and yields warning', async () => {
+    let entered!: () => void;
+    const probing = new Promise<void>(resolve => { entered = resolve; });
     const world = await createTestWorld({
       storageMock: {
-        checkSourceAccess: () => new Promise<SourceAccessCheckResult>(() => undefined),
+        checkSourceAccess: () => {
+          entered();
+          return new Promise<SourceAccessCheckResult>(() => undefined);
+        },
       },
     });
     world.createDatasetOnDisk('clean_ds', buildValidDatasetFiles(4));
@@ -1389,7 +1394,11 @@ describe('P14 pre-acquire adversarial token/auth checks (zero CU waste)', () => 
       const prePromise = world.invokeTrainer<PreflightRouteResponse>('POST', '/preflight', {
         body: makeStartPayload({ profileId: 'flux1_dev', recipeId: 'flux1_dev' }),
       });
-      await vi.advanceTimersByTimeAsync(DEFAULT_SOURCE_CHECK_TIMEOUT_MS + 250);
+      // Album inspection uses real I/O. Start measuring when the source request actually begins.
+      await probing;
+      await vi.advanceTimersByTimeAsync(DEFAULT_SOURCE_CHECK_TIMEOUT_MS - 1);
+      expect(world.compute.acquireCalls).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
       const pre = await prePromise;
 
       expect(pre.status).toBe(200);

@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { StelaxisEvent, RunEventRecord } from '@stelaxis/plugin-sdk';
 import { getApiBase, sendDesktopNotification } from './desktopBridge.js';
@@ -42,6 +42,52 @@ export const EventStreamProvider: React.FC<{ children: React.ReactNode }> = ({ c
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let catalogTimer: ReturnType<typeof setTimeout> | null = null;
     let catalogRevision = 0;
+    let failures = 0;
+    let invalidateTimer: ReturnType<typeof setTimeout> | undefined;
+    const invalidations = new Map<string, string[]>();
+    const enqueueInvalidation = (...key: string[]) => {
+      invalidations.set(JSON.stringify(key), key);
+      invalidateTimer ??= setTimeout(() => {
+        invalidateTimer = undefined;
+        for (const queryKey of invalidations.values()) void queryClient.invalidateQueries({ queryKey });
+        invalidations.clear();
+      }, 200);
+    };
+    let animation: number | undefined;
+    let logTimer: ReturnType<typeof setTimeout> | undefined;
+    const cancelLogFlush = () => {
+      if (animation !== undefined) cancelAnimationFrame(animation);
+      clearTimeout(logTimer);
+      animation = undefined;
+      logTimer = undefined;
+    };
+    const pendingLogs = new Map<string, Map<number, RunEventRecord>>();
+    const flushLogs = () => {
+      cancelLogFlush();
+      for (const [runId, batch] of pendingLogs) {
+        queryClient.setQueryData<{ run: unknown; logs: RunEventRecord[] }>(['run-detail', runId], (previous) => {
+          if (!previous) return previous;
+          const seqs = new Set(previous.logs.map(entry => entry.seq));
+          const added = Array.from(batch.values()).filter(entry => !seqs.has(entry.seq));
+          if (!added.length) return previous;
+          return { ...previous, logs: [...previous.logs, ...added].sort((a, b) => a.seq - b.seq).slice(-600) };
+        });
+      }
+      pendingLogs.clear();
+    };
+    const enqueueLog = (runId: string, entry: RunEventRecord) => {
+      if (!queryClient.getQueryState(['run-detail', runId])) return;
+      const batch = pendingLogs.get(runId) ?? new Map<number, RunEventRecord>();
+      batch.set(entry.seq, entry);
+      if (batch.size > 600) batch.delete(batch.keys().next().value!);
+      pendingLogs.set(runId, batch);
+      if (animation === undefined && typeof requestAnimationFrame === 'function') {
+        animation = requestAnimationFrame(flushLogs);
+      }
+      // WebView pauses animation callbacks in the background, but its cache
+      // still needs to ingest log frames while the window is in the tray.
+      logTimer ??= setTimeout(flushLogs, 100);
+    };
 
     const refreshCatalog = () => {
       void queryClient.invalidateQueries({ queryKey: ['plugins'] });
@@ -65,6 +111,7 @@ export const EventStreamProvider: React.FC<{ children: React.ReactNode }> = ({ c
       stream.addEventListener('connected', () => {
         if (closed || es !== stream) return;
         setConnected(true);
+        failures = 0;
         catalogRevision = 0;
         // Bootstrap again after the stream is subscribed so a transition before connection cannot be missed.
         void queryClient.cancelQueries({ queryKey: ['plugins'] });
@@ -92,7 +139,7 @@ export const EventStreamProvider: React.FC<{ children: React.ReactNode }> = ({ c
             void queryClient.cancelQueries({ queryKey: ['plugins'] });
             void queryClient.cancelQueries({ queryKey: ['capabilities'] });
             void queryClient.cancelQueries({ queryKey: ['dashboard-business'] });
-            queryClient.setQueryData<PluginsApiResponse>(['plugins'], { plugins: parsed.plugins });
+            queryClient.setQueryData<PluginsApiResponse>(['plugins'], previous => ({ ...previous, plugins: parsed.plugins }));
             if (catalogTimer) clearTimeout(catalogTimer);
             catalogTimer = setTimeout(() => {
               catalogTimer = null;
@@ -101,19 +148,12 @@ export const EventStreamProvider: React.FC<{ children: React.ReactNode }> = ({ c
               void queryClient.invalidateQueries({ queryKey: ['settings'] });
             }, 100);
           } else if (parsed.type === 'workflow.queue.updated' || parsed.type === 'compute.changed' || parsed.type === 'storage.cache.changed') {
-            void queryClient.invalidateQueries({ queryKey: ['dashboard-business'] });
+            enqueueInvalidation('dashboard-business');
           } else if (parsed.type === 'run.updated') {
-            queryClient.invalidateQueries({ queryKey: ['runs'] });
-            queryClient.invalidateQueries({ queryKey: ['run-detail', parsed.run.id] });
+            enqueueInvalidation('runs');
+            enqueueInvalidation('run-detail', parsed.run.id);
           } else if (parsed.type === 'run.log') {
-            queryClient.setQueryData(
-              ['run-detail', parsed.runId],
-              (prev: { run: unknown; logs: RunEventRecord[] } | undefined) => {
-                if (!prev) return prev;
-                if (prev.logs.some((l) => l.seq === parsed.entry.seq)) return prev;
-                return { ...prev, logs: [...prev.logs, parsed.entry].slice(-600) };
-              },
-            );
+            enqueueLog(parsed.runId, parsed.entry);
           } else if (parsed.type === 'settings.changed') {
             queryClient.invalidateQueries({ queryKey: ['settings'] });
             refreshEnvironment();
@@ -140,7 +180,8 @@ export const EventStreamProvider: React.FC<{ children: React.ReactNode }> = ({ c
         stream.close();
         es = null;
         if (!closed && !retryTimer) {
-          retryTimer = setTimeout(connect, 2500);
+          const delay = Math.min(15000, 1000 * 2 ** Math.min(failures++, 4));
+          retryTimer = setTimeout(connect, Math.min(15000, Math.round(delay * (0.85 + Math.random() * 0.30))));
         }
       };
     };
@@ -150,11 +191,14 @@ export const EventStreamProvider: React.FC<{ children: React.ReactNode }> = ({ c
       closed = true;
       if (retryTimer) clearTimeout(retryTimer);
       if (catalogTimer) clearTimeout(catalogTimer);
+      if (invalidateTimer) clearTimeout(invalidateTimer);
+      cancelLogFlush();
       es?.close();
     };
   }, [queryClient, toast]);
 
+  const value = useMemo(() => ({ connected, subscribe }), [connected, subscribe]);
   return (
-    <EventStreamCtx.Provider value={{ connected, subscribe }}>{children}</EventStreamCtx.Provider>
+    <EventStreamCtx.Provider value={value}>{children}</EventStreamCtx.Provider>
   );
 };

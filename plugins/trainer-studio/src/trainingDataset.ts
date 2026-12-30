@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { DatasetProvider, PluginContext } from '@stelaxis/plugin-sdk';
+import { datasetImageSize, datasetPairPart } from './datasetImageSize.js';
 import { readDatasetHealth, type DatasetHealthSummary } from './datasetHealth.js';
 import type { DatasetRecordWithMeta } from './preflightDataset.js';
 
@@ -11,11 +12,15 @@ interface TrainingDatasetInput {
   localDatasetPath?: string;
 }
 
+interface LocalReview {videos:number;pairs:number;unpaired:number;symlinks:number;resolution?:string;truncated:boolean;}
+interface ScanOptions {review?:boolean;signal?:AbortSignal;}
+
 type TrainingDatasetResolution =
-  | { dataset: DatasetRecordWithMeta; provider: DatasetProvider | null; health: DatasetHealthSummary | null }
+  | { dataset: DatasetRecordWithMeta; provider: DatasetProvider | null; health: DatasetHealthSummary | null; review?:LocalReview }
   | { error: string };
 
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif']);
+const video = /\.(?:mp4|mkv|avi|mov|webm|gif|m4v)$/iu;
 const PNG_SIGNATURE = Buffer.from('89504e470d0a1a0a', 'hex');
 
 async function readPrefix(file: string, bytes: number): Promise<Buffer> {
@@ -37,7 +42,7 @@ function hasImageHeader(buf: Buffer, ext: string): boolean {
   return buf.length >= 26 && buf.toString('ascii', 0, 2) === 'BM' && buf.readInt32LE(18) > 0 && buf.readInt32LE(22) !== 0;
 }
 
-async function inspectLocalDataset(rawPath: string): Promise<TrainingDatasetResolution> {
+async function inspectLocalDataset(rawPath: string, options:ScanOptions): Promise<TrainingDatasetResolution> {
   if (!path.isAbsolute(rawPath) || /^[\\/]{2}/.test(rawPath) || /[\u0000-\u001f\u007f]/.test(rawPath)) {
     return { error: '请选择本机绝对文件夹路径' };
   }
@@ -49,40 +54,63 @@ async function inspectLocalDataset(rawPath: string): Promise<TrainingDatasetReso
     const root = await fs.realpath(selected);
     if (/^[\\/]{2}/.test(root)) return { error: '请选择本机文件夹，网络位置不能作为数据集' };
     let fileCount = 0, totalBytes = 0, totalImages = 0, corruptedCount = 0, captionedCount = 0, emptyCaptionCount = 0;
-    const pending = [root];
+    let videos=0,symlinks=0,smallImageCount=0,visited=0,truncated=false;
+    const dimensions=new Map<string,number>();
+    const pairParts=new Map<string,number>();
+    const pending = [{dir:root,depth:0}];
     while (pending.length) {
-      const dir = pending.pop()!;
+      options.signal?.throwIfAborted();
+      const {dir,depth} = pending.pop()!;
       const entries = await fs.readdir(dir, { withFileTypes: true });
       const byName = new Map(entries.filter((entry) => entry.isFile()).map((entry) => [entry.name.toLowerCase(), entry.name]));
       for (const entry of entries) {
+        options.signal?.throwIfAborted();
+        if(options.review&&++visited>100000){truncated=true;break;}
         if (entry.name.startsWith('.') || (entry.isDirectory() && entry.name.startsWith('_'))) continue;
         const full = path.join(dir, entry.name);
         const stat = await fs.lstat(full);
         if (stat.isSymbolicLink() || (!stat.isFile() && !stat.isDirectory())) {
+          if(options.review){symlinks++;continue;}
           return { error: '本机数据文件夹包含链接或非常规文件，请先移除后再使用' };
         }
-        if (stat.isDirectory()) { pending.push(full); continue; }
+        if (stat.isDirectory()) {
+          if(options.review&&depth>=24)truncated=true;
+          else pending.push({dir:full,depth:depth+1});
+          continue;
+        }
         fileCount++;
         totalBytes += stat.size;
         const ext = path.extname(entry.name).toLowerCase();
+        if(options.review&&video.test(ext)){videos++;continue;}
         if (!IMAGE_EXTENSIONS.has(ext)) continue;
         totalImages++;
-        if (!hasImageHeader(await readPrefix(full, 32), ext)) { corruptedCount++; continue; }
+        const prefix=await readPrefix(full, options.review&&(ext==='.jpg'||ext==='.jpeg')?65536:32);
+        if (!hasImageHeader(prefix, ext)) { corruptedCount++; continue; }
+        if(options.review){
+          const size=datasetImageSize(prefix,ext);
+          if(size){const tag=size.join(' × ');dimensions.set(tag,(dimensions.get(tag)??0)+1);if(Math.min(...size)<512)smallImageCount++;}
+          const part=datasetPairPart(path.relative(root,full));
+          if(part)pairParts.set(part.key,(pairParts.get(part.key)??0)|part.side);
+        }
         const caption = byName.get(path.basename(entry.name, path.extname(entry.name)).toLowerCase() + '.txt');
         if (caption) {
           const captionPath = path.join(dir, caption);
           const captionStat = await fs.lstat(captionPath);
-          if (!captionStat.isFile() || captionStat.isSymbolicLink()) return { error: '本机数据文件夹包含不安全的标注文件' };
+          if (!captionStat.isFile() || captionStat.isSymbolicLink()) {
+            if(options.review){symlinks++;continue;}
+            return { error: '本机数据文件夹包含不安全的标注文件' };
+          }
           if ((await readPrefix(captionPath, 4096)).toString('utf8').trim()) captionedCount++;
           else emptyCaptionCount++;
         }
       }
+      if(options.review&&visited>100000)break;
     }
     const valid = totalImages - corruptedCount;
     const missingCaptionCount = valid - captionedCount;
     const health: DatasetHealthSummary = {
       totalImages, captionedCount, missingCaptionCount, corruptedCount, emptyCaptionCount,
-      captionReadErrorCount: 0, smallImageCount: 0, suggestedResolution: 1024,
+      captionReadErrorCount: 0, smallImageCount, suggestedResolution: 1024,
       readyForTraining: valid > 0, captionCoverage: valid ? captionedCount / valid : 0,
       status: !totalImages ? 'empty' : corruptedCount ? 'error' : missingCaptionCount ? 'warning' : 'ready',
     };
@@ -93,15 +121,18 @@ async function inspectLocalDataset(rawPath: string): Promise<TrainingDatasetReso
         totalBytes, createdAt: rootStat.birthtimeMs, imageCount: valid,
       },
       provider: null, health,
+      ...(options.review?{review:{videos,symlinks,truncated,pairs:[...pairParts.values()].filter(v=>v===3).length,
+        unpaired:[...pairParts.values()].filter(v=>v!==3).length,
+        resolution:[...dimensions].sort((a,b)=>b[1]-a[1])[0]?.[0]}}:{}),
     };
-  } catch { return { error: '无法读取本机数据文件夹，请检查路径和访问权限' }; }
+  } catch { options.signal?.throwIfAborted();return { error: '无法读取本机数据文件夹，请检查路径和访问权限' }; }
 }
 
-export async function resolveTrainingDataset(ctx: PluginContext, input: TrainingDatasetInput): Promise<TrainingDatasetResolution> {
+export async function resolveTrainingDataset(ctx: PluginContext, input: TrainingDatasetInput, options:ScanOptions={}): Promise<TrainingDatasetResolution> {
   const id = input.datasetId?.trim() ?? '';
   const providerId = input.datasetProviderId?.trim() ?? '';
   const folder = input.localDatasetPath?.trim() ?? '';
-  if (folder) return id || providerId ? { error: '只能选择一种数据来源' } : inspectLocalDataset(folder);
+  if (folder) return id || providerId ? { error: '只能选择一种数据来源' } : inspectLocalDataset(folder,options);
   if (!id) return { error: '请选择可用数据集或本机文件夹' };
 
   const selected = providerId ? ctx.registry.getDatasetProvider(providerId) : null;

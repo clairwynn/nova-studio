@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type { DatasetProvider, PluginContext } from '@stelaxis/plugin-sdk';
 import type { DatasetStoreHelpers } from './datasetRoutes.js';
 import { invalidateOverview } from './albumOverview.js';
+import { commitCaption } from './captionCommit.js';
 import { albumReader, committedCaption, indexCollected, readEntryCaption, refreshCaption } from './albumIndex.js';
 import { invalidateDatasetHealthCache } from './analyzer.js';
 import { inspectImageBuffer } from './imageHeader.js';
@@ -53,7 +54,7 @@ export function createAlbumService(ctx:PluginContext, store:DatasetStoreHelpers,
     if(!item||item.corrupted||item.kind==='video')throw new Error('只接受已检查的图片');
     if(revision!==undefined&&revision!==refreshCaption(root,item).revision)throw new Error('打标素材已变化');
     const file=mediaFile(root,key);
-    if(fs.statSync(file).size>32*1024**2)throw new Error('打标图片超过 32 MiB');
+    if((await fs.promises.stat(file)).size>32*1024**2)throw new Error('打标图片超过 32 MiB');
     const bytes=await fs.promises.readFile(file);
     if(revision!==undefined&&revision!==refreshCaption(root,item).revision)throw new Error('打标素材已变化');
     return {bytes,mime:getImageMime(path.extname(file))};
@@ -61,20 +62,25 @@ export function createAlbumService(ctx:PluginContext, store:DatasetStoreHelpers,
   async function saveCaption(id:string,key:string,text:string,revision:string,signal?:AbortSignal){
     const root=dir(id);
     captionText.parse(text);
-    const item=await cache.preview(root,key);
+    const item=await cache.preview(root,key,true);
     if(!item||item.filename!==key||item.revision!==revision)throw new Error('素材或标注已更改，请刷新后再保存');
     await guard(id,root);
     signal?.throwIfAborted();
-    const fresh=refreshCaption(root,item);
-    if(!fresh.captionEditable)throw new Error('标注读取失败，已锁定只读');
-    if(fresh.revision!==revision)throw new Error('素材或标注已更改，请刷新后再保存');
-    const file=mediaFile(root,item.captionFile);
-    if(fresh.captionReadFile===item.captionFile&&fresh.caption===text&&fresh.hasCaptionFile)return;
-    fs.mkdirSync(path.dirname(file),{recursive:true});
+    const recheck=()=>{
+      signal?.throwIfAborted();
+      const fresh=refreshCaption(root,item,true);
+      if(!fresh.captionEditable)throw new Error('标注读取失败，已锁定只读');
+      if(fresh.revision!==revision)throw new Error('素材或标注已更改，请刷新后再保存');
+      return fresh;
+    };
+    if(item.captionReadFile===item.captionFile&&item.caption===text&&item.hasCaptionFile){recheck();return;}
+    if(!item.captionEditable)throw new Error('标注读取失败，已锁定只读');
+    const file=mediaFile(root,item.captionFile,false,true);
+    if(path.dirname(file)!==root)await fs.promises.mkdir(path.dirname(file),{recursive:true});
     const bytes=Buffer.from(text);
-    writeCaptionAtomically(root,file,bytes);
-    cache.update(root,committedCaption(root,fresh,bytes));
-    invalidateOverview(root);
+    const fresh=await commitCaption(root,file,bytes,()=>guard(id,root),recheck,true);
+    cache.update(root,committedCaption(root,fresh,bytes),true);
+    invalidateOverview(root,true);
     publish(signal);
   }
   async function collectMedia(id:string,key:string,image:Uint8Array,caption:string,signal?:AbortSignal,expected?:{width:number;height:number}){
@@ -88,10 +94,11 @@ export function createAlbumService(ctx:PluginContext, store:DatasetStoreHelpers,
     await guard(id,root);
     signal?.throwIfAborted();
     const file=mediaFile(root,key),cap=mediaFile(root,key.slice(0,-path.extname(key).length)+'.txt');
-    if(fs.lstatSync(file,{throwIfNoEntry:false})||fs.lstatSync(cap,{throwIfNoEntry:false}))throw new Error('同名素材已存在');
-    publishNew(cap,Buffer.from(caption));
-    try{publishNew(file,bytes);}
-    catch(e){if(checksum(fs.readFileSync(cap))===checksum(Buffer.from(caption)))fs.unlinkSync(cap);throw e;}
+    const exists=(p:string)=>fs.promises.lstat(p).then(()=>true,(err:NodeJS.ErrnoException)=>{if(err.code==='ENOENT')return false;throw err;});
+    if((await exists(file))||(await exists(cap)))throw new Error('同名素材已存在');
+    await publishNew(cap,Buffer.from(caption));
+    try{await publishNew(file,bytes);}
+    catch(e){if(checksum(await fs.promises.readFile(cap))===checksum(Buffer.from(caption)))await fs.promises.unlink(cap);throw e;}
     try{cache.update(root,await indexCollected(root,key));}
     catch{cache.invalidate(root);}
     invalidateOverview(root);
@@ -106,9 +113,10 @@ export function createAlbumService(ctx:PluginContext, store:DatasetStoreHelpers,
       seen.add(item.captionFile.toLowerCase());
       const capPath=mediaFile(root,item.captionFile),before=readCaptionFileAtPath(root,capPath);
       const {prior}=readEntryCaption(root,item);
-      if(!item.captionEditable||before.readError||before.unsafeSymlink||prior.readError||prior.unsafeSymlink||
-        prior.content!==item.caption)
-        throw new Error('标注已更改或只读 · '+item.filename);
+      if(!item.captionEditable||before.readError||before.unsafeSymlink||prior.readError||prior.unsafeSymlink)
+        throw new Error('标注读取失败，已锁定只读 · '+item.filename);
+      if(prior.content!==item.caption)
+        throw new Error('标注已更改，请刷新后再试 · '+item.filename);
       const out=transformCaptionTokens(prior.exists?prior.content:null,payload);
       if(!out.changed)continue;
       const bytes=Buffer.from(captionText.parse(out.text));
@@ -122,7 +130,7 @@ export function createAlbumService(ctx:PluginContext, store:DatasetStoreHelpers,
       const applied:CaptionUndoEntry[]=[];
       try{
         for(const p of planned){
-          fs.mkdirSync(path.dirname(p.capPath),{recursive:true});
+          await fs.promises.mkdir(path.dirname(p.capPath),{recursive:true});
           writeCaptionAtomically(root,p.capPath,p.afterContent);
           applied.push(p);
         }

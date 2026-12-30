@@ -6,7 +6,7 @@ import {
   type StelaxisDatabase,
   type PluginManager,
 } from '@stelaxis/core';
-import type { SettingsField } from '@stelaxis/plugin-sdk';
+import { PluginActionOptionsSchema, type SettingsField } from '@stelaxis/plugin-sdk';
 
 export interface CoreSettingsRouteDeps {
   app: FastifyInstance;
@@ -78,6 +78,8 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+const settingsPatchBody = PluginActionOptionsSchema.pick({}).passthrough().refine(isPlainRecord);
+
 export function registerCoreSettingsRoutes({ app, db, events, plugins }: CoreSettingsRouteDeps): void {
   app.get('/api/core/settings', async () => {
     const scopes = [
@@ -106,10 +108,11 @@ export function registerCoreSettingsRoutes({ app, db, events, plugins }: CoreSet
 
   app.put('/api/core/settings/:scope', async (req, reply) => {
     const { scope } = req.params as { scope: string };
-    if (!isPlainRecord(req.body)) {
+    const parsed = settingsPatchBody.safeParse(req.body);
+    if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: '设置载荷必须是 JSON 对象' });
     }
-    const body = req.body;
+    const body = parsed.data;
     if (Object.prototype.hasOwnProperty.call(body, SETTINGS_SCHEMA_VERSION_KEY)) {
       return reply.code(400).send({
         ok: false,

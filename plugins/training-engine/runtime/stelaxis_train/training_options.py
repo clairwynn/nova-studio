@@ -52,8 +52,10 @@ def prepare(config: dict, batches) -> dict:
     cfg = deepcopy(config)
     if cfg.get("schemaVersion", 3) != 3 or cfg.get("mode", "engine") != "engine":
         raise ValueError("the built-in trainer requires an engine v3 configuration")
-    if cfg.get("outputFormat", "safetensors") not in ("safetensors", "diffusers"):
+    if cfg.get("outputFormat", "safetensors") not in ("safetensors", "diffusers", "kohya"):
         raise ValueError("unknown export format")
+    if cfg.get("outputFormat") == "kohya" and cfg.get("network", {}).get("type", "lora") not in ("lora", "locon"):
+        raise ValueError("Kohya export requires LoRA or LoCon")
     if cfg.get("outputFormat") == "diffusers" and cfg.get("network", {}).get("type", "lora") != "lora":
         raise ValueError("Diffusers adapter export requires linear LoRA")
     if cfg.get("resumeStatePath") and cfg.get("initWeightsPath"):
@@ -97,6 +99,8 @@ def prepare(config: dict, batches) -> dict:
     for field in ("weightDecay", "maxGradNorm"):
         number(opt[field], field, zero=True)
     number(opt["lr"], "lr")
+    number(opt.get("gradExplodeThreshold", 10), "gradExplodeThreshold")
+    number(cfg.get("diffusion", {}).get("regLossWeight", 1.), "regLossWeight", zero=True)
     for field in ("unetLr", "textEncoderLr", "textEncoder2Lr", "loraPlusLrRatio"):
         if opt.get(field) is not None:
             number(opt[field], field)
@@ -106,6 +110,16 @@ def prepare(config: dict, batches) -> dict:
     runtime = _section(cfg, "runtime", mixedPrecision="fp32", savePrecision="fp32", distributedMode="single")
     from .workers import strategy
     strategy(runtime)
+    if runtime.get("loraPrecision", "fp32") not in ("fp32", "fp16", "bf16"):
+        raise ValueError("unsupported trainable parameter precision")
+    if runtime.get("quantizeBackend", "auto") not in ("auto", "torchao", "bitsandbytes", "emulated"):
+        raise ValueError("unsupported quantization backend")
+    if runtime.get("cpuOffload") and (runtime["distributedMode"] == "deepspeed" or opt["type"] not in
+            ("adamw", "adam", "sgd", "radam", "rmsprop", "automagic", "automagic2", "lion", "came",
+             "ademamix", "cautious_adamw", "compass", "sophia", "adafactor")):
+        raise ValueError("optimizer state streaming requires independent per-parameter updates")
+    if runtime.get("mixedPrecision") == "fp16" and runtime.get("loraPrecision") == "fp16":
+        raise ValueError("CUDA gradient scaling requires FP32 or BF16 adapter master weights")
     if runtime["mixedPrecision"] not in ("fp32", "fp16", "bf16"):
         raise ValueError("unsupported mixed precision")
     if runtime["savePrecision"] not in ("fp32", "fp16", "bf16", "fp8"):

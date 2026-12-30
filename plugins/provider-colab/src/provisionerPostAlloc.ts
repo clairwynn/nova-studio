@@ -1,3 +1,5 @@
+import { notifyProvisionObserver } from './provisionObserver.js';
+import { probeAllocatedGpu } from './gpuAllocationProbe.js';
 import type { ComputeSession, ProvisionEvent } from '@stelaxis/plugin-sdk';
 import type { ColabExecRunner } from './execRunner.js';
 import type { ColabDefaults, ColabLedgerStore, ManagedSessionRecord } from './ledger.js';
@@ -7,7 +9,7 @@ import {
 } from './pendingAllocStore.js';
 import { HIGH_MEM_ALLOWED, isG4Tier, type ColabAcquireRequest } from './provisionerGuards.js';
 import { isExplicitNonG4Hardware } from './allocErrorClassify.js';
-import { extractRegionFromProxyHost, type RemoteAssignment } from './usageTracker.js';
+import { extractRegionFromProxyHost, normalizeHardwareName, type RemoteAssignment } from './usageTracker.js';
 
 export {
   IdempotencyTracker,
@@ -35,6 +37,7 @@ export interface PostAllocContext {
   onExhausted: 'stop_and_fail' | 'keep_last';
   /** Must be true only when endpoint ownership was explicitly verified (never inferred from a bare diff). */
   ownershipVerified?: boolean;
+  probeRetryDelaysMs?: readonly number[];
 }
 
 export type PostAllocOutcome = { status: 'ready'; session: ComputeSession } | { status: 'retry_vram' };
@@ -42,7 +45,8 @@ export type PostAllocOutcome = { status: 'ready'; session: ComputeSession } | { 
 const G4_KEEP_HINT = '已保留实例且未主动释放、重启或停卡，请点击「刷新」核对，勿重复开卡';
 
 export async function finalizeAllocatedSession(ctx: PostAllocContext): Promise<PostAllocOutcome> {
-  const { req, defaults, accountId, accountEmail, sessionName, assignment, signal, emit } = ctx;
+  const { req, defaults, accountId, accountEmail, sessionName, assignment, signal } = ctx;
+  const emit = (event: ProvisionEvent) => notifyProvisionObserver(() => ctx.emit(event));
   const idempotencyKey = req.idempotencyKey?.trim() || undefined;
   if (ctx.ownershipVerified !== true || !assignment.endpoint?.trim()) {
     const msg = '未能核实新分配实例的归属身份，已挂起且未释放或重开任何实例；请点击「刷新」核对远端会话列表';
@@ -61,9 +65,10 @@ export async function finalizeAllocatedSession(ctx: PostAllocContext): Promise<P
 
   const isGpuTier = req.hardware !== 'CPU' && req.hardware !== 'V5E1' && req.hardware !== 'V6E1';
   let isG4 = isG4Tier(req.hardware, assignment.accelerator) || isG4Tier(assignment.variant);
-  const nonG4Confirmed = isExplicitNonG4Hardware(assignment.accelerator, assignment.variant);
+  let nonG4Confirmed = isExplicitNonG4Hardware(assignment.accelerator, assignment.variant);
   let committedToLedger = false;
   let releasedEarly = false;
+  let releaseAttempted = false;
   let g4WarningEmitted = false;
   let probingGpu = false;
 
@@ -96,30 +101,29 @@ export async function finalizeAllocatedSession(ctx: PostAllocContext): Promise<P
 
     if (isGpuTier) {
       probingGpu = true;
-      const probe = await ctx.execRunner.runDirectPython(
-        sessionName,
-        accountId,
-        `import subprocess
-try:
-    out = subprocess.check_output(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"], text=True, timeout=20).strip()
-    print("STELAXIS_GPU:" + out.splitlines()[0])
-except Exception as e:
-    print("STELAXIS_GPU_ERR:" + str(e))`,
-        { timeoutSec: 45, signal },
-      );
+      const probe = await probeAllocatedGpu({
+        runner: ctx.execRunner, sessionName, accountId, signal,
+        retry: !isG4 && nonG4Confirmed, retryDelaysMs: ctx.probeRetryDelaysMs,
+      });
       probingGpu = false;
-      const stdout = typeof probe.stdout === 'string' ? probe.stdout : '';
-      const gm = stdout.match(/STELAXIS_GPU:([^,\n]+),\s*(\d+)/);
-      const gpuErrMatch = stdout.match(/STELAXIS_GPU_ERR:([^\n]*)/);
-      if (gm) { gpuName = gm[1]!.trim(); vramMib = Number(gm[2]); }
+      gpuName = probe.gpuName;
+      vramMib = probe.vramMib;
       if (isG4Tier(gpuName)) isG4 = true;
+      if (isExplicitNonG4Hardware(undefined, gpuName)) nonG4Confirmed = true;
       assertNotAborted();
-      if (isG4 && (probe.ok === false || (gpuErrMatch && !gm))) {
-        const errDetail = gpuErrMatch?.[1]?.trim() || probe.error?.trim() || probe.stderr?.trim() || '未知探测错误';
-        throwG4Preserved(`已连接但 GPU 探测失败（${errDetail}）`, 'g4_probe_failed');
-      }
+      if (isG4 && probe.error) throwG4Preserved('已连接但 GPU 探测失败（' + probe.error + '）', 'g4_probe_failed');
+      if (probe.error) emit({ stage: 'warning', message: 'GPU 探测未完成：' + probe.error });
+
     }
     assertNotAborted();
+
+    const byAssignment = normalizeHardwareName(assignment.accelerator, assignment.variant);
+    const byProbe = gpuName ? normalizeHardwareName(gpuName) : '';
+    const assignedTier = isG4Tier(byAssignment, byProbe) ? 'G4' : byProbe || byAssignment;
+    if (assignedTier !== req.hardware || (req.hardware === 'G4' && !isG4Tier(byAssignment, byProbe))) {
+      if (isG4) throwG4Preserved('云端实际档位与申请档位不符', 'g4_post_alloc_aborted');
+      throw new Error('云端实际档位与申请档位不符，已中止设置');
+    }
 
     emit({
       stage: 'probing',
@@ -143,6 +147,7 @@ except Exception as e:
         if (isG4) throwG4Preserved(`${reasonText}（按 G4 保护策略不自动释放或重开）`, 'g4_post_alloc_aborted');
         if (!nonG4Confirmed) throw new Error('云端硬件未核实，已保留实例等待对账');
         emit({ stage: 'warning', message: `${reasonText}，正在立即释放...` });
+        releaseAttempted = true;
         await ctx.onStopSession({ name: sessionName, endpoint: assignment.endpoint, accountId }, req.hardware);
         releasedEarly = true;
         if (!isLast) return { status: 'retry_vram' };
@@ -167,7 +172,7 @@ except Exception as e:
         ctx.pluginRootDir,
         { deadlineEpoch: autoStopAtMs ? autoStopAtMs / 1000 : null, idleTimeoutSec, graceSec: defaults.winddownGraceSec },
         signal,
-      );
+      ).catch(() => false);
     }
     assertNotAborted();
 
@@ -189,13 +194,17 @@ except Exception as e:
       driveMounted: false,
       estimatedSpendCu: 0,
       lastSpendTickMs: now,
-      guardWarnings: isG4 ? ['G4 不自动停卡，使用期间持续计费'] : [],
+      guardWarnings: isG4 ? ['G4 不自动停卡，使用期间持续计费']
+        : !watchdogArmed && (autoStopAtMs !== null || idleTimeoutSec !== null) ? ['VM 看门狗未启动，本机停卡守卫仍生效'] : [],
       idempotencyKey,
     };
     const pendingQuery = { idempotencyKey, accountId, sessionName, endpoint: assignment.endpoint };
     ctx.ledger.upsertManaged(managedRec, pendingQuery);
-    if (!hasNativePendingStore(ctx.ledger)) clearPendingAllocation(ctx.ledger, pendingQuery);
     committedToLedger = true;
+    if (!hasNativePendingStore(ctx.ledger)) {
+      try { clearPendingAllocation(ctx.ledger, pendingQuery); }
+      catch { emit({ stage: 'warning', message: '会话已登记，待核对记录暂未清除' }); }
+    }
 
     emit({
       stage: 'ready',
@@ -242,21 +251,19 @@ except Exception as e:
           reason: 'unverified_ownership', detail: '云端硬件型号未核实，实例已保留',
         });
       } else {
-        try {
-          await ctx.onStopSession({ name: sessionName, endpoint: assignment.endpoint, accountId }, req.hardware);
-        } catch (stopErr) {
-          const stopDetail = stopErr instanceof Error ? stopErr.message : String(stopErr);
-          const msg = `非 G4 实例 ${assignment.endpoint} 收尾中止后自动释放失败（${stopDetail}），已保留待核对记录防重复开卡；请点击「刷新」核对并手动停卡`;
+        const retainUnconfirmedRelease = (stopError: unknown) => {
+          const detail = stopError instanceof Error ? stopError.message : String(stopError);
+          const message = '非 G4 实例 ' + assignment.endpoint + ' 的自动回收结果未核实（' + detail + '），已保留待核对记录';
           recordPendingAllocation(ctx.ledger, {
-            accountId,
-            idempotencyKey,
-            sessionName,
-            hardware: req.hardware,
-            endpoint: assignment.endpoint,
-            reason: 'unknown_outcome',
-            detail: msg,
+            accountId, idempotencyKey, sessionName, hardware: req.hardware, endpoint: assignment.endpoint,
+            reason: 'unknown_outcome', detail: message,
           });
-          emit({ stage: 'warning', message: msg });
+          emit({ stage: 'warning', message });
+        };
+        if (releaseAttempted) retainUnconfirmedRelease(err);
+        else {
+          try { await ctx.onStopSession({ name: sessionName, endpoint: assignment.endpoint, accountId }, req.hardware); }
+          catch (stopError) { retainUnconfirmedRelease(stopError); }
         }
       }
     }

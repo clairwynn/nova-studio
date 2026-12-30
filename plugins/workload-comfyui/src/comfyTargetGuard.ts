@@ -11,6 +11,7 @@ const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F-\u009F]/;
 export type ComfyRunMetrics = RunRecord['metrics'] & { tunnelClosePending?: boolean };
 
 export interface ComfyControl {
+  serviceObserved?: boolean;
   runId: string; epoch: number; abort: AbortController; deploying: boolean;
   stopped?: boolean; handledByStop?: boolean; pluginDisposing?: boolean;
   confirmDriveAuth?: () => void; extendTimer?: ReturnType<typeof setInterval>;

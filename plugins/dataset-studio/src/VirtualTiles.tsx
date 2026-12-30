@@ -50,14 +50,14 @@ export function VirtualTiles({rows,selected,thumb,annotation,toggle,onEdit}:Prop
               {item.corrupted?<Badge tone="danger">无法读取</Badge>:
                 [file,item.peer].filter((s):s is string=>!!s).map(name=>
                   <Thumbnail key={name} src={thumb(name,item.mediaRevision)} name={name}/>)}
-              <span className="absolute right-2 top-2 flex gap-1 flex-wrap justify-end">
-                {item.kind!=='image'&&<Badge>{labels[item.kind]}</Badge>}
-                {item.unpaired&&<Badge tone="warning">未配对</Badge>}
-                {!item.captionEditable?<Badge tone="warning">只读</Badge>:item.captionStatus!=='ok'&&<Badge tone="warning">缺标注</Badge>}
-              </span>
             </div>
             <div className="px-2 text-xs truncate h-8 leading-8">{annotation?.(item) ? annotation(item) + ' · ' : ''}{file}</div>
           </button>
+          <span className="absolute right-2 top-2 flex gap-1 flex-wrap justify-end pointer-events-none">
+            {item.kind!=='image'&&<Badge>{labels[item.kind]}</Badge>}
+            {item.unpaired&&<Badge tone="warning">未配对</Badge>}
+            {!item.captionEditable?<Badge tone="warning">只读</Badge>:item.captionStatus!=='ok'&&<Badge tone="warning">缺标注</Badge>}
+          </span>
           <input type="checkbox" aria-label={'选择 '+file} checked={picked}
             className="absolute left-2 top-2 w-4 h-4 cursor-pointer" onChange={()=>toggle(file)}/>
         </article>;

@@ -16,6 +16,7 @@ const schema=z.discriminatedUnion('mode',[
 type Choice=z.infer<typeof schema>;
 const archiveId=z.string().uuid();
 const maxUpload=512*1024**2;
+const zipUploadSchema=z.instanceof(Buffer).refine(buf=>buf.length>0&&buf.length<=maxUpload);
 const expiry=10*60_000;
 class ArchiveConflict extends Error {}
 
@@ -108,13 +109,13 @@ export function registerZipPreviewRoutes(ctx:PluginContext,resolveRoot:()=>strin
     try{
       const input=z.object({filename:z.string().min(1).max(255).regex(/\.zip$/i),datasetName:z.string().max(160).optional()})
         .parse(req.query);
-      if(!Buffer.isBuffer(req.body)||req.body.length===0||req.body.length>maxUpload)
-        throw new Error('请选择 512 MiB 以内的 ZIP 文件');
+      const parsedBody=zipUploadSchema.safeParse(req.body);
+      if(!parsedBody.success)throw new Error('请选择 512 MiB 以内的 ZIP 文件');
       const name=sanitizeDatasetName(input.datasetName?.trim()||input.filename.slice(0,-4));
       if(!name)throw new Error('相册名称无效');
       const id=randomUUID(),root=fs.realpathSync.native(resolveRoot());
       const signal=AbortSignal.any([lifetime.signal,req.signal]);
-      const data=await prepareZip(root,id,req.body,input.filename,name,signal);
+      const data=await prepareZip(root,id,parsedBody.data,input.filename,name,signal);
       if(signal.aborted){
         await fs.promises.rm(data.stage,{recursive:true,force:true});
         signal.throwIfAborted();

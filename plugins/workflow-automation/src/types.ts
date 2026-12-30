@@ -89,6 +89,8 @@ export const NotifyTestRequestSchema = z.object({
   webhookUrl: z.string().max(1024).optional(),
   webhookSecret: z.string().max(512).optional(),
   webhookFormat: WebhookFormatSchema.optional(),
+  webhookEnabled: z.boolean().optional(),
+  desktopNotify: z.boolean().optional(),
   title: z.string().trim().min(1).max(120).optional(),
   body: z.string().trim().min(1).max(600).optional(),
 });

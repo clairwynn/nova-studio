@@ -35,10 +35,10 @@ export class TargetArchiveError extends Error {
   }
 }
 
-export const lstatOrNull = (p: string): fs.Stats | null => {
-  try { return fs.lstatSync(p); } catch (e) { if ((e as NodeJS.ErrnoException | null)?.code === 'ENOENT') return null; throw e; }
+export const lstatOrNull = async (p: string): Promise<fs.Stats | null> => {
+  try { return await fs.promises.lstat(p); } catch (e) { if ((e as NodeJS.ErrnoException | null)?.code === 'ENOENT') return null; throw e; }
 };
-export const rmSafe = (p: string): void => { try { fs.rmSync(p, { recursive: true, force: true }); } catch { /* ignore */ } };
+export const rmSafe = async (p: string): Promise<void> => { try { await fs.promises.rm(p, { recursive: true, force: true }); } catch { /* ignore */ } };
 export const errMsg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 export const normCompare = (p: string): string => {
   const r = path.resolve(p), t = r.length > 1 ? r.replace(/[\\/]+$/, '') : r;
@@ -156,32 +156,32 @@ export interface VerifyExistingArchiveInput {
 }
 
 export async function verifyExistingArchiveDir(opts: VerifyExistingArchiveInput): Promise<void> {
-  const dirStat = lstatOrNull(opts.finalDir);
+  const dirStat = await lstatOrNull(opts.finalDir);
   if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
     throw conflict('目标隔离位置已存在非目录对象或符号链接，已保留原对象拒绝覆盖');
   }
   let finalReal: string;
-  try { finalReal = fs.realpathSync(opts.finalDir); } catch {
+  try { finalReal = await fs.promises.realpath(opts.finalDir); } catch {
     throw conflict('无法解析已有目标目录真实路径，已保留原目录拒绝覆盖');
   }
   if (!isPathWithin(opts.parentReal, finalReal)) {
     throw conflict('已有目标目录路径越界，已保留原目录拒绝覆盖');
   }
   const manifestPath = path.join(opts.finalDir, ARCHIVE_MANIFEST_FILENAME);
-  const mStat = lstatOrNull(manifestPath);
+  const mStat = await lstatOrNull(manifestPath);
   if (!mStat) throw conflict('目标目录已存在但缺少归档清单 .archive-manifest.json，已保留原目录拒绝覆盖或混入');
   if (mStat.isSymbolicLink() || !mStat.isFile()) {
     throw conflict('目标目录的归档清单 .archive-manifest.json 为软链接或非常规文件，已保留原目录拒绝覆盖');
   }
   let manifestReal: string;
-  try { manifestReal = fs.realpathSync(manifestPath); } catch {
+  try { manifestReal = await fs.promises.realpath(manifestPath); } catch {
     throw conflict('无法解析目标目录归档清单真实路径，已保留原目录拒绝覆盖');
   }
   if (!isPathWithin(finalReal, manifestReal) || mStat.size <= 0 || mStat.size > MAX_MANIFEST_BYTES) {
     throw conflict('目标目录的归档清单路径越界或大小异常，已保留原目录拒绝覆盖');
   }
   let rawBuf: Buffer;
-  try { rawBuf = fs.readFileSync(manifestPath); } catch (err) {
+  try { rawBuf = await fs.promises.readFile(manifestPath); } catch (err) {
     throw conflict(`读取目标目录归档清单失败（${errMsg(err)}），已保留原目录拒绝覆盖`);
   }
   const existing = parseArchiveManifestStrict(rawBuf);
@@ -219,15 +219,15 @@ export async function verifyExistingArchiveDir(opts: VerifyExistingArchiveInput)
   const walkDisk = async (curDir: string, prefix: string, depth: number): Promise<void> => {
     if (depth > MAX_SCAN_DEPTH) throw conflict('目标目录层级过深，已保留原目录拒绝覆盖或误跳');
     let entries: fs.Dirent[];
-    try { entries = fs.readdirSync(curDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); }
+    try { entries = (await fs.promises.readdir(curDir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name)); }
     catch (err) { throw conflict(`扫描目标目录失败（${errMsg(err)}），已保留原目录拒绝覆盖或误跳`); }
     for (const ent of entries) {
       if (depth === 0 && ent.name === ARCHIVE_MANIFEST_FILENAME) continue;
       const abs = path.join(curDir, ent.name), rel = prefix ? `${prefix}/${ent.name}` : ent.name;
-      const st = lstatOrNull(abs);
+      const st = await lstatOrNull(abs);
       if (!st || st.isSymbolicLink()) throw conflict(`目标目录包含符号链接或消失项（${rel}），已保留原目录拒绝覆盖或误跳`);
       let itemReal: string;
-      try { itemReal = fs.realpathSync(abs); } catch { throw conflict(`无法解析目标目录项真实路径（${rel}），已保留原目录拒绝覆盖或误跳`); }
+      try { itemReal = await fs.promises.realpath(abs); } catch { throw conflict(`无法解析目标目录项真实路径（${rel}），已保留原目录拒绝覆盖或误跳`); }
       if (!isPathWithin(finalReal, itemReal)) throw conflict(`目标目录项路径越界（${rel}），已保留原目录拒绝覆盖或误跳`);
       if (st.isDirectory()) {
         if (!expectedDirs.has(rel)) throw conflict(`目标目录存在清单外多余子目录（${rel}），已保留原目录拒绝覆盖或误跳`);
@@ -242,7 +242,7 @@ export async function verifyExistingArchiveDir(opts: VerifyExistingArchiveInput)
       try { actualSha = await sha256File(abs); } catch (err) {
         throw conflict(`校验目标目录文件失败（${rel}：${errMsg(err)}），已保留原目录拒绝覆盖或误跳`);
       }
-      const st2 = lstatOrNull(abs);
+      const st2 = await lstatOrNull(abs);
       if (!st2 || st2.isSymbolicLink() || !st2.isFile() || st2.size !== exp.bytes || actualSha !== exp.sha256) {
         throw conflict(`目标目录文件内容或 SHA-256 与清单不一致（${rel}），已保留原目录拒绝覆盖或误跳`);
       }

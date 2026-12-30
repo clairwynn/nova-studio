@@ -159,6 +159,7 @@ export function createScopedContext(
       return lock ? track(lock) : null;
     },
     getSessionLockOwner: (key) => runs.getSessionLockOwner(key),
+    getSessionReleaseHold: (session) => runs.getSessionReleaseHold(session),
     registerReattachHandler: (pid, h) => trackRegister(() => runs.registerReattachHandler(pid, h)),
   };
 
@@ -235,9 +236,17 @@ export function createScopedContext(
       });
     },
     registerInterval: (fn, intervalMs) => trackRegister(() => {
+      if (!Number.isFinite(intervalMs) || intervalMs < 250 || intervalMs > 2_147_483_647) {
+        throw new RangeError('插件定时任务的间隔须在 250ms 到 2147483647ms 之间');
+      }
+      let inFlight = false;
       const timer = setInterval(() => {
-        if (isDisposed()) return;
-        Promise.resolve(fn()).catch((e) => console.error(`[plugin:${manifest.id}] interval error`, e));
+        if (isDisposed() || inFlight) return;
+        inFlight = true;
+        Promise.resolve().then(() => {
+          if (!isDisposed()) return fn();
+        }).catch(() => console.warn(`[plugin:${manifest.id}] interval failed`))
+          .finally(() => { inFlight = false; });
       }, intervalMs);
       return { dispose: () => clearInterval(timer) };
     }),

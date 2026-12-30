@@ -27,22 +27,29 @@ class Positions(nn.Module):
         index = torch.arange(self.count, dtype=torch.float32, device=device)
         return (index * (-math.log(self.theta) / self.count)).exp()
 
-    def grid(self, h: int, w: int, n: int, device):
-        # Image sites are centred, text sites advance along the sequence axis.
-        axes = torch.zeros((4, h * w + n), device=device)
-        sites = slice(0, h * w)
-        axes[1, sites] = n
-        axes[1, h * w:] = torch.arange(n, device=device)
-        axes[2, sites] = torch.arange(h, device=device).repeat_interleave(w) - (h - 1) * .5
-        axes[3, sites] = torch.arange(w, device=device).repeat(h) - (w - 1) * .5
-        angles = torch.outer(axes.T.reshape(-1), self.make_bands(device)).view(h * w + n, -1)
-        return torch.polar(torch.ones_like(angles), angles)
+    def batch_grid(self, height, width, lengths, padded, device):
+        # Image positions depend on each caption's own compacted token count.
+        sites = height * width
+        axes = torch.zeros((lengths.numel(), sites + padded, 4), dtype=torch.float32, device=device)
+        x = torch.arange(width, device=device).repeat(height) - (width - 1) * .5
+        y = torch.arange(height, device=device).repeat_interleave(width) - (height - 1) * .5
+        axes[:, :sites, 1] = lengths[:, None]
+        axes[:, sites:, 1] = torch.arange(padded, device=device)
+        axes[:, :sites, 2] = y
+        axes[:, :sites, 3] = x
+        pairs = (axes.unsqueeze(-1) * self.make_bands(device)).flatten(-2)
+        return torch.polar(torch.ones_like(pairs), pairs)
+
+    def grid(self, h, w, n, device):
+        lengths = torch.tensor([n], device=device)
+        return self.batch_grid(h, w, lengths, n, device)[0]
 
 
 def _rotate(value, positions):
     # Real and imaginary parts occupy separate halves of a head.
     left, right = value.float().chunk(2, dim=-1)
-    phased = torch.complex(left, right) * positions
+    phases = positions.unsqueeze(1) if positions.ndim == 3 else positions
+    phased = torch.complex(left, right) * phases
     return torch.cat([phased.real, phased.imag], dim=-1).to(value.dtype)
 
 
@@ -55,12 +62,15 @@ class AttentionLayer(nn.Module):
         self.q_norm = nn.RMSNorm(width // heads, eps=1e-6)
         self.k_norm = nn.RMSNorm(width // heads, eps=1e-6)
 
-    def mix(self, q, k, v, phases):
+    def mix(self, q, k, v, phases, key_mask=None):
         def heads(tensor):
             return tensor.reshape(*tensor.shape[:2], self.heads, -1).transpose(1, 2)
-        query = _rotate(self.q_norm(heads(q)), phases)
-        key = _rotate(self.k_norm(heads(k)), phases)
-        mixed = F.scaled_dot_product_attention(query.to(v.dtype), key.to(v.dtype), heads(v))
+        def normalized(tensor, module):
+            return F.rms_norm(heads(tensor).float(), module.normalized_shape, module.weight.float(), module.eps)
+        query = _rotate(normalized(q, self.q_norm), phases)
+        key = _rotate(normalized(k, self.k_norm), phases)
+        mask = None if key_mask is None else key_mask[:, None, None, :]
+        mixed = F.scaled_dot_product_attention(query.to(v.dtype), key.to(v.dtype), heads(v), attn_mask=mask)
         return mixed.transpose(1, 2).reshape_as(v)
 
 
@@ -73,9 +83,9 @@ class CaptionLayer(AttentionLayer):
         self.ffn_gate = nn.Linear(width, inner)
         self.ffn_down = nn.Linear(inner, width)
 
-    def forward(self, inputs, phases):
+    def forward(self, inputs, phases, key_mask=None):
         tiles = self.qkv(self.norm1(inputs)).tensor_split(3, -1)
-        features = inputs + self.proj(self.mix(*tiles, phases))
+        features = inputs + self.proj(self.mix(*tiles, phases, key_mask))
         unit = self.norm2(features)
         return features + self.ffn_down(_gated(self.ffn_up(unit), self.ffn_gate(unit)))
 
@@ -87,10 +97,10 @@ class JointLayer(AttentionLayer):
         self.proj["ffn_up_gate"] = nn.Linear(width, 2 * inner, bias=False)
         self.proj["ffn_down"] = nn.Linear(inner, width, bias=False)
 
-    def forward(self, state, phases, params):
+    def forward(self, state, phases, params, key_mask=None):
         shift, scale, residual, ff_shift, ff_scale, ff_residual = params.chunk(6, 1)
         unit = torch.addcmul(shift, self.norm1(state), scale + 1)
-        mixed = self.mix(*(self.proj[key](unit) for key in "qkv"), phases)
+        mixed = self.mix(*(self.proj[key](unit) for key in "qkv"), phases, key_mask)
         state = state + residual * self.proj["o"](mixed)
         unit = torch.addcmul(ff_shift, self.norm2(state), ff_scale + 1)
         full = self.proj["ffn_up_gate"](unit)
@@ -122,6 +132,12 @@ class MossBackbone(nn.Module):
     def enable_gradient_checkpointing(self):
         self.gradient_checkpointing = True
 
+    def keep_attention_norms_fp32(self):
+        """Retain normalization parameters after assigning and casting the checkpoint."""
+        for block in (*self.text_embedder.blocks, *self.layers):
+            block.q_norm.float()
+            block.k_norm.float()
+
     def _time(self, values, n, device):
         steps = torch.as_tensor(values, device=device, dtype=torch.float64).reshape(-1).expand(n)
         count = self.freq_dim // 2
@@ -132,7 +148,7 @@ class MossBackbone(nn.Module):
 
     def forward(self, hidden_states, timestep, encoder_hidden_states, encoder_attention_mask=None, *,
                 return_dict=False, skip_layers=()):
-        if hidden_states.ndim != 4 or hidden_states.size(1) != self.channel_count:
+        if hidden_states.ndim != 4 or not hidden_states.size(0) or hidden_states.size(1) != self.channel_count:
             raise ValueError("expected 4D MOSS packed latents")
         count, channels, height, width = hidden_states.shape
         if encoder_hidden_states.ndim != 3 or len(encoder_hidden_states) != count:
@@ -149,24 +165,31 @@ class MossBackbone(nn.Module):
         modulation = self.shared_block_modulation(time).reshape(count, 6, self.width)
         biases, scales = self.video_head_modulation(time).reshape(count, 2, self.width).unbind(1)
         images = self.video_embedder(hidden_states.flatten(2).transpose(1, 2).to(self.video_embedder.weight.dtype))
-        output = []
-        for row in range(count):
-            caption = encoder_hidden_states[row][valid[row].bool()]
-            if not len(caption):
-                raise ValueError("empty MOSS text conditioning")
-            phases = self.rope.grid(height, width, len(caption), images.device)
-            words = self.text_embedder.proj(caption[None].to(images.dtype))
-            for refine in self.text_embedder.blocks:
-                words = refine(words, phases[-len(caption):])
-            state = torch.cat((images[row:row+1], words), dim=1)
-            for index, layer in enumerate(self.layers):
-                if index in skip:
-                    continue
-                if torch.is_grad_enabled() and self.gradient_checkpointing:
-                    state = checkpoint(layer, state, phases, modulation[row:row+1], use_reentrant=False)
-                else:
-                    state = layer(state, phases, modulation[row:row+1])
-            image = self.final_norm_video(state[:, :height*width])
-            output.append(image * (1 + scales[row]) + biases[row])
-        predicted = self.final_linear_video(torch.cat(output)).transpose(1, 2).reshape(count, channels, height, width)
+        valid = valid.to(device=images.device, dtype=torch.bool)
+        lengths = valid.sum(1)
+        if not bool((lengths > 0).all()):
+            raise ValueError("empty MOSS text conditioning")
+        count_text = int(lengths.max())
+        order = (~valid).to(torch.int32).argsort(dim=1, stable=True)[:, :count_text]
+        mask = torch.arange(count_text, device=images.device)[None] < lengths[:, None]
+        ready = encoder_hidden_states.to(device=images.device, dtype=images.dtype)
+        words = ready.gather(1, order.unsqueeze(-1).expand(-1, -1, ready.size(-1)))
+        words = self.text_embedder.proj(words.masked_fill(~mask.unsqueeze(-1), 0))
+        sites = height * width
+        phases = self.rope.batch_grid(height, width, lengths, count_text, images.device)
+        text_mask = None if bool(mask.all()) else mask
+        for refine in self.text_embedder.blocks:
+            words = refine(words, phases[:, sites:], text_mask)
+        state = torch.cat((images, words), dim=1)
+        joint_mask = None if text_mask is None else F.pad(text_mask, (sites, 0), value=True)
+        for index, layer in enumerate(self.layers):
+            if index in skip:
+                continue
+            if torch.is_grad_enabled() and self.gradient_checkpointing:
+                state = checkpoint(layer, state, phases, modulation, joint_mask, use_reentrant=False)
+            else:
+                state = layer(state, phases, modulation, joint_mask)
+        image = self.final_norm_video(state[:, :sites])
+        output = image * (1 + scales[:, None]) + biases[:, None]
+        predicted = self.final_linear_video(output).transpose(1, 2).reshape(count, channels, height, width)
         return {"sample": predicted} if return_dict else (predicted,)

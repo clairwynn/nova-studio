@@ -1,3 +1,4 @@
+import { ModelAssetSourceSchema } from '@stelaxis/plugin-sdk';
 import type { CachedModelEntry, GpuTier, ModelAssetSource, RunRecord, RunStatus } from '@stelaxis/plugin-sdk';
 
 import { BUILTIN_CLOUD_MODELS } from './curatedAssets.js';
@@ -107,6 +108,7 @@ export interface ComfyMetaResponse {
   hasTrainerWorkload?: boolean;
   storageProviders: { id: string; displayName: string }[];
   cachedCloudModels: CachedModelEntry[];
+  catalogShardPreflight?: boolean;
   defaultPort: number;
   pendingAllocations?: PendingAllocationSummary[];
   latestRetryableRun?: RetryableComfyRunSummary | null;
@@ -163,6 +165,7 @@ export interface PortCheckResponse {
 export interface ComfyLaunchPayload extends ComfyLinkedSelection {
   providerId?: string;
   hardware: GpuTier;
+  fallbackTiers?: GpuTier[];
   reuseSession?: string;
   requireVisibleSession?: boolean;
   presetId: string;
@@ -170,6 +173,7 @@ export interface ComfyLaunchPayload extends ComfyLinkedSelection {
   customNodes?: ComfyCustomNodeSpec[];
   syncWorkflows?: boolean | string[];
   syncLocalLoras?: string[];
+  localModelIds?: string[];
   cloudModelAssets?: ModelAssetSource[];
   useDrive?: boolean;
   driveSubdir?: string;
@@ -228,7 +232,8 @@ export function buildCloudModelOptions(
 ): CloudModelOption[] {
   const map = new Map<string, CloudModelOption>();
   const add = (opt: CloudModelOption) => {
-    const key = `${opt.asset.repoOrUrl}::${opt.asset.filename ?? ''}`.toLowerCase();
+    const key = JSON.stringify([opt.asset.sourceType,opt.asset.repoOrUrl,opt.asset.filename??'',opt.asset.revision,
+      opt.asset.targetSubdir,opt.asset.role,opt.asset.sha256]);
     if (!map.has(key)) map.set(key, opt);
   };
   for (const a of preset?.recommendedCloudAssets ?? []) {
@@ -239,22 +244,18 @@ export function buildCloudModelOptions(
       asset: a,
     });
   }
-  for (const c of cachedModels) {
-    const sizeGb = c.sizeBytes > 0 ? `${(c.sizeBytes / (1024 ** 3)).toFixed(1)} GB` : '已缓存';
-    add({
-      id: `cache:${c.key}`,
-      label: c.repoOrUrl.split('/').pop() || c.repoOrUrl,
-      hint: sizeGb,
-      cached: true,
-      asset: {
-        role: 'transformer',
-        sourceType: c.repoOrUrl.startsWith('https://') ? 'direct_url' : 'huggingface',
-        repoOrUrl: c.repoOrUrl,
-        revision: 'main',
-        targetSubdir: 'checkpoints',
-        requiresAuth: false,
-      },
+  for (const cached of cachedModels) {
+    const row: CachedModelEntry & Partial<ModelAssetSource> = cached;
+    if (!row.role || !row.sourceType || !row.revision || row.targetSubdir === undefined) continue;
+    const leaf = row.filename ?? row.repoOrUrl.split('?')[0]?.split('/').pop() ?? '';
+    const asset = ModelAssetSourceSchema.safeParse({
+      role: row.role, sourceType: row.sourceType, repoOrUrl: row.repoOrUrl, filename: row.filename,
+      revision: row.revision, targetSubdir: row.targetSubdir,
+      sha256: row.sha256, requiresAuth: row.requiresAuth ?? false, approxBytes: row.approxBytes ?? row.sizeBytes,
     });
+    if(!asset.success)continue;
+    const sizeGb = row.sizeBytes > 0 ? (row.sizeBytes / (1024 ** 3)).toFixed(1) + ' GB' : '已缓存';
+    add({ id: 'cache:' + row.key, label: leaf || row.repoOrUrl, hint: sizeGb, cached: true, asset: asset.data });
   }
   for (const item of BUILTIN_CLOUD_MODELS) {
     add(item);

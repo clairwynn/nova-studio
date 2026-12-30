@@ -31,11 +31,12 @@ export function errorBody(payload: unknown, status: number): unknown {
 }
 
 export function registerErrorResponses(app: FastifyInstance) {
-  app.setErrorHandler((error, _req, reply) => {
+  app.setErrorHandler((error, req, reply) => {
     const problem = record(error) ? error : {};
     const value = problem.statusCode;
     const status = typeof value === 'number' && Number.isInteger(value) && value >= 400 && value < 600 ? value : 500;
     const message = fallback(status);
+    if (status >= 500) req.log.error({ code: 'SERVER_REQUEST_FAILED' });
     return reply.code(status).send({ ok: false, code: safeCode(problem.code) ?? 'HTTP_' + status, message, error: message });
   });
   app.addHook('preSerialization', async (req, reply, body: unknown) => {

@@ -128,7 +128,7 @@ export async function checkPortAvailability(
     suggestedPort,
     managedByComfy: false,
     error: suggestedPort
-      ? `本机端口 :${port} 已被占用，建议切换至 :${suggestedPort}`
+      ? `本机端口 :${port} 已被占用，可切换至空闲端口 :${suggestedPort}`
       : `本机端口 :${port} 已被占用，请更换其他空闲端口`,
   };
 }

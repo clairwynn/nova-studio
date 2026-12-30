@@ -12,6 +12,8 @@ import {registerArtifacts} from './artifactRoutes.js';
 import {createTransfers} from './transfers.js';
 import {cacheOperations} from './cacheOperations.js';
 import {registerTransfers} from './storageRoutesV3.js';
+import { registerCatalogRoutes } from './catalogRoutes.js';
+import {createCatalogProofs,type CatalogProofService} from './catalogProof.js';
 import { registerStorageRoutes } from './routes.js';
 import {
   formatByteSummary,
@@ -50,11 +52,21 @@ export default defineServerPlugin({
     const transfers=createTransfers(ctx,library);
     const catalog=artifactCatalog(ctx);
     const cache=cacheOperations(ctx,library,transfers);
-    const provider: StorageCloudProvider = {
+    const proofs=createCatalogProofs(ctx);
+    const proofProvider:CatalogProofService={
+      verifyCatalogSource:(request,options)=>withActiveRequest(options?.signal,signal=>proofs.verifyCatalogSource(request,{signal})),
+      inspectCatalogShardIndex:(asset,options)=>withActiveRequest(options?.signal,signal=>proofs.inspectCatalogShardIndex(asset,{signal})),
+      listCatalogFiles:(query,options)=>withActiveRequest(options?.signal,signal=>proofs.listCatalogFiles(query,{signal})),
+      readCatalogFile:(request,options)=>withActiveRequest(options?.signal,signal=>proofs.readCatalogFile(request,{signal})),
+      resolveCivitaiModelForVersion:(version,requiresAuth,options)=>withActiveRequest(options?.signal,
+        signal=>proofs.resolveCivitaiModelForVersion(version,requiresAuth,{signal})),
+    };
+    const provider: StorageCloudProvider & CatalogProofService = {
+      ...proofProvider,
       id: STORAGE_PLUGIN_ID,
       displayName: STORAGE_DISPLAY_NAME,
       listSessionCache:cache.forSession,evictSessionCache:cache.evictForSession,
-      listArtifacts:catalog.list,readArtifactManifest:async id=>catalog.read(id),deleteArtifact:catalog.remove,
+      listArtifacts:catalog.list,readArtifactManifest:id=>withActiveRequest(undefined,signal=>catalog.readVerified(id,signal)),deleteArtifact:catalog.remove,
       listModelSources:async()=>{
         if(!active)return [];
         const endpoint=readStorageSettings(ctx).hfEndpoint;
@@ -147,6 +159,7 @@ export default defineServerPlugin({
     registerStorageRoutes(ctx,library,activeControllers,cache,transfers);
     registerTransfers(ctx,library,transfers,provider,cache);
     registerArtifacts(ctx,catalog);
+    registerCatalogRoutes(ctx,undefined,proofProvider);
   },
   deactivate() {
     for (const cleanup of Array.from(activeAbortCleanups)) {

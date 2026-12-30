@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { z } from 'zod';
 import type { PluginContext, PluginHttpResponse, RunRecord } from '@stelaxis/plugin-sdk';
 import { retryDeliveryArchive, type DeliveryArchiveTargetsConfig } from './delivery.js';
 import { isSafeRunId } from './monitorSamples.js';
@@ -21,7 +22,8 @@ export interface RegisterDeliveryRoutesOptions {
   archiveTargetsResolver?: (run: RunRecord) => DeliveryArchiveTargetsConfig | undefined;
 }
 
-const isPlainRecord = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const RetryDeliveryBodySchema = z.record(z.string(), z.unknown()).nullish();
+const OpenFolderBodySchema = z.object({ dryRun: z.unknown().optional() }).passthrough().nullish();
 const normCase = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
 const fail = (status: number, error: string): PluginHttpResponse => ({ status, body: { ok: false, error } });
 
@@ -52,10 +54,10 @@ function launchOsFileManager(dirPath: string): void {
   child.unref();
 }
 
-function resolveOwnedOutputDir(
+async function resolveOwnedOutputDir(
   run: RunRecord,
   outputRoot?: string,
-): { ok: true; realPath: string } | { ok: false; status: number; error: string } {
+): Promise<{ ok: true; realPath: string } | { ok: false; status: number; error: string }> {
   const recM = typeof run.metrics?.localOutputPath === 'string' ? run.metrics.localOutputPath.trim() : '';
   const recC = typeof run.config?.localOutputDir === 'string' ? run.config.localOutputDir.trim() : '';
   const fromMetrics = recM && !recM.includes('\0') && path.isAbsolute(recM) ? path.resolve(recM) : '';
@@ -63,14 +65,14 @@ function resolveOwnedOutputDir(
   const candidate = fromMetrics || fromConfig;
   if (!candidate) return { ok: false, status: 404, error: '该训练任务尚未记录有效的本地产物目录' };
   let lst: fs.Stats;
-  try { lst = fs.lstatSync(candidate); } catch { return { ok: false, status: 404, error: '本地产物目录不存在或已被移除' }; }
+  try { lst = await fs.promises.lstat(candidate); } catch { return { ok: false, status: 404, error: '本地产物目录不存在或已被移除' }; }
   if (lst.isSymbolicLink()) return { ok: false, status: 403, error: '拒绝打开符号链接目录' };
   if (!lst.isDirectory()) return { ok: false, status: 400, error: '本地产物路径不是有效目录' };
   let realPath: string;
-  try { realPath = fs.realpathSync(candidate); } catch { return { ok: false, status: 404, error: '本地产物目录不可访问' }; }
+  try { realPath = await fs.promises.realpath(candidate); } catch { return { ok: false, status: 404, error: '本地产物目录不可访问' }; }
   if (!fromMetrics && outputRoot) {
     try {
-      const rootReal = fs.realpathSync(path.resolve(outputRoot));
+      const rootReal = await fs.promises.realpath(path.resolve(outputRoot));
       if (!isInsideRoot(rootReal, realPath)) return { ok: false, status: 403, error: '本地产物目录越出受控输出根目录，已拒绝打开' };
     } catch { /* outputRoot absent */ }
   }
@@ -92,7 +94,8 @@ export function registerDeliveryRoutes(ctx: PluginContext, opts: RegisterDeliver
     handler: async (req) => {
       const runId = (req.params.id ?? '').trim();
       if (!runId || !isSafeRunId(runId)) return fail(400, '非法的任务 ID');
-      if (req.body !== undefined && req.body !== null && !isPlainRecord(req.body)) return fail(400, '请求体必须为 JSON 对象');
+      const parsedBody = RetryDeliveryBodySchema.safeParse(req.body);
+      if (!parsedBody.success) return fail(400, '请求体必须为 JSON 对象');
       const run = ctx.runs.getRun(runId);
       const archiveTargets = run && opts.archiveTargetsResolver ? opts.archiveTargetsResolver(run) : undefined;
       const res = await retryDeliveryArchive({ ctx, runId, localOutputRoot: resolveRoot(), ...(archiveTargets ? { archiveTargets } : {}) });
@@ -115,13 +118,14 @@ export function registerDeliveryRoutes(ctx: PluginContext, opts: RegisterDeliver
     handler: async (req) => {
       const runId = (req.params.id ?? '').trim();
       if (!runId || !isSafeRunId(runId)) return fail(400, '非法的任务 ID');
-      if (req.body !== undefined && req.body !== null && !isPlainRecord(req.body)) return fail(400, '请求体必须为 JSON 对象');
+      const parsedBody = OpenFolderBodySchema.safeParse(req.body);
+      if (!parsedBody.success) return fail(400, '请求体必须为 JSON 对象');
       const run = ctx.runs.getRun(runId);
       if (!run || run.pluginId !== ctx.pluginId) return fail(404, '找不到指定的训练任务');
-      const resolved = resolveOwnedOutputDir(run, resolveRoot());
+      const resolved = await resolveOwnedOutputDir(run, resolveRoot());
       if (!resolved.ok) return fail(resolved.status, resolved.error);
 
-      const dryRun = isPlainRecord(req.body) && req.body.dryRun === true;
+      const dryRun = parsedBody.data?.dryRun === true;
       if (dryRun || isOsOpenDisabledByEnv()) {
         const body: OpenFolderResponseBody = { ok: true, runId: run.id, path: resolved.realPath, opened: false, mode: dryRun ? 'dry_run' : 'disabled' };
         return { status: 200, body };

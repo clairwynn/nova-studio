@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -256,11 +256,21 @@ describe('P15 deliveryChunked: 12 MiB chunked download, remote inventory & SHA-2
     write(remoteOut, 'tmp/ignore.png', sampleBuf);
     write(remoteRun, 'train.log', logBuf);
 
-    const resumeFp = computeWeightFingerprint(resumeLocal)!;
+    const resumeFp = (await computeWeightFingerprint(resumeLocal))!;
     const bashExe = findBash();
     const provider = {
       exec: async (_s: ComputeSession, script: string): Promise<ExecResult> => {
-        const res = spawnSync(bashExe, ['--noprofile', '--norc', '-c', script], { encoding: 'utf8', timeout: 60_000 });
+        const res = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+          const child = spawn(bashExe, ['--noprofile', '--norc', '-c', script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+          let stdout = '', stderr = '', timedOut = false;
+          child.stdout.setEncoding('utf8');
+          child.stderr.setEncoding('utf8');
+          child.stdout.on('data', (c: string) => { stdout += c; });
+          child.stderr.on('data', (c: string) => { stderr += c; });
+          const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, 60_000);
+          child.on('error', (err) => { clearTimeout(timer); reject(err); });
+          child.on('close', (code) => { clearTimeout(timer); resolve({ status: timedOut ? null : code, stdout, stderr }); });
+        });
         return { ok: res.status === 0, exitCode: res.status, stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
       },
     };
@@ -343,7 +353,7 @@ describe('P15 deliveryChunked: 12 MiB chunked download, remote inventory & SHA-2
     expect(stagedWeight.relPath).toBe('big_final.safetensors');
     expect(stagedWeight.bytes).toBe(bigBytes);
     expect(stagedWeight.sha256).toBe(sha256Buf(bigWeight));
-    expect(validateSafetensorsFile(stagedWeight.stagingPath).ok).toBe(true);
+    expect((await validateSafetensorsFile(stagedWeight.stagingPath)).ok).toBe(true);
     expect(res.primaryWeight).toEqual({ file: 'big_final.safetensors', bytes: bigBytes, sha256: sha256Buf(bigWeight) });
     expect(res.files.map((f) => f.relPath).sort()).toEqual(['big_final.safetensors', 'samples/best.png', 'train.log']);
     fs.rmSync(res.stagingDir!, { recursive: true, force: true });
@@ -512,7 +522,7 @@ describe('P15 deliveryChunked: 12 MiB chunked download, remote inventory & SHA-2
     const resumeBuf = makeExactSafetensors(256, 0x62);
     const resumePath = path.join(sandbox, 'resume.safetensors');
     fs.writeFileSync(resumePath, resumeBuf);
-    const resumeFp = computeWeightFingerprint(resumePath)!;
+    const resumeFp = (await computeWeightFingerprint(resumePath))!;
 
     const execSpy = vi.fn(async () => ({ ok: true, exitCode: 0, stdout: '', stderr: '' }));
     const legacyProvider = {

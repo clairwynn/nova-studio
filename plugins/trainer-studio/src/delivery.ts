@@ -65,16 +65,16 @@ function persistAndMaybeEmit(ctx: PluginContext, runId: string, jobName: string,
   if (shouldEmit) ctx.events.emit({ type: 'train.artifact.delivered', runId, jobName: redactManifestText(jobName, readTrainingSecrets(ctx)), loraFiles: [...state.loraFiles], comfyImported: state.comfyImported });
 }
 
-function prepareDelivery(opts: ExecuteDeliveryTransactionOptions) {
+async function prepareDelivery(opts: ExecuteDeliveryTransactionOptions) {
   const { ctx } = opts;
   const run = (typeof ctx.runs.getRun === 'function' ? ctx.runs.getRun(opts.run.id) : null) ?? opts.run;
   const cfg = isRec(run.config) ? run.config : {};
   const jobName = (typeof cfg.jobName === 'string' && cfg.jobName.trim()) ? cfg.jobName.trim() : run.title;
   const safeJobName = sanitizeJobName(jobName, run.id);
   const strictRecovery = opts.strictRecovery !== false;
-  const requirements = opts.frozenRequirements ?? buildDeliveryRequirements({
+  const requirements = opts.frozenRequirements ?? await buildDeliveryRequirements({
     ...opts, run,
-    excludeWeightFingerprints: opts.excludeWeightFingerprints ?? (strictRecovery ? snapshotPreExistingWeights(opts.localOutputDir) : []),
+    excludeWeightFingerprints: opts.excludeWeightFingerprints ?? (strictRecovery ? await snapshotPreExistingWeights(opts.localOutputDir) : []),
   });
   const storageProvider = opts.storageProvider !== undefined ? opts.storageProvider : (ctx.registry?.getStorageProvider?.() ?? null);
   const extTargets = resolveExternalTargets(run, requirements.localOutputDir, safeJobName, opts.archiveTargets);
@@ -97,8 +97,8 @@ function failLocalDelivery(
   return { ok: false, deliveryState: state, downloadedLocal: false, syncedDrive: false, loraFiles: [], comfyImported: false, failureReason: reason, ...(errorCode ? { errorCode } : {}) };
 }
 
-export function recordBlockedDelivery(opts: ExecuteDeliveryTransactionOptions, reason: string): DeliveryTransactionResult {
-  const { run, requiredTargets, requirements } = prepareDelivery(opts);
+export async function recordBlockedDelivery(opts: ExecuteDeliveryTransactionOptions, reason: string): Promise<DeliveryTransactionResult> {
+  const { run, requiredTargets, requirements } = await prepareDelivery(opts);
   const secrets = [...readTrainingSecrets(opts.ctx), ...(opts.secrets ?? [])];
   const safe = safeDeliveryRequirements(requirements, (p) => isSafeArtifactPathForRecord(p, secrets));
   return failLocalDelivery(opts.ctx, run.id, requiredTargets, safe, redactManifestText(reason, secrets), Boolean(safe) && !opts.ctrl.cancelled && !opts.ctrl.abort.signal.aborted);
@@ -106,7 +106,7 @@ export function recordBlockedDelivery(opts: ExecuteDeliveryTransactionOptions, r
 
 export async function executeDeliveryTransaction(opts: ExecuteDeliveryTransactionOptions): Promise<DeliveryTransactionResult> {
   const { ctx, ctrl, provider, session } = opts;
-  const { run, cfg, jobName, safeJobName, strictRecovery, requirements: rawRequirements, storageProvider, extTargets, requiredTargets } = prepareDelivery(opts);
+  const { run, cfg, jobName, safeJobName, strictRecovery, requirements: rawRequirements, storageProvider, extTargets, requiredTargets } = await prepareDelivery(opts);
   const secrets = [...readTrainingSecrets(ctx), ...(opts.secrets ?? [])];
   const redact = (text: string) => redactManifestText(text, secrets);
   const canRecordArtifactPath = (value: string) => isSafeArtifactPathForRecord(value, secrets);
@@ -132,7 +132,7 @@ export async function executeDeliveryTransaction(opts: ExecuteDeliveryTransactio
     try {
       const engine = opts.engine ?? (run.engineId ? ctx.registry?.getTrainingEngine?.(run.engineId) : null);
       const engineRef = opts.engineRef?.trim() || (await engine?.getVersionInfo?.().catch(() => null))?.pinnedRef || (typeof cfg.engineRef === 'string' && cfg.engineRef.trim() ? cfg.engineRef.trim() : 'unknown');
-      verifyAdapterSet(run, staged.files, secrets);
+      await verifyAdapterSet(run, staged.files, secrets);
       if (run.engineId === 'stelaxis.training-engine') {
         const terminal = run.metrics.telemetry;
         const key = terminal?.checkpointPath?.slice(remoteOutputDir.length + 1);
@@ -157,10 +157,11 @@ export async function executeDeliveryTransaction(opts: ExecuteDeliveryTransactio
         artifacts: verifiedFiles, deliveredAt, secrets,
       });
       const stagedManifest = path.join(staged.stagingDir, 'run_manifest.json');
-      fs.writeFileSync(stagedManifest,json,{encoding:'utf8',flush:true});
-      manifestSha256 = computeFileSha256(stagedManifest);
+      const manifestFh = await fs.promises.open(stagedManifest, 'w');
+      try { await manifestFh.writeFile(json, 'utf8'); await manifestFh.sync(); } finally { await manifestFh.close(); }
+      manifestSha256 = await computeFileSha256(stagedManifest);
       if (ctrl.cancelled || ctrl.abort.signal.aborted) throw new Error('交付已取消');
-      commitStagingAtomically(staged.stagingDir, localOutputDir);
+      await commitStagingAtomically(staged.stagingDir, localOutputDir);
       manifestPath = path.join(path.resolve(localOutputDir), 'run_manifest.json');
     } catch (err) { rmSafe(staged.stagingDir); const reason = redact(errMsg(err)); ctx.runs.appendLog(run.id, 'error', `[!] 本地原子交付或清单审计失败：${reason}`); return failLocal(reason, !ctrl.cancelled && !ctrl.abort.signal.aborted); }
   } else if (staged.stagingDir) { rmSafe(staged.stagingDir); }
@@ -172,7 +173,7 @@ export async function executeDeliveryTransaction(opts: ExecuteDeliveryTransactio
     expectedWeights: requireCompleteDelivery ? verifiedFiles.filter(file => classifyArtifactPath(file.file).ok || adapterMetadata(file.file)) : undefined,
   });
   if (ctrl.cancelled || ctrl.abort.signal.aborted) return failLocal('交付已取消', false);
-  const localError = externalTargets.length > 0 ? checkCommittedLocal(localOutputDir, run.id, manifestSha256) : undefined;
+  const localError = externalTargets.length > 0 ? await checkCommittedLocal(localOutputDir, run.id, manifestSha256) : undefined;
   if (localError) {
     completed.splice(completed.indexOf('local'), 1);
     extRes.failed.push({ target: 'local', error: redact(localError) });
@@ -194,9 +195,9 @@ export async function executeDeliveryTransaction(opts: ExecuteDeliveryTransactio
   return { ok: allOk, deliveryState: state, downloadedLocal: !localError, syncedDrive, localOutputPath: localOut, driveOutputPath: driveOut, loraFiles, comfyImported: state.comfyImported, ...(failureReason ? { failureReason } : {}), driveReadbackVerified: extRes.driveReadbackVerified, driveFlushFailed: extRes.driveFlushFailed };
 }
 
-function checkCommittedLocal(localOutputDir: string, runId: string, manifestSha256?: string): string | undefined {
+async function checkCommittedLocal(localOutputDir: string, runId: string, manifestSha256?: string): Promise<string | undefined> {
   if (!manifestSha256) return '缺少原始清单摘要，无法核验本机产物';
-  try { verifyFrozenDelivery(localOutputDir, runId, manifestSha256); }
+  try { await verifyFrozenDelivery(localOutputDir, runId, manifestSha256); }
   catch (error) { return '本机产物与冻结清单不符，请从原副本恢复后重试并保留云卡：' + errMsg(error); }
   return undefined;
 }
@@ -247,7 +248,7 @@ export async function retryDeliveryArchive(opts: RetryDeliveryArchiveOptions): P
     }
     let verifiedFiles: RunManifestArtifactEntry[];
     try {
-      verifiedFiles = verifyFrozenDelivery(localOutputDir, runId, prev.manifestSha256);
+      verifiedFiles = await verifyFrozenDelivery(localOutputDir, runId, prev.manifestSha256);
       if (verifiedFiles.some((file) => !isSafeArtifactPathForRecord(file.file, secrets))) throw new Error('冻结清单包含敏感产物路径');
     }
     catch (err) {
@@ -272,7 +273,7 @@ export async function retryDeliveryArchive(opts: RetryDeliveryArchiveOptions): P
       expectedWeights: requirements.requireCompleteDelivery ? verifiedFiles.filter(f => classifyArtifactPath(f.file).ok || adapterMetadata(f.file)) : undefined,
     });
     for (const target of extRes.completed) completedSet.add(target);
-    const localError = pending.length > 0 ? checkCommittedLocal(localOutputDir, run.id, prev.manifestSha256) : undefined;
+    const localError = pending.length > 0 ? await checkCommittedLocal(localOutputDir, run.id, prev.manifestSha256) : undefined;
     if (localError) {
       completedSet.delete('local');
       extRes.failed.push({ target: 'local', error: redact(localError) });

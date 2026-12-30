@@ -1,4 +1,6 @@
 import React from 'react';
+import { samplerOptions } from '../trainFields.js';
+import { KeyValueEditor } from './KeyValueEditor.js';
 import { FieldGrid, Group } from './Controls.js';
 import type { Form } from './state.js';
 
@@ -7,7 +9,7 @@ export function Saving({form}:{form:Form}){
     <Group title="定时采样">
       <FieldGrid form={form} base="sampling" fields={[
         ['enabled','开启采样','bool'],['intervalUnit','间隔单位',{steps:'步',epochs:'轮'}],
-        ['every','间隔'],['sampler','采样器','optional'],['steps','采样步数'],['guidanceScale','引导强度'],
+        ['every','间隔'],['sampler','采样器',samplerOptions],['steps','采样步数'],['guidanceScale','引导强度'],
         ['width','宽度'],['height','高度'],['seed','采样种子','nullable'],['walkSeed','逐条变更种子','bool'],
         ['useEma','使用 EMA 权重','bool'],['prompts','正向提示词','lines'],['negativePrompt','负向提示词','multiline'],
       ]}/>
@@ -22,8 +24,9 @@ export function Saving({form}:{form:Form}){
     </Group>
     <Group title="导出">
       <FieldGrid form={form} base="saving" fields={[
-        ['embedTagFrequency','嵌入标签频率','bool'],['metadata','Safetensors 元数据','json'],['postExportCommand','导出后执行命令','text'],
+        ['embedTagFrequency','嵌入标签频率','bool'],['postExportCommand','导出后执行命令','text'],
       ]}/>
+      <KeyValueEditor form={form} path="saving.metadata" title="Safetensors 元数据" kind="text"/>
     </Group>
   </>;
 }

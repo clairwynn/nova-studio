@@ -258,7 +258,7 @@ export async function syncOutputsToDrive(opts: DriveSyncOptions): Promise<DriveS
   const secrets = opts.secrets ?? readTrainingSecrets(ctx);
   const ctrlWithFp = ctrl as ActiveRunControl & { resumeInputFingerprint?: WeightFingerprint };
   const resumeFp = opts.resumeInputFingerprint !== undefined
-    ? opts.resumeInputFingerprint : resolveResumeInputFingerprint(run, ctrlWithFp.resumeInputFingerprint);
+    ? opts.resumeInputFingerprint : await resolveResumeInputFingerprint(run, ctrlWithFp.resumeInputFingerprint);
   const script = buildDriveSyncScript({
     remoteOutputDir, driveOutputDir, reusedSession: Boolean(session.reused), resumeInputSha256: resumeFp?.sha256, expectedWeights: opts.expectedWeights,
   });

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ComputeProvider, ComputeSession, PluginContext, RunRecord } from '@stelaxis/plugin-sdk';
 import {
-  classifyArtifactPath, computeFileSha256, isUnchangedResumeInput,
+  classifyArtifactFile, classifyArtifactPath, computeFileSha256, isUnchangedResumeInput,
   normalizeArtifactRelPath, resolveResumeInputFingerprint, type WeightFingerprint,
 } from './artifactPolicy.js';
 import type { ActiveRunControl } from './monitor.js';
@@ -32,16 +32,9 @@ export interface CheckpointSyncQueueOptions {
   localOutputDir: string; resumeInputFingerprint?: WeightFingerprint | null; onVerified?: (record: SyncedCheckpointRecord) => void;
 }
 export interface CheckpointSyncEnqueueInput { step: number; remotePath: string; }
-export type VerifyCheckpointFailureCode =
-  | 'invalid_path' | 'missing' | 'symlink' | 'empty' | 'outside_root'
-  | 'invalid_artifact' | 'unchanged_resume_input' | 'size_mismatch' | 'sha256_mismatch' | 'io_error';
-export interface VerifyCheckpointFileOptions {
-  fileName?: string; expectedSha256?: string; expectedBytes?: number;
-  resumeInputFingerprint?: WeightFingerprint | null; containedInDir?: string;
-}
-export type VerifySyncedCheckpointResult =
-  | { ok: true; sha256: string; bytes: number; fileName: string; realPath: string }
-  | { ok: false; code: VerifyCheckpointFailureCode; reason: string };
+export type VerifyCheckpointFailureCode = 'invalid_path' | 'missing' | 'symlink' | 'empty' | 'outside_root' | 'invalid_artifact' | 'unchanged_resume_input' | 'size_mismatch' | 'sha256_mismatch' | 'io_error';
+export interface VerifyCheckpointFileOptions { fileName?: string; expectedSha256?: string; expectedBytes?: number; resumeInputFingerprint?: WeightFingerprint | null; containedInDir?: string; }
+export type VerifySyncedCheckpointResult = { ok: true; sha256: string; bytes: number; fileName: string; realPath: string } | { ok: false; code: VerifyCheckpointFailureCode; reason: string };
 export interface CheckpointSyncQueue {
   enqueue(item: CheckpointSyncEnqueueInput): void;
   drain(timeoutMs?: number, options?: { cancelOnTimeout?: boolean }): Promise<CheckpointSyncDrainResult>;
@@ -58,7 +51,7 @@ const isInsideDir = (rootReal: string, targetReal: string): boolean => { const r
 const isDirectChild = (parent: string, child: string): boolean => normCmp(path.dirname(child)) === normCmp(parent);
 const safeLstat = (p: string): fs.Stats | null => { try { return fs.lstatSync(p); } catch { return null; } };
 const vFail = (code: VerifyCheckpointFailureCode, reason: string): VerifySyncedCheckpointResult => ({ ok: false, code, reason });
-const isSafeCkptName = (n: string): boolean =>
+export const isSafeCkptName = (n: string): boolean =>
   Boolean(n) && n.length <= 180 && n !== '.' && n !== '..' && !n.startsWith('.') && n === n.trim() && !n.endsWith('.')
   && !UNSAFE_NAME_RE.test(n) && !WIN_RESERVED_RE.test(n) && path.posix.basename(n) === n && path.win32.basename(n) === n;
 
@@ -72,9 +65,10 @@ function isSyncedCheckpointRecord(raw: unknown): raw is SyncedCheckpointRecord {
     && typeof r.bytes === 'number' && Number.isSafeInteger(r.bytes) && r.bytes > 0 && typeof r.syncedAt === 'number' && Number.isFinite(r.syncedAt);
 }
 
+const safeLstatAsync = async (p: string): Promise<fs.Stats | null> => { try { return await fs.promises.lstat(p); } catch { return null; } };
 const isLocalFileIntact = (rec: SyncedCheckpointRecord): boolean => { const st = safeLstat(rec.localPath); return Boolean(st && !st.isSymbolicLink() && st.isFile() && st.size === rec.bytes); };
 
-export function verifySyncedCheckpointFile(filePathOrRecord: string | SyncedCheckpointRecord, opts?: VerifyCheckpointFileOptions): VerifySyncedCheckpointResult {
+export async function verifySyncedCheckpointFile(filePathOrRecord: string | SyncedCheckpointRecord, opts?: VerifyCheckpointFileOptions): Promise<VerifySyncedCheckpointResult> {
   const fromRec = typeof filePathOrRecord !== 'string';
   if (fromRec && !isSyncedCheckpointRecord(filePathOrRecord)) return vFail('invalid_artifact', '检查点记录非法或未标记 verified=true');
   const filePath = fromRec ? filePathOrRecord.localPath : filePathOrRecord;
@@ -84,20 +78,20 @@ export function verifySyncedCheckpointFile(filePathOrRecord: string | SyncedChec
   const expectedSha256 = opts?.expectedSha256 ?? (fromRec ? filePathOrRecord.sha256 : undefined);
   const expectedBytes = opts?.expectedBytes ?? (fromRec ? filePathOrRecord.bytes : undefined);
   try {
-    const lst = safeLstat(filePath);
+    const lst = await safeLstatAsync(filePath);
     if (!lst) return vFail('missing', `检查点文件不存在：${filePath}`);
     if (lst.isSymbolicLink()) return vFail('symlink', '拒绝符号链接作为检查点文件');
     if (!lst.isFile()) return vFail('invalid_path', '检查点目标不是普通文件');
     if (lst.size <= 0) return vFail('empty', '检查点文件为空（0 字节）');
-    const realPath = fs.realpathSync(filePath);
+    const realPath = await fs.promises.realpath(filePath);
     if (opts?.containedInDir) {
-      const rl = safeLstat(opts.containedInDir);
-      if (!rl || rl.isSymbolicLink() || !rl.isDirectory() || !isInsideDir(fs.realpathSync(opts.containedInDir), realPath)) return vFail('outside_root', '检查点真实路径越出允许目录或目录非法');
+      const rl = await safeLstatAsync(opts.containedInDir);
+      if (!rl || rl.isSymbolicLink() || !rl.isDirectory() || !isInsideDir(await fs.promises.realpath(opts.containedInDir), realPath)) return vFail('outside_root', '检查点真实路径越出允许目录或目录非法');
     }
     if (expectedBytes !== undefined && (!Number.isSafeInteger(expectedBytes) || expectedBytes <= 0 || lst.size !== expectedBytes)) return vFail('size_mismatch', `检查点字节数不匹配（期望 ${String(expectedBytes)}，实际 ${lst.size}）`);
-    const cls = classifyArtifactPath(logicalName, { fullPath: filePath });
+    const cls = await classifyArtifactFile(logicalName, { fullPath: filePath });
     if (!cls.ok) return vFail('invalid_artifact', cls.reason ?? `检查点非合法模型权重（${cls.kind}）`);
-    const sha256 = computeFileSha256(filePath).toLowerCase();
+    const sha256 = (await computeFileSha256(filePath)).toLowerCase();
     if (isUnchangedResumeInput({ size: lst.size, sha256 }, opts?.resumeInputFingerprint)) return vFail('unchanged_resume_input', '检测到未变更的续训输入文件，跳过检查点落盘');
     if (expectedSha256 !== undefined) {
       const exp = expectedSha256.trim().toLowerCase();
@@ -172,8 +166,9 @@ function precheckRemotePath(remotePath: string, remoteOutputDir?: string): { ok:
 export function createCheckpointSyncQueue(opts: CheckpointSyncQueueOptions): CheckpointSyncQueue {
   const { ctx, run, ctrl, provider, session, localOutputDir } = opts;
   const initRun = (typeof ctx.runs.getRun === 'function' ? ctx.runs.getRun(run.id) : null) ?? run;
-  const resumeFp = opts.resumeInputFingerprint !== undefined
-    ? opts.resumeInputFingerprint : (resolveResumeInputFingerprint(initRun, ctrl.resumeInputFingerprint) ?? resolveResumeInputFingerprint(run, ctrl.resumeInputFingerprint));
+  let resumeFp: WeightFingerprint | null | undefined = opts.resumeInputFingerprint;
+  const getResumeFp = async (): Promise<WeightFingerprint | null> =>
+    (resumeFp ??= (await resolveResumeInputFingerprint(initRun, ctrl.resumeInputFingerprint)) ?? (await resolveResumeInputFingerprint(run, ctrl.resumeInputFingerprint)));
   const secrets = readTrainingSecrets(ctx);
   const safePath = (p: string) => isSafeArtifactPathForRecord(p, secrets);
   const initRaw = ((initRun.metrics ?? {}) as Record<string, unknown>).lastSyncedCheckpoint;
@@ -213,28 +208,29 @@ export function createCheckpointSyncQueue(opts: CheckpointSyncQueueOptions): Che
       if (isAborted()) return;
       if (probe.status === 'missing') { fail(`[ckpt-sync] 远端检查点不可用（${fileName}）：${probe.reason}`); return; }
       const meta = probe.status === 'ok' ? probe : null;
-      if (meta?.sha256 && resumeFp && isUnchangedResumeInput({ size: meta.size, sha256: meta.sha256 }, resumeFp)) { fail(`[ckpt-sync] 跳过未变更续训输入检查点：${fileName}`); return; }
+      const curResumeFp = await getResumeFp();
+      if (meta?.sha256 && curResumeFp && isUnchangedResumeInput({ size: meta.size, sha256: meta.sha256 }, curResumeFp)) { fail(`[ckpt-sync] 跳过未变更续训输入检查点：${fileName}`); return; }
       if (meta?.sha256 && isDup(prev, meta.sha256, step)) { dedupedCount += 1; return; }
       if (typeof provider.downloadFile !== 'function') { fail('[ckpt-sync] 当前算力提供器不支持单文件下载'); return; }
       const dirs = ensureSyncDirs(localOutputDir);
       if (!dirs) { fail(`[ckpt-sync] 本机检查点暂存或目标目录校验失败：${localOutputDir}`); return; }
       const localPath = path.resolve(dirs.checkpointsDir, fileName);
-      const tgt = safeLstat(localPath);
+      const tgt = await safeLstatAsync(localPath);
       if (!safePath(localPath) || !isDirectChild(dirs.checkpointsDir, localPath) || (tgt && (tgt.isSymbolicLink() || tgt.isDirectory()))) { fail(`[ckpt-sync] 检查点目标路径非法或越界：${localPath}`); return; }
       const safeStem = fileName.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 64) || 'ckpt';
       partPath = path.resolve(dirs.stageDir, `${safeStem}-${crypto.randomBytes(6).toString('hex')}.part`);
       await provider.downloadFile(session, remotePath, partPath, { signal: linked.signal });
       if (isAborted()) { if (!cancelled && !ctrl.pluginDisposing) fail(`[ckpt-sync] 检查点同步中止（${fileName}）`); return; }
 
-      const ver = verifySyncedCheckpointFile(partPath, { fileName, expectedSha256: meta?.sha256, expectedBytes: meta?.size, resumeInputFingerprint: resumeFp, containedInDir: dirs.stageDir });
+      const ver = await verifySyncedCheckpointFile(partPath, { fileName, expectedSha256: meta?.sha256, expectedBytes: meta?.size, resumeInputFingerprint: curResumeFp, containedInDir: dirs.stageDir });
       if (!ver.ok) { fail(`[ckpt-sync] 检查点校验未通过（${fileName}，${ver.code}）：${ver.reason}`); return; }
       if (isAborted()) return;
       if (isDup(prev, ver.sha256, step)) { dedupedCount += 1; return; }
       if (lastSynced && step < lastSynced.step) { skippedStaleCount += 1; return; }
-      const preTgt = safeLstat(localPath);
+      const preTgt = await safeLstatAsync(localPath);
       if (preTgt && (preTgt.isSymbolicLink() || preTgt.isDirectory())) { fail(`[ckpt-sync] 落盘前检测到非法目标：${localPath}`); return; }
 
-      fs.renameSync(partPath, localPath); partPath = '';
+      await fs.promises.rename(partPath, localPath); partPath = '';
       const record: SyncedCheckpointRecord = { runId: run.id, step, remotePath, localPath, fileName, sha256: ver.sha256, bytes: ver.bytes, syncedAt: Date.now(), verified: true, ...(meta?.signature ? { remoteSignature: meta.signature } : {}) };
       syncedByPath.set(remotePath, record); lastSynced = record; syncedCount += 1;
       const patch: SyncMetricsPatch = { lastSyncedCheckpoint: { ...record }, latestCheckpointPath: record.localPath, latestCheckpoint: record.fileName };

@@ -15,8 +15,11 @@ from ..telemetry import LINE_LIMIT, Telemetry, parse_command
 from ..training_options import number, positive_int
 
 ORDER = ("patch_params", "sample_now", "save_now", "pause", "graceful_stop")
-PATCH_RATES = {"lr", "unetLr", "textEncoderLr"}
-SAMPLE_FIELDS = {"prompt", "steps", "guidanceScale", "width", "height"}
+PATCH_RATES = {"lr", "unetLr", "textEncoderLr", "textEncoder2Lr", "loraPlusLrRatio", "weightDecay", "maxGradNorm"}
+SAMPLE_REQUIRED = {"prompt", "steps", "guidanceScale", "width", "height"}
+SAMPLE_OPTIONAL = {"negativePrompt", "seed", "sampler"}
+SAMPLE_FIELDS = SAMPLE_REQUIRED | SAMPLE_OPTIONAL
+SAMPLE_SAMPLERS = ("euler", "flowmatch", "flowmatch_euler")
 REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 
 
@@ -53,7 +56,7 @@ def _validate(kind: str, values: dict) -> None:
         if not values or values.keys() - PATCH_RATES - {"saveEverySteps", "samplePrompts"}:
             raise ValueError("invalid online patch")
         for field in values.keys() & PATCH_RATES:
-            number(values[field], field)
+            number(values[field], field, zero=field in ("weightDecay", "maxGradNorm"))
         if "saveEverySteps" in values:
             positive_int(values["saveEverySteps"], "saveEverySteps", 0)
         if "samplePrompts" in values:
@@ -62,13 +65,24 @@ def _validate(kind: str, values: dict) -> None:
                     or any(not isinstance(t, str) or "\0" in t or len(t) > 4096 for t in texts)):
                 raise ValueError("invalid sample prompts")
     elif kind == "sample_now":
-        if values.keys() != SAMPLE_FIELDS:
+        if not SAMPLE_REQUIRED.issubset(values.keys()) or values.keys() - SAMPLE_FIELDS:
             raise ValueError("unexpected sample options")
         if not isinstance(values["prompt"], str) or "\0" in values["prompt"] or len(values["prompt"]) > 4096:
             raise ValueError("invalid sample prompt")
+        if "negativePrompt" in values:
+            neg = values["negativePrompt"]
+            if not isinstance(neg, str) or "\0" in neg or len(neg) > 4096:
+                raise ValueError("invalid sample negativePrompt")
+        if "seed" in values and values["seed"] is not None:
+            if positive_int(values["seed"], "seed", 0) > 2147483647:
+                raise ValueError("invalid sample seed")
+        if "sampler" in values:
+            if not isinstance(values["sampler"], str) or values["sampler"] not in SAMPLE_SAMPLERS:
+                raise ValueError("invalid sample sampler")
         for key in ("width", "height"):
-            if positive_int(values.get(key, 1024), key, 64) > 16384:
-                raise ValueError("sample resolution too large")
+            size = positive_int(values[key], key, 64)
+            if size > 8192 or size % 16:
+                raise ValueError("sample dimensions must be a multiple of 16 between 64 and 8192")
         if positive_int(values.get("steps", 20), "steps") > 1000:
             raise ValueError("too many sample steps")
         number(values.get("guidanceScale", 4), "guidanceScale", zero=True)
@@ -81,6 +95,9 @@ def apply_patch(cfg: dict, patch: dict, scheduler) -> None:
     options = cfg["optimizer"].copy()
     options.update({key: patch[key] for key in patch.keys() & PATCH_RATES})
     scheduler.rebaseline_lrs(options)
+    if "weightDecay" in patch:
+        for group in scheduler.optimizer.param_groups:
+            group["weight_decay"] = patch["weightDecay"]
     cfg["optimizer"] = options
     if "saveEverySteps" in patch:
         cfg["saving"]["saveEverySteps"] = patch["saveEverySteps"]
@@ -133,9 +150,12 @@ class Inbox:
         os.replace(path, self.done / (digest + ".json"))
         self.telemetry.emit(requestId=request_id, controlAck={"requestId": request_id, "status": status})
 
-    def _reject(self, path: Path, kind: str, step: int) -> None:
+    def _reject(self, path: Path, kind: str, step: int, rid=None) -> None:
         os.replace(path, self.done / ("rejected-" + uuid.uuid4().hex + ".json"))
-        self.telemetry.emit(step=step, controlAck={"kind": kind, "status": "rejected"})
+        ack = {"kind": kind, "status": "rejected"}
+        if isinstance(rid, str) and REQUEST_ID.fullmatch(rid):
+            ack["requestId"] = rid
+        self.telemetry.emit(step=step, controlAck=ack)
 
     def claim(self, step: int) -> list[Command]:
         commands = []
@@ -151,6 +171,7 @@ class Inbox:
                 continue
             if pending.is_symlink() or not pending.is_file():
                 raise ValueError("control command must be a regular file")
+            rid = None
             try:
                 with pending.open("rb") as file:
                     data = parse_command(file.read(LINE_LIMIT + 1))
@@ -161,7 +182,7 @@ class Inbox:
                     raise ValueError("command type and filename disagree")
                 _validate(kind, data)
             except (ValueError, TypeError, RecursionError, OverflowError):
-                self._reject(pending, kind, step)
+                self._reject(pending, kind, step, rid)
                 continue
             command = Command(kind, rid, data, pending)
             digest = identity(rid)

@@ -33,7 +33,7 @@ const pathsOverlap = (a: string, b: string): boolean => {
 };
 async function withStageDir<T>(parentDir: string, fn: (stageDir: string) => Promise<T>): Promise<T> {
   const stageDir = path.join(parentDir, `${STAGE_PREFIX}${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
-  try { fs.mkdirSync(stageDir); return await fn(stageDir); } finally { rmSafe(stageDir); }
+  try { await fs.promises.mkdir(stageDir); return await fn(stageDir); } finally { await rmSafe(stageDir); }
 }
 
 function validateAbsDirPath(raw: string, label: string): string {
@@ -78,23 +78,24 @@ export function sanitizeCloudSubdir(subdir: string): string {
 
 async function scanSourceArtifacts(rawSrcDir: string): Promise<ScannedSource> {
   const srcAbs = validateAbsDirPath(rawSrcDir, '源产物目录');
-  const rootStat = lstatOrNull(srcAbs);
+  const rootStat = await lstatOrNull(srcAbs);
   if (!rootStat) throw new Error(`源产物目录不存在：${srcAbs}`);
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) throw new Error('源产物路径必须为常规目录（禁止符号链接）');
-  const srcReal = fs.realpathSync(srcAbs), files: ScannedFile[] = [];
+  const srcReal = await fs.promises.realpath(srcAbs), files: ScannedFile[] = [];
   let weightCount = 0, totalBytes = 0;
 
   const walk = async (curDir: string, prefix: string, depth: number): Promise<void> => {
     if (depth > MAX_SCAN_DEPTH) throw new Error('源产物目录层级过深，已拒绝归档');
-    for (const ent of fs.readdirSync(curDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const entries = (await fs.promises.readdir(curDir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
       if (!ent.name || ent.name === '.' || ent.name === '..' || /[\\/\x00]/.test(ent.name)) throw new Error(`源产物包含非法文件名：${ent.name}`);
       if (ent.name === ARCHIVE_MANIFEST_FILENAME || ent.name.startsWith(STAGE_PREFIX)) throw new Error(`源产物包含保留归档文件名：${ent.name}`);
-      const abs = path.join(curDir, ent.name), rel = prefix ? `${prefix}/${ent.name}` : ent.name, st = fs.lstatSync(abs);
-      if (st.isSymbolicLink() || !isPathWithin(srcReal, fs.realpathSync(abs))) throw new Error(`源产物包含符号链接或路径越界（${rel}），已拒绝归档`);
+      const abs = path.join(curDir, ent.name), rel = prefix ? `${prefix}/${ent.name}` : ent.name, st = await fs.promises.lstat(abs);
+      if (st.isSymbolicLink() || !isPathWithin(srcReal, await fs.promises.realpath(abs))) throw new Error(`源产物包含符号链接或路径越界（${rel}），已拒绝归档`);
       if (st.isDirectory()) { await walk(abs, rel, depth + 1); continue; }
       if (!st.isFile()) throw new Error(`源产物包含非常规文件系统对象（${rel}），已拒绝归档`);
       if (matchWeightExt(ent.name) && st.size <= 0) throw new Error(`源产物包含 0 字节模型权重文件（${rel}），拒绝发布空产物`);
-      const sha256 = await sha256File(abs), st2 = fs.lstatSync(abs);
+      const sha256 = await sha256File(abs), st2 = await fs.promises.lstat(abs);
       if (st2.isSymbolicLink() || !st2.isFile() || st2.size !== st.size) throw new Error(`源产物校验期间发生变化（${rel}），已中止归档`);
       if (isCountedWeightName(ent.name)) weightCount += 1;
       totalBytes += st.size;
@@ -108,39 +109,39 @@ async function scanSourceArtifacts(rawSrcDir: string): Promise<ScannedSource> {
   return { srcAbs, srcReal, files, weightCount, totalBytes };
 }
 
-function resolveSafeParentDir(baseDir: string, subSegments: readonly string[], createBase: boolean, createMissing: boolean): string | null {
-  const baseStat = lstatOrNull(baseDir);
+async function resolveSafeParentDir(baseDir: string, subSegments: readonly string[], createBase: boolean, createMissing: boolean): Promise<string | null> {
+  const baseStat = await lstatOrNull(baseDir);
   if (baseStat) {
     if (baseStat.isSymbolicLink()) throw new TargetArchiveError('invalid_target', '目标根目录不能为符号链接');
     if (!baseStat.isDirectory()) throw new TargetArchiveError('io_error', '目标根路径已存在非目录文件，已保留原文件');
   } else {
     if (!createBase) throw new TargetArchiveError('unconfigured', '云盘归档根目录不存在或未挂载（绝不自动挂载）');
     for (let cur = path.dirname(baseDir); cur && cur !== path.dirname(cur); cur = path.dirname(cur)) {
-      const st = lstatOrNull(cur);
+      const st = await lstatOrNull(cur);
       if (st) { if (!st.isDirectory()) throw new TargetArchiveError('io_error', `目标父路径已存在非目录文件：${cur}`); break; }
     }
     if (!createMissing) return null;
-    fs.mkdirSync(baseDir, { recursive: true });
+    await fs.promises.mkdir(baseDir, { recursive: true });
   }
-  const baseReal = fs.realpathSync(baseDir);
+  const baseReal = await fs.promises.realpath(baseDir);
   let dir = baseDir;
   for (const seg of subSegments) {
     dir = path.join(dir, seg);
-    const st = lstatOrNull(dir);
+    const st = await lstatOrNull(dir);
     if (!st) {
       if (!createMissing) return null;
-      fs.mkdirSync(dir);
+      await fs.promises.mkdir(dir);
     } else if (st.isSymbolicLink()) throw new TargetArchiveError('invalid_target', `目标路径段为符号链接：${seg}`);
     else if (!st.isDirectory()) throw new TargetArchiveError('io_error', `目标路径段已存在非目录文件：${seg}`);
-    if (!isPathWithin(baseReal, fs.realpathSync(dir))) throw new TargetArchiveError('invalid_target', '目标路径解析越界，已拒绝归档');
+    if (!isPathWithin(baseReal, await fs.promises.realpath(dir))) throw new TargetArchiveError('invalid_target', '目标路径解析越界，已拒绝归档');
   }
   return dir;
 }
 
 async function copyAndVerify(srcPath: string, dstPath: string, bytes: number, sha256: string): Promise<void> {
-  fs.mkdirSync(path.dirname(dstPath), { recursive: true });
-  fs.copyFileSync(srcPath, dstPath);
-  const st = fs.lstatSync(dstPath);
+  await fs.promises.mkdir(path.dirname(dstPath), { recursive: true });
+  await fs.promises.copyFile(srcPath, dstPath, fs.constants.COPYFILE_EXCL);
+  const st = await fs.promises.lstat(dstPath);
   if (st.isSymbolicLink() || !st.isFile() || st.size !== bytes) throw new TargetArchiveError('verify_failed', `暂存文件字节校验失败：${path.basename(dstPath)}`);
   if ((await sha256File(dstPath)) !== sha256) throw new TargetArchiveError('verify_failed', `暂存文件 SHA-256 校验失败：${path.basename(dstPath)}`);
 }
@@ -148,11 +149,11 @@ async function copyAndVerify(srcPath: string, dstPath: string, bytes: number, sh
 async function inspectPlannedTarget(
   plan: PlannedTarget, normalizedRunId: string, rawJobName: string, safeJobName: string, src: ScannedSource,
 ): Promise<'needs_write' | 'idempotent'> {
-  const parentDir = resolveSafeParentDir(plan.baseDir, plan.subSegments, plan.createBase, false);
+  const parentDir = await resolveSafeParentDir(plan.baseDir, plan.subSegments, plan.createBase, false);
   if (!parentDir) return 'needs_write';
-  const parentReal = fs.realpathSync(parentDir), finalDir = path.join(parentDir, safeJobName);
+  const parentReal = await fs.promises.realpath(parentDir), finalDir = path.join(parentDir, safeJobName);
   if (!isPathWithin(parentReal, path.join(parentReal, safeJobName))) throw new TargetArchiveError('invalid_target', '隔离任务目录路径越界');
-  if (!lstatOrNull(finalDir)) return 'needs_write';
+  if (!(await lstatOrNull(finalDir))) return 'needs_write';
   await verifyExistingArchiveDir({
     finalDir, parentReal, expectedRunId: normalizedRunId, expectedJobName: rawJobName,
     expectedSafeJobName: safeJobName, expectedTarget: plan.target, src,
@@ -163,10 +164,10 @@ async function inspectPlannedTarget(
 async function writeNewTarget(
   plan: PlannedTarget, normalizedRunId: string, rawJobName: string, safeJobName: string, src: ScannedSource,
 ): Promise<{ idempotent: boolean; finalDir: string }> {
-  const parentDir = resolveSafeParentDir(plan.baseDir, plan.subSegments, plan.createBase, true)!;
-  const parentReal = fs.realpathSync(parentDir), finalDir = path.join(parentDir, safeJobName);
+  const parentDir = (await resolveSafeParentDir(plan.baseDir, plan.subSegments, plan.createBase, true))!;
+  const parentReal = await fs.promises.realpath(parentDir), finalDir = path.join(parentDir, safeJobName);
   if (!isPathWithin(parentReal, path.join(parentReal, safeJobName))) throw new TargetArchiveError('invalid_target', '隔离任务目录路径越界');
-  if (lstatOrNull(finalDir)) {
+  if (await lstatOrNull(finalDir)) {
     await verifyExistingArchiveDir({
       finalDir, parentReal, expectedRunId: normalizedRunId, expectedJobName: rawJobName,
       expectedSafeJobName: safeJobName, expectedTarget: plan.target, src,
@@ -181,10 +182,10 @@ async function writeNewTarget(
   const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
   return withStageDir(parentDir, async (stageDir) => {
     for (const f of src.files) await copyAndVerify(f.absPath, path.join(stageDir, ...f.relPath.split('/')), f.bytes, f.sha256);
-    fs.writeFileSync(path.join(stageDir, ARCHIVE_MANIFEST_FILENAME), manifestJson, 'utf8');
-    if (lstatOrNull(finalDir)) throw new TargetArchiveError('conflict_preserved', '目标目录并发冲突，已保留原目录');
-    try { fs.renameSync(stageDir, finalDir); } catch (err) {
-      if (lstatOrNull(finalDir)) throw new TargetArchiveError('conflict_preserved', '目标目录并发冲突，已保留原目录');
+    await fs.promises.writeFile(path.join(stageDir, ARCHIVE_MANIFEST_FILENAME), manifestJson, 'utf8');
+    if (await lstatOrNull(finalDir)) throw new TargetArchiveError('conflict_preserved', '目标目录并发冲突，已保留原目录');
+    try { await fs.promises.rename(stageDir, finalDir); } catch (err) {
+      if (await lstatOrNull(finalDir)) throw new TargetArchiveError('conflict_preserved', '目标目录并发冲突，已保留原目录');
       throw err;
     }
     return { idempotent: false, finalDir };

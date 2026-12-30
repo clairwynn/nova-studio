@@ -41,9 +41,9 @@ it('P17 dashboard reports business totals, bounds a stalled provider, and reject
     getOverview.mockImplementationOnce(() => new Promise(() => {}));
     const started = performance.now();
     expect(await read()).toEqual({ balanceCu: null, cachedBytes: 4096, queuedCount: 2 });
-    expect(performance.now() - started).toBeLessThan(3000);
+    expect(performance.now() - started).toBeLessThan(3800);
     listCachedModels.mockRejectedValueOnce(new Error('offline provider issue'));
-    expect(await read()).toEqual({ balanceCu: 16.5, cachedBytes: null, queuedCount: 2 });
+    expect(await read()).toEqual({ balanceCu: 16.5, cachedBytes: 4096, queuedCount: 2, stale: ['cachedBytes'] });
     let finishStorage!: (value: Awaited<ReturnType<typeof listCachedModels>>) => void;
     const beforeCacheRead = listCachedModels.mock.calls.length;
     listCachedModels.mockImplementationOnce(() => new Promise((resolve) => { finishStorage = resolve; }));

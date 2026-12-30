@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ModelAssetSource } from '@stelaxis/plugin-sdk';
 import { SourceValidationError, resolveModelAssetSource } from './sources.js';
-import { assertPublicFavoriteSource } from './favoriteIdentity.js';
+import { assertPublicFavoriteSource, modelMetadata } from './favoriteIdentity.js';
 import {
   CreateModelSourceInputSchema,
   ModelSourceEntrySchema,
@@ -151,8 +151,14 @@ export function createModelLibrary(opts: ModelLibraryOptions): ModelLibrary {
     }
     const data = parsed.data;
     let resolvedAsset: ModelAssetSource;
+    let pairedAssets: ModelAssetSource[]|undefined;
     try {
       assertPublicFavoriteSource(data.repoOrUrl);
+      pairedAssets=data.pairedAssets?.map(item=>{
+        if(item.sourceType==='local_path')throw new SourceValidationError('收藏的关联资产需使用远端模型源');
+        assertPublicFavoriteSource(item.repoOrUrl);
+        return resolveModelAssetSource(item).asset;
+      });
       resolvedAsset = resolveModelAssetSource({
         role: data.role,
         sourceType: data.sourceType,
@@ -179,6 +185,7 @@ export function createModelLibrary(opts: ModelLibraryOptions): ModelLibrary {
     const id = data.id ?? pickUniqueId(deriveSlug(data.name, data.repoOrUrl), existingIds);
     const now = Date.now();
     const entry = ModelSourceEntrySchema.parse({
+      ...modelMetadata(data),pairedAssets,
       id,
       name: data.name,
       category: data.category,
@@ -191,6 +198,7 @@ export function createModelLibrary(opts: ModelLibraryOptions): ModelLibrary {
       requiresAuth: resolvedAsset.requiresAuth,
       sha256: resolvedAsset.sha256,
       approxBytes: resolvedAsset.approxBytes,
+      fileCount: data.fileCount,
       tags: Array.from(new Set(data.tags ?? [])),
       note: data.note,
       createdAt: now,

@@ -1,9 +1,11 @@
 import ts from 'typescript';
+import { jsxTag, nameOf, sourceBindings, staticText, unwrap } from './audit-ast-helpers.mjs';
+import { scanBackdropCss, scanToastProvider, scanUiPolicyNode } from './audit-ui-policy.mjs';
+import { scanEmbeddedPython, scanPythonShell } from './audit-python-shell.mjs';
 
 const BUTTONS = new Set(['Button', 'button']);
 const SUBTITLE_CONTAINERS = new Set(['p', 'div', 'span']);
 const INLINE_TEXT_TAGS = new Set(['span', 'strong', 'em', 'small', 'br', 'b']);
-const CLASS_COMPOSERS = new Set(['cn', 'clsx', 'classNames']);
 const COLOR_FIELDS = /^(?:background(?:Color|Image)?|(?:border|outline)(?:Color|Top|Bottom|Left|Right)?|color|fill|stroke|boxShadow|textShadow)$/;
 const HEX = /#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{4}|[0-9a-f]{3})(?![\da-f])/i;
 const EXPLAINED_LABEL = /[（(][^）)]*(?:选填|必填|默认|留空|为空|示例|例如|禁用|不用|不含|含义|启用)[^）)]*[）)]/u;
@@ -13,79 +15,6 @@ const API_PATH = /(?:^|https?:\/\/[^/]+)\/api(?:\/|$)/u;
 const space = (value) => value.replace(/&nbsp;|&#160;/gi, ' ').replace(/&amp;/gi, '&').replace(/\s+/gu, ' ').trim();
 const unique = (items) => Array.from(new Set(items));
 const longest = (items, limit) => items.find((item) => Array.from(item).length > limit);
-const joinText = (left, right) => unique(left.flatMap((prefix) => right.map((suffix) => prefix + suffix)));
-const EMPTY = [''];
-
-function nameOf(node) {
-  if (ts.isIdentifier(node) || ts.isStringLiteralLike(node)) return node.text;
-  if (ts.isPropertyAccessExpression(node)) return node.name.text;
-  if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) return node.argumentExpression.text;
-  return '';
-}
-
-const jsxTag = (node) => node.tagName?.getText() ?? '';
-
-function sourceBindings(source) {
-  const bindings = new Map();
-  const remember = (name, expression) => {
-    if (name) bindings.set(name, bindings.has(name) ? undefined : expression);
-  };
-  function walk(node) {
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer
-        && (node.parent.flags & ts.NodeFlags.Const)) {
-      remember(node.name.text, node.initializer);
-    }
-    if (ts.isFunctionDeclaration(node) && node.body) remember(node.name?.text, node);
-    ts.forEachChild(node, walk);
-  }
-  walk(source);
-  return bindings;
-}
-
-function unwrap(node) {
-  while (node && (ts.isParenthesizedExpression(node) || ts.isAsExpression(node)
-    || ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node))) node = node.expression;
-  return node;
-}
-
-function staticText(node, bindings, seen = new Set()) {
-  if (!node) return EMPTY;
-  node = unwrap(node);
-  if (seen.has(node)) return EMPTY;
-  const follow = (part) => staticText(part, bindings, new Set([...seen, node]));
-
-  if (ts.isJsxText(node) || ts.isStringLiteralLike(node)) return [node.text];
-  if (ts.isNumericLiteral(node)) return [node.text];
-  if (ts.isJsxExpression(node)) return follow(node.expression);
-  if (ts.isIdentifier(node)) return follow(bindings.get(node.text));
-  if (ts.isConditionalExpression(node)) return unique([...follow(node.whenTrue), ...follow(node.whenFalse)]);
-  if (ts.isArrayLiteralExpression(node)) return node.elements.reduce(
-    (values, child) => joinText(joinText(values, [' ']), follow(child)), EMPTY,
-  );
-  if (ts.isCallExpression(node) && CLASS_COMPOSERS.has(nameOf(node.expression))) {
-    return node.arguments.reduce((values, child) => joinText(joinText(values, [' ']), follow(child)), EMPTY);
-  }
-  if (ts.isBinaryExpression(node)) {
-    const operator = node.operatorToken.kind;
-    if (operator === ts.SyntaxKind.PlusToken) return joinText(follow(node.left), follow(node.right));
-    if (operator === ts.SyntaxKind.AmpersandAmpersandToken) return unique(['', ...follow(node.right)]);
-    if (operator === ts.SyntaxKind.BarBarToken || operator === ts.SyntaxKind.QuestionQuestionToken) {
-      return unique([...follow(node.left), ...follow(node.right)]);
-    }
-    return EMPTY;
-  }
-  if (ts.isTemplateExpression(node)) {
-    return node.templateSpans.reduce(
-      (values, span) => joinText(joinText(values, follow(span.expression)), [span.literal.text]),
-      [node.head.text],
-    );
-  }
-  if (ts.isJsxElement(node) || ts.isJsxFragment(node)) {
-    if (ts.isJsxElement(node) && /^(svg|InfoTooltip|i|kbd)$/.test(jsxTag(node.openingElement))) return EMPTY;
-    return node.children.reduce((values, child) => joinText(values, follow(child)), EMPTY);
-  }
-  return EMPTY;
-}
 
 function attributes(node, name) {
   return node.attributes.properties.filter((entry) => ts.isJsxAttribute(entry) && entry.name.getText() === name);
@@ -173,11 +102,17 @@ export function scanUiSource(file, text) {
     offset += line.length + 1;
   }
 
+  const addAt = (rule, position, detail) => {
+    const index = locations.findLastIndex((line) => line <= position);
+    record(rule, index + 1, position - locations[index] + 1, detail);
+  };
   if (file.endsWith('.css')) {
-    scanCss(text, (rule, position, detail) => {
-      const index = locations.findLastIndex((line) => line <= position);
-      record(rule, index + 1, position - locations[index] + 1, detail);
-    });
+    scanCss(text, addAt);
+    scanBackdropCss(text, addAt);
+    return { findings, counts };
+  }
+  if (/\.py$/i.test(file)) {
+    scanPythonShell(text, addAt);
     return { findings, counts };
   }
 
@@ -197,8 +132,11 @@ export function scanUiSource(file, text) {
     if (node.kind === ts.SyntaxKind.AnyKeyword || node.kind === ts.SyntaxKind.JSDocAllType) add('typescript-any', node, 'explicit any');
   };
 
+  scanToastProvider(source, bindings, add);
   function visit(node) {
     anyKeyword(node);
+    scanUiPolicyNode(node, bindings, add);
+    scanEmbeddedPython(source, node, bindings, addAt);
     for (const tag of ts.getJSDocTags(node)) {
       function docWalk(part) {
         anyKeyword(part);

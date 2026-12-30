@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { ArrowRight, SlidersHorizontal, RefreshCw, Sparkles, Images } from 'lucide-react';
 import type {
-  PluginDescriptor, PluginGroup, PluginGroupSummary, RunEventRecord, RunRecord, SidebarNavItem,
+  PluginGroup, RunEventRecord, RunRecord,
 } from '@stelaxis/plugin-sdk';
 import {
   Badge, Button, Card, EmptyState, InspectorDrawer, MetricCard, MetricSparkline, Skeleton, StatusDot, TerminalLog,
@@ -15,15 +15,8 @@ import {
   type CoreCapabilitiesSummary, type MainTrackEntry,
 } from '../lib/hostDiscovery.js';
 
-export interface DashboardPageProps {
-  environment?: React.ReactNode;
-  plugins: PluginDescriptor[];
-  groups?: PluginGroupSummary[];
-  navigation?: SidebarNavItem[];
-  pluginsLoading?: boolean;
-  pluginsError?: string | null;
-  onRetryPlugins?: () => void;
-}
+import type { DashboardPageProps } from './hostPageProps.js';
+export type { DashboardPageProps } from './hostPageProps.js';
 
 type DotTone = 'active' | 'warning' | 'error' | 'idle';
 type BadgeTone = 'success' | 'warning' | 'danger' | 'neutral';
@@ -73,11 +66,8 @@ const stateBox = (err: boolean, retry: () => void) => (
 const useApi = <T,>(queryKey: readonly unknown[], path: string, enabled = true) =>
   useQuery({ queryKey, enabled, queryFn: ({ signal }: { signal?: AbortSignal } = {}) => apiFetch<T>(`/api/core/${path}`, { signal }) });
 
-interface DashboardBusiness {
-  balanceCu?: number | null;
-  cachedBytes?: number | null;
-  queuedCount?: number | null;
-}
+type BusinessMetric = 'balanceCu' | 'cachedBytes' | 'queuedCount';
+type DashboardBusiness = Partial<Record<BusinessMetric, number | null>> & { stale?: readonly BusinessMetric[] };
 
 const metricValue = (value: number | null | undefined) =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
@@ -140,22 +130,26 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   };
   const te = (cap?.trainingEngines ?? []).filter((engine) => !retiredIds.has(engine.id));
   const businessData = hasBusiness ? business.data : undefined;
+  const bLoading = hasBusiness && business.isPending && !business.isError && businessData === undefined;
   const balance = metricValue(businessData?.balanceCu);
   const cache = metricValue(businessData?.cachedBytes);
   const queue = metricValue(businessData?.queuedCount);
+  const stale = (key: BusinessMetric) => businessData?.stale?.includes(key) === true;
   const groupErr = (id: PluginGroup) => resolvedGroups.some((g) => g.id === id && g.plugins.some((p) => p.status === 'error'));
 
   const card = (label: string, st: number, value: string | number, hint: string, ok: unknown, err?: unknown) => (
     <MetricCard key={label} label={label} value={st ? '—' : value} hint={stText(st, hint)} dot={stDot(st, ok, err)} />
   );
-  const pill = (group: PluginGroup, label: string, present: boolean, value: string | null) => {
+  const pill = (group: PluginGroup, label: string, present: boolean, value: string | null, key: BusinessMetric) => {
     const err = groupErr(group);
     if (!cSt && !present && !err) return null;
+    const previous = !cSt && value !== null && stale(key);
     return (
       <button key={group} type="button" onClick={() => navigate(`/plugins?group=${group}`)} style={BOX} className="flex items-center gap-1.5 min-h-7 px-2.5 rounded-full text-xs cursor-pointer">
-        <StatusDot tone={stDot(cSt, value !== null, err)} />
+        <StatusDot tone={previous ? 'warning' : bLoading ? 'idle' : stDot(cSt, value !== null, err)} />
         <span style={SUB}>{label}</span>
-        <span className="font-medium tabular-nums">{stText(cSt, value ?? (err ? '异常' : '未知'))}</span>
+        <span className="font-medium tabular-nums">{stText(cSt, value ?? (bLoading ? '—' : err ? '异常' : '未知'))}</span>
+        {previous && <span style={SUB}>上次记录</span>}
       </button>
     );
   };
@@ -199,10 +193,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               <Card key={track.id} elevated className="p-4 space-y-3 min-w-0">
                 <div className={ROW}>
                   <div className="flex items-center gap-2 min-w-0">
-                    <span
-                      style={{ background: ready ? 'var(--stelaxis-accent-soft)' : 'var(--stelaxis-surface-hover)', color: ready ? 'var(--stelaxis-accent)' : 'var(--stelaxis-text-secondary)' }}
-                      className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0"
-                    >
+                    <span className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0"
+                      style={ready ? { background: 'var(--stelaxis-accent-soft)', color: 'var(--stelaxis-accent)' }
+                        : { background: 'var(--stelaxis-surface-hover)', color: 'var(--stelaxis-text-secondary)' }}>
                       <Icon className="w-4 h-4" />
                     </span>
                     <span className="text-sm font-semibold truncate">{track.title}</span>
@@ -213,12 +206,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                   <p className="text-xs [overflow-wrap:anywhere] min-w-0 flex-1" style={dot === 'error' || (ready && cSt > 1) ? ERR : SUB}>
                     {rawSub || (pSt > 1 ? FAIL : '')}
                   </p>
-                  <Button
-                    variant={ready ? 'primary' : undefined}
-                    size="sm"
-                    disabled={pSt === 1}
-                    onClick={pSt > 1 ? refresh : () => !pSt && navigate(ready ? track.navPath! : track.fallbackPath)}
-                  >
+                  <Button variant={ready ? 'primary' : undefined} size="sm" disabled={pSt === 1}
+                    onClick={pSt > 1 ? refresh : () => !pSt && navigate(ready ? track.navPath! : track.fallbackPath)}>
                     {ready ? (isTrain ? '进入训练' : track.id === 'dataset' ? '打开数据集' : '进入 ComfyUI') : (cta || '查看插件')}{!pSt && <ArrowRight className="w-4 h-4" />}
                   </Button>
                 </div>
@@ -227,15 +216,15 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           })}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {pill('compute', '算力', hasCompute, balance === null ? null : balance + ' CU')}
-          {pill('storage', '缓存', hasStorage, cache === null ? null : formatBytes(cache))}
-          {pill('automation', '队列', hasWorkflow, queue === null ? null : `${queue} 排队`)}
+          {pill('compute', '算力', hasCompute, balance === null ? null : balance + ' CU', 'balanceCu')}
+          {pill('storage', '缓存', hasStorage, cache === null ? null : formatBytes(cache), 'cachedBytes')}
+          {pill('automation', '队列', hasWorkflow, queue === null ? null : `${queue} 排队`, 'queuedCount')}
           <details className="ml-auto open:w-full">
             <summary className="w-fit text-xs cursor-pointer" style={SUB}>运行详情</summary>
             <div className="mt-3 grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
               {card('活跃任务', hSt, globalActive || 0, globalActive ? ((activeRuns[0] && short18(activeRuns[0].title)) || `${globalActive} 运行中`) : '暂无活跃任务', globalActive)}
               {(cSt > 0 || hasCompute || groupErr('compute')) && card(
-                '算力池', cSt, balance === null ? '未知' : `${balance} CU`, groupErr('compute') ? '激活异常' : '可用额度', balance !== null, groupErr('compute'),
+                '算力池', cSt || (bLoading ? 1 : 0), balance === null ? '未知' : `${balance} CU`, groupErr('compute') ? '激活异常' : balance !== null && stale('balanceCu') ? '上次记录' : '可用额度', balance !== null, groupErr('compute'),
               )}
               {(cSt > 0 || te.length > 0) && card('训练引擎', cSt, te.length, te.map((engine) => engine.displayName).join(' · '), te.length)}
               {card('已启用插件', pSt, `${activeCount} / ${plugins.length}`, errorCount ? `${errorCount} 异常` : activeCount ? '已就绪' : '未启用', !errorCount && activeCount, errorCount)}
@@ -255,13 +244,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           const m = run.metrics;
           const summary = runSummary(run);
           return (
-            <button
-              key={run.id}
-              type="button"
-              onClick={() => setInspectRunId(run.id)}
+            <button key={run.id} type="button" onClick={() => setInspectRunId(run.id)}
               style={i ? { borderTop: BD } : undefined}
-              className={`${ROW} w-full text-left px-4 py-3 hover:bg-[var(--stelaxis-surface-hover)] cursor-pointer`}
-            >
+              className={`${ROW} w-full text-left px-4 py-3 hover:bg-[var(--stelaxis-surface-hover)] cursor-pointer`}>
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2 min-w-0">
                   <StatusDot tone={runTones(run.status)[0]} pulse={isActiveRunStatus(run.status)} />

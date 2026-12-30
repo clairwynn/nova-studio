@@ -49,7 +49,7 @@ export function buildGracefulWeightPolicy(run: RunRecord, latestRun: RunRecord, 
   };
 }
 
-export function buildDeliveryRequirements(opts: {
+export async function buildDeliveryRequirements(opts: {
   run: RunRecord;
   ctrl: ActiveRunControl;
   requireCompleteDelivery?: boolean;
@@ -60,7 +60,7 @@ export function buildDeliveryRequirements(opts: {
   gracefulWeightPolicy?: GracefulWeightPolicy;
   resumeInputFingerprint?: WeightFingerprint | null;
   excludeWeightFingerprints?: readonly ExcludedWeightFingerprint[];
-}): DeliveryRequirements {
+}): Promise<DeliveryRequirements> {
   const { run, ctrl } = opts;
   const native = run.engineId === 'stelaxis.training-engine';
   const expectedSamplePaths = Array.from(new Set([
@@ -78,7 +78,7 @@ export function buildDeliveryRequirements(opts: {
     gracefulWeightPolicy: opts.gracefulWeightPolicy ?? buildGracefulWeightPolicy(run, run, ctrl),
     expectedSamplePaths,
     resumeInputFingerprint: opts.resumeInputFingerprint !== undefined
-      ? opts.resumeInputFingerprint : resolveResumeInputFingerprint(run, ctrl.resumeInputFingerprint),
+      ? opts.resumeInputFingerprint : await resolveResumeInputFingerprint(run, ctrl.resumeInputFingerprint),
     excludeWeightFingerprints: opts.excludeWeightFingerprints ?? [],
   };
 }

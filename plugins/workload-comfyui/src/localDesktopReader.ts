@@ -27,6 +27,7 @@ export interface ReadOnlyInstallationInfo {
   basePath?: string;
   version?: string;
   entryCount?: number;
+  entries?: {basePath?:string;version?:string}[];
   error?: string;
 }
 
@@ -108,30 +109,40 @@ function walkReadOnlyFiles(rootDir: string, extensionLower: string): ScannedFile
   return results;
 }
 
+export function parseInstallationsJson(raw: Buffer): ReadOnlyInstallationInfo {
+  const parsed = JSON.parse(decodeStrictUtf8NoBom(raw)) as unknown;
+  const entries: { basePath?: string; version?: string }[] = [];
+  const seen = new WeakSet<object>();
+  function collect(value: unknown, depth = 0) {
+    if (depth > 6 || value == null || typeof value !== 'object' || seen.has(value)) return;
+    seen.add(value);
+    if (Array.isArray(value)) { for (const row of value) collect(row, depth + 1); return; }
+    const rec = value as Record<string, unknown>;
+    if (typeof rec.basePath === 'string' || typeof rec.version === 'string') {
+      entries.push({
+        basePath: typeof rec.basePath === 'string' ? rec.basePath : undefined,
+        version: typeof rec.version === 'string' ? rec.version : undefined,
+      });
+      return;
+    }
+    for (const key of ['installations', 'entries', 'items', 'data']) if (rec[key]) collect(rec[key], depth + 1);
+    for (const item of Object.values(rec)) if (item && typeof item === 'object' && 'basePath' in item) collect(item, depth + 1);
+  }
+  collect(parsed);
+  if (entries.length || Array.isArray(parsed) || (typeof parsed === 'object' && parsed !== null)) {
+    const preferred = entries.find((x) => x.basePath && path.isAbsolute(x.basePath)) ?? entries[0];
+    return { valid: true, entryCount: entries.length, basePath: preferred?.basePath, version: preferred?.version, entries };
+  }
+  return { valid: false, error: 'installations.json 结构无效' };
+}
+
 export function readInstallationsJsonReadOnly(explicitPath: string): ReadOnlyInstallationInfo {
   const trimmed = explicitPath.trim();
   if (!trimmed) return { valid: false, error: '未指定 installations.json 路径' };
   try {
     const lst = fs.lstatSync(trimmed);
     if (lst.isSymbolicLink() || !lst.isFile()) return { valid: false, error: '目标路径不是常规文件（已跳过符号链接）' };
-    const parsed = JSON.parse(decodeStrictUtf8NoBom(fs.readFileSync(trimmed))) as unknown;
-    if (Array.isArray(parsed)) {
-      const first = parsed.find((x): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x));
-      return {
-        valid: true, entryCount: parsed.length,
-        basePath: typeof first?.basePath === 'string' ? first.basePath : undefined,
-        version: typeof first?.version === 'string' ? first.version : undefined,
-      };
-    }
-    if (typeof parsed === 'object' && parsed !== null) {
-      const rec = parsed as Record<string, unknown>;
-      return {
-        valid: true, entryCount: 1,
-        basePath: typeof rec.basePath === 'string' ? rec.basePath : undefined,
-        version: typeof rec.version === 'string' ? rec.version : undefined,
-      };
-    }
-    return { valid: false, error: 'installations.json 结构无效' };
+    return parseInstallationsJson(fs.readFileSync(trimmed));
   } catch (err) {
     return { valid: false, error: err instanceof Error ? err.message : String(err) };
   }

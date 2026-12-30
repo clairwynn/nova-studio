@@ -50,6 +50,7 @@ const RawProgressPayloadSchema = z.object({
   speedBytesPerSec: z.number().finite().nonnegative().optional(),
   stage: z.enum(['checking_cache', 'downloading', 'verifying', 'linking', 'done', 'failed']),
   cacheHit: z.boolean().optional(),
+  transferMode: z.enum(['segments','stream']).optional(),
 });
 
 function failResult(startedAt: number, error: string, downloadedBytes = 0): EnsureAssetsResult {
@@ -113,6 +114,7 @@ function parseSingleProgressLine(rawLine: string): ParsedDownloadProgressEvent |
     speedBytesPerSec: d.speed ?? d.speedBytesPerSec ?? 0,
     stage: d.stage,
     cacheHit: d.cacheHit ?? false,
+    ...(d.transferMode ? { transferMode: d.transferMode } : {}),
   };
 }
 
@@ -150,7 +152,7 @@ export function parseDownloadProgressLines(lines: readonly string[]): ParsedDown
   return out;
 }
 
-export async function executeRemoteDownload(opts: ExecuteRemoteDownloadOptions): Promise<EnsureAssetsResult> {
+export async function executeRemoteDownload(opts: ExecuteRemoteDownloadOptions & {forceRefresh?:boolean}): Promise<EnsureAssetsResult> {
   const startedAt = Date.now();
   const { computeProvider, request } = opts;
   const secrets = [request.hfToken, request.civitaiToken, opts.modelscopeToken];
@@ -175,7 +177,7 @@ export async function executeRemoteDownload(opts: ExecuteRemoteDownloadOptions):
       modelscopeToken: opts.modelscopeToken,
     });
     const rawCacheEnabled = opts.remoteCacheEnabled ?? request.remoteCacheEnabled ?? false;
-    const effectiveCacheEnabled = Boolean(rawCacheEnabled) && request.useRemoteCache !== false;
+    const effectiveCacheEnabled = Boolean(rawCacheEnabled) && (request.useRemoteCache !== false||opts.forceRefresh===true);
     const effectiveCacheWriteBack =
       effectiveCacheEnabled && Boolean(opts.remoteCacheWriteBack ?? request.remoteCacheWriteBack ?? false);
     built = buildRemoteDownloadScript({
@@ -185,7 +187,7 @@ export async function executeRemoteDownload(opts: ExecuteRemoteDownloadOptions):
       concurrency: opts.concurrency, maxMBps:opts.maxMBps,
       remoteCacheEnabled: effectiveCacheEnabled,
       remoteCacheDir: opts.remoteCacheDir ?? request.remoteCacheDir,
-      remoteCacheWriteBack: effectiveCacheWriteBack,
+      remoteCacheWriteBack: effectiveCacheWriteBack,forceRefresh:opts.forceRefresh,
     });
   } catch (err) {
     return failResult(startedAt, sanitizeSecretText(err instanceof Error ? err.message : String(err), secrets));
@@ -248,7 +250,7 @@ export async function executeRemoteDownload(opts: ExecuteRemoteDownloadOptions):
       const progress: CloudDownloadProgress = {
         taskId: built.taskId,
         assetRole: ev.role,
-        sourceLabel: labelByRole.get(ev.role) ?? ev.role,
+        sourceLabel: (labelByRole.get(ev.role) ?? ev.role) + (ev.transferMode === 'stream' ? ' · 单线程流式' : ''),
         downloadedBytes: ev.downloadedBytes,
         totalBytes: ev.totalBytes,
         speedBytesPerSec: ev.speedBytesPerSec,

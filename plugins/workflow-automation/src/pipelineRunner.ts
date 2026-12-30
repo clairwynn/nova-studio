@@ -5,12 +5,12 @@ import {checkedOutput,linkConfig} from './handoff.js';
 import {object} from './queuePolicy.js';
 
 export async function pushFinal(ctx:PluginContext,id:string|undefined,proof:TrainingHandoff){
-  const port=ctx.registry.getComfyWorkload?.();
-  if(!port)throw new Error('请启用 ComfyUI');
-  const list=await port.listActiveInstances();
-  const target=id?list.find(v=>v.instanceId===id):list.length===1?list[0]:null;
-  if(!target)throw new Error('未找到唯一的目标 ComfyUI 实例');
-  const result=await port.hotInstallAsset(target.instanceId,{kind:'lora',localPath:proof.weights.path,
+  const ports=ctx.registry.listComfyWorkloads?.()??[ctx.registry.getComfyWorkload?.()].filter(port=>port!=null);
+  if(!ports.length)throw new Error('请启用 ComfyUI');
+  const entries=(await Promise.all(ports.map(async port=>(await port.listActiveInstances()).map(instance=>({port,instance}))))).flat();
+  const hit=id?entries.find(entry=>entry.instance.instanceId===id):entries.length===1?entries[0]:null;
+  if(!hit)throw new Error('未找到唯一的目标 ComfyUI 实例');
+  const result=await hit.port.hotInstallAsset(hit.instance.instanceId,{kind:'lora',localPath:proof.weights.path,
     expectedSha256:proof.weights.sha256,onConflict:'skip'});
   if(!result.ok)throw new Error(result.conflict?'已保留同名文件，未覆盖':'推送未完成，权重保留在本机');
 }

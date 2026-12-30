@@ -50,6 +50,11 @@ export function cartesian(req:GridSweepRequest){
 }
 export function experiment(req:GridSweepRequest,batchName:string,batchId:string,limit?:number|null):GridPreviewResult{
   const groups=cartesian(req),base=configFor(req.baseJobSpec);
+  const datasets=Array.isArray(base.datasets)?base.datasets.map(object):[];
+  const size=(ds:Record<string,unknown>)=>{
+    const value=Array.isArray(ds.resolution)?Number(ds.resolution[0]):1024;
+    return Number.isFinite(value)&&value>0?value:1024;
+  };
   const quote=req.estimatedCuPerJob??Number(req.baseJobSpec.estimatedCu);
   if(!Number.isFinite(quote)||quote<=0)throw new Error('请先估算基准任务 CU');
   const items:GridExpandedItem[]=groups.map((values,index)=>{
@@ -57,7 +62,9 @@ export function experiment(req:GridSweepRequest,batchName:string,batchId:string,
     for(const [key,value] of Object.entries(values)){
       if(key==='resolution'){
         if(!Array.isArray(cfg.datasets)||!cfg.datasets.length)throw new Error('未选择对比数据集');
-        for(const ds of cfg.datasets)object(ds).resolution=[value];
+        const editable=cfg.datasets.filter((ds): ds is Record<string,unknown> => Boolean(ds)&&typeof ds==='object'&&!Array.isArray(ds)&&(ds as Record<string,unknown>).isReg!==true);
+        if(!editable.length)throw new Error('没有可调整分辨率的训练数据集');
+        for(const ds of editable)ds.resolution=[value];
       }else if(key.includes('.')){
         const [parent,field]=key.split('.') as [string,string];
         cfg[parent]={...object(cfg[parent]),[field]:value};
@@ -71,9 +78,11 @@ export function experiment(req:GridSweepRequest,batchName:string,batchId:string,
     if(cfg.horizonMode==='epochs'&&values.steps!==undefined||cfg.horizonMode!=='epochs'&&values.epochs!==undefined)
       throw new Error('训练长度维度须与基础配置的计数方式一致');
     const ratio=(k:string)=>Number(cfg[k]??1)/Math.max(1,Number(base[k]??1));
-    const baseRes=Number((object(Array.isArray(base.datasets)?base.datasets[0]:null).resolution as number[]|undefined)?.[0]??1024);
-    const scale=Number(values.resolution??baseRes)/baseRes;
-    const cost=quote*scale**2*(cfg.horizonMode==='epochs'?ratio('epochs'):ratio('steps')*ratio('batchSize')*ratio('gradAccum'));
+    const resolution=values.resolution;
+    const basePixels=datasets.reduce((sum,ds)=>sum+size(ds)**2,0);
+    const pixelScale=typeof resolution==='number'&&basePixels>0?
+      datasets.reduce((sum,ds)=>sum+(ds.isReg===true?size(ds):resolution)**2,0)/basePixels:1;
+    const cost=quote*pixelScale*(cfg.horizonMode==='epochs'?ratio('epochs'):ratio('steps')*ratio('batchSize')*ratio('gradAccum'));
     if(!Number.isFinite(cost)||cost<=0)throw new Error('组合 CU 无法估算');
     const estimatedCu=Math.ceil(cost*10000)/10000;
     cfg.jobName=jobName;

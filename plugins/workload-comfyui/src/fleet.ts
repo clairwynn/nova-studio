@@ -8,11 +8,11 @@ import {createComfyRunner,type ComfyRunnerDeps} from './comfyRunner.js';
 import {type ComfyPresetStore} from './comfyPresets.js';
 import {type Lifecycle} from './deployment.js';
 import {syncLaunch} from './syncLaunch.js';
-import {hotInstall} from './hotInstall.js';
-import {launchPlan,type LaunchPlan,installMissing} from './launchPlan.js';
+import {hotInstall,type HotInstallSelection} from './hotInstall.js';
+import {launchPlan,type LaunchPlan,installMissing,sourcesAsync} from './launchPlan.js';
 import {monitor,sameSession,protectedSession,type Monitor} from './monitor.js';
 import {suggestAvailablePort} from './portProbe.js';
-import {readRemote,diskPlan,checkDisk,type Channel} from './remote.js';
+import {readRemote,diskPlan,checkDisk,validatedOutputRoot,type Channel} from './remote.js';
 import {environment} from './environment.js';
 
 type Runner=ReturnType<typeof createComfyRunner>;
@@ -32,7 +32,7 @@ export function scoped(ctx:PluginContext,tag?:string){
 }
 export function reviewId(p:LaunchPlan){
   return createHash('sha256').update(JSON.stringify([p.plan,p.report,p.lockId,p.flags.fillDependencies,p.cacheMode,
-    {...p.req,idempotencyKey:undefined},p.local,p.existing&&sessionIdentity(p.existing)])).digest('hex');
+    {...p.req,idempotencyKey:undefined},p.local,p.selectedModels,p.existing&&sessionIdentity(p.existing)])).digest('hex');
 }
 const sessionIdentity=(s:ComputeSession)=>[s.accountId,s.startedAt,computeSessionKey(s)];
 export function createFleet(ctx:PluginContext,store:ComfyPresetStore,deps:FleetDeps){
@@ -52,21 +52,26 @@ export function createFleet(ctx:PluginContext,store:ComfyPresetStore,deps:FleetD
     slot.io={...io,signal:AbortSignal.any([slot.abort.signal,io.signal])};
     const root=slot.runner.getOutputRoot();
     slot.backup=backups(ctx,runId,slot.io,out||'/content/ComfyUI/output',root);
+    if(!deps.noBackground)void slot.backup.refresh().catch(()=>{
+      ctx.runs.appendLog(runId,'warn','输出回传与备份基线将在下次检查时重试');
+    });
     slot.monitor=monitor(ctx,runId,slot.io,slot.port,slot.backup,{...deps,onLost:()=>dispose(runId)});
     ctx.events.emit({type:'comfyui.instance.changed',runId});
   }
-  function make(tag:string,port:number,plan?:LaunchPlan,frozen?:ReturnType<typeof freezeSelection>){
+  function make(tag:string,port:number,plan?:LaunchPlan,frozen?:Awaited<ReturnType<typeof freezeSelection>>){
     const slot:Slot={runId:'',port,abort:new AbortController(),busy:false,stopping:false,runner:undefined!};
     let output:string|undefined;
     const hooks:Lifecycle={
-      preset:plan?.preset,accountId:plan?.accountId??'',
+      preset:plan?.preset,syncLocalModels:Boolean(plan?.selectedModels.length),transferAssets:plan?.transferAssets,
+      favoriteAsset:plan?.favoriteAsset,accountId:plan?.accountId??'',
       config:{__comfyInstance:tag,__frozen:frozen,__comfyOptions:plan?.flags,__envPlan:plan?.plan,__envLock:plan?.lockId,
         __sources:plan?.report.models.map(m=>m.sourceId).filter(Boolean)??[]},
-      async prepare(id,io,drive){
+      async prepare(id,io,drive,preserve){
         if(!plan)throw new Error('启动计划缺失');
         output=drive;
         if(plan.existing&&!sameSession(plan.existing,io.session))throw new Error('会话在确认后变化');
         const info=await readRemote(io,true);
+        if(info.alive)preserve();
         const disk=diskPlan(plan.assets,plan.plan.nodes.length,info.available,plan.snapshotBytes,info.alive);
         checkDisk(disk);
         const run=ctx.runs.getRun(id);
@@ -76,11 +81,11 @@ export function createFleet(ctx:PluginContext,store:ComfyPresetStore,deps:FleetD
           const snap=await env.realize(io,plan.plan,info.available,plan.lockId,plan.flags.snapshot);
           lock=snap.lock;
         }else{
-          output=undefined;lock=undefined;
+          output=validatedOutputRoot(info.outputRoot);lock=undefined;
           ctx.runs.appendLog(id,'info','复用运行中的 ComfyUI，保留服务与现有队列');
         }
         ctx.runs.updateRun(id,{config:{...run.config,__envLock:lock,__outputRoot:output||'/content/ComfyUI/output'}});
-        if(plan.flags.fillDependencies)await installMissing(ctx,io,plan.report,plan.folders.root);
+        if(plan.flags.fillDependencies)await installMissing(ctx,io,plan.report,plan.folders.root,plan.selectedModels);
         return {reuse:info.alive};
       },
       sync(io,delivery){
@@ -110,8 +115,8 @@ export function createFleet(ctx:PluginContext,store:ComfyPresetStore,deps:FleetD
       if(!port||reserved.has(port))throw new Error('没有空闲本机端口');
       reserved.add(port);
       signal.throwIfAborted();
-      const tag=randomUUID(),slot=make(tag,port,p,freezeSelection(ctx,p,signal,old));
-      const result=await slot.runner.start({...p.req,localPort:port,idempotencyKey:key},signal);
+      const tag=randomUUID(),slot=make(tag,port,p,await freezeSelection(ctx,p,signal,old));
+      const result=await slot.runner.start({...p.req,cloudModelAssets:p.checkedAssets,localPort:port,idempotencyKey:key},signal);
       if(!('run' in result.body)||!result.body.run){
         slot.runner.dispose();
         throw new Error('error'in result.body?String(result.body.error):'无法启动');
@@ -131,51 +136,65 @@ export function createFleet(ctx:PluginContext,store:ComfyPresetStore,deps:FleetD
     try{
       await slot.runner.reattach(run);
       pool.set(run.id,slot);
-      const out=String(run.config.__outputRoot??'');
-      if(out&&!/^\/content\/(?:ComfyUI\/output|drive\/MyDrive\/[\w-]+\/comfyui_output)$/.test(out))throw new Error('无效输出目录');
-      attach(slot,{provider,session:run.session,signal:slot.abort.signal},out);
+      const io={provider,session:run.session,signal:slot.abort.signal};
+      const out=typeof run.config.__outputRoot==='string'&&run.config.__outputRoot
+        ?validatedOutputRoot(run.config.__outputRoot):validatedOutputRoot((await readRemote(io)).outputRoot);
+      attach(slot,io,out);
     }catch(e){slot.runner.dispose();pool.delete(run.id);throw e;}
   }
-  async function confirmLive(slot:Slot,release=false){
+  async function confirmLive(slot:Slot,release=false,ownsBusy=false){
     const io=slot.io;
-    if(!io||slot.stopping||slot.busy||ctx.runs.getRun(slot.runId)?.status!=='running')throw new Error('实例不可用或正忙');
+    if(!io||slot.stopping||slot.busy&&!ownsBusy||ctx.runs.getRun(slot.runId)?.status!=='running')throw new Error('实例不可用或正忙');
     const result=await io.provider.getOverview({bypassCache:true});
     const active=result.sessions.find(s=>s.status==='running'&&sameSession(io.session,s));
     if(release&&(!result.connected||!result.sessionsFresh||!active||protectedSession(active)||protectedSession(io.session)))
       throw new Error('G4 或复用会话保持连接，无法核实身份时也不会释放');
-    if(!active||slot.io!==io||slot.stopping||slot.busy||io.signal.aborted||
+    if(!active||slot.io!==io||slot.stopping||slot.busy&&!ownsBusy||io.signal.aborted||
       ctx.runs.getSessionLockOwner?.(computeSessionKey(active))?.ownerRunId!==slot.runId)throw new Error('会话或占用状态已变化');
     return io;
   }
-  async function install(id:string,req:ComfyInstallRequest){
-    const slot=get(id),io=await confirmLive(slot);
+  async function withBusy<T>(slot:Slot, action:(io:Channel)=>Promise<T>,release=false) {
+    if(slot.busy||slot.stopping)throw new Error('此实例正在处理其他操作');
     slot.busy=true;
-    try{
-      const result=await hotInstall(ctx,io,req);
+    try{return await action(await confirmLive(slot,release,true));}
+    finally{slot.busy=false;}
+  }
+  function install(id:string,req:HotInstallSelection){
+    const slot=get(id);
+    return withBusy(slot,async io=>{
+      if(req.kind==='node')await slot.backup?.refresh();
+      const result=await hotInstall(ctx,io,req,undefined,[],(await sourcesAsync(ctx,deps.installationsJsonPath)).root);
       if(result.ok&&req.kind==='node')await slot.backup?.refresh();
       return result;
-    }finally{slot.busy=false;}
+    });
   }
   async function stop(id:string,action:'disconnect'|'backup'|'discard'|'cancel'){
     if(action==='cancel')return {ok:true,cancelled:true};
     const slot=get(id),release=action!=='disconnect';
-    if(release){
-      await confirmLive(slot,true);
-      if(!slot.backup)throw new Error('无法核实备份状态');
-      if(action==='backup')await slot.backup.backup();
-      await slot.backup.refresh([],true);
-      const state=slot.backup.status();
-      if(action==='backup'&&(state.dirtyWorkflows||state.dirtyNodes))throw new Error('云端又有变化，请再次备份');
-      await confirmLive(slot,true);
+    const stopLocal=async()=>{
+      slot.stopping=true;
+      try{
+        const result=await slot.runner.stop({runId:id,stopSession:release});
+        if(result.status!==200)throw new Error('error'in result.body?String(result.body.error):'停止未完成');
+        dispose(id);
+        return result.body;
+      }finally{slot.stopping=false;}
+    };
+    if(!release){
+      if(slot.stopping||slot.busy)throw new Error('此实例正在处理其他操作');
+      return stopLocal();
     }
-    if(slot.stopping||slot.busy)throw new Error('此实例正在处理其他操作');
-    slot.stopping=true;
-    try{
-      const result=await slot.runner.stop({runId:id,stopSession:release});
-      if(result.status!==200)throw new Error('error'in result.body?String(result.body.error):'停止未完成');
-      dispose(id);
-      return result.body;
-    }finally{slot.stopping=false;}
+    return withBusy(slot,async()=>{
+      if(action==='backup'){
+        if(!slot.backup)throw new Error('无法核实备份状态');
+        await slot.backup.backup();
+        await slot.backup.refresh([],true);
+        const state=slot.backup.status();
+        if(state.dirtyWorkflows||state.dirtyNodes)throw new Error('云端又有变化，请再次备份');
+        await confirmLive(slot,true,true);
+      }
+      return stopLocal();
+    },true);
   }
   function list(){
     return all().filter(r=>pool.has(r.id)||r.status==='failed').slice(0,40).map(r=>{
@@ -196,6 +215,6 @@ export function createFleet(ctx:PluginContext,store:ComfyPresetStore,deps:FleetD
       .map(resourceId=>({resourceType:'model_source',resourceId,refLabel:r.title}));
   }));
   ctx.subscriptions.push({dispose(){for(const id of [...pool.keys()])dispose(id);}});
-  return {launch,list,get,env,install,stop,reattach,confirmLive};
+  return {launch,list,get,env,install,stop,reattach,confirmLive,withBusy};
 }
 export type Fleet=ReturnType<typeof createFleet>;

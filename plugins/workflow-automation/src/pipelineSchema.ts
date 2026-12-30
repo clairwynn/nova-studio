@@ -27,7 +27,11 @@ export function stageConfig(value:unknown,first=false){
   if(!v.mode&&input.mode==='engine'){
     v=input;
     const ds=object(Array.isArray(v.datasets)?v.datasets[0]:null);
-    stage.config={datasetId:ds.id,extraConfig:{stelaxisV3:v}};
+    stage.config={
+      ...input,
+      datasetId:typeof input.datasetId==='string'&&input.datasetId.trim()?input.datasetId:ds.id,
+      extraConfig:{...object(input.extraConfig),stelaxisV3:v},
+    };
   }
   if(v.mode!=='engine'||typeof v.modelPackId!=='string'||!v.modelPackId||
     typeof stage.config.datasetId!=='string'||!stage.config.datasetId.trim())

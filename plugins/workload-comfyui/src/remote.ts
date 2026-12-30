@@ -56,26 +56,67 @@ export const inspectPython=commonPython+String.raw`
 stats={}
 try:stats=local('system_stats')
 except Exception:pass
+def output_root():
+    if not stats:return None
+    roots=set()
+    for proc in Path('/proc').iterdir():
+        if not proc.name.isdigit():continue
+        try:
+            argv=(proc/'cmdline').read_bytes().decode().rstrip(chr(0)).split(chr(0))
+            cwd=(proc/'cwd').resolve()
+            if not any(x.endswith('main.py') and (cwd/x).resolve()==home/'main.py' for x in argv):continue
+            def flag(key,default):
+                for i,arg in enumerate(argv):
+                    if arg.startswith(key+'='):return arg.partition('=')[2]
+                    if arg==key and i+1<len(argv):return argv[i+1]
+                return default
+            if flag('--port','8188')!='8188':continue
+            root=(cwd/flag('--output-directory',str(home/'output'))).resolve()
+            if not root.is_relative_to('/content') or root==Path('/content'):continue
+            if any(not part or part.startswith('.') for part in root.relative_to('/content').parts):continue
+            roots.add(str(root))
+        except (OSError,UnicodeError,ValueError):continue
+    return next(iter(roots)) if len(roots)==1 else None
 devices=stats.get('devices',[]) if isinstance(stats,dict) else []
-result=dict(available=shutil.disk_usage('/content').free,alive=bool(stats),vram=None,nodes=[],files=[])
+result=dict(available=shutil.disk_usage('/content').free,alive=bool(stats),outputRoot=output_root(),vram=None,vramTotal=None,nodes=[],files=[])
 if devices:
     dev=devices[0]
-    if 'vram_total' in dev and 'vram_free' in dev:result['vram']=max(0,int(dev['vram_total'])-int(dev['vram_free']))
+    if 'vram_total' in dev and 'vram_free' in dev:
+        result['vramTotal']=int(dev['vram_total'])
+        result['vram']=max(0,result['vramTotal']-int(dev['vram_free']))
 if args.get('inventory'):
     if stats:
         try:result['nodes']=list(local('object_info'))[:24000]
         except Exception:pass
     base=home/'models'
+    partial_bytes=0
     if base.is_dir() and base.resolve()==base:
-        for folder in ('checkpoints','diffusion_models','controlnet','text_encoders','loras','vae'):
+        for folder in ('checkpoints','diffusion_models','controlnet','text_encoders','loras','vae','clip','unet','embeddings','upscale_models'):
             for directory,dirs,files in os.walk(base/folder):
                 for file in files:
                     f=Path(directory)/file
-                    if regular(f) and f.stat().st_size>0:result['files'].append(f.relative_to(base).as_posix())
+                    if not regular(f):continue
+                    sz=f.stat().st_size
+                    if sz<=0:continue
+                    rel_parts=f.relative_to(base/folder).parts
+                    if file.lower().endswith('.part') or any(p.startswith('.stelaxis-parts-') for p in rel_parts):
+                        partial_bytes+=sz
+                        continue
+                    if file.startswith('.') or any(p.startswith('.') for p in rel_parts):continue
+                    result['files'].append(f.relative_to(base).as_posix())
+    parts_root=Path('/content/.stelaxis/parts')
+    if parts_root.is_dir() and parts_root.resolve()==parts_root:
+        for directory,dirs,files in os.walk(parts_root):
+            for file in files:
+                f=Path(directory)/file
+                if file.lower().endswith('.part') and regular(f):partial_bytes+=f.stat().st_size
+    result['partialBytes']=partial_bytes
 finish(result)
 `;
 export const readRemote=(io:Channel,inventory=false)=>invoke(io,'inspect',inspectPython,{inventory},
-  z.object({available:z.number().int().min(0),alive:z.boolean(),vram:z.number().min(0).nullable(),nodes:z.array(z.string()),files:z.array(z.string())}));
+  z.object({available:z.number().int().min(0),alive:z.boolean(),outputRoot:z.string().nullable().optional(),
+    vram:z.number().min(0).nullable(),vramTotal:z.number().min(0).nullable().optional(),nodes:z.array(z.string()),
+    files:z.array(z.string()),partialBytes:z.number().int().min(0).optional()}));
 export const gb=1024**3;
 export function diskPlan(assets:{approxBytes?:number;label:string}[],nodeCount:number,available?:number,
   snapshotBytes?:number,installed=false){
@@ -92,3 +133,11 @@ export function checkDisk(plan:ReturnType<typeof diskPlan>){
   if(plan.shortage>0)throw new Error('云端空间不足，差 '+(plan.shortage/gb).toFixed(2)+' GiB，已保留会话');
 }
 export const level=(available:number)=>available<4*gb?'critical':available<10*gb?'warning':'normal';
+
+export function validatedOutputRoot(value: string | null | undefined): string {
+  if (!value || !value.startsWith('/content/') || value.length > 900 ||
+      value.slice('/content/'.length).split('/').some(part => !part || part.startsWith('.') || /[\\\x00-\x1f]/.test(part))) {
+    throw new Error('无法确认运行中的 ComfyUI 输出目录');
+  }
+  return value;
+}

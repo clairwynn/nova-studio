@@ -1,5 +1,6 @@
 import {protectedSession} from './monitor.js';
 import type { ComfyLaunchRequest } from './comfyPresets.js';
+import { normalizeComfyFallbacks } from './fallbackTiers.js';
 import { rollbackStartup, type ComputeProvider, type ComputeSession, type PluginContext, type RunRecord } from '@stelaxis/plugin-sdk';
 import { classifyReleaseFailureStatus } from './comfyProviderInspect.js';
 import { buildStartComfyScript } from './comfyScripts.js';
@@ -15,7 +16,7 @@ export {
 } from './comfyTargetGuard.js';
 
 export const toDriveOutDir = (useDrive: boolean | undefined, subdir: string | undefined): string | undefined =>
-  useDrive ? `/content/drive/MyDrive/${(subdir || 'ai-toolkit').replace(/[^a-zA-Z0-9_-]/g, '_')}/comfyui_output` : undefined;
+  useDrive ? `/content/drive/MyDrive/${(subdir || 'stelaxis').replace(/[^a-zA-Z0-9_-]/g, '_')}/comfyui_output` : undefined;
 
 export const clearedRunMetrics = (message: string, tunnelClosePending?: true): RunRecord['metrics'] => withComfyMetrics({
   forwardUrl: undefined, message, autoStopped: false, authUrl: undefined, authAccountEmail: undefined, tunnelClosePending,
@@ -34,21 +35,23 @@ const STALE_RESTART_MSG = '操作已被停止取代，已忽略过期热重启�
 export async function handleDeployFailure(opts: {
   ctx: PluginContext; runId: string; ctrl: ComfyControl; provider: ComputeProvider; localPort: number;
   accountId?: string; req: ComfyLaunchRequest;
-  session: ComputeSession | null; secretsUploaded: boolean; comfyStarted: boolean; forwardOpened: boolean;
+  session: ComputeSession | null; comfyStarted: boolean; forwardOpened: boolean;
   isStale: () => boolean; canRollbackForward: () => boolean; err: unknown;
 }) {
   const { ctx, runId, ctrl, provider, localPort, session } = opts;
   const msg = opts.err instanceof Error ? opts.err.message : String(opts.err);
   ctx.runs.appendLog(runId, 'error', `[!] ComfyUI 启动失败：${msg}`);
-  if (session && opts.secretsUploaded && !opts.comfyStarted) {
-    await provider.exec(session, 'rm -f /content/comfy_secrets.env', { timeoutMs: 15_000, ignoreCancel: true }).catch(() => {});
-  }
   if (opts.forwardOpened && (!opts.isStale() || opts.canRollbackForward())) {
     await provider.closePortForward(localPort).catch(() => {});
   }
   if (session && !opts.comfyStarted && !ctrl.handledByStop && opts.accountId) {
+    const allowedFallbacks = !opts.req.reuseSession
+      ? normalizeComfyFallbacks(opts.req.hardware, opts.req.fallbackTiers, opts.req.minVramMib ?? 0)
+      : [];
+    const rollbackHardware = session.hardware === opts.req.hardware || allowedFallbacks.some((tier) => tier === session.hardware)
+      ? session.hardware : opts.req.hardware;
     await rollbackStartup(ctx, { provider, session, runId, accountId: opts.accountId,
-      hardware: opts.req.hardware, requestedReuse: !!opts.req.reuseSession });
+      hardware: rollbackHardware, requestedReuse: !!opts.req.reuseSession });
   } else if (session && !ctrl.stopped) ctx.runs.appendLog(runId, 'warn', '已保留云端会话 ' + session.name);
   if (!ctrl.handledByStop) {
     if (opts.isStale()) {

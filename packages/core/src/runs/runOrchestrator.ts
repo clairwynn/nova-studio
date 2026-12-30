@@ -1,12 +1,12 @@
 import {
   ACTIVE_RUN_STATUSES, isTerminalRunStatus,
-  type Disposable,
+  type ComputeSession, type Disposable,
   type RunEventRecord,
   type RunOrchestratorPort,
   type RunRecord,
   type SessionLockOwner,
 } from '@stelaxis/plugin-sdk';
-import type { StelaxisDatabase, RunEventRow, RunRow } from '../db/database.js';
+import type { StelaxisDatabase, RunRow } from '../db/database.js';
 import type { EventBus } from '../events/eventBus.js';
 import {
   countActiveRunsInDb,
@@ -18,22 +18,25 @@ import {
 } from './activeRunQueries.js';
 import { mergeRunMetrics, normalizeRunMetrics } from './runMetrics.js';
 import { assertLiveRun } from './legacyIdentity.js';
+import { inspectSessionReleaseState, sessionReleaseHold } from './sessionRelease.js';
 import { SessionLocks } from './sessionLocks.js';
 import type { RunCapabilityReference } from '../registry/runCapabilityOwnership.js';
 
-const MAX_EVENTS_PER_RUN = 5000;
+import { RunLogs } from './runLogs.js';
 
 export class RunOrchestrator implements RunOrchestratorPort {
   private readonly sessions: SessionLocks;
   private globalGrabOwner: string | null = null;
   private readonly reattachHandlers = new Map<string, (run: RunRecord) => Promise<void>>();
-  private readonly seqCounter = new Map<string, number>();
+  private readonly logs: RunLogs;
 
   constructor(
     private readonly storage: StelaxisDatabase,
     private readonly events: EventBus,
+    batchLogs = false,
   ) {
     this.sessions = SessionLocks.forHost(storage);
+    this.logs = new RunLogs(storage, events, batchLogs);
   }
 
   createRun(
@@ -65,7 +68,6 @@ export class RunOrchestrator implements RunOrchestratorPort {
         now,
         now,
       );
-    this.seqCounter.set(input.id, 0);
     const created = this.getRun(input.id)!;
     this.events.emit({ type: 'run.updated', run: created });
     return created;
@@ -116,6 +118,7 @@ export class RunOrchestrator implements RunOrchestratorPort {
     // Only an explicit restart may reopen a terminal run. A stale event cannot reclaim a session.
     if (isTerminalRunStatus(existing.status) && !isTerminalRunStatus(nextStatus) &&
         (nextStatus === 'paused' || patch.finishedAt !== null)) return existing;
+    if (isTerminalRunStatus(nextStatus)) this.logs.finish(id);
     const nextSession = patch.session !== undefined ? patch.session : existing.session;
     const nextRemoteDir = patch.remoteRunDir !== undefined ? patch.remoteRunDir : existing.remoteRunDir;
     const nextLogOffset = patch.logOffset !== undefined ? patch.logOffset : existing.logOffset;
@@ -123,14 +126,14 @@ export class RunOrchestrator implements RunOrchestratorPort {
     const nextMetrics = patch.metrics ? mergeRunMetrics(existing.metrics, patch.metrics) : existing.metrics;
     const nextFinished = isTerminalRunStatus(nextStatus) ? patch.finishedAt ?? existing.finishedAt ?? now : null;
 
-    this.storage.db
+    const saved = this.storage.db
       .prepare(
         `UPDATE runs SET
            status = ?, session_json = ?, remote_run_dir = ?, log_offset = ?,
            config_json = ?, metrics_json = ?, updated_at = ?, finished_at = ?
-         WHERE id = ?`,
+         WHERE id = ? RETURNING *`,
       )
-      .run(
+      .get(
         nextStatus,
         nextSession ? JSON.stringify(nextSession) : null,
         nextRemoteDir ?? null,
@@ -142,113 +145,43 @@ export class RunOrchestrator implements RunOrchestratorPort {
         id,
       );
 
+    if (!saved) return null;
     if (isTerminalRunStatus(nextStatus)) {
-      this.seqCounter.delete(id);
       if (!isTerminalRunStatus(existing.status)) this.sessions.releaseOwner(id);
     } else if (nextStatus === 'paused' && (!nextSession || nextSession.status === 'stopped') &&
         (existing.status !== 'paused' || (existing.session && existing.session.status !== 'stopped'))) {
       this.sessions.releaseOwner(id);
     }
 
-    const updated = this.getRun(id)!;
+    const updated = mapRunRow(saved as unknown as RunRow);
     this.events.emit({ type: 'run.updated', run: updated });
     return updated;
   }
 
   appendLog(
-    runId: string,
-    level: RunEventRecord['level'],
-    message: string,
-    metric?: { step?: number; loss?: number },
+    runId: string, level: RunEventRecord['level'], message: string, metric?: { step?: number; loss?: number },
   ): RunEventRecord {
-    assertLiveRun(runId);
-    const now = Date.now();
-    const exists = this.storage.db.prepare('SELECT 1 FROM runs WHERE id = ?').get(runId);
-    if (!exists) {
-      return {
-        id: 0,
-        runId,
-        seq: 0,
-        level,
-        message,
-        step: metric?.step ?? null,
-        loss: metric?.loss ?? null,
-        createdAt: now,
-      };
-    }
-
-    let seq = this.seqCounter.get(runId);
-    if (seq === undefined) {
-      const row = this.storage.db
-        .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM run_events WHERE run_id = ?')
-        .get(runId) as { max_seq: number } | undefined;
-      seq = row?.max_seq ?? 0;
-    }
-    seq += 1;
-    this.seqCounter.set(runId, seq);
-
-    const res = this.storage.db
-      .prepare(
-        `INSERT INTO run_events (run_id, seq, level, message, step, loss, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(runId, seq, level, message, metric?.step ?? null, metric?.loss ?? null, now);
-
-    // Periodically prune old log events for long-running jobs so SQLite stays compact
-    if (seq > MAX_EVENTS_PER_RUN && seq % 250 === 0) {
-      this.storage.db
-        .prepare('DELETE FROM run_events WHERE run_id = ? AND seq <= ?')
-        .run(runId, seq - MAX_EVENTS_PER_RUN);
-    }
-
-    const entry: RunEventRecord = {
-      id: Number(res.lastInsertRowid),
-      runId,
-      seq,
-      level,
-      message,
-      step: metric?.step ?? null,
-      loss: metric?.loss ?? null,
-      createdAt: now,
-    };
-    this.events.emit({ type: 'run.log', runId, entry });
-    return entry;
+    return this.logs.append(runId, level, message, metric);
   }
 
-  listLogs(runId: string, opts?: { sinceSeq?: number; limit?: number; tail?: boolean }): RunEventRecord[] {
-    const rawSince = typeof opts?.sinceSeq === 'number' && Number.isFinite(opts.sinceSeq) ? opts.sinceSeq : 0;
-    const sinceSeq = Math.max(0, Math.round(rawSince));
-    const rawLimit = typeof opts?.limit === 'number' && Number.isFinite(opts.limit) ? opts.limit : 300;
-    const limit = Math.min(Math.max(Math.round(rawLimit), 1), 2000);
-
-    const rows = opts?.tail
-      ? (
-          this.storage.db
-            .prepare('SELECT * FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq DESC LIMIT ?')
-            .all(runId, sinceSeq, limit) as unknown as RunEventRow[]
-        ).reverse()
-      : (this.storage.db
-          .prepare('SELECT * FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
-          .all(runId, sinceSeq, limit) as unknown as RunEventRow[]);
-
-    return rows.map((r) => ({
-      id: r.id,
-      runId: r.run_id,
-      seq: r.seq,
-      level: r.level as RunEventRecord['level'],
-      message: r.message,
-      step: r.step,
-      loss: r.loss,
-      createdAt: r.created_at,
-    }));
+  listLogs(runId: string, opts?: { sinceSeq?: number; limit?: number; tail?: boolean }) {
+    return this.logs.listLogs(runId, opts);
   }
+
+  flushLogs(): void { this.logs.flush(); }
 
   acquireSessionLock(sessionKey: string, ownerRunId: string, label: string): Disposable | null {
     return this.sessions.acquire(sessionKey, ownerRunId, label);
   }
 
-  getSessionLockOwner(sessionKey: string): SessionLockOwner | null {
-    return this.sessions.owner(sessionKey);
+  getSessionLockOwner(sessionKey: string): SessionLockOwner | null { return this.sessions.owner(sessionKey); }
+
+  getSessionReleaseHold(session: ComputeSession, ignoreLockOwnerId?: string) {
+    return sessionReleaseHold(this.storage, this.sessions, session, ignoreLockOwnerId);
+  }
+
+  inspectSessionReleaseState(session: ComputeSession, ignoreLockOwnerId?: string) {
+    return inspectSessionReleaseState(this.storage, this.sessions, session, ignoreLockOwnerId);
   }
 
   acquireGlobalGrabLock(ownerId: string): Disposable | null {
@@ -277,9 +210,7 @@ export class RunOrchestrator implements RunOrchestratorPort {
     };
   }
 
-  countActiveRuns(): number {
-    return countActiveRunsInDb(this.storage);
-  }
+  countActiveRuns(): number { return countActiveRunsInDb(this.storage); }
 
   listActiveRunsForPlugin(pluginId: string, references?: readonly RunCapabilityReference[]): RunRecord[] {
     return listActiveRunsForPluginInDb(this.storage, pluginId, references);

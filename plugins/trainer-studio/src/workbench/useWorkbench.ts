@@ -1,33 +1,50 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { engine, failure, get, locked, makeDraft, post, studio, update,
-  type Catalog, type Draft, type Form, type Host, type Initial, type Mode, type Sheet } from './state.js';
+import { engine, failure, get, locked, makeDraft, post, rows, studio, update,
+  type Catalog, type Data, type Draft, type Form, type Host, type Initial, type Mode, type Sheet } from './state.js';
 import { keepLocal, localDraft } from './localDraft.js';
 
 const cipherHint = '本机缓存暂不可用，已保留应用内草稿';
+const offlineScope='workbench-offline-v3';
+const lastScopeKey='stelaxis-train-workbench-scope';
 const catalogUrl = studio + '/v3/catalog';
+function moveDatasets(destination:Sheet,source:Sheet):Sheet {
+  if(locked(destination.config)||locked(source.config))return destination;
+  const nextDatasets=structuredClone(source.config.datasets);
+  let config:Data={...destination.config,datasets:nextDatasets};
+  if(config.validationDataset&&!rows(nextDatasets).some(item=>item.id===config.validationDataset&&!item.isReg)){
+    config={...config,validationDataset:''};
+  }
+  return {config,settings:{...destination.settings,datasetProviderId:source.settings.datasetProviderId}};
+}
 export function useWorkbench(host:Host) {
   const [catalog, setCatalog] = useState<Catalog>();
   const [initial, setInitial] = useState<Initial>();
   const [draft, edit] = useState<Draft>();
   const [error, setError] = useState('');
   const [saveIssue, setSaveIssue] = useState('');
+  const [conflict,setConflict]=useState(false);
+  const fromServer=useRef(false);
   const [reload, restart] = useState(0);
-  const pending = useRef<{host:Host; scope:string; draft:Draft}|undefined>(undefined);
-  const newest = useRef(0);
+  const pending = useRef<{host:Host; scope:string; online:boolean; draft:Draft}|undefined>(undefined);
+  const newest=useRef<{key:string;version:number}|undefined>(undefined);
   const flush = useCallback(async () => {
     const next = pending.current;
     if (!next) return;
     pending.current = undefined;
-    const { draft:d, scope, host:writer } = next;
-    newest.current = d.updatedAt;
+    const { draft:d, scope, online, host:writer } = next;
+    const ticket={key:scope+'|'+online,version:d.updatedAt};
+    newest.current=ticket;
     const result = await Promise.allSettled([
-      writer.fetchJson<{saved:boolean;updatedAt:number}>(engine+'/workbench',post(d)), keepLocal(scope,d),
+      online?writer.fetchJson<{saved:boolean;updatedAt:number}>(engine+'/workbench',post(d)):Promise.resolve(undefined),
+      keepLocal(online?scope:offlineScope,d),
     ]);
-    if (newest.current !== d.updatedAt) return;
+    if (newest.current !== ticket) return;
     const [server,local] = result;
-    if (server.status==='rejected') setSaveIssue('应用内草稿未保存 · '+failure(server.reason));
-    else if (!server.value.saved && server.value.updatedAt>d.updatedAt) setSaveIssue('已保留其他窗口的较新草稿');
-    else setSaveIssue(local.status==='rejected'?cipherHint:'');
+    const newer=server.status==='fulfilled'&&!!server.value&&!server.value.saved&&server.value.updatedAt>d.updatedAt;
+    setConflict(newer);
+    if(server.status==='rejected')setSaveIssue('应用内草稿未保存 · '+failure(server.reason));
+    else if(newer)setSaveIssue('另一个窗口保存了更新的草稿');
+    else setSaveIssue(local.status==='rejected'?(online?cipherHint:'本机草稿未保存 · '+failure(local.reason)):'');
   },[]);
   useEffect(()=>{
     const away=()=>{void flush();};
@@ -47,27 +64,34 @@ export function useWorkbench(host:Host) {
       if (signal.aborted) return;
       setCatalog(model);
       if (!model.engine) {
-        const blank:Initial={scope:'',draft:null,presets:[],defaults:{
+        const blank:Initial={scope:offlineScope,draft:null,presets:[],defaults:{
           engine:{schemaVersion:3,mode:'engine',modelPackId:'krea2',datasets:[]},script:{mode:'script',datasets:[]},
           dataset:{isReg:false,repeats:1,weight:1,resolution:[1024],captionExt:'txt'},
         }};
-        setInitial(prev=>prev??blank);edit(d=>d??makeDraft(blank,model));return;
+        let priorScope='';
+        try{priorScope=localStorage.getItem(lastScopeKey)??'';}catch{}
+        const candidates=await Promise.all([localDraft(offlineScope).catch(()=>null),
+          priorScope?localDraft(priorScope).catch(()=>null):Promise.resolve(null)]);
+        const offline=candidates.filter((d):d is Draft=>!!d).sort((a,b)=>b.updatedAt-a.updatedAt)[0];
+        if(signal.aborted)return;
+        setInitial(prev=>prev??blank);edit(d=>d??offline??makeDraft(blank,model));return;
       }
       const start=await host.fetchJson<Initial>(engine+'/workbench',{signal});
-      const offline=await localDraft(start.scope).catch(()=>null);
+      const offline=await Promise.all([localDraft(start.scope).catch(()=>null),localDraft(offlineScope).catch(()=>null)]);
       if (signal.aborted) return;
       setInitial(start);
-      const restored = offline && offline.updatedAt>(start.draft?.updatedAt??0) ? offline : start.draft;
-      edit(d=>{
-        const base=restored??makeDraft(start,model);
-        if(!d)return base;
-        if(!d.engine.config.network){
-          const added=Array.isArray(d.engine.config.datasets)?d.engine.config.datasets:[];
-          if(!added.length||locked(base.engine.config))return base;
-          return {...base,updatedAt:Math.max(Date.now(),base.updatedAt+1),
-            engine:{...base.engine,config:{...base.engine.config,datasets:added}}};
-        }
-        return d;
+      try{localStorage.setItem(lastScopeKey,start.scope);}catch{}
+      const force=fromServer.current;
+      fromServer.current=false;
+      if(force){pending.current=undefined;newest.current=undefined;setConflict(false);setSaveIssue('');}
+      edit(current=>{
+        const recent=[start.draft,...(force?[]:[current,...offline])]
+          .filter((draft):draft is Draft=>!!draft).sort((a,b)=>b.updatedAt-a.updatedAt)[0];
+        if(recent?.engine.config.network)return recent;
+        const base=makeDraft(start,model);
+        if(!recent||!recent.updatedAt)return base;
+        return {...base,updatedAt:recent.updatedAt,mode:recent.mode,
+          engine:moveDatasets(base.engine,recent.engine),script:moveDatasets(base.script,recent.script)};
       });
     }
     void boot().catch(e=>{if(!signal.aborted)setError(failure(e));});
@@ -85,9 +109,11 @@ export function useWorkbench(host:Host) {
     return ()=>{ request.abort(); stop(); };
   },[host,reload]);
   useEffect(()=>{
-    if (!draft || !initial?.scope || !catalog?.engine || !draft.updatedAt || draft.updatedAt<=newest.current ||
-        (initial.draft && draft.updatedAt<=initial.draft.updatedAt)) return;
-    pending.current={host,scope:initial.scope,draft};
+    if(!draft||!initial?.scope||!catalog||!draft.updatedAt)return;
+    const {scope}=initial, online=catalog.engine&&scope!==offlineScope;
+    if(online&&initial.draft&&draft.updatedAt<=initial.draft.updatedAt)return;
+    if(newest.current?.key===scope+'|'+online&&draft.updatedAt<=newest.current.version)return;
+    pending.current={host,scope,online,draft};
     const timer=setTimeout(()=>{ void flush(); },400);
     return ()=>clearTimeout(timer);
   },[draft,host,initial,flush,catalog?.engine]);
@@ -98,7 +124,7 @@ export function useWorkbench(host:Host) {
       return old===next?old:{...next,updatedAt:Math.max(Date.now(),old.updatedAt+1)};
     });
   },[]);
-  const switchMode=(mode:Mode)=>mutate(d=>d.mode===mode?d:{...d,mode});
+  const switchMode=(mode:Mode)=>mutate(d=>d.mode===mode?d:{...d,mode,[mode]:moveDatasets(d[mode],d[d.mode])});
   const change=useCallback((fn:(s:Sheet)=>Sheet)=>mutate(d=>{
     const sheet=fn(d[d.mode]);
     return sheet===d[d.mode]?d:{...d,[d.mode]:sheet};
@@ -108,12 +134,21 @@ export function useWorkbench(host:Host) {
     const settings={...s.settings};
     if(key==='modelPackId'||key==='modelOverridePath'||key==='assets'){
       delete settings.evidence;
-      if(key==='modelPackId')settings.assets={};
+      if(key==='modelPackId'){
+        settings.assets={};delete settings.modelSources;delete settings.modelComponents;delete settings.favorite;
+      }
     }
     if(key==='initWeightsPath'||key==='resumeStatePath'){
       delete settings.initSha256;delete settings.handoff;
     }
-    return {config:update(s.config,key,next),settings};
+    let config=update(s.config,key,next);
+    if(key==='scheduler.type'&&next==='constant') {
+      config=update(update(config,'scheduler.warmupSteps',0),'scheduler.warmupRatio',null);
+    }
+    if(key==='datasets'&&config.validationDataset&&!rows(next).some(item=>item.id===config.validationDataset&&!item.isReg)) {
+      config=update(config,'validationDataset','');
+    }
+    return {config,settings};
   }),[change]);
   const sheet=draft?.[draft.mode];
   const form:Form|undefined=sheet&&initial&&draft&&catalog?{
@@ -121,7 +156,7 @@ export function useWorkbench(host:Host) {
     options: next=>change(s=>({...s,settings:{...s.settings,...next}})),
     disabled:locked(sheet.config),
   }:undefined;
-  return {draft,form,initial,error,saveIssue,catalog,switchMode,mutate,flush,change,retry:()=>restart(n=>n+1),
+  return {draft,form,initial,error,saveIssue,conflict,loadLatest:()=>{fromServer.current=true;restart(n=>n+1);},catalog,switchMode,mutate,flush,change,retry:()=>restart(n=>n+1),
     replace:(mode:Mode,s:Sheet)=>mutate(d=>({...d,mode,[mode]:s})),
     updateShelf:(presets:Initial['presets'])=>setInitial(s=>s?{...s,presets}:s)};
 }

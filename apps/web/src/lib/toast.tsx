@@ -68,7 +68,7 @@ function ToastCard({ item, dismiss }: { item: ToastItem; dismiss: (id: number) =
         </div>}
       </div>
       <button type="button" aria-label="关闭通知" onClick={() => dismiss(item.id)}
-        className="rounded-md p-1 shrink-0 text-[var(--stelaxis-text-secondary)] hover:bg-[var(--stelaxis-surface-hover)]">
+        className="rounded-md p-1 shrink-0 cursor-pointer text-[var(--stelaxis-text-secondary)] hover:bg-[var(--stelaxis-surface-hover)]">
         <X className="w-3.5 h-3.5" />
       </button>
     </div>
@@ -97,10 +97,10 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           className="stelaxis-toast-rail fixed top-12 right-4 pointer-events-none grid gap-2">
           {recent.map(card)}
           {overflow > 0 && <div className="stelaxis-toast-card rounded-lg flex items-center justify-between text-xs pointer-events-auto">
-            <button type="button" aria-expanded={expanded} onClick={() => setExpanded(x => !x)} className="px-3 py-2">
+            <button type="button" aria-expanded={expanded} onClick={() => setExpanded(x => !x)} className="px-3 py-2 rounded-lg cursor-pointer hover:bg-[var(--stelaxis-surface-hover)]">
               {expanded ? '收起较早的错误' : '还有 ' + overflow + ' 条错误'}</button>
             <button type="button" onClick={() => setItems(rows => rows.filter(row => row.level !== 'error'))}
-              className="px-3 py-2">清空错误</button>
+              className="px-3 py-2 rounded-lg cursor-pointer hover:bg-[var(--stelaxis-surface-hover)]">清空错误</button>
           </div>}
           {errors.slice(0, expanded ? undefined : 4).map(card)}
         </div>, document.body)}

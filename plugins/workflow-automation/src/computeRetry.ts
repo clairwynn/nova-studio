@@ -28,13 +28,16 @@ export class ComputeRetry {
   }
 }
 
-export function retryCapacity(deps: RunLifecycleDeps, item: WorkflowQueueItem, reason: string, run?: RunRecord) {
+export function retryCapacity(
+  deps: RunLifecycleDeps, item: WorkflowQueueItem, reason: string, run?: RunRecord, diagnosticCode?: string,
+) {
   // Never repeat a possibly accepted job or treat an HTTP error during training/download as capacity.
   if (item.userCancelled || item.cancelRequested || run?.session || run?.metrics.preflightOk ||
       run?.config.launchPending || (run?.metrics.step ?? 0) > 0 ||
       /待核|结果不明|未核实|下载|模型源|download|pending|ambiguous/i.test(reason)) return false;
-  const capacity = /(?:^|\b(?:HTTP|status|code|error)\s*[:=]?\s*|开卡.{0,20}|分配.{0,20})(?:503|412)\b|无可用\s*(?:GPU|显卡|云卡)|no (?:available |free )?(?:gpu|accelerator)|capacity_503|limit_412|资源不足.{0,8}排队/i;
-  if (!capacity.test(reason)) return false;
+  const probe = diagnosticCode ? `${reason} ${diagnosticCode}` : reason;
+  const capacity = /(?:^|\b(?:HTTP|status|code|error)\s*[:=]?\s*|[(（]|(?:开卡|分配|返回).{0,20})(?:503|412)(?:$|[\s)）:;,.，。]|_)|无可用\s*(?:GPU|显卡|云卡)|no (?:available |free )?(?:gpu|accelerator)|capacity_503|limit_412|TooManyAssignmentsError|资源不足.{0,8}排队|并发上限|所有算力账号均在冷却中/i;
+  if (!capacity.test(probe)) return false;
   const count = item.capacityRetries ?? 0;
   const wait = Math.ceil(seconds(count) * (1 + Math.random() * 0.25));
   const paused = deps.store.getState().paused;

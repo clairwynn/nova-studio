@@ -980,8 +980,19 @@ describe('DashboardPage refresh fan-out and EventStreamProvider SSE invalidation
       healthCount = 3;
       es1.emit('stelaxis', JSON.stringify({ type: 'run.updated', run: makeRun('live-1', 'running') }));
       await flush();
+      expect(healthCalls).toBe(1);
+      await vi.advanceTimersByTimeAsync(200);
+      await flush();
       expect(healthCalls).toBe(2);
       expect(String(dash.render().getMetric('活跃任务').value)).toBe('3');
+
+      const detail = ['run-detail', 'live-1'];
+      qc.setQueryData(detail, { run: makeRun('live-1', 'running'), logs: [] });
+      es1.emit('stelaxis', JSON.stringify({
+        type: 'run.log', runId: 'live-1', entry: { seq: 1, message: 'fixture log' },
+      }));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(qc.getQueryData(detail)).toMatchObject({ logs: [{ seq: 1, message: 'fixture log' }] });
 
       healthCount = 0;
       es1.onerror?.();
@@ -1002,4 +1013,27 @@ describe('DashboardPage refresh fan-out and EventStreamProvider SSE invalidation
       globalThis.EventSource = prevEventSource;
     }
   });
+});
+
+it('labels only the dashboard metrics that came from the previous snapshot', async () => {
+  const h = createDashboardHarness({
+    apiFetch: async (url) => {
+      if (url === '/api/core/capabilities') return makeHealthyCapabilities();
+      if (url === '/api/core/dashboard') return { balanceCu: 0, cachedBytes: 2048, queuedCount: 3, stale: ['balanceCu', 'cachedBytes'] };
+      if (url === '/api/core/health') return makeHealthResponse(0);
+      if (url.startsWith('/api/core/runs')) return { runs: [] };
+      throw new Error(`unexpected apiFetch: ${url}`);
+    },
+  });
+  try {
+    h.render();
+    await flush();
+    h.render();
+    await flush();
+    const page = h.render();
+    expect(page.getCapPillText('算力')).toContain('0 CU上次记录');
+    expect(page.getCapPillText('缓存')).toContain('2 KiB上次记录');
+    expect(page.getCapPillText('队列')).not.toContain('上次记录');
+    expect(page.getMetric('算力池').hint).toBe('上次记录');
+  } finally { h.unmount(); }
 });

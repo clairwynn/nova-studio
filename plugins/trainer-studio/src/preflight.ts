@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { z } from 'zod';
 import {
   VALID_GPU_TIERS,
   type ComputeProvider, type ComputeSession, type DatasetProvider, type DatasetRecord,
@@ -181,7 +182,7 @@ export async function runPreAcquirePreflight(opts: PreAcquirePreflightOptions): 
   const profileRuleIds = new Set(opts.profile.conflictRules.map((r) => r.id));
   for (const c of vramRes.estimate.conflicts) {
     if (c.severity !== 'error' || VRAM_CONFLICT_IDS.has(c.id) || profileRuleIds.has(c.id) || checks.some((x) => x.code === c.id)) continue;
-    checks.push({ id: 'vram', phase: 'pre_acquire', code: c.id, label: '训练参数校验', ok: false, severity: 'error', detail: c.message, ...(c.autoFixPatch ? { action: { kind: 'apply_autofix', label: '自动应用推荐修复', autoFixPatch: c.autoFixPatch } } : {}) });
+    checks.push({ id: 'vram', phase: 'pre_acquire', code: c.id, label: '训练参数校验', ok: false, severity: 'error', detail: c.message, ...(c.autoFixPatch ? { action: { kind: 'apply_autofix', label: '自动应用参数修复', autoFixPatch: c.autoFixPatch } } : {}) });
   }
   if (opts.modelSource?.favorite && !await isTrainingModelSourceStillBound(opts.ctx, opts.modelSource)) {
     checks.unshift({ id: 'token', phase: 'pre_acquire', code: 'MODEL_SOURCE_CHANGED', label: '收藏模型', ok: false, severity: 'error', detail: CHANGED_TRAINING_FAVORITE });
@@ -230,12 +231,16 @@ function validatePreflightBody(raw: unknown): { ok: true; body: Record<string, u
   return { ok: true, body: raw, engineId, profileId, hardware: hw as GpuTier, reqVram };
 }
 
+const PreflightBodySchema = z.record(z.string(), z.unknown());
+
 export function registerPreflightRoutes(ctx: PluginContext, getLocalOutputRoot: () => string): void {
   registerTrainingFavoritePreview(ctx);
   ctx.registerRoute({
     method: 'POST', path: '/preflight',
     handler: async (req) => {
-      const parsed = validatePreflightBody(req.body);
+      const rawBody = PreflightBodySchema.safeParse(req.body);
+      if (!rawBody.success) return { status: 400, body: { ok: false, error: '预检请求体必须为 JSON 对象' } };
+      const parsed = validatePreflightBody(rawBody.data);
       if (!parsed.ok) return { status: 400, body: { ok: false, error: parsed.error } };
       const { body, engineId, profileId, reqVram } = parsed;
       const engine = ctx.registry.getTrainingEngine(engineId);

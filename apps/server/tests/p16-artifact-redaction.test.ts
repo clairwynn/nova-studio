@@ -53,13 +53,24 @@ it('P16 keeps credential-bearing artifact paths and transfer failures out of SQL
       extend: async () => ({ ok: true }),
       exec: async (_session: ComputeSession, command: string) => {
         if (command.includes('STELAXIS_POLL:')) {
-          if (polls++ > 0) {
-            ctrl.pluginDisposing = true;
-            return { ok: false, exitCode: 1, stdout: '', stderr: '' };
+          const pollIndex = polls++;
+          if (pollIndex === 0) {
+            return { ok: true, exitCode: 0, stderr: '', stdout: 'STELAXIS_POLL:' + JSON.stringify({
+              alive: true, rc: null, chunk, offset: Buffer.byteLength(chunk), size: Buffer.byteLength(chunk),
+            }) };
           }
-          return { ok: true, exitCode: 0, stderr: '', stdout: 'STELAXIS_POLL:' + JSON.stringify({
-            alive: true, rc: null, chunk, offset: Buffer.byteLength(chunk), size: Buffer.byteLength(chunk),
-          }) };
+          const failureLogs = runs.listLogs(run.id, { tail: true, limit: 50 })
+            .filter((log) => log.message.includes('simulated read failure')).length;
+          const synced = Boolean(runs.getRun(run.id)?.metrics.lastSyncedCheckpoint);
+          if (downloads.length < 4 || failureLogs < 2 || !synced) {
+            if (pollIndex < 200) {
+              return { ok: true, exitCode: 0, stderr: '', stdout: 'STELAXIS_POLL:' + JSON.stringify({
+                alive: true, rc: null, chunk: '', offset: Buffer.byteLength(chunk), size: Buffer.byteLength(chunk),
+              }) };
+            }
+          }
+          ctrl.pluginDisposing = true;
+          return { ok: false, exitCode: 1, stdout: '', stderr: '' };
         }
         commands.push(command);
         return { ok: true, exitCode: 0, stderr: '', stdout: 'STELAXIS_CKPT_META:' + JSON.stringify({ exists: true, size: weight.length, sha256: hash }) };
@@ -72,7 +83,7 @@ it('P16 keeps credential-bearing artifact paths and transfer failures out of SQL
     } as unknown as ComputeProvider;
     await monitorRemoteAndFinish({
       ctx, run, ctrl, engine, provider, session, remoteRunDir: '/run', remoteOutputDir: '/run/output', useDrive: false,
-      localOutputDir: path.join(dir, 'output'), pollIntervalMs: 30, requireVerifiedRecovery: true,
+      localOutputDir: path.join(dir, 'output'), pollIntervalMs: 20, requireVerifiedRecovery: true,
     });
 
     expect(downloads.sort()).toEqual([

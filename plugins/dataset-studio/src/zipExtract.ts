@@ -3,16 +3,14 @@ import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createInflateRaw, crc32 } from 'node:zlib';
-import AdmZip from 'adm-zip';
 import { decodeZipEntryName, validateArchiveEntryPath } from './pathSafety.js';
+import { readZipEntries } from './zipReader.js';
 
 interface ZipOptions { budget?:{bytes:number;entries:number};signal?:AbortSignal; }
 export async function extractZip(buffer:Buffer,dst:string,maxBytes:number,maxFiles:number,options:ZipOptions={}){
   const budget=options.budget??{bytes:0,entries:0};
   options.signal?.throwIfAborted();
-  const zip=new AdmZip(buffer);
-  if(zip.getEntryCount()>maxFiles-budget.entries)throw new Error('压缩包条目数超出上限');
-  const entries=zip.getEntries();
+  const entries=await readZipEntries(buffer,maxFiles-budget.entries,options.signal);
   if(entries.length>maxFiles-budget.entries)throw new Error('压缩包条目数超出上限');
   budget.entries+=entries.length;
   let files=0;

@@ -1,3 +1,4 @@
+import { canInspectCatalogShards } from './assetShardIndex.js';
 import {registerFleet} from './fleetRoutes.js';
 import {scoped,v3} from './fleet.js';
 import { spawn } from 'node:child_process';
@@ -9,20 +10,25 @@ import {
 import { ComfyPresetStore } from './comfyPresets.js';
 import { buildLatestRetryableRunSummary, readProviderPendingAllocations } from './comfyProviderInspect.js';
 import { createComfyRunner, type ComfyRunnerDeps } from './comfyRunner.js';
-import { validateRelativePathsInput } from './comfyScripts.js';
+import { registerCompatAssets } from './compatAssets.js';
 import {
-  ACTIVE_DEPLOY_STATUSES, listPluginComfyRuns, lookupPluginComfyRun, parseControlRequestBody,
-  parseStopOptions, UNKNOWN_RUN_ID_ERROR, type ParsedTargetRunId,
+  ACTIVE_DEPLOY_STATUSES, buildInvalidTargetResponse, INVALID_BODY_ERROR, listPluginComfyRuns, lookupPluginComfyRun,
+  UNKNOWN_RUN_ID_ERROR, type ParsedTargetRunId,
 } from './comfyTargetGuard.js';
+import {
+  ComfyLinkedSelectionBodySchema, ComfyPresetBodySchema, ControlRequestBodySchema,
+  FleetLaunchBodySchema, StopOptionsBodySchema,
+} from './comfyRouteSchemas.js';
 import { createRecentLoraReader } from './comfyRecentLoras.js';
-import { ensureLinksActive, prepareDeliveredLora, previewComfyLinkedSelection, uploadDeliveredLora, type PreparedDelivery } from './comfySelections.js';
-import { parseDeliverySelection } from './comfySelectionTypes.js';
+import { previewComfyLinkedSelection } from './comfySelections.js';
 import { scanLocalDesktopAssets } from './localDesktopReader.js';
+import { scanLocalDesktopAssetsAsync } from './localDesktopAsync.js';
 import { checkPortAvailability, DEFAULT_COMFY_PORT } from './portProbe.js';
 
 export interface ComfyServerDeps extends ComfyRunnerDeps {
   /** Optional explicit path for read-only installations.json inspection (tests / explicit config only). */
   installationsJsonPath?: string;
+  launchCompatibility?: 'legacy';
 }
 
 export type { RecentTrainedLoraItem } from './comfyRecentLoras.js';
@@ -36,16 +42,17 @@ export function createComfyServerPlugin(deps: ComfyServerDeps = {}): PluginServe
       const recent = createRecentLoraReader(ctx, runner.getOutputRoot);
       ctx.subscriptions.push({ dispose: () => runner.dispose() });
 
-      const scanAssets = () => scanLocalDesktopAssets({
+      const assetScanOptions = () => ({
         desktopExe: ctx.settings.get<string>('comfyDesktopExe', '').trim(),
         workflowsDir: runner.getWorkflowsDir(),
         outputDir: runner.getOutputRoot(),
         localLorasDir: runner.getLocalLorasDir(),
         installationsJsonPath: deps.installationsJsonPath||ctx.settings.get<string>('comfyInstallationsFile','').trim()||undefined,
       });
+      const scanAssets = () => scanLocalDesktopAssets(assetScanOptions());
 
       const buildMeta = async () => {
-        const local = scanAssets();
+        const local = await scanLocalDesktopAssetsAsync(assetScanOptions());
         const providers = await Promise.all(
           ctx.registry.listComputeProviders().map(async (p) => {
             const ov = await p.getOverview().catch(() => null);
@@ -78,6 +85,7 @@ export function createComfyServerPlugin(deps: ComfyServerDeps = {}): PluginServe
           pendingAllocations,
           latestRetryableRun,
           hasStorageCloud: Boolean(primaryStorage),
+          catalogShardPreflight: canInspectCatalogShards(primaryStorage),
           storageProviders: ctx.registry.listStorageProviders().map((sp) => ({ id: sp.id, displayName: sp.displayName })),
           cachedCloudModels,
           defaultPort: DEFAULT_COMFY_PORT,
@@ -118,14 +126,32 @@ export function createComfyServerPlugin(deps: ComfyServerDeps = {}): PluginServe
         }];
       });
 
-      ctx.runs.registerReattachHandler(ctx.pluginId, (run) => v3(run)?fleet.reattach(run):runner.reattach(run));
+      ctx.runs.registerReattachHandler(ctx.pluginId, async run => {
+        if(v3(run))return fleet.reattach(run);
+        if(deps.launchCompatibility==='legacy'||run.legacyReadOnly||!run.session?.endpoint||!run.session.accountId||!run.session.startedAt)
+          return runner.reattach(run);
+        const marker='legacy-'+run.id;
+        const config={...run.config,__comfyInstance:marker};
+        ctx.runs.updateRun(run.id,{config});
+        try{await fleet.reattach({...run,config});}
+        catch{
+          const actual=ctx.runs.getRun(run.id);
+          if(actual?.config.__comfyInstance===marker){
+            const {__comfyInstance:_marker,...rest}=actual.config;
+            ctx.runs.updateRun(run.id,{config:rest});
+          }
+          await runner.reattach(run);
+        }
+      });
 
       ctx.registerRoute({ method: 'GET', path: '/meta', handler: async () => ({ body: await buildMeta() }) });
       ctx.registerRoute({ method: 'GET', path: '/presets', handler: () => ({ body: { ok: true, presets: presetStore.list() } }) });
       ctx.registerRoute({
         method: 'POST', path: '/presets',
         handler: (req) => {
-          const res = presetStore.saveCustom(req.body);
+          const parsed = ComfyPresetBodySchema.safeParse(req.body);
+          if (!parsed.success) return { status: 400, body: { ok: false, error: parsed.error.issues[0]?.message ?? '预设对象格式无效' } };
+          const res = presetStore.saveCustom(parsed.data);
           return res.ok ? { body: { ok: true, preset: res.preset, presets: res.presets } } : { status: res.status, body: { ok: false, error: res.error } };
         },
       });
@@ -155,11 +181,11 @@ export function createComfyServerPlugin(deps: ComfyServerDeps = {}): PluginServe
 
       ctx.registerRoute({
         method: 'POST', path: '/launch-desktop',
-        handler: () => {
+        handler: async () => {
           const exe = ctx.settings.get<string>('comfyDesktopExe', '').trim();
           if (!exe) return { status: 400, body: { ok: false, error: '尚未配置本机 Comfy Desktop 路径，请前往系统设置填写' } };
           let isFile = false;
-          try { const lst = fs.lstatSync(exe); isFile = !lst.isSymbolicLink() && lst.isFile(); } catch { isFile = false; }
+          try { const lst = await fs.promises.lstat(exe); isFile = !lst.isSymbolicLink() && lst.isFile(); } catch { isFile = false; }
           if (!isFile) return { status: 400, body: { ok: false, error: `找不到有效的可执行程序：${exe}` } };
           const child = spawn(exe, [], { cwd: path.dirname(exe), detached: true, stdio: 'ignore' });
           child.on('error', () => {});
@@ -168,99 +194,59 @@ export function createComfyServerPlugin(deps: ComfyServerDeps = {}): PluginServe
         },
       });
 
-      ctx.registerRoute({
-        method: 'POST', path: '/sync-lora',
-        handler: async (req) => {
-          const parsedBody = parseControlRequestBody(req.body);
-          if (!parsedBody.ok) return parsedBody.response;
-          const target = resolveRunningTarget(parsedBody.target);
-          if (!target.ok) return target.response;
-          const body = parsedBody.body;
-          const refs = body.deliverySelection === undefined ? body.deliverySelections : [body.deliverySelection];
-          const picks = refs === undefined ? [] : Array.isArray(refs) && refs.length > 0 && refs.length <= 20 ? refs.map(parseDeliverySelection) : [null];
-          if (picks.some((pick) => !pick) || (body.deliverySelection !== undefined && body.deliverySelections !== undefined)) {
-            return { status: 400, body: { ok: false, error: '交付权重选择无效' } };
-          }
-          const parsed = validateRelativePathsInput(body.loras ?? body.syncLocalLoras ?? body.syncLoras ?? [], '.safetensors', picks.length === 0);
-          if (!parsed.ok) return { status: 400, body: { ok: false, error: parsed.error } };
-          const verified: PreparedDelivery[] = [];
-          try {
-            for (const pick of picks) {
-              if (!pick || verified.some((entry) => entry.selection.runId === pick.runId && entry.selection.index === pick.index)) continue;
-              const file = await prepareDeliveredLora(ctx, runner.getOutputRoot(), pick, req.signal);
-              const prior = verified.find((entry) => entry.remotePath === file.remotePath);
-              if (prior) {
-                file.dispose();
-                if (prior.relPath !== file.relPath || prior.sha256 !== file.sha256) throw new Error('选中的交付权重同步位置冲突');
-              } else verified.push(file);
-            }
-            const current = lookupPluginComfyRun(ctx, target.run.id);
-            if (!current || current.status !== 'running' || current.session?.id !== target.session.id || req.signal?.aborted) {
-              return { status: 409, body: { ok: false, stale: true, error: '当前 ComfyUI 任务已变化，未执行同步' } };
-            }
-            for (const file of verified) {
-              ensureLinksActive(ctx, { delivery: file });
-              await uploadDeliveredLora(target.provider, target.session, file, req.signal);
-            }
-            const res = await runner.syncAssets({
-              runId: target.run.id, provider: target.provider, session: target.session,
-              syncLoras: parsed.items.filter((item) => !verified.some((file) => file.relPath === item)), strictMissing: true, signal: req.signal,
-            });
-            const count = res.loraFiles + verified.length;
-            return { body: { ok: true, syncedCount: count, loraFiles: count, uploaded: [...verified.map(({ relPath, remotePath }) => ({ relPath, remotePath })), ...res.uploaded] } };
-          } catch (err) {
-            return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
-          } finally { for (const file of verified) file.dispose(); }
-        },
-      });
+      registerCompatAssets(ctx,runner,fleet,resolveRunningTarget);
 
       ctx.registerRoute({
-        method: 'POST', path: '/sync-assets',
+        method: 'POST', path: '/launch-selection',
         handler: async (req) => {
-          const parsedBody = parseControlRequestBody(req.body);
-          if (!parsedBody.ok) return parsedBody.response;
-          const target = resolveRunningTarget(parsedBody.target);
-          if (!target.ok) return target.response;
-          const body = parsedBody.body;
-          const lorasParsed = validateRelativePathsInput(body.syncLocalLoras ?? body.syncLoras ?? [], '.safetensors', false);
-          if (!lorasParsed.ok) return { status: 400, body: { ok: false, error: lorasParsed.error } };
-          let syncWorkflows: boolean | string[] = true;
-          if (typeof body.syncWorkflows === 'boolean') syncWorkflows = body.syncWorkflows;
-          else if (body.syncWorkflows !== undefined) {
-            const wfParsed = validateRelativePathsInput(body.syncWorkflows, '.json', false);
-            if (!wfParsed.ok) return { status: 400, body: { ok: false, error: wfParsed.error } };
-            syncWorkflows = wfParsed.items;
-          }
-          try {
-            const res = await runner.syncAssets({
-              runId: target.run.id, provider: target.provider, session: target.session,
-              syncWorkflows, syncLoras: lorasParsed.items, signal: req.signal,
-            });
-            return { body: { ok: true, workflowFiles: res.workflowFiles, loraFiles: res.loraFiles } };
-          } catch (err) {
-            return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
-          }
+          const parsed = ComfyLinkedSelectionBodySchema.safeParse(req.body);
+          if (!parsed.success) return { body: { ok: false, error: parsed.error.issues[0]?.message ?? '选择请求必须为 JSON 对象' } };
+          return { body: await previewComfyLinkedSelection(ctx, runner.getOutputRoot(), parsed.data, req.signal) };
         },
       });
-
-      ctx.registerRoute({ method: 'POST', path: '/launch-selection', handler: async (req) => ({
-        body: await previewComfyLinkedSelection(ctx, runner.getOutputRoot(), req.body, req.signal),
-      }) });
-      ctx.registerRoute({ method: 'POST', path: '/start', handler: (req) => runner.start(req.body, req.signal) });
+      ctx.registerRoute({method:'POST',path:'/start',handler:async req=>{
+        const parsed = FleetLaunchBodySchema.safeParse(req.body);
+        if (!parsed.success) return { status: 400, body: { ok: false, error: parsed.error.issues[0]?.message ?? '启动参数无效' } };
+        if(deps.launchCompatibility==='legacy')return runner.start(parsed.data,req.signal);
+        try{return {body:await fleet.launch(parsed.data,req.signal)};}
+        catch(error){return {status:400,body:{ok:false,error:error instanceof Error?error.message:'云端启动未完成'}};}
+      }});
       ctx.registerRoute({
         method: 'POST', path: '/restart-service',
-        handler: (req) => { const p = parseControlRequestBody(req.body); return p.ok ? runner.restartService(p.target.runId) : p.response; },
+        handler: (req) => {
+          const p = ControlRequestBodySchema.safeParse(req.body);
+          if (!p.success) return buildInvalidTargetResponse(p.error.issues[0]?.message ?? INVALID_BODY_ERROR);
+          const id = p.data.target.runId;
+          const selected=id?ctx.runs.getRun(id):null;
+          if(!selected||!v3(selected))return runner.restartService(id);
+          const slot=fleet.get(selected.id);
+          return fleet.withBusy(slot,()=>slot.runner.restartService(selected.id));
+        },
       });
       ctx.registerRoute({
         method: 'POST', path: '/confirm-drive',
-        handler: (req) => { const p = parseControlRequestBody(req.body); return p.ok ? runner.confirmDrive(p.target.runId) : p.response; },
+        handler: (req) => {
+          const p = ControlRequestBodySchema.safeParse(req.body);
+          if (!p.success) return buildInvalidTargetResponse(p.error.issues[0]?.message ?? INVALID_BODY_ERROR);
+          const id = p.data.target.runId;
+          const selected=id?ctx.runs.getRun(id):null;
+          return selected&&v3(selected)?fleet.get(selected.id).runner.confirmDrive(selected.id):runner.confirmDrive(id);
+        },
       });
       ctx.registerRoute({
         method: 'POST', path: '/stop',
-        handler: (req) => {
-          const p = parseStopOptions(req.body);
-          if (!p.ok) return p.response;
-          return runner.stop(p.target.kind === 'explicit' ? { runId: p.target.runId, stopSession: p.stopSession } : { stopSession: p.stopSession });
+        handler: async (req) => {
+          const p = StopOptionsBodySchema.safeParse(req.body);
+          if (!p.success) return buildInvalidTargetResponse(p.error.issues[0]?.message ?? INVALID_BODY_ERROR);
+          const { target, stopSession } = p.data;
+          if(target.kind==='explicit'){
+            const selected=ctx.runs.getRun(target.runId);
+            if(selected&&v3(selected)){
+              try{return {body:await fleet.stop(selected.id,stopSession?'discard':'disconnect')};}
+              catch(error){return {status:409,body:{ok:false,error:error instanceof Error?error.message:'停止未完成'}};}
+            }
+          }
+          return runner.stop(target.kind === 'explicit' ? { runId: target.runId, stopSession } : { stopSession });
         },
       });
     },

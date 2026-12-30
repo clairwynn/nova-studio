@@ -29,9 +29,11 @@ class Session:
         self.telemetry = Telemetry(stream if not parallel.rank() else parallel.Sink())
         self.model = model
         self.network = inject(model, targets, cfg["network"])
-        if cfg["runtime"].get("torchCompile"):
-            target = getattr(model, "transformer", model)
-            target.compile(dynamic=True, backend="inductor" if device.type=="cuda" else "aot_eager")
+        if cfg["network"]["type"] != "full":
+            precision = cfg.get("runtime", {}).get("loraPrecision", "fp32")
+            dtype = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}[precision]
+            for member in self.network.members.values():
+                member.tensor.data = member.tensor.data.to(dtype=dtype)
         self.fingerprint = fingerprint
         self.binding = checkpoints.binding(cfg, self.network, fingerprint)
         self.retention = None if smoke else Retention(
@@ -46,6 +48,9 @@ class Session:
         self.group = parallel.Group(cfg, model, device, self.binding)
         self.optimizer = build_optimizer(self.network, cfg["optimizer"], optimizer_classes)
         self.group.attach(model, self.optimizer, cfg)
+        if cfg["runtime"].get("torchCompile"):
+            target = self.group.module if self.group.module is not None else getattr(model, "transformer", model)
+            target.compile(dynamic=True, backend="inductor" if device.type == "cuda" else "aot_eager")
         self.scheduler = Schedule(self.optimizer, cfg)
         self.ema = None
         if cfg["saving"]["ema"]["enabled"]:
@@ -205,6 +210,7 @@ class Session:
                     self.saved = checkpoints.publish(self.output, self.cfg, self.step, self.network,
                                                      state, reason=reason, ema=self.ema)
         self.saved = parallel.primary(self.saved)
-        self.telemetry.emit(step=self.step, totalSteps=self.cfg["steps"], saveReason=reason, **self.saved.event())
         if self.group.primary:
             self.retention.observe(self.saved, reason)
+        self.telemetry.emit(step=self.step, totalSteps=self.cfg["steps"], saveReason=reason,
+                            deferred_retention=self.retention.deferred, **self.saved.event())

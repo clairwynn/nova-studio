@@ -51,6 +51,25 @@ it('follows validated redirects, retries a Range request and preserves safe upst
   expect(JSON.stringify(result)).not.toContain('nonpublic');
 });
 
+it('does not combine a redirect commit or linked size with a different final file',async()=>{
+  const wanted='b'.repeat(40),other='c'.repeat(40);
+  for(const final of [
+    {'x-repo-commit':other,'content-length':'1024'},
+    {'x-repo-commit':wanted,'content-length':'1025'},
+  ]){
+    let requests=0;
+    const result=await checkSourceAccess({...asset({filename:'file.safetensors'}),fetchImpl:async()=>++requests===1?
+      new Response(null,{status:302,headers:{
+        location:'https://cdn.example.test/source','x-repo-commit':wanted,'x-linked-size':'1024',
+      }}):new Response(null,{headers:final})});
+    expect(result).toMatchObject({ok:false,statusCode:409});
+    expect(result.metadata).toBeUndefined();
+  }
+  const pinned=await checkSourceAccess({...asset({filename:'file.safetensors',revision:wanted}),
+    fetchImpl:async()=>new Response(null,{headers:{'x-repo-commit':other,'content-length':'1024'}})});
+  expect(pinned).toMatchObject({ok:false,statusCode:409});
+});
+
 it('rejects login redirects and 200 HTML while leaving public mirror requests anonymous',async()=>{
   const lookup=vi.fn(async(_url:string,options?:RequestInit)=>{
     expect(new Headers(options?.headers).has('authorization')).toBe(false);
@@ -70,7 +89,7 @@ it('builds the inventory from metadata without opening or hashing weights',async
   try{
     const local=path.join(folder,'source.bin'),root=path.join(folder,'cache');
     fs.writeFileSync(local,'data');
-    const result=writeCacheEntryAtomic({cacheRoot:root,keyInput:asset({filename:'source.bin'}),mode:'file',sourcePath:local});
+    const result=await writeCacheEntryAtomic({cacheRoot:root,keyInput:asset({filename:'source.bin'}),mode:'file',sourcePath:local});
     const weight=path.join(result.entryDir,'source.bin');
     fs.writeFileSync(weight,'DIFF');
     const access=vi.spyOn(fs.promises,'open');

@@ -9,14 +9,15 @@ const repositories = [
 
 function component(index: 0 | 1 | 2, label: string, path: string, approxBytes: number, sha256: string): CloudModelOption {
   const name = path.split('/').pop()!;
-  const targetSubdir = path.split('/').at(-2)!;
-  const role = targetSubdir === 'vae' ? 'vae' : targetSubdir === 'text_encoders' ? 'text_encoder' : 'transformer';
-  const repoOrUrl = 'https://huggingface.co/' + repositories[index] + '/' + path;
+  const category = path.split('/').at(-2)!;
+  const targetSubdir = path.startsWith(category + '/') ? '' : category;
+  const role = category === 'vae' ? 'vae' : category === 'text_encoders' ? 'text_encoder' : 'transformer';
+  const [repoOrUrl, revision] = repositories[index].split('/resolve/');
   return {
     id: 'comfy:' + name, label,
     hint: approxBytes >= 1e9 ? (approxBytes / 1e9).toFixed(1) + ' GB' : Math.ceil(approxBytes / 1e6) + ' MB',
-    asset: { role, targetSubdir, sourceType: 'direct_url', repoOrUrl, filename: name, sha256, approxBytes,
-      revision: repositories[index].split('/').pop()!, requiresAuth: false },
+    asset: { role, targetSubdir, sourceType: 'huggingface', repoOrUrl: repoOrUrl!, filename: path, sha256, approxBytes,
+      revision: revision!, requiresAuth: false },
   };
 }
 

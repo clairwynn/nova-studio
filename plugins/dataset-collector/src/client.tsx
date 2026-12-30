@@ -35,7 +35,7 @@ function Page({host,pluginId,subPath}:{host:PluginClientHost;pluginId:string;sub
     void load();
     return host.subscribe(e=>{
       if(e.type!=='dataset.collector.progress'||current.current!==e.jobId)return;
-      if(e.stage==='running')setJob(prev=>prev?{...prev,done:e.done,total:e.total}:null);
+      if(e.stage==='running')setJob(prev=>prev?.jobId===e.jobId?{...prev,done:e.done,total:e.total}:prev);
       else void refresh().catch(failure);
     });
   },[host,api]);
@@ -60,6 +60,8 @@ function Page({host,pluginId,subPath}:{host:PluginClientHost;pluginId:string;sub
       }else{
         const {jobId}=await host.fetchJson<{jobId:string}>(api+route,{method:'POST',body:JSON.stringify(value)});
         current.current=jobId;
+        setJob(previous=>previous?.jobId===jobId?previous:
+          {jobId,album:target,done:0,total:max,duplicates:0,errors:[],stage:'running'});
         const result=await host.fetchJson<Collection>(api+'/jobs/'+encodeURIComponent(jobId));
         if(current.current===jobId)setJob(previous=>previous?.jobId===jobId&&
           (previous.stage!=='running'||previous.done>result.done)?previous:result);
@@ -87,7 +89,7 @@ function Page({host,pluginId,subPath}:{host:PluginClientHost;pluginId:string;sub
       {suggest.map(t=><Button key={t.tag} size="sm" onClick={()=>setTags([...words.slice(0,-1),t.tag,''].join(', '))}>
         {t.zh} · {t.tag}</Button>)}</div>}
     <p className="text-xs" role="status">匿名查询 {words.length} / 2 个标签。
-      {sort!=='new'&&(words.length>=2?' 双标签使用逐页本地排序。':' 站点排序占用 1 个标签名额。')}</p>
+      {words.length>2?' 超出匿名 2 个标签上限。':sort!=='new'&&(words.length===2?' 双标签使用逐页本地排序。':' 站点排序占用 1 个标签名额。')}</p>
     <details className="text-xs"><summary>导入本地词库</summary>
       <label className="block mt-2">CSV 或 JSON<Input type="file" accept=".csv,.json" disabled={importing||active}
         onChange={e=>{const file=e.currentTarget.files?.[0];e.currentTarget.value='';if(file)void importDictionary(file);}}/></label>
@@ -99,8 +101,8 @@ function Page({host,pluginId,subPath}:{host:PluginClientHost;pluginId:string;sub
         <option value="denoise">通用去噪</option><option value="none">无预设</option></Select></label>
       <label>排序<Select value={sort} onChange={e=>setSort(e.target.value)}>
         <option value="score">分数</option><option value="favcount">收藏数</option><option value="new">最新</option></Select></label>
-      <label>最短边（像素）<Input type="number" min="0" max="32768" value={min} onChange={e=>setMin(+e.target.value)}/></label>
-      <label>最多采集（张）<Input type="number" min="1" max="500" value={max} onChange={e=>setMax(+e.target.value)}/></label>
+      <label>最短边（像素）<Input type="number" min="0" max="32768" value={min} onChange={e=>setMin(prev=>Number.isFinite(e.target.valueAsNumber)?e.target.valueAsNumber:prev)}/></label>
+      <label>最多采集（张）<Input type="number" min="1" max="500" value={max} onChange={e=>setMax(prev=>Number.isFinite(e.target.valueAsNumber)?e.target.valueAsNumber:prev)}/></label>
     </div>
     <fieldset className="flex flex-wrap gap-3 text-xs"><legend className="mb-2">内容分级</legend>
       {Object.entries({g:'普通',s:'敏感',q:'存疑',e:'成人'}).map(([k,title])=>

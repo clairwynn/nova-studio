@@ -85,7 +85,7 @@ export function resolveModelAssetSource(
     const isRepo = !filename;
     const filePath = !isRepo ? filename! : undefined;
     const probeUrl = filePath
-      ? `https://modelscope.cn/models/${repoId}/resolve/${encodeURIComponent(revision)}/${encodePathSegments(filePath)}`
+      ? `https://modelscope.cn/api/v1/models/${repoId}/repo?Revision=${encodeURIComponent(revision)}&FilePath=${encodeURIComponent(filePath)}`
       : `https://modelscope.cn/api/v1/models/${repoId}${revision === 'main' ? '' : `?Revision=${encodeURIComponent(revision)}`}`;
     return {
       asset: normAsset,
@@ -106,6 +106,7 @@ export function resolveModelAssetSource(
     const idMatch = CIVITAI_ID_RE.exec(raw);
     let downloadUrl: string;
     let versionId: string | undefined;
+    let hasQuery = false;
     if (idMatch) {
       versionId = idMatch[1]!;
       downloadUrl = `https://civitai.com/api/download/models/${versionId}`;
@@ -123,7 +124,12 @@ export function resolveModelAssetSource(
       }
       downloadUrl = url.toString();
       versionId = /\/models\/(\d+)/.exec(url.pathname)?.[1];
+      hasQuery = Boolean(url.search);
     }
+    const urlHash = createHash('sha256').update(downloadUrl).digest('hex');
+    const defaultLeaf = versionId
+      ? (hasQuery ? `civitai-${versionId}-${urlHash.slice(0, 8)}.safetensors` : `civitai-${versionId}.safetensors`)
+      : `civitai-${urlHash.slice(0, 12)}.safetensors`;
     return {
       asset: normAsset,
       sourceType: 'civitai',
@@ -133,7 +139,7 @@ export function resolveModelAssetSource(
       sourceLabel: `Civitai:${versionId ?? 'custom'}`,
       probeUrl: downloadUrl,
       downloadUrl,
-      targetRelPath: joinTargetRel(subdir, filename ?? `civitai-${versionId ?? createHash('sha256').update(downloadUrl).digest('hex').slice(0,12)}.safetensors`),
+      targetRelPath: joinTargetRel(subdir, filename ?? defaultLeaf),
     };
   }
 
@@ -208,6 +214,9 @@ export async function checkSourceAccess(opts: SourceCheckOptions): Promise<Check
   try {
     const result=await probeSource(plan.probeUrl,headers,opts.fetchImpl??pinnedFetch,controller.signal,
       opts.followRedirects!==false,secrets);
+    const requested=plan.asset.revision,observed=result.metadata?.repoCommit;
+    if(result.ok&&plan.authKind==='hf'&&/^[a-f0-9]{40}$/i.test(requested)&&observed&&requested.toLowerCase()!==observed)
+      return {ok:false,statusCode:409,endpoint:safeEndpoint,detail:'源站未返回所选 Hugging Face 提交'};
     return {...result,endpoint:safeEndpoint};
   } catch (error) {
     const text=sanitizeSecretText(error instanceof Error?error.message:String(error),secrets);

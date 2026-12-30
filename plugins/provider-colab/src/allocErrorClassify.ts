@@ -14,8 +14,13 @@
 const HTTP_STATUS_PREFIX =
   '(?:http(?:error|\\/[0-9](?:\\.[0-9])?)?[\\s:/-]+(?:error\\s+|status\\s+)?|(?<!\\bexit[\\s_-]+)(?:status[\\s_-]*code[\\s:=]+|status\\s*[:=]\\s*))';
 
-const INDETERMINATE_TRANSPORT_RE = new RegExp(
-  `\\b(?:ETIMEDOUT|ESOCKETTIMEDOUT|ECONNRESET|ECONNABORTED|ECONNREFUSED|EPIPE|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ENOTFOUND|ReadTimeout|ConnectTimeout|TimeoutError|ProxyError|ConnectionError|RemoteDisconnected|TransportError|BrokenPipeError|SSLError|SIGTERM|SIGKILL|SIGINT)\\b|timed?\\s*out|deadline\\s+exceeded|socket\\s+hang\\s+up|connection\\s+(?:reset|closed|aborted|dropped|refused)|broken\\s+pipe|unexpected\\s+eof|network\\s+(?:unreachable|unavailable|error|down|disconnected)|proxy\\s+(?:unavailable|error)|keyring[_\\s-]+unavailable|wsl[_\\s-]+unavailable|dns\\s+(?:unavailable|error)|${HTTP_STATUS_PREFIX}(?:408|500|502|504)\\b|gateway\\s+timeout|bad\\s+gateway|internal\\s+server\\s+error|\\bkilled\\b|网络断开|连接重置|连接中断|连接超时|请求超时|进程中断`,
+const LOCAL_PRE_HTTP_RE = new RegExp(
+  `\\b(?:ECONNREFUSED|EAI_AGAIN|ENOTFOUND|ProxyError|keyring[_\\s-]+unavailable|wsl[_\\s-]+unavailable)\\b|connection\\s+refused|proxy\\s+(?:unavailable|error)|dns\\s+(?:unavailable|error)`,
+  'i',
+);
+
+const IN_FLIGHT_TRANSPORT_RE = new RegExp(
+  `\\b(?:ETIMEDOUT|ESOCKETTIMEDOUT|ECONNRESET|ECONNABORTED|EPIPE|ENETUNREACH|EHOSTUNREACH|ReadTimeout|ConnectTimeout|TimeoutError|ConnectionError|RemoteDisconnected|TransportError|BrokenPipeError|SSLError|SIGTERM|SIGKILL|SIGINT)\\b|timed?\\s*out|deadline\\s+exceeded|socket\\s+hang\\s+up|connection\\s+(?:reset|closed|aborted|dropped)|broken\\s+pipe|unexpected\\s+eof|network\\s+(?:unreachable|unavailable|error|down|disconnected)|${HTTP_STATUS_PREFIX}(?:408|500|502|504)\\b|gateway\\s+timeout|bad\\s+gateway|internal\\s+server\\s+error|\\bkilled\\b|网络断开|连接重置|连接中断|连接超时|请求超时|进程中断`,
   'i',
 );
 
@@ -34,6 +39,14 @@ const AUTH_OR_ACCOUNT_REJECT_RE = new RegExp(
   'i',
 );
 
+const RATE_429_RE = new RegExp(
+  `${HTTP_STATUS_PREFIX}429\\b|^\\s*429\\s*$|\\b429\\s+(?:too\\s+many\\s+requests|client\\s+error)\\b|too\\s+many\\s+requests|rate[\\s_-]*limit(?:ed|s|\\s+exceeded)?`,
+  'i',
+);
+
+const QUOTA_INSUFFICIENT_RE =
+  /quota[\s_-]*exceeded|insufficient[\s_-]*(?:quota|compute\s+units|balance|credits)|out\s+of\s+compute\s+units|not\s+enough\s+compute\s+units|usage\s+limit|resource_exhausted|配额不足|额度不足|算力不足/i;
+
 const OTHER_DEFINITE_REJECT_RE = new RegExp(
   `${HTTP_STATUS_PREFIX}(?:400|429)\\b|^\\s*(?:400|429)\\s*$|\\b400\\s+(?:bad\\s+request|client\\s+error)\\b|\\b429\\s+(?:too\\s+many\\s+requests|client\\s+error)\\b|bad\\s+request|invalid_request|invalid\\s+argument|unsupported\\s+(?:gpu|accelerator|hardware|variant|runtime)|too\\s+many\\s+requests|rate[\\s_-]*limit(?:ed|s|\\s+exceeded)?|quota[\\s_-]*exceeded|insufficient[\\s_-]*(?:quota|compute\\s+units|balance|credits)|out\\s+of\\s+compute\\s+units|not\\s+enough\\s+compute\\s+units|usage\\s+limit|resource_exhausted|配额不足|额度不足|算力不足`,
   'i',
@@ -43,7 +56,7 @@ const EXPLICIT_NON_G4_HW_RE = /^(?:CPU|NONE|T4|L4|A100|H100|V5E1|V6E1)$/i;
 const EXPLICIT_NON_G4_GPU_RE = /\b(?:T4|L4|A100|H100|V5E1|V6E1|CPU)\b/i;
 
 export function isIndeterminateTransportError(combinedOutput: string): boolean {
-  return INDETERMINATE_TRANSPORT_RE.test(combinedOutput);
+  return IN_FLIGHT_TRANSPORT_RE.test(combinedOutput) || LOCAL_PRE_HTTP_RE.test(combinedOutput);
 }
 
 export function isHttp412LimitError(combinedOutput: string): boolean {
@@ -90,4 +103,29 @@ export function isExplicitNonG4Hardware(hardware?: string, gpuName?: string): bo
   if (hw && EXPLICIT_NON_G4_HW_RE.test(hw)) return true;
   const gpu = (gpuName ?? '').trim();
   return Boolean(gpu && EXPLICIT_NON_G4_GPU_RE.test(gpu));
+}
+
+
+export type AllocationErrorClass = 'local_pre_http' | 'capacity_503' | 'rate_429' | 'limit_412' |
+  'auth_reject' | 'quota_insufficient' | 'ambiguous_in_flight' | 'rejected';
+
+export function formatLocalPreHttpError(output: string, baseErr: string): string {
+  if (/keyring[_\s-]+unavailable/i.test(output)) return `WSL 密钥环不可用（${baseErr}）`;
+  if (/wsl[_\s-]+unavailable/i.test(output)) return `WSL 环境不可用（${baseErr}）`;
+  if (/ProxyError|proxy\s+(?:unavailable|error)/i.test(output)) return `代理连接失败，未能抵达云端（${baseErr}）`;
+  if (/\b(?:ENOTFOUND|EAI_AGAIN)\b|dns\s+(?:unavailable|error)/i.test(output)) return `DNS 解析失败，未能抵达云端（${baseErr}）`;
+  if (/\bECONNREFUSED\b|connection\s+refused/i.test(output)) return `连接被拒绝，未能抵达云端（${baseErr}）`;
+  return baseErr;
+}
+
+export function classifyAllocationError(output: string, exitCode?: number | null): AllocationErrorClass {
+  if (exitCode === 77) return 'local_pre_http';
+  if (exitCode === 78 || IN_FLIGHT_TRANSPORT_RE.test(output)) return 'ambiguous_in_flight';
+  if (LOCAL_PRE_HTTP_RE.test(output)) return 'local_pre_http';
+  if (isCapacityQueueError(output)) return 'capacity_503';
+  if (isHttp412LimitError(output)) return 'limit_412';
+  if (AUTH_OR_ACCOUNT_REJECT_RE.test(output)) return 'auth_reject';
+  if (RATE_429_RE.test(output)) return 'rate_429';
+  if (QUOTA_INSUFFICIENT_RE.test(output)) return 'quota_insufficient';
+  return isDefiniteAllocationRejection(output) ? 'rejected' : 'ambiguous_in_flight';
 }

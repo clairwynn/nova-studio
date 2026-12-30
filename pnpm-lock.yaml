@@ -295,6 +295,9 @@ importers:
       '@stelaxis/ui':
         specifier: workspace:*
         version: link:../../packages/ui
+      zod:
+        specifier: ^3.24.2
+        version: 3.25.76
     devDependencies:
       '@types/react':
         specifier: ^19.1.2

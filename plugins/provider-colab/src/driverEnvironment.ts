@@ -11,6 +11,7 @@ export function canReuseOverview(cache: { ts: number; data: ComputeOverview }, n
 
 export class DriverEnvironment {
   private envCache: { ts: number; sig: string; data: EnvironmentReport } | null = null;
+  private patchMutation: Promise<unknown> | null = null;
   private inflightEnv: Promise<EnvironmentReport> | null = null;
   constructor(private readonly opts: WslColabDriverOpts, private readonly proxyBridge: WslProxyBridge) {}
 
@@ -33,7 +34,10 @@ export class DriverEnvironment {
     return task;
   }
   async reapplyPatches(action: 'apply' | 'rollback' = 'apply') {
-    const res = await runPatchScript(this.opts.getDistro(), this.opts.pluginRootDir, this.opts.getColabPath(), this.opts.getPythonPath(), action);
+    if (this.patchMutation) return { ok: false, degraded: false, summary: '已有 CLI 补丁操作正在运行' };
+    const job = runPatchScript(this.opts.getDistro(), this.opts.pluginRootDir, this.opts.getColabPath(), this.opts.getPythonPath(), action);
+    this.patchMutation = job;
+    const res = await job.finally(() => { if (this.patchMutation === job) this.patchMutation = null; });
     this.clear();
     await this.get(true).catch(() => {});
     this.opts.onChanged();

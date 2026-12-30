@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import {hashCachedFile, verifyCachedBytes, knownTree} from './cacheFileChecks.js';
 import path from 'node:path';
 import {
   CACHE_COMPLETE_FILENAME, CACHE_INDEX_FILENAME, CACHE_MODELS_DIRNAME, CACHE_SCHEMA_VERSION,
@@ -117,22 +118,22 @@ function collectRepoSourceFiles(dirPath: string, relPrefix = ''): { srcPath: str
   }
   return out;
 }
-function copyAndHashFile(srcPath: string, tmpDir: string, relPath: string, expectedSize: number): CacheFileRecord {
+async function copyAndHashFile(srcPath: string, tmpDir: string, relPath: string, expectedSize: number): Promise<CacheFileRecord> {
   const dest = path.join(tmpDir, ...relPath.split('/'));
   fs.mkdirSync(path.dirname(dest), { recursive: true });
-  fs.copyFileSync(srcPath, dest);
+  await fs.promises.copyFile(srcPath, dest, fs.constants.COPYFILE_EXCL);
   const copied = fs.statSync(dest);
   if (copied.size !== expectedSize) throw new CacheValidationError(`缓存文件复制大小不一致：${relPath}`);
-  return { relPath, bytes: copied.size, sha256: sha256File(dest) };
+  return { relPath, bytes: copied.size, sha256: await hashCachedFile(dest) };
 }
-function stageCacheFiles(input: WriteCacheEntryInput, tmpDir: string, defaultFilename: string): CacheFileRecord[] {
+async function stageCacheFiles(input: WriteCacheEntryInput, tmpDir: string, defaultFilename: string): Promise<CacheFileRecord[]> {
   const srcStat = lstatSafe(input.sourcePath);
   if (!srcStat || srcStat.isSymbolicLink()) throw new CacheValidationError('待写入缓存的源路径不存在或为非法软链接');
   if (input.mode === 'file') {
     if (!srcStat.isFile() || srcStat.size <= 0) throw new CacheValidationError('单文件缓存源必须为非空普通文件');
     const relPath = validateSafeCacheRelPath(input.entryFileRelPath?.trim() || defaultFilename || path.basename(input.sourcePath), '缓存文件名');
     if (!isModelWeightFile(relPath)) throw new CacheValidationError(`单文件缓存必须为有效模型权重文件：${relPath}`);
-    const rec = copyAndHashFile(input.sourcePath, tmpDir, relPath, srcStat.size);
+    const rec = await copyAndHashFile(input.sourcePath, tmpDir, relPath, srcStat.size);
     if (input.expectedSha256 !== undefined) {
       const exp = input.expectedSha256.trim().toLowerCase();
       if (!isValidCacheKey(exp) || rec.sha256 !== exp) throw new CacheValidationError('待写入缓存文件 SHA-256 与期望值不匹配');
@@ -141,11 +142,11 @@ function stageCacheFiles(input: WriteCacheEntryInput, tmpDir: string, defaultFil
   }
   if (!srcStat.isDirectory()) throw new CacheValidationError('整仓缓存源必须为常规目录');
   const items = collectRepoSourceFiles(input.sourcePath).sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
-  const files = items.map((item) => copyAndHashFile(item.srcPath, tmpDir, item.relPath, item.size));
+  const files:CacheFileRecord[]=[];
+  for(const item of items)files.push(await copyAndHashFile(item.srcPath,tmpDir,item.relPath,item.size));
   if (!files.some((f) => isModelWeightFile(f.relPath) && f.bytes > 0)) throw new CacheValidationError('整仓缺少有效非空模型权重文件，拒绝写入缓存');
   return files;
 }
-
 export function isCacheVolumeMounted(cacheRoot: string): boolean {
   const root = normalizeLocalRoot(cacheRoot);
   if (!root || !isRealDir(lstatSafe(root))) return false;
@@ -183,8 +184,7 @@ export function verifyCacheEntry(
   }
   return { valid: true, cacheKey, entryDir, marker, totalBytes: marker.bytes, fileCount: marker.files.length };
 }
-
-export function writeCacheEntryAtomic(input: WriteCacheEntryInput): WriteCacheEntryResult {
+export async function writeCacheEntryAtomic(input: WriteCacheEntryInput): Promise<WriteCacheEntryResult> {
   const root = normalizeLocalRoot(input.cacheRoot);
   if (!root) throw new CacheValidationError('缓存根目录路径无效');
   const norm = normalizeModelCacheKeyInput(input.keyInput);
@@ -198,41 +198,41 @@ export function writeCacheEntryAtomic(input: WriteCacheEntryInput): WriteCacheEn
   fs.mkdirSync(modelsDir, { recursive: true });
   if (!isRealDir(lstatSafe(modelsDir))) throw new CacheValidationError('缓存 models 目录非法或为软链接');
   const finalDir = path.join(modelsDir, key);
-  const preserveIfValid = (): WriteCacheEntryResult | null => {
-    const cur = verifyCacheEntry(root, key, {expectedSha256:input.expectedSha256});
+  const preserveIfValid = async (): Promise<WriteCacheEntryResult|null> => {
+    if(input.replaceExisting)return null;
+    const cur = await verifyCachedBytes(root,key,input.expectedSha256);
     if (!cur.valid || !cur.marker) return null;
     upsertIndexRecord(root, cur.marker, finalDir, now);
     return { written: false, preservedExisting: true, cacheKey: key, entryDir: finalDir, marker: cur.marker };
   };
-  const already = preserveIfValid();
+  const already = await preserveIfValid();
   if (already) return already;
-  const tmpDir = path.join(modelsDir, `.tmp.${key}.${randTag()}`);
-  fs.mkdirSync(tmpDir, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(modelsDir,".stage-"));
   try {
-    const files = stageCacheFiles(input, tmpDir, norm.filename);
+    const files = await stageCacheFiles(input, tmpDir, norm.filename);
     const totalBytes = files.reduce((sum, f) => sum + f.bytes, 0);
     if (totalBytes <= 0) throw new CacheValidationError('缓存产物总大小为 0 字节，拒绝写入');
     const marker: CacheCompleteMarker = CacheCompleteMarkerSchema.parse({
       version: CACHE_SCHEMA_VERSION, cacheKey: key, sourceType: norm.sourceType, repoOrUrl: norm.repoOrUrl,
-      revision: norm.revision, filename: norm.filename, mode: input.mode, name: input.name?.trim() || deriveCacheDisplayName(norm),
+      revision: norm.revision, filename: norm.filename, mode: input.mode, ...input.metadata, name: input.name?.trim() || deriveCacheDisplayName(norm),
       bytes: totalBytes, ...(input.mode === 'file' ? { sha256: files[0]!.sha256 } : {}), files, ts: now, updatedAt: now,
     });
     writeJsonFileAtomic(path.join(tmpDir, CACHE_COMPLETE_FILENAME), marker);
-    const recheck = preserveIfValid();
+    const recheck = await preserveIfValid();
     if (recheck) return recheck;
     const existingFinal = lstatSafe(finalDir);
     if (existingFinal) {
-      if (existingFinal.isSymbolicLink()) throw new CacheValidationError('缓存目标路径为非法软链接，拒绝覆写');
+      if (!existingFinal.isDirectory() || existingFinal.isSymbolicLink()) throw new CacheValidationError('缓存目标路径为非法软链接，拒绝覆写');
       const brokenDir = path.join(modelsDir, `.broken.${key}.${randTag()}`);
       fs.renameSync(finalDir, brokenDir);
       try { fs.renameSync(tmpDir, finalDir); } catch (err) {
         if (!lstatSafe(finalDir) && lstatSafe(brokenDir)) { try { fs.renameSync(brokenDir, finalDir); } catch { /* ignore */ } }
         throw err;
       }
-      rmSafe(brokenDir);
+      if(knownTree(brokenDir,key))rmSafe(brokenDir);
     } else {
       try { fs.renameSync(tmpDir, finalDir); } catch (err) {
-        const concurrent = preserveIfValid();
+        const concurrent = await preserveIfValid();
         if (concurrent) return concurrent;
         throw err;
       }
@@ -275,7 +275,7 @@ export function evictCacheEntry(cacheRoot: string, key: string): boolean {
   if (isRealDir(lstatSafe(modelsDir))) {
     const entryDir = path.join(modelsDir, key);
     const st = path.dirname(entryDir) === modelsDir ? lstatSafe(entryDir) : null;
-    if (st) { if (st.isSymbolicLink()) return false; fs.rmSync(entryDir, { recursive: true, force: true }); removedDir = true; }
+    if (st) { if (st.isSymbolicLink()||!knownTree(entryDir,key)) return false; fs.rmSync(entryDir, { recursive: true, force: true }); removedDir = true; }
   }
   const indexMap = readIndexMapSafe(root);
   if (Object.prototype.hasOwnProperty.call(indexMap, key)) {

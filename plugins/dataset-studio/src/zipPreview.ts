@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import AdmZip from 'adm-zip';
 import { MAX_ARCHIVE_BYTES,MAX_ARCHIVE_FILES } from './archiveImport.js';
 import { extractZip } from './zipExtract.js';
+import { readZipEntries } from './zipReader.js';
 import { decodeZipEntryName,sanitizeDatasetName } from './pathSafety.js';
 import { describeDocuments,isChildZip,isMedia,moveDocuments,prepareAlbum,walkArchive } from './archiveLayout.js';
 import type { ArchiveGroupPreview,ZipImportPreview } from './archiveImportTypes.js';
@@ -18,10 +18,9 @@ export interface PreparedZip {
   sharedDir:string;
 }
 
-export function includesNestedZip(buffer:Buffer){
-  const zip=new AdmZip(buffer);
-  if(zip.getEntryCount()>MAX_ARCHIVE_FILES)throw new Error('压缩包条目数超出上限');
-  return zip.getEntries().some(entry=>!entry.isDirectory&&isChildZip({
+export async function includesNestedZip(buffer:Buffer,signal?:AbortSignal){
+  const entries=await readZipEntries(buffer,MAX_ARCHIVE_FILES,signal);
+  return entries.some(entry=>!entry.isDirectory&&isChildZip({
     key:decodeZipEntryName(entry.rawEntryName,(entry.header.flags&0x800)!==0).replaceAll('\\','/'),
     location:'',
   }));

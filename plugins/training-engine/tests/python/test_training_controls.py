@@ -37,6 +37,63 @@ class Controls(unittest.TestCase):
         self.assertEqual(Inbox(path, Telemetry(events), []).claim(3), [])
         self.assertEqual(events.records[-1]["controlAck"]["status"], "duplicate")
 
+    def test_invalid_geometry_is_acknowledged_without_poisoning_next_request(self):
+        events = Events(self.run)
+        path = self.run / "control"
+        queue = Inbox(path, Telemetry(events), [])
+        for width in (63, 65, 8193, 16384):
+            rid = "invalid-" + str(width)
+            (path / "sample_now.json").write_text(json.dumps(dict(SAMPLE, width=width, requestId=rid)))
+            self.assertEqual(queue.claim(1), [])
+            self.assertEqual(events.records[-1]["controlAck"],
+                             {"kind":"sample_now", "status":"rejected", "requestId":rid})
+        (path / "sample_now.json").write_text(json.dumps(dict(SAMPLE, width=8192)))
+        request, = queue.claim(2)
+        self.assertEqual(request.values["width"], 8192)
+
+    def test_sample_now_accepts_optional_extensions_and_rejects_invalid_values(self):
+        events = Events(self.run)
+        path = self.run / "control"
+        queue = Inbox(path, Telemetry(events), [])
+        extended = dict(SAMPLE, requestId="ext-ok", negativePrompt="low quality", seed=1234, sampler="flowmatch_euler")
+        (path / "sample_now.json").write_text(json.dumps(extended), encoding="utf-8")
+        request, = queue.claim(1)
+        self.assertEqual(request.values["negativePrompt"], "low quality")
+        self.assertEqual(request.values["seed"], 1234)
+        self.assertEqual(request.values["sampler"], "flowmatch_euler")
+        (path / "sample_now.json").write_text(json.dumps(dict(SAMPLE, requestId="ext-null-seed", seed=None)), encoding="utf-8")
+        request_null, = queue.claim(2)
+        self.assertIsNone(request_null.values["seed"])
+        for idx, bad in enumerate((
+            {"sampler": "dpm_invalid"},
+            {"seed": -1},
+            {"seed": 2147483648},
+            {"seed": True},
+            {"negativePrompt": "bad\x00prompt"},
+        )):
+            rid = f"ext-bad-{idx}"
+            (path / "sample_now.json").write_text(json.dumps(dict(SAMPLE, requestId=rid, **bad)), encoding="utf-8")
+            self.assertEqual(queue.claim(3 + idx), [])
+            self.assertEqual(events.records[-1]["controlAck"],
+                             {"kind": "sample_now", "status": "rejected", "requestId": rid})
+
+    def test_host_receipts_cannot_cause_deletion(self):
+        from stelaxis_train.checkpoints import Saved
+        from stelaxis_train.checkpoints.retention import host_pruned
+        file = self.run / "output" / "model.safetensors"
+        file.parent.mkdir()
+        file.write_bytes(b"original")
+        item = Saved(file, None, "a"*64, None)
+        target = self.run / "control" / "retired" / (item.weights_sha256 + ".json")
+        target.parent.mkdir(parents=True)
+        target.write_text(json.dumps({"name":file.name,"sha":item.weights_sha256,"state":None}))
+        self.assertFalse(host_pruned(item))
+        self.assertTrue(file.exists())
+        file.unlink()
+        self.assertTrue(host_pruned(item))
+        target.write_text("{}")
+        self.assertFalse(host_pruned(item))
+
     def test_invalid_inputs_cannot_escape_via_telemetry(self):
         for data in (b'{"requestId":"id","lr":NaN}', b'{"a":{"constructor":0}}', b'{"a":{"prototype":[]}}',
                      b'{"nested":[{"__proto__":0}]}', b'{"lr":1,"lr":2}', bytes(65537), b'[]'):
@@ -155,6 +212,25 @@ class Controls(unittest.TestCase):
         self.assertEqual(result.deferred_retention, 1)
         self.assertTrue(changed[0].weights.is_file())
         self.assertTrue((changed[0].state / "another-artifact.txt").is_file())
+
+    def test_walk_seed_increments_across_prompts_and_steps(self):
+        from PIL import Image
+        for walk, expected in (
+            (True, [2147483647, 0, 1, 2]),
+            (False, [2147483645, 2147483645, 2147483645, 2147483645]),
+        ):
+            with self.subTest(walkSeed=walk):
+                seen = []
+                def record_sample(_model, options, path):
+                    seen.append(options["seed"])
+                    Image.new("RGB", (options["width"], options["height"])).save(path, format="PNG")
+                cfg = config(4)
+                cfg["sampling"].update(enabled=True, every=2, prompts=["p0", "p1"],
+                                       seed=2147483645, walkSeed=walk, width=64, height=64)
+                root = self.run / f"walk-{walk}"
+                train(cfg, model=tiny(), target_modules=TARGETS, batches=Batches(), compute_loss=compute_loss,
+                      run_dir=root, fingerprint="synthetic", sample=record_sample, stream=Events(root))
+                self.assertEqual(seen, expected)
 
 
 if __name__ == "__main__":

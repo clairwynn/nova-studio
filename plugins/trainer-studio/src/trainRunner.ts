@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
+import { z } from 'zod';
 import {
-  isTerminalRunStatus, VALID_GPU_TIERS,
+  computeSessionKey, isTerminalRunStatus, VALID_GPU_TIERS,
   type ComputeProvider, type GpuTier, type PluginContext, type RunRecord, type TrainingWorkloadStartOptions,
 } from '@stelaxis/plugin-sdk';
 import { INTERNAL_RESUME_FINGERPRINT_KEY, validateResumeCheckpointFile, type WeightFingerprint } from './artifactPolicy.js';
@@ -51,13 +52,16 @@ function hasActiveControl(ctx: PluginContext, controls: Map<string, ActiveRunCon
 }
 
 async function inspectReusedSession(
-  provider: ComputeProvider, reuseSession: string | undefined, fallbackHw: GpuTier, expectedAccountId: string,
+  ctx: PluginContext, provider: ComputeProvider, reuseSession: string | undefined, fallbackHw: GpuTier, expectedAccountId: string,
 ): Promise<{ ok: true; hardware: GpuTier; gpuName?: string } | { ok: false; error: string }> {
   if (!reuseSession || typeof provider.getOverview !== 'function') return { ok: true, hardware: fallbackHw };
   let ov: Awaited<ReturnType<NonNullable<typeof provider.getOverview>>> | null = null;
-  try { ov = await provider.getOverview({ bypassCache: false }); } catch { return { ok: true, hardware: fallbackHw }; }
+  try { ov = await provider.getOverview({ bypassCache: true }); } catch { return { ok: true, hardware: fallbackHw }; }
   const live = ov?.sessions.find((s) => s.name === reuseSession);
   if (!live) return { ok: true, hardware: fallbackHw };
+  if (live.unmanaged) return { ok: false, error: `复用会话 ${live.name} 未纳管，拒绝启动训练` };
+  const lock = live.lockOwner ?? (live.providerId && (live.endpoint || live.id) ? ctx.runs.getSessionLockOwner?.(computeSessionKey(live)) : null);
+  if (lock) return { ok: false, error: `复用会话 ${live.name} 已被任务占用（${lock.label}），拒绝启动训练` };
   const liveAcc = normalizeTrimmed(live.accountId), activeAcc = normalizeTrimmed(ov?.activeAccountId);
   if (expectedAccountId && (!liveAcc || liveAcc !== expectedAccountId)) {
     return { ok: false, error: `复用会话 ${live.name} 账号（${liveAcc || '未知'}）与核准账号（${expectedAccountId}）不一致，拒绝启动训练` };
@@ -117,7 +121,7 @@ export function createTrainStartController(
       const body = parsed.data, relayCheckpoint = opts?.relayCheckpoint;
       const queueId = normalizeTrimmed(rawBody.queueId);
       const requiresRelay = Boolean(queueId) && typeof rawBody.attempt === 'number' && rawBody.attempt > 1;
-      const relayError = checkApprovedResumeInput(ctx, relayCheckpoint, body.resumeCheckpointPath, requiresRelay);
+      const relayError = await checkApprovedResumeInput(ctx, relayCheckpoint, body.resumeCheckpointPath, requiresRelay);
       if (relayError) return { ok: false, status: 400, error: relayError };
       if (relayCheckpoint) delete body.extraConfig.resumeCheckpointPath;
       delete body.extraConfig[INTERNAL_SMOKE_PROBE_ID_KEY];
@@ -145,7 +149,7 @@ export function createTrainStartController(
         const modelSource = await resolveTrainingModelSource(ctx, engine, profileResolved.profile, body.storageFavorite, body.storageFavoriteIdentity);
         if (!modelSource.ok) return { ok: false, status: 400, error: modelSource.error };
         const profile = modelSource.profile;
-        const reused = await inspectReusedSession(provider, body.reuseSession, body.hardware, expectedAccountId);
+        const reused = await inspectReusedSession(ctx, provider, body.reuseSession, body.hardware, expectedAccountId);
         if (!reused.ok) return { ok: false, status: 400, error: reused.error };
         const effectiveHardware = reused.hardware, reusedGpuName = reused.gpuName;
 
@@ -155,7 +159,7 @@ export function createTrainStartController(
         const estimate = evaluateTrainingEstimate({ engine, profile, hardware: effectiveHardware, gpuVramGb: cappedGpuVramGb, highMem: body.highMem, config: estimateCfg });
         const smokeSupport = resolveEngineSmokeSupport(engine, { profile, extraConfig: estimateCfg });
         const effectiveEnableSmokeTest = body.enableSmokeTest !== undefined
-          ? body.enableSmokeTest : (smokeSupport.supportsOneStepSmoke ? !listSmokeSeenProfileIds(ctx.dataDir).includes(profile.id) : false);
+          ? body.enableSmokeTest : (smokeSupport.supportsOneStepSmoke ? !(await listSmokeSeenProfileIds(ctx.dataDir)).includes(profile.id) : false);
 
         const localOutputRoot = getLocalOutputRoot();
         const preReport = await runPreAcquirePreflight({
@@ -179,7 +183,7 @@ export function createTrainStartController(
         const resumePath = typeof rc.resumeCheckpointPath === 'string' ? rc.resumeCheckpointPath : '';
         let resumeFingerprint: WeightFingerprint | undefined;
         if (resumePath) {
-          const resumeCheck = validateResumeCheckpointFile(resumePath);
+          const resumeCheck = await validateResumeCheckpointFile(resumePath);
           if (!resumeCheck.ok) return { ok: false, status: 400, error: resumeCheck.error };
           resumeFingerprint = resumeCheck.fingerprint;
         }
@@ -200,7 +204,7 @@ export function createTrainStartController(
         const safeJobName = sanitizeJobName(body.jobName, `${dataset.name}_lora`);
         const remoteRunDir = `/content/runs/${runId}`, remoteDatasetDir = `${remoteRunDir}/dataset`;
         const remoteOutputDir = `${remoteRunDir}/output`, remoteSecretsPath = `${remoteRunDir}/secrets.env`;
-        const driveSubdir = (body.driveSubdir || 'ai-toolkit').replace(/[^a-zA-Z0-9_-]/g, '_');
+        const driveSubdir = (body.driveSubdir || 'stelaxis').replace(/[^a-zA-Z0-9_-]/g, '_');
         const driveOutputDir = effectiveUseDrive ? `/content/drive/MyDrive/${driveSubdir}/output/${buildIsolatedOutputSegment(safeJobName, runId)}` : undefined;
         const autoRelayOnDisconnect = dsProvider && typeof rawBody.autoRelayOnDisconnect === 'boolean' ? rawBody.autoRelayOnDisconnect : undefined;
 
@@ -256,6 +260,8 @@ export function createTrainStartController(
   return { startTraining, findRunByIdempotencyKey, clearCaches: () => { idempotencyRunIds.clear(); inflightStarts.clear(); startInFlight = false; } };
 }
 
+const StartRouteBodySchema = z.record(z.string(), z.unknown()).nullish();
+
 export function registerTrainRoutes(
   ctx: PluginContext, controls: Map<string, ActiveRunControl>, cleanupControl: (runId: string) => void,
   getLocalOutputRoot: () => string, controller?: TrainStartController,
@@ -264,8 +270,9 @@ export function registerTrainRoutes(
   ctx.registerRoute({
     method: 'POST', path: '/start',
     handler: async (req) => {
-      const raw = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? (req.body as Record<string, unknown>) : {};
-      const res = await ctrl.startTraining(raw, { signal: req.signal });
+      const parsedBody = StartRouteBodySchema.safeParse(req.body);
+      if (!parsedBody.success) return { status: 400, body: { ok: false, error: '启动请求体必须为 JSON 对象' } };
+      const res = await ctrl.startTraining(parsedBody.data ?? {}, { signal: req.signal });
       if (!res.ok) {
         return { status: res.status, body: { ok: false, error: res.error, ...(res.preflightReport ? { preflightReport: res.preflightReport } : {}), ...(res.action ? { action: res.action } : {}), ...(res.conflicts ? { conflicts: res.conflicts } : {}), ...(res.estimate ? { estimate: res.estimate } : {}), ...(res.autoFixPatch ? { autoFixPatch: res.autoFixPatch } : {}) } };
       }

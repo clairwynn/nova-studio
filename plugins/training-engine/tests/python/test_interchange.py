@@ -16,7 +16,59 @@ from stelaxis_train.networks import inject
 from stelaxis_train.training_options import prepare
 
 
+class Source:
+    def __next__(self):
+        raise AssertionError("no batch needed")
+    def state_dict(self):
+        return {}
+    def load_state_dict(self,state):
+        pass
+
 class AdapterFormat(unittest.TestCase):
+    def test_kohya_roundtrip_with_convolution_and_block_weight(self):
+        from safetensors import safe_open
+        from stelaxis_train.checkpoints import _export, load_initial
+        from stelaxis_train.model_packs.builtin.krea2 import Pack
+        from stelaxis_train.model_packs.base import TrainModules, Components
+
+        net = nn.Module()
+        net.proj = nn.Conv2d(2, 3, 3, padding=1)
+        net.grouped = nn.Conv2d(2, 2, 1, groups=2)
+        net.transformer_blocks = nn.ModuleList([nn.Module()])
+        net.transformer_blocks[0].attn = nn.Module()
+        net.transformer_blocks[0].attn.to_q = nn.Linear(4, 2)
+        enc = nn.Module()
+        enc.q_proj = nn.Linear(4, 2)
+        model = TrainModules(net, enc, True)
+        pristine = deepcopy(model)
+        modules = Components(model, None, nn.Identity(), {})
+        targets = Pack().target_linear_modules(modules, include_convolutions=True)
+        self.assertIn("transformer.proj", targets)
+        self.assertNotIn("transformer.grouped", targets)
+        self.assertNotIn("transformer.proj", Pack().target_linear_modules(modules))
+        cfg = prepare({"network": {"type":"locon", "linearDim":1, "linearAlpha":2,
+                                   "convDim":2, "convAlpha":6, "trainTextEncoder":True,
+                                   "blockWeights":{"transformer.proj":0.25}},
+                       "outputFormat":"kohya", "saving":{"metadata":{"creator":"test"}}}, Source())
+        network = inject(model, targets, cfg["network"])
+        with torch.no_grad():
+            for mod in network.adapters.values():
+                mod.lora_B.weight.normal_()
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp).resolve() / "renamed.safetensors"
+            _export(file, network, cfg, 4)
+            with safe_open(str(file), framework="pt") as reader:
+                self.assertEqual(reader.metadata()["creator"], "test")
+                self.assertIn("lora_te_q_proj.lora_up.weight", reader.keys())
+                self.assertIn("lora_unet_transformer_blocks_0_attn_to_q.lora_down.weight", reader.keys())
+                self.assertEqual(reader.get_tensor("lora_unet_proj.alpha").item(), 6)
+                self.assertEqual(tuple(reader.get_tensor("lora_unet_proj.lora_down.weight").shape), (2,2,3,3))
+            fresh = inject(pristine, targets, {**cfg["network"], "convAlpha":2, "blockWeights":{}})
+            load_initial(file, fresh)
+            for name, mod in network.adapters.items():
+                x = torch.randn(2,2,5,5) if isinstance(mod.base, nn.Conv2d) else torch.randn(2,4)
+                torch.testing.assert_close(mod(x), fresh.adapters[name](x))
+
     def test_component_loads_match_native_residuals(self):
         from diffusers import Krea2Transformer2DModel
         from peft import PeftModel
@@ -33,13 +85,6 @@ class AdapterFormat(unittest.TestCase):
         native = TrainModules(model,nn.Identity())
         base = deepcopy(model)
         targets = Pack().target_linear_modules(Components(native,None,nn.Identity(),{}))
-        class Source:
-            def __next__(self):
-                raise AssertionError("no batch needed")
-            def state_dict(self):
-                return {}
-            def load_state_dict(self,state):
-                pass
         cfg = prepare(dict(network=dict(type="lora",linearDim=2,linearAlpha=6,blockWeights={targets[0]:0.125})),Source())
         network = inject(native, targets, cfg["network"])
         native.eval()
@@ -48,7 +93,11 @@ class AdapterFormat(unittest.TestCase):
                 adapter.lora_B.weight.normal_(mean=0.,std=0.2)
         with tempfile.TemporaryDirectory() as root:
             output = Path(root)/"adapters"
-            export_lora(output,network,torch.float32,1)
+            export_lora(output,network,torch.float32,1,{"creator": "local"})
+            from safetensors import safe_open
+            for file in (output/"pytorch_lora_weights.safetensors", output/"transformer"/"adapter_model.safetensors"):
+                with safe_open(str(file), framework="pt") as reader:
+                    self.assertEqual(reader.metadata()["creator"], "local")
             peft = PeftModel.from_pretrained(deepcopy(base),str(output/"transformer"),local_files_only=True)
             library = deepcopy(base)
             library.load_lora_adapter(str(output),weight_name="pytorch_lora_weights.safetensors",

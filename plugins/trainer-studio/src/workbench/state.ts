@@ -4,8 +4,10 @@ export type Host = PluginClientHost;
 export type Data = Record<string, unknown>;
 export type Mode = 'engine' | 'script';
 export type Format = 'json' | 'yaml' | 'toml';
-export type Tab = 'basic' | 'network_data' | 'optim_loss' | 'memory_speed' | 'sample_save' | 'hooks';
+export type GroupTab = 'basic' | 'network_data' | 'optim_loss' | 'memory_speed' | 'sample_save' | 'hooks';
+export type Tab = 'core' | GroupTab;
 export const categories: Record<Tab,string> = {
+  core:'核心',
   basic:'基础', network_data:'网络与数据', optim_loss:'优化与损失',
   memory_speed:'显存与速度', sample_save:'采样与保存', hooks:'脚本钩子',
 };
@@ -13,7 +15,6 @@ export const engineId = 'stelaxis.training-engine';
 export const studioId = 'stelaxis.trainer-studio';
 export const datasetId = 'stelaxis.dataset-studio';
 export const workflowId = 'stelaxis.workflow-automation';
-export const comfyId = 'stelaxis.workload-comfyui';
 export const storageId = 'stelaxis.storage-cloud';
 export const plug = (id: string) => '/api/plugins/' + id;
 export const studio = plug(studioId);
@@ -44,16 +45,18 @@ export interface Evidence {
   proofId:string; sha256:string; variant:string; derivative:string; source:string; modelPackId:string;
 }
 export interface Settings {
-  providerId:string; hardware:GpuTier; minVramMib:number; cache:boolean; mirror:boolean; useDrive:boolean;
+  providerId:string; hardware:GpuTier; fallbackTiers?:GpuTier[]; minVramMib:number; cache:boolean; mirror:boolean; useDrive:boolean;
   driveSubdir:string; smoke:boolean; autoStopOnFinish:boolean; prepareEnv:boolean; autoRelayOnDisconnect:boolean;
   datasetProviderId:string; reuseSession?:string; expectedAccountId?:string;
   favorite?:{id:string;identity:string;name:string;revision:string;filename?:string;sha256?:string};
-  initSha256?:string; evidence?:Evidence; handoff?:TrainingHandoff; assets:Record<string,string>;
+  modelSourceMode?:'local'|'cloud'; modelSources?:import('./modelSources.js').CloudSelections;
+  modelComponents?:Record<string,import('./modelSources.js').ComponentInfo>;
+  initSha256?:string; evidence?:Evidence; handoff?:TrainingHandoff; handoffArtifactId?:string; assets:Record<string,string>; pendingAssets?:Record<string,string>;
 }
 export interface Sheet { config:Data; settings:Settings }
 export interface Draft { mode:Mode; updatedAt:number; engine:Sheet; script:Sheet }
 export interface Preset {
-  id:string; name:string; group?:Tab; mode?:Mode; modelPackId?:string; updatedAt:number;
+  id:string; name:string; group?:GroupTab; mode?:Mode; modelPackId?:string; updatedAt:number;
 }
 export interface Initial {
   scope:string; draft:Draft|null; presets:Preset[]; defaults:{engine:Data;script:Data;dataset:Data};
@@ -62,20 +65,21 @@ export interface Provider { id:string; name:string; mount:boolean; tiers:GpuTier
 export interface Album {
   id:string; name:string; cover?:string; images:number; videos:number; paired?:boolean; resolution?:string;
   broken:boolean; review:boolean; provider:string;
+  missing?:number; corrupted?:number; unpaired?:number; small?:number; transparent?:number;
 }
 export interface Catalog {
   albums: Album[]; packs: ModelPackMeta[]; providers:Provider[]; storage:boolean; drive:boolean;
-  workflow:boolean; comfy:boolean; engine:boolean; albumError?:string;
+  workflow:boolean; comfy:string|null; engine:boolean; albumError?:string;
 }
 export interface Hardware {
-  usable:boolean; accountId?:string; balance:number|null; stale:boolean; message?:string;
-  sessions:{ id:string; name:string; hardware:GpuTier; gpuName?:string; vram?:number; lock?:string; blocked:boolean }[];
+  usable:boolean; accountId?:string; accountEmail?:string; accountName?:string; rates?:Partial<Record<GpuTier,number>>; balance:number|null; stale:boolean; message?:string;
+  sessions:{ id:string; name:string; hardware:GpuTier; gpuName?:string; vram?:number; lock?:string; blocked:boolean; blockedReason?:string }[];
 }
 export interface Form {
   host:Host; mode:Mode; sheet:Sheet; catalog:Catalog; defaults:Initial['defaults'];
   change:(mutate:(s:Sheet)=>Sheet)=>void;
   set:(key:string, next:unknown)=>void; options:(next:Partial<Settings>)=>void;
-  disabled:boolean;
+  disabled:boolean; validation?:import('./request.js').Validation;
 }
 export const startSettings = (catalog:Catalog, hardware:GpuTier):Settings => ({
   providerId:catalog.providers[0]?.id??'', hardware, minVramMib:0, cache:catalog.storage, mirror:false,

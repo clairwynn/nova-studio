@@ -3,7 +3,6 @@ import { Monitor, RefreshCw } from 'lucide-react';
 import type { PluginClientHost, ModelAssetSource } from '@stelaxis/plugin-sdk';
 import { Button, ErrorState, Skeleton, Input, SegmentedControl } from '@stelaxis/ui';
 import { ComfyLauncher } from './ui/ComfyLauncher.js';
-import { ComfyRunningPanel } from './ui/ComfyRunningPanel.js';
 import { ComfyLinkedSelectionNotice } from './ui/ComfyLinkedSelectionNotice.js';
 import { isComfyPluginAvailable, useComfyLinkedSelection } from './ui/useComfyLinkedSelection.js';
 import { useComfyState } from './ui/useComfyState.js';
@@ -12,6 +11,7 @@ import { FleetPanel } from './ui/FleetPanel.js';
 import { modeNames, useInstances } from './ui/useInstances.js';
 import { buildStartLaunchPayload } from './ui/comfyPayload.js';
 import type { ComfyLaunchPayload } from './ui/comfyTypes.js';
+import { ComfyModelShelf, type StoredModelChoice } from './ui/ComfyModelShelf.js';
 import { WorkflowPreview, LaunchReview } from './ui/LaunchReview.js';
 
 const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pluginId }) => {
@@ -19,13 +19,17 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const s = useComfyState(host, pluginId, selection.links);
   const fleet = useInstances(host,pluginId);
   const [review, setReview] = useState<ComfyLaunchPayload>();
+  const [storedModel, setStoredModel] = useState<StoredModelChoice>();
+  const [localModelIds, setLocalModelIds] = useState<string[]>([]);
+  const storageAvailable=isComfyPluginAvailable(host,'stelaxis.storage-cloud')&&Boolean(s.meta?.hasStorageCloud);
   const reload=()=>{void fleet.refresh(true);void s.loadMetaAndPresets();};
-  const payload=(cloudAssets:ModelAssetSource[])=>buildStartLaunchPayload({
-    meta:s.meta,providerId:s.providerId,hardware:s.hardware,reuseSession:s.reuseSession,presetId:s.presetId,
+  const payload=(cloudAssets:ModelAssetSource[]):ComfyLaunchPayload=>({...buildStartLaunchPayload({
+    meta:s.meta,providerId:s.providerId,hardware:s.hardware,fallbackTiers:s.fallbackTiers,reuseSession:s.reuseSession,presetId:s.presetId,
     localPort:Number(s.localPort),customNodes:s.customNodes,selectedWorkflows:s.selectedWorkflows,
     selectedLoras:s.selectedLoras,cloudAssets,useDrive:fleet.mode==='remote_drive',driveSubdir:s.driveSubdir,
     links:selection.links,avoidKeys:[s.meta?.latestRetryableRun?.idempotencyKey],
-  });
+  }),...(localModelIds.length?{localModelIds}:{}),
+    ...(storedModel&&!selection.links?.storageFavorite?{storageFavorite:storedModel.id,storageFavoriteIdentity:storedModel.identity}:{})});
   const matching=fleet.snapshots.find(snap=>snap.commit===s.presets.find(p=>p.id===s.presetId)?.comfyRef);
   const linkedDelivery = selection.links?.deliverySelection;
   const launchIntent = useRef<number | null>(null);
@@ -77,35 +81,18 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
       </div>}
       {selection.present ? (
         <ComfyLinkedSelectionNotice preview={selection.preview} clear={selection.clear} syncing={s.syncing || s.busy || s.restarting}
-          onSync={linkedDelivery && s.activeRun?.status === 'running' && s.readyUrl ? () => void s.handleSyncLoras([], [linkedDelivery]) : undefined}
+          onSync={linkedDelivery&&fleet.selected?.active?()=>{
+            const runId=fleet.selected?.id;
+            if(!runId)return;
+            void fleet.api.post('/sync-lora',{runId,deliverySelection:linkedDelivery})
+              .then(()=>host.toast('success','已同步到所选实例'))
+              .catch(error=>host.toast('error','同步未完成',error instanceof Error?error.message:String(error)));
+          }:undefined}
         />
       ) : null}
 
       {fleet.selected?<FleetPanel key={fleet.selected.id} api={fleet.api} item={fleet.selected} reload={reload} started={fleet.started}/>:
-        s.showRunningPanel && s.activeRun && !s.activeRun.config.__comfyInstance ? (
-        <ComfyRunningPanel
-          run={s.activeRun}
-          meta={s.meta}
-          logs={s.logs}
-          readyUrl={s.readyUrl}
-          recentTrainedLoras={s.recentTrainedLoras}
-          dismissedBanner={s.dismissedBanner}
-          onDismissBanner={() => s.setDismissedBanner(true)}
-          onOpenExternal={(url) => void host.openExternal(url)}
-          onSyncLoras={s.handleSyncLoras}
-          onRestartService={s.handleRestartService}
-          onStop={s.handleStop}
-          onConfirmDrive={s.handleConfirmDrive}
-          onLaunchDesktop={s.handleLaunchDesktop}
-          onRetry={s.handleRetry}
-          onBackToLauncher={s.handleBackToLauncher}
-          busy={s.busy}
-          restarting={s.restarting}
-          syncing={s.syncing}
-          confirmingDrive={s.confirmingDrive}
-          launchingDesktop={s.launchingDesktop}
-        />
-      ) : s.metaError ? <ErrorState description="暂时无法读取 ComfyUI 启动配置。" onRetry={() => void s.loadMetaAndPresets()} /> : !s.meta ? <Skeleton label="正在加载启动配置" /> : (
+        s.metaError ? <ErrorState description="暂时无法读取 ComfyUI 启动配置。" onRetry={() => void s.loadMetaAndPresets()} /> : !s.meta ? <Skeleton label="正在加载启动配置" /> : (
         <ComfyLauncher
           meta={s.meta}
           presets={s.presets}
@@ -124,6 +111,8 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           onChangeProviderId={s.setProviderId}
           hardware={s.hardware}
           onChangeHardware={s.setHardware}
+          fallbackTiers={s.fallbackTiers}
+          onChangeFallbackTiers={s.setFallbackTiers}
           reuseSession={s.reuseSession}
           onChangeReuseSession={s.setReuseSession}
           localPort={s.localPort}
@@ -144,11 +133,14 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           onChangeUseDrive={s.setUseDrive}
           driveSubdir={s.driveSubdir}
           onChangeDriveSubdir={s.setDriveSubdir}
-          storageAvailable={isComfyPluginAvailable(host, 'stelaxis.storage-cloud')}
+          storageAvailable={storageAvailable}
+          assetShelf={<ComfyModelShelf api={fleet.api} storedAvailable={storageAvailable} storedLocked={Boolean(selection.links?.storageFavorite)}
+            stored={storedModel} onStored={setStoredModel} localIds={localModelIds} onLocalIds={setLocalModelIds} />}
+          catalogHost={host}
           selectedCloudAssetIds={s.selectedCloudAssetIds}
           onChangeSelectedCloudAssetIds={s.setSelectedCloudAssetIds}
           starting={s.busy}
-          linkedSelectionBlocked={selection.blocked}
+          linkedSelectionBlocked={selection.blocked||Boolean(storedModel&&!storageAvailable)}
           onStart={assets=>setReview(payload(assets))}
           environmentInfo={<div className="text-xs text-[var(--stelaxis-text-secondary)]">
             {matching?'已锁定 · '+matching.commit.slice(0,10)+' · '+(matching.bytes?'有压缩快照':'按版本部署'):

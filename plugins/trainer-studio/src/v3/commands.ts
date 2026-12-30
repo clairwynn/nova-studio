@@ -19,7 +19,7 @@ export function checkedRun(ctx: PluginContext, id: string) {
 export async function liveIdentity(ctx: PluginContext, run: RunRecord, ctrl: ActiveRunControl) {
   const { provider, session, engine } = ctrl;
   if (!provider || !session || !engine || !run.session || !sameSession(run.session, session) ||
-      run.status !== 'running' || !run.remoteRunDir || ctrl.pluginDisposing || ctrl.abort.signal.aborted) {
+      run.status !== 'running' || run.config.launchPending === true || !run.remoteRunDir || ctrl.pluginDisposing || ctrl.abort.signal.aborted) {
     throw new Error('没有可用的运行中训练会话');
   }
   const remote = remoteContext(run.id, Number(run.config.launchAttempt));
@@ -30,7 +30,7 @@ export async function liveIdentity(ctx: PluginContext, run: RunRecord, ctrl: Act
   const fresh = ctx.runs.getRun(run.id);
   if (ctrl.pluginDisposing || ctrl.abort.signal.aborted || !view.connected || !view.canMutate || !view.sessionsFresh ||
       view.activeAccountId !== session.accountId || found.length !== 1 || found[0]!.status !== 'running' ||
-      lock?.ownerRunId !== run.id || fresh?.status !== 'running' || fresh.remoteRunDir !== remote.remoteRunDir ||
+      lock?.ownerRunId !== run.id || fresh?.status !== 'running' || fresh.config.launchPending === true || fresh.remoteRunDir !== remote.remoteRunDir ||
       !fresh.session || !sameSession(fresh.session, session)) throw new Error('会话身份或训练占用已变化，请刷新后再操作');
   return { remote, provider, session, engine };
 }

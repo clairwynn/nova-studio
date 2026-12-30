@@ -79,22 +79,26 @@ it('returns completed files once and keeps original and partial outputs intact a
   const out=path.join(root,'ComfyUI','r');
   fs.mkdirSync(out,{recursive:true});
   fs.writeFileSync(path.join(out,'test.png'),'original');
-  let data='first',broken=false,revision='a';
+  let data='first',broken=false,revision='a',workflow='{}';
   const file=(name:string,s:string)=>({name,tag:revision,bytes:Buffer.byteLength(s),sha256:hash(s)});
   const provider={
-    exec:vi.fn(async()=>response({workflows:[file('main.json','{}')],outputs:[file('test.png',data)],
+    exec:vi.fn(async()=>response({workflows:[file('main.json',workflow)],outputs:[file('test.png',data)],
       nodes:[{name:'Node',repo:'',commit:'',revision:hash(revision)}]})),
     downloadFile:vi.fn(async(_:unknown,remote:string,target:string)=>{
-      fs.writeFileSync(target,remote.endsWith('.json')?'{}':broken?'bad':data);
+      fs.writeFileSync(target,remote.endsWith('.json')?workflow:broken?'bad':data);
     }),
   };
   const channel={provider:provider as unknown as ComputeProvider,session:{} as ComputeSession,signal:signal()};
   const backup=backups(ctx,'r',channel,'/content/ComfyUI/output',root);
   await Promise.all([backup.refresh(),backup.refresh()]);
   expect(provider.downloadFile).toHaveBeenCalledTimes(1);
+  // Doc 07 §2: initial refresh records baseline snapshot with zero false dirty alerts
+  expect(backup.status()).toMatchObject({dirtyNodes:0,dirtyWorkflows:0,outputCount:1});
+  workflow='{"v":2}';revision='a2';
+  await backup.refresh();
   expect(backup.status()).toMatchObject({dirtyNodes:1,dirtyWorkflows:1,outputCount:1});
   const dir=(await backup.backup()).folder;
-  expect(fs.readFileSync(path.join(dir,'workflows','main.json'),'utf8')).toBe('{}');
+  expect(fs.readFileSync(path.join(dir,'workflows','main.json'),'utf8')).toBe('{"v":2}');
   expect(JSON.parse(fs.readFileSync(path.join(dir,'nodes.json'),'utf8'))).toHaveLength(1);
   expect(backup.status()).toMatchObject({dirtyNodes:0,dirtyWorkflows:0});
   expect(fs.readFileSync(path.join(out,'test.png'),'utf8')).toBe('original');
@@ -161,7 +165,7 @@ it('pins workflow JSON separately from the weights and restores its exact revisi
   ctx.registry.getComputeProvider=()=>null;
   ctx.settings.get=<T,>(key:string,d?:T)=>(key==='comfyWorkflowsDir'?workflows:d) as T;
   const plan=await launchPlan(ctx,store,{syncWorkflows:['one.json']},signal());
-  const snap=freezeSelection(ctx,plan,signal());
+  const snap=await freezeSelection(ctx,plan,signal());
   expect(JSON.stringify(snap)).not.toContain('KSampler');
   fs.writeFileSync(source,'{"changed":true}');
   const old:RunRecord={id:'old',kind:'comfyui',title:'test',status:'failed',pluginId:ctx.pluginId,
@@ -170,7 +174,7 @@ it('pins workflow JSON separately from the weights and restores its exact revisi
   const frozen=await frozenSelection(ctx,old,signal());
   const restored=await launchPlan(ctx,store,plan.req,signal(),undefined,false,frozen);
   expect(restored.report.workflowHashes['one.json']).toBe(hash(json));
-  freezeSelection(ctx,restored,signal(),frozen);
+  await freezeSelection(ctx,restored,signal(),frozen);
   const map=(p:string)=>path.join(root,p.slice('/content/'.length));
   const provider={
     async exec(_s:ComputeSession,script:string){

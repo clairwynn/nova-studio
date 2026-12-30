@@ -10,10 +10,10 @@ import type { PluginsApiResponse } from './lib/hostDiscovery.js';
 import { activePluginVersion, fetchActivePlugin, pluginIdFromPath } from './lib/pluginRequests.js';
 import { PluginDirectory, renderPluginSlot, retainActivePluginClients } from './lib/pluginHost.js';
 import { useToast } from './lib/toast.js';
-import { DashboardPage } from './pages/DashboardPage.js';
 import { RouteMemory } from './components/RouteMemory.js';
 import { Skeleton } from '@stelaxis/ui';
 
+const DashboardPage = React.lazy(async () => ({ default: (await import('./pages/DashboardPage.js')).DashboardPage }));
 const PluginRoutePage = React.lazy(async () => ({ default: (await import('./pages/PluginRoutePage.js')).PluginRoutePage }));
 const PluginsPage = React.lazy(async () => ({ default: (await import('./pages/PluginsPage.js')).PluginsPage }));
 const SettingsPage = React.lazy(async () => ({ default: (await import('./pages/SettingsPage.js')).SettingsPage }));
@@ -72,10 +72,15 @@ export const App: React.FC = () => {
       const id = pluginIdFromPath(destination, '/p/');
       const version = id ? readVersion(id) : undefined;
       if (id && version === undefined) return;
-      setPending(id && data && version !== undefined ? {
-        path: destination, pluginId: id, version,
-        handoff: { id: ++nextHandoffId.current, kind: data.kind, payload: structuredClone(data.payload) },
-      } : null);
+      setPending(null);
+      if (id && data && version !== undefined) {
+        try {
+          const handoff = { id: ++nextHandoffId.current, kind: data.kind, payload: structuredClone(data.payload) };
+          setPending({ path: destination, pluginId: id, version, handoff });
+        } catch {
+          toast('error', '无法传递页面数据', '页面已打开，附带的数据无法复制。');
+        }
+      }
       navigate(destination);
     },
   }), [qc, readVersion, toast, subscribe, navigate]);

@@ -92,12 +92,13 @@ export function createDictionary(overrides:Row[]=[]) {
 }
 
 export function parseDictionaryCsv(text:string){
+  const clean=text.replace(/^\uFEFF/,'');
   const rows:string[][]=[];
   let row:string[]=[], field='', quoted=false;
-  for(let i=0;i<text.length;i++){
-    const value=text[i];
+  for(let i=0;i<clean.length;i++){
+    const value=clean[i];
     if(value==='"'){
-      if(quoted&&text[i+1]==='"'){field+='"';i++;}
+      if(quoted&&clean[i+1]==='"'){field+='"';i++;}
       else quoted=!quoted;
     }else if(!quoted&&(value===','||value==='\n')){
       row.push(field.replace(/\r$/,''));field='';
@@ -105,8 +106,8 @@ export function parseDictionaryCsv(text:string){
     }else field+=value;
   }
   if(quoted)throw new Error('CSV 含未闭合引号');
-  if(row.length||field)rows.push([...row,field.replace(/\r$/,'')]);
-  const start=rows[0]?.[0]?.replace(/^\uFEFF/,'').toLowerCase()==='tag'?1:0;
+  if(row.length||field.trim())rows.push([...row,field.replace(/\r$/,'')]);
+  const start=rows[0]?.[0]?.toLowerCase()==='tag'?1:0;
   return dictionaryInput.parse(rows.slice(start).map(([tag,zh,...aliases])=>({
     tag,zh,aliases:aliases.flatMap(a=>a.split('|')).map(a=>a.trim()).filter(Boolean),
   })));

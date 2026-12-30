@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { PluginContext, RunRecord } from '@stelaxis/plugin-sdk';
 import { ComfyPresetSchema, type ComfyPreset } from './comfyPresets.js';
 import type { LaunchPlan } from './launchPlan.js';
-import { resolveWorkflowFiles } from './localDesktopReader.js';
+import { resolveWorkflowFilesAsync } from './localDesktopAsync.js';
 import { relative } from './workflowInspection.js';
 import { sameSession } from './sessionIdentity.js';
 import { sha } from './remote.js';
@@ -20,53 +20,62 @@ export interface Frozen { root: string; preset: ComfyPreset; hashes: Record<stri
 function selection(p: LaunchPlan) {
   const models = p.report.models.filter(m => m.state === 'source' || m.state === 'local').map(m =>
     [m.folder, m.file, m.sourceId, m.identity, m.local?.sha256, m.local?.id]);
-  return hash(JSON.stringify([p.local, models, p.req.deliverySelection, p.req.storageFavoriteIdentity, p.req.cloudModelAssets]));
+  return hash(JSON.stringify([p.local, models, p.req.deliverySelection, p.req.storageFavoriteIdentity, p.checkedAssets.length ? p.checkedAssets : undefined,
+    ...(p.selectedModels.length ? [p.selectedModels] : [])]));
 }
 function folder(ctx: PluginContext, hashes: Record<string,string>) {
   return path.resolve(ctx.dataDir, 'launch-workflows', identity(hashes));
 }
-function verifyFolder(root: string, hashes: Record<string,string>) {
+async function verifyFolder(root: string, hashes: Record<string,string>): Promise<void> {
   if (!Object.keys(hashes).length) return;
-  if (fs.realpathSync.native(root) !== root) throw new Error('工作流快照目录不完整');
-  const all = resolveWorkflowFiles(root, true);
-  if (all.length !== Object.keys(hashes).length || all.some(f => fs.realpathSync.native(f.fullPath) !== f.fullPath ||
-      f.sizeBytes > 16*1024**2 || hash(fs.readFileSync(f.fullPath)) !== hashes[f.relPath])) throw new Error('启动工作流快照已变化');
+  if (await fs.promises.realpath(root) !== root) throw new Error('工作流快照目录不完整');
+  const all = await resolveWorkflowFilesAsync(root, true);
+  if (all.length !== Object.keys(hashes).length) throw new Error('启动工作流快照已变化');
+  for (const f of all) {
+    if (await fs.promises.realpath(f.fullPath) !== f.fullPath || f.sizeBytes > 16*1024**2) {
+      throw new Error('启动工作流快照已变化');
+    }
+    const content = await fs.promises.readFile(f.fullPath);
+    if (hash(content) !== hashes[f.relPath]) throw new Error('启动工作流快照已变化');
+  }
 }
 
 /** Private, content-addressed copies. The run record contains names and hashes only. */
-export function freezeSelection(ctx: PluginContext, p: LaunchPlan, signal: AbortSignal, old?: Frozen) {
+export async function freezeSelection(ctx: PluginContext, p: LaunchPlan, signal: AbortSignal, old?: Frozen) {
   const workflows = p.report.workflowHashes;
   const root = folder(ctx,workflows);
   const digest = selection(p);
   if (old && (old.selection !== digest || identity(old.hashes) !== identity(workflows))) {
     throw new Error('原模型、LoRA 或文件选择已变化，请返回启动页重新核对');
   }
-  if (p.report.workflowFiles.length && !fs.existsSync(root)) {
+  const rootExists = await fs.promises.access(root).then(() => true, () => false);
+  if (p.report.workflowFiles.length && !rootExists) {
     const parent = path.dirname(root);
-    fs.mkdirSync(parent, { recursive:true });
-    if (fs.realpathSync.native(parent)!==parent) throw new Error('工作流备份目录不能使用链接');
+    await fs.promises.mkdir(parent, { recursive:true });
+    if (await fs.promises.realpath(parent)!==parent) throw new Error('工作流备份目录不能使用链接');
     const stage = path.join(parent,'.stage-' + randomUUID());
-    fs.mkdirSync(stage);
+    await fs.promises.mkdir(stage);
     try {
-      for (const file of resolveWorkflowFiles(p.folders.workflows, p.report.workflowFiles)) {
+      for (const file of await resolveWorkflowFilesAsync(p.folders.workflows, p.report.workflowFiles)) {
         signal.throwIfAborted();
         const name = relative(file.relPath);
         const target = path.join(stage,...name.split('/'));
-        if (file.sizeBytes>16*1024**2 || fs.realpathSync.native(file.fullPath)!==file.fullPath) throw new Error('工作流已移动');
-        const raw = fs.readFileSync(file.fullPath);
+        if (file.sizeBytes>16*1024**2 || await fs.promises.realpath(file.fullPath)!==file.fullPath) throw new Error('工作流已移动');
+        const raw = await fs.promises.readFile(file.fullPath);
         if (hash(raw)!==workflows[file.relPath]) throw new Error('体检后工作流已改动');
-        fs.mkdirSync(path.dirname(target),{recursive:true});
-        fs.writeFileSync(target,raw,{flag:'wx',mode:0o600,flush:true});
+        await fs.promises.mkdir(path.dirname(target),{recursive:true});
+        await fs.promises.writeFile(target,raw,{flag:'wx',mode:0o600,flush:true});
       }
-      verifyFolder(stage,workflows);
-      fs.renameSync(stage,root);
+      await verifyFolder(stage,workflows);
+      await fs.promises.rename(stage,root);
     } finally {
-      if (fs.existsSync(stage) && path.dirname(stage)===parent && fs.realpathSync.native(stage)===stage) {
-        fs.rmSync(stage,{recursive:true,force:true});
+      const stageExists = await fs.promises.access(stage).then(() => true, () => false);
+      if (stageExists && path.dirname(stage)===parent && await fs.promises.realpath(stage)===stage) {
+        await fs.promises.rm(stage,{recursive:true,force:true});
       }
     }
   }
-  verifyFolder(root,workflows);
+  await verifyFolder(root,workflows);
   if (p.report.workflowFiles.length) p.folders.workflows=root;
   const preset: ComfyPreset={ ...p.preset,comfyRef:p.plan.ref,customNodes:p.plan.nodes,extraPipPackages:p.plan.extra,
     recommendedCloudAssets:undefined };
@@ -82,7 +91,7 @@ export async function frozenSelection(ctx: PluginContext, old: RunRecord, signal
   const preset=ComfyPresetSchema.parse(data.data.preset);
   if (preset.id!==old.config.presetId) throw new Error('环境预设标识不一致');
   const root=folder(ctx,data.data.workflows);
-  verifyFolder(root,data.data.workflows);
+  await verifyFolder(root,data.data.workflows);
   if (old.session) {
     const provider=ctx.registry.getComputeProvider(old.providerId);
     const status=await provider?.getOverview({bypassCache:true});

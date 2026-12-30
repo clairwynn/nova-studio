@@ -3,10 +3,11 @@ import type { RemoteFilePayload, RemoteTrainContext, TrainJobSpec } from '@stela
 import { z } from 'zod';
 import { validateTrainConfig, type StelaxisTrainConfig } from '../config/index.js';
 import { ExecutionApprovals } from '../hooks/hookRunner.js';
-import { type ModelPackStore } from '../packs/packStore.js';
-import { DEBUG_TEMPLATE } from '../scriptMode/builtinTemplates.js';
+import { type ModelPackStore, type TrainingPackSnapshot } from '../packs/packStore.js';
+import { BUILTIN_TEMPLATES, DEBUG_TEMPLATE } from '../scriptMode/builtinTemplates.js';
+import { scriptInputs } from '../scriptMode/configInputs.js';
 import { scriptEnvironment } from '../scriptMode/envBuilder.js';
-import { bundleRuntime } from './bundle.js';
+import { bundleRuntime, bundleRuntimeAsync, type RuntimePack } from './bundle.js';
 import type { ModelReviews } from './modelReview.js';
 import { HOST_RUNNER } from './runner.js';
 import { ENGINE_ID, checkedContext, remotePath } from './security.js';
@@ -56,10 +57,13 @@ export function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-export function buildJobFiles(
-  spec: TrainJobSpec, context: RemoteTrainContext, services: RuntimeServices,
+function assembleJobFiles(
+  spec: TrainJobSpec,
+  context: RemoteTrainContext,
+  services: RuntimeServices,
+  cfg: StelaxisTrainConfig,
+  engineBundle?: { snapshot: TrainingPackSnapshot; bundle: RuntimePack },
 ): RemoteFilePayload[] {
-  const cfg = readJob(spec, context, services);
   const files: RemoteFilePayload[] = [];
   const add = (name: string, content: string) => {
     if (content !== HOST_RUNNER && /(?:^|[\s"'])(?:[A-Za-z]:[/\\]|\/(?:Users|home)\/[^/]+\/(?:Documents|Desktop)\/)/.test(content)) {
@@ -71,9 +75,9 @@ export function buildJobFiles(
   const base = { mode: cfg.mode, runId: context.runId, hooks };
   add('_stelaxis_host.py', HOST_RUNNER);
   if (cfg.mode === 'engine') {
-    const snapshot = services.packs.resolveForTrainingSync(cfg.modelPackId);
+    const snapshot = engineBundle?.snapshot ?? services.packs.resolveForTrainingSync(cfg.modelPackId);
     const assets = resolved.parse(spec.extraConfig.stelaxisAssets);
-    const bundle = bundleRuntime(services.pluginRoot, { id: snapshot.meta.id, contents: snapshot.contents });
+    const bundle = engineBundle?.bundle ?? bundleRuntime(services.pluginRoot, { id: snapshot.meta.id, contents: snapshot.contents });
     if (cfg.saving.postExportCommand) {
       hooks.push({ stage: 'post_train', script: cfg.saving.postExportCommand, language: 'bash', timeoutSec: 120, onError: 'abort' });
     }
@@ -91,16 +95,38 @@ export function buildJobFiles(
       ...(cfg.optimizer.type.includes('.') ? { approvedOptimizer: cfg.optimizer.type } : {}),
       packDigest: snapshot.sha256, runtimePackSha256: bundle.runtimePackSha256 }));
   } else {
-    const { templateId, installScript, launchCommand, configFile, env } = cfg.scriptMode;
+    const { templateId, installScript, launchCommand, env, stepRegex, lossRegex } = cfg.scriptMode;
     if (['diffusers-entrypoint', 'kohya-entrypoint'].includes(templateId ?? '')) {
       if (!env.TRAIN_ENTRYPOINT?.trim() || !env.BASE_MODEL?.trim()) throw new Error('脚本缺少训练入口或底模路径');
     }
     const simulation = templateId === DEBUG_TEMPLATE;
-    if (configFile) add('user_config.' + configFile.format, configFile.content);
+    const inputs = scriptInputs(cfg);
+    for (const file of inputs.files) add(file.filename, file.content);
+    const defaults = BUILTIN_TEMPLATES.find(item => item.id === templateId)?.scriptMode;
     add('_host_config.json', JSON.stringify({
       ...base, simulation, hooks: simulation ? [] : hooks, extraArgs: cfg.extraArgs,
       env: scriptEnvironment(context, cfg), installScript: simulation ? '' : installScript, launchCommand,
+      artifactExtensions: inputs.artifactExtensions,
+      logRegex: { stepRegex: stepRegex || defaults?.stepRegex, lossRegex: lossRegex || defaults?.lossRegex },
     }));
   }
   return files;
+}
+
+export function buildJobFiles(
+  spec: TrainJobSpec, context: RemoteTrainContext, services: RuntimeServices,
+): RemoteFilePayload[] {
+  const cfg = readJob(spec, context, services);
+  return assembleJobFiles(spec, context, services, cfg);
+}
+
+export async function buildJobFilesAsync(
+  spec: TrainJobSpec, context: RemoteTrainContext, services: RuntimeServices,
+): Promise<RemoteFilePayload[]> {
+  const cfg = readJob(spec, context, services);
+  if (cfg.mode !== 'engine') return assembleJobFiles(spec, context, services, cfg);
+  const snapshot = services.packs.resolveForTrainingSync(cfg.modelPackId);
+  resolved.parse(spec.extraConfig.stelaxisAssets);
+  const bundle = await bundleRuntimeAsync(services.pluginRoot, { id: snapshot.meta.id, contents: snapshot.contents });
+  return assembleJobFiles(spec, context, services, cfg, { snapshot, bundle });
 }

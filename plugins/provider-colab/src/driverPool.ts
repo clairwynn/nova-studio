@@ -11,7 +11,7 @@ import type { KeyringSlotStatus, SavedAccountMeta } from './accountStore.js';
 import { hardwareRateKey, type ColabDefaults, type ManagedSessionRecord } from './ledger.js';
 import { countAccountActiveSessions, type ProvisionTaskSummary } from './provisionerGuards.js';
 import type { AccountUsageSnapshot, RemoteAssignment } from './usageTracker.js';
-import type { EnvironmentReport } from './wslHost.js';
+import type { EnvironmentReport, PatchState } from './wslHost.js';
 import type { ProxyMode } from './wslProxyBridge.js';
 
 export interface PoolSummary {
@@ -27,6 +27,7 @@ export interface PoolSummary {
   activeAccountBalanceCu: number | null;
   accountsCount: number;
   activeTunnelsCount: number;
+  patchState?: PatchState;
   issueSummary: string | null;
 }
 
@@ -108,7 +109,8 @@ export function selectAccountForTierFromPool(opts: {
           opts.getRemoteAssignments(acc.id),
           opts.activeTasks,
         ),
-        cooldownUntilMs: opts.cooldowns.getCooldownUntilMs(acc.id, nowMs),
+        cooldownUntilMs: opts.cooldowns.getCooldownUntilMs(acc.id, nowMs, opts.tier),
+        authInvalid: opts.cooldowns.getCooldown(acc.id, nowMs)?.kind === 'auth_invalid',
       };
     }),
     minBalanceCu,
@@ -129,7 +131,8 @@ export function buildPoolSummary(opts: {
   const activeAcc = overview.accounts.find((a) => a.active);
   const activeAccountId = overview.activeAccountId ?? activeAcc?.id ?? null;
   const activeAccountEmail = overview.activeAccountEmail ?? activeAcc?.email ?? null;
-  const patchAcceptable = Boolean(env.patchOk || env.patchState === 'legacy_active');
+  const patchState: PatchState = env.patchState ?? (env.patchOk ? 'active' : 'degraded');
+  const patchAcceptable = Boolean(env.patchOk || patchState === 'legacy_active') && !env.patchDependencyMismatch;
   const ready = Boolean(env.wslOk && env.shellToolsOk && env.cliOk && patchAcceptable && activeAccountId);
 
   let issueSummary: string | null = null;
@@ -138,9 +141,13 @@ export function buildPoolSummary(opts: {
   } else if (!env.shellToolsOk) {
     issueSummary = env.shellToolsDetail;
   } else if (!env.cliOk) {
-    issueSummary = env.cliVersion ? `google-colab-cli 版本过低（${env.cliVersion}）` : '尚未安装 google-colab-cli';
+    issueSummary = env.cliVersion
+      ? `google-colab-cli 版本过低（${env.cliVersion}）`
+      : env.cliPath
+        ? '已检测到 google-colab-cli，但无法解析版本'
+        : '尚未安装 google-colab-cli';
   } else if (!patchAcceptable) {
-    issueSummary = env.patchSummary;
+    issueSummary = env.patchSummary || 'CLI 补丁或依赖处于降级状态';
   } else if (!env.networkOk) {
     issueSummary = env.networkDetail;
   } else if (slotStatus && (!slotStatus.ok || !slotStatus.keyringAvailable)) {
@@ -149,8 +156,8 @@ export function buildPoolSummary(opts: {
     issueSummary = slotStatus?.unadoptedEmail
       ? `检测到未认领的 CLI 账号（${slotStatus.unadoptedEmail}）`
       : '尚未登录 Google 账号';
-  } else if (env.patchState === 'legacy_active') {
-    issueSummary = env.patchSummary;
+  } else if (patchState === 'legacy_active') {
+    issueSummary = env.patchSummary || '旧版补丁生效中，可执行迁移更新';
   }
 
   const balanceState = poolState(overview.accounts);
@@ -168,6 +175,7 @@ export function buildPoolSummary(opts: {
     activeAccountBalanceCu: activeAcc && accountState(activeAcc) === 'known' ? activeAcc.balanceCu ?? null : null,
     accountsCount: overview.accounts.length,
     activeTunnelsCount: overview.forwards.length,
+    patchState,
     issueSummary,
   };
 }
@@ -176,6 +184,10 @@ export function formatHealthChecks(
   env: EnvironmentReport,
   slot: KeyringSlotStatus | null,
 ): { ok: boolean; checks: { id: string; label: string; ok: boolean; detail: string }[] } {
+  const verNote = env.patchVersions?.cli || env.patchVersions?.kernel
+    ? `（CLI ${env.patchVersions?.cli ?? '未知'} / kernel-client ${env.patchVersions?.kernel ?? '缺失'}${env.patchVersions?.requiredKernel ? `，要求 ${env.patchVersions.requiredKernel}` : ''}）`
+    : '';
+  const stateTag = env.patchState === 'legacy_active' ? '[旧补丁] ' : env.patchState === 'degraded' || env.patchDependencyMismatch ? '[降级] ' : '';
   const checks = [
     {
       id: 'wsl',
@@ -193,9 +205,11 @@ export function formatHealthChecks(
         ? `${env.cliVersion} (${env.cliPath})`
         : env.cliVersion
           ? `版本过低：${env.cliVersion}`
-          : '未安装，可在云端算力页一键安装',
+          : env.cliPath
+            ? `已安装（${env.cliPath}），无法解析版本号`
+            : '未安装，可在云端算力页一键安装',
     },
-    { id: 'patch', label: 'WSL 3 项热修复补丁', ok: env.patchOk, detail: env.patchSummary },
+    { id: 'patch', label: 'WSL 3 项热修复补丁', ok: env.patchOk && !env.patchDependencyMismatch, detail: `${stateTag}${env.patchSummary}${verNote}` },
     {
       id: 'auth',
       label: 'Google 账号与 Keyring',

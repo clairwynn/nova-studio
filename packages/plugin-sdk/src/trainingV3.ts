@@ -1,7 +1,7 @@
 import type { TrainingDiagnosticV3 } from './trainingDiagnostics.js';
 import type { GpuTier } from './compute.js';
-import type { ModelAssetRole, ModelAssetSourceType } from './modelProfile.js';
-import type { RemoteTrainContext } from './training.js';
+import type { ModelAssetRole, ModelAssetSource, ModelAssetSourceType } from './modelProfile.js';
+import type { RemoteFilePayload, RemoteTrainContext, TrainJobSpec } from './training.js';
 import type { TrainControlCommand, TrainTelemetryEventV3 } from './trainProtocol.js';
 
 export interface ModelPackVram {
@@ -16,6 +16,13 @@ export interface ModelPackVram {
 
 export interface ModelPackAsset {
   role: ModelAssetRole;
+  componentRole?: 'tokenizer' | 't5_tokenizer' | 'scheduler' | 'text_conditioner' | 'llm_adapter';
+  label?: string;
+  expectedFilename?: string;
+  architecture?: string;
+  precision?: 'bf16' | 'fp16' | 'fp8' | 'fp32' | 'gguf' | 'mixed' | 'unknown';
+  required?: boolean;
+  mirrorUrl?: string;
   sourceType: ModelAssetSourceType;
   repoOrUrl: string;
   requiresAuth: boolean;
@@ -43,6 +50,13 @@ export interface ModelPackMeta {
   estimatedSecPerStepL4: number | null;
   entryModule: string;
   isBuiltin?: boolean;
+  execution?: 'catalog' | 'declarative' | 'adapter';
+  adapterFamily?: 'krea2' | 'moss_image' | 'anima';
+  inspectionFamily?: 'krea2' | 'moss_image' | 'anima';
+  trust?: 'builtin' | 'approved' | 'pending';
+  alignment?: number;
+  variants?: Array<{ id: string; label?: string; description?: string }>;
+  templateFile?: string;
 }
 
 export interface ModelPackSource {
@@ -56,8 +70,17 @@ export interface ModelPackUpdate {
   currentVersion: string;
   latestRef: string | null;
   hasUpdate: boolean;
+  commitUrl?: string;
+  error?: {code: string; message: string};
 }
 
+export interface VerifiedCloudModelFile {
+  relative:string;
+  bytes:number;
+  sha256:string;
+  asset:ModelAssetSource;
+  favorite?:{id:string;identity:string};
+}
 export interface VerifiedModelInventory {
   modelPackId:string;
   family:string;
@@ -67,6 +90,7 @@ export interface VerifiedModelInventory {
   packSha256:string;
   roots:Record<string,string>;
   files:Array<{localPath:string;relative:string;bytes:number;sha256:string}>;
+  cloudFiles?:VerifiedCloudModelFile[];
 }
 
 export interface TrainingPlanOptions {
@@ -108,7 +132,15 @@ export interface TrainingPlanV3 {
   };
 }
 
+export interface TrainingLaunchBundle {
+  files:RemoteFilePayload[];
+  install:string;
+  probe?:string;
+  start:string;
+  revalidate():void | Promise<void>;
+}
 export interface TrainingEngineV3Extensions {
+  buildLaunchBundle?(spec:TrainJobSpec,ctx:RemoteTrainContext):TrainingLaunchBundle | Promise<TrainingLaunchBundle>;
   createTelemetryParser?(patterns?: { stepRegex?: string; lossRegex?: string }): (line: string) => TrainTelemetryEventV3 | null;
   trainingDiagnostic?(event: TrainTelemetryEventV3): TrainingDiagnosticV3 | null;
   prepareTraining?(config: unknown, options?: TrainingPlanOptions): TrainingPlanV3;

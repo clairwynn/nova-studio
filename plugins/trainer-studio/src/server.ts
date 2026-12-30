@@ -1,9 +1,9 @@
+import { z } from 'zod';
 import { registerNative } from './v3/controller.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { defineServerPlugin, type PluginContext } from '@stelaxis/plugin-sdk';
 import { registerCatalogRoutes } from './catalogRoutes.js';
-import { registerDiagnosticFixRoute } from './diagnosticFixRoute.js';
 import { registerDeliveryRoutes } from './deliveryRoutes.js';
 import { verifyApprovedRelayCheckpoint } from './resumeSpec.js';
 import type { ActiveRunControl } from './monitor.js';
@@ -112,7 +112,6 @@ export default defineServerPlugin({
     registerPreflightRoutes(ctx, getLocalOutputRoot);
     registerTrainRoutes(ctx, controls, cleanupControl, getLocalOutputRoot, startController);
     registerHistoryRoutes(ctx, getLocalOutputRoot);
-    registerDiagnosticFixRoute(ctx);
     registerDeliveryRoutes(ctx, { getLocalOutputRoot });
     registerSampleRoutes(ctx);
     registerInterventionRoutes(ctx, controls, cancelTrainingInternal);
@@ -121,7 +120,9 @@ export default defineServerPlugin({
       method: 'POST',
       path: '/confirm-drive',
       handler: (req) => {
-        const body = (req.body ?? {}) as { runId?: string };
+        const input=z.object({runId:z.string().min(1).max(192).regex(/^[a-zA-Z0-9][a-zA-Z0-9:._-]*$/u).optional()}).strict().safeParse(req.body??{});
+        if(!input.success)return {status:400,body:{ok:false,error:'任务编号无效'}};
+        const body=input.data;
         const ctrl = body.runId
           ? controls.get(body.runId) ?? native.active.get(body.runId)
           : [...controls.values(), ...native.active.values()].find((c) => c.confirmDriveAuth);

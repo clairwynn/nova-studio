@@ -610,7 +610,7 @@ describe('P15 checkpointSync — 独立非作者故障优先与正常路径核�
 
     const expectedLocalPath = path.join(h.checkpointsDir, 'last.safetensors');
     expect(fs.existsSync(expectedLocalPath)).toBe(true);
-    expect(computeFileSha256(expectedLocalPath)).toBe(v1Sha);
+    expect(await computeFileSha256(expectedLocalPath)).toBe(v1Sha);
     expect(h.checkpointEvents()).toHaveLength(1);
 
     // 2. 同名新内容写半截后断卡 -> 绝不可污染 checkpoints/last.safetensors 与 metrics
@@ -626,7 +626,7 @@ describe('P15 checkpointSync — 独立非作者故障优先与正常路径核�
 
     // 磁盘与指标仍严格只认 step 100 校验成功文件
     expect(fs.readFileSync(expectedLocalPath).equals(v1Buf)).toBe(true);
-    expect(computeFileSha256(expectedLocalPath)).toBe(v1Sha);
+    expect(await computeFileSha256(expectedLocalPath)).toBe(v1Sha);
     expect(afterDisconnect.lastSyncedCheckpoint).toMatchObject({
       step: 100,
       remotePath: lastRemote,
@@ -774,7 +774,7 @@ describe('P15 checkpointSync — 独立非作者故障优先与正常路径核�
     // 在真实磁盘创建续训输入文件并计算真实指纹
     const resumeLocalPath = path.join(h.rootDir, 'resume_origin.safetensors');
     fs.writeFileSync(resumeLocalPath, resumeBuf);
-    const resumeFp = computeWeightFingerprint(resumeLocalPath, 'resume_origin.safetensors');
+    const resumeFp = await computeWeightFingerprint(resumeLocalPath, 'resume_origin.safetensors');
     expect(resumeFp).not.toBeNull();
 
     const baseRemote = '/content/runs/run-ckpt-1/output/ckpt_step_100.safetensors';
@@ -794,7 +794,7 @@ describe('P15 checkpointSync — 独立非作者故障优先与正常路径核�
     queue.enqueue({ step: 100, remotePath: baseRemote });
     await queue.drain();
     const baseLocalPath = path.join(h.checkpointsDir, 'ckpt_step_100.safetensors');
-    expect(computeFileSha256(baseLocalPath)).toBe(baseSha);
+    expect(await computeFileSha256(baseLocalPath)).toBe(baseSha);
     expect(h.checkpointEvents()).toHaveLength(1);
     const downloadsAfterBase = h.downloadCalls.length;
 
@@ -880,7 +880,7 @@ describe('P15 checkpointSync — 独立非作者故障优先与正常路径核�
     expect(h.checkpointEvents()).toHaveLength(2);
   });
 
-  it('[fault] verifySyncedCheckpointFile 直接核验：拦截缺文件、0 字节、截断 safetensors、纯优化器 ZIP、越界路径、大小/哈希不符、未变更续训输入与非法记录', () => {
+  it('[fault] verifySyncedCheckpointFile 直接核验：拦截缺文件、0 字节、截断 safetensors、纯优化器 ZIP、越界路径、大小/哈希不符、未变更续训输入与非法记录', async () => {
     const h = createTestHarness();
     const validBuf = makeValidSafetensors('verify-direct', 48, 0x22);
     const validPath = path.join(h.checkpointsDir, 'valid_100.safetensors');
@@ -900,15 +900,15 @@ describe('P15 checkpointSync — 独立非作者故障优先与正常路径核�
     const outsidePath = path.join(h.rootDir, 'outside.safetensors');
     fs.writeFileSync(outsidePath, validBuf);
 
-    expect(verifySyncedCheckpointFile(path.join(h.checkpointsDir, 'nope.safetensors'))).toMatchObject({ ok: false, code: 'missing' });
-    expect(verifySyncedCheckpointFile(zeroPath)).toMatchObject({ ok: false, code: 'empty' });
-    expect(verifySyncedCheckpointFile(truncPath)).toMatchObject({ ok: false, code: 'invalid_artifact' });
-    expect(verifySyncedCheckpointFile(pureOptPath)).toMatchObject({ ok: false, code: 'invalid_artifact' });
-    expect(verifySyncedCheckpointFile(outsidePath, { containedInDir: h.checkpointsDir })).toMatchObject({ ok: false, code: 'outside_root' });
-    expect(verifySyncedCheckpointFile(validPath, { expectedBytes: validBuf.length + 1 })).toMatchObject({ ok: false, code: 'size_mismatch' });
-    expect(verifySyncedCheckpointFile(validPath, { expectedSha256: '0'.repeat(64) })).toMatchObject({ ok: false, code: 'sha256_mismatch' });
+    expect(await verifySyncedCheckpointFile(path.join(h.checkpointsDir, 'nope.safetensors'))).toMatchObject({ ok: false, code: 'missing' });
+    expect(await verifySyncedCheckpointFile(zeroPath)).toMatchObject({ ok: false, code: 'empty' });
+    expect(await verifySyncedCheckpointFile(truncPath)).toMatchObject({ ok: false, code: 'invalid_artifact' });
+    expect(await verifySyncedCheckpointFile(pureOptPath)).toMatchObject({ ok: false, code: 'invalid_artifact' });
+    expect(await verifySyncedCheckpointFile(outsidePath, { containedInDir: h.checkpointsDir })).toMatchObject({ ok: false, code: 'outside_root' });
+    expect(await verifySyncedCheckpointFile(validPath, { expectedBytes: validBuf.length + 1 })).toMatchObject({ ok: false, code: 'size_mismatch' });
+    expect(await verifySyncedCheckpointFile(validPath, { expectedSha256: '0'.repeat(64) })).toMatchObject({ ok: false, code: 'sha256_mismatch' });
     expect(
-      verifySyncedCheckpointFile(validPath, {
+      await verifySyncedCheckpointFile(validPath, {
         resumeInputFingerprint: { size: validBuf.length, sha256: validSha, baseName: 'valid_100.safetensors' },
       }),
     ).toMatchObject({ ok: false, code: 'unchanged_resume_input' });
@@ -923,13 +923,13 @@ describe('P15 checkpointSync — 独立非作者故障优先与正常路径核�
       syncedAt: Date.now(),
       verified: true,
     };
-    expect(verifySyncedCheckpointFile(validRec)).toMatchObject({
+    expect(await verifySyncedCheckpointFile(validRec)).toMatchObject({
       ok: true,
       sha256: validSha,
       bytes: validBuf.length,
       fileName: 'valid_100.safetensors',
     });
-    expect(verifySyncedCheckpointFile({ ...validRec, sha256: 'f'.repeat(64) })).toMatchObject({
+    expect(await verifySyncedCheckpointFile({ ...validRec, sha256: 'f'.repeat(64) })).toMatchObject({
       ok: false,
       code: 'sha256_mismatch',
     });
@@ -944,7 +944,7 @@ describe('P15 checkpointSync — 独立非作者故障优先与正常路径核�
       symlinkCreated = false;
     }
     if (symlinkCreated) {
-      expect(verifySyncedCheckpointFile(linkPath)).toMatchObject({ ok: false, code: 'symlink' });
+      expect(await verifySyncedCheckpointFile(linkPath)).toMatchObject({ ok: false, code: 'symlink' });
     }
   });
 
@@ -1179,7 +1179,7 @@ describe('P15 checkpointSync — 独立非作者故障优先与正常路径核�
       const localPath = ev.syncedLocalPath ?? '';
       const existsAtEmit = Boolean(localPath) && fs.existsSync(localPath);
       const expectedSha = expectedShaByStep.get(ev.step);
-      const shaMatchedAtEmit = existsAtEmit && expectedSha !== undefined && computeFileSha256(localPath) === expectedSha;
+      const shaMatchedAtEmit = existsAtEmit && expectedSha !== undefined && sha256Buf(fs.readFileSync(localPath)) === expectedSha;
       const metricsNow = h.getRunMetrics();
       expect(metricsNow.latestCheckpointPath).toBe(localPath);
       expect(metricsNow.lastSyncedCheckpoint?.localPath).toBe(localPath);
@@ -1245,9 +1245,9 @@ describe('P15 checkpointSync — 独立非作者故障优先与正常路径核�
       'ckpt_200.pt',
       'ckpt_300.safetensors',
     ]);
-    expect(computeFileSha256(path.join(h.checkpointsDir, 'ckpt_100.safetensors'))).toBe(sha256Buf(b100));
-    expect(computeFileSha256(path.join(h.checkpointsDir, 'ckpt_200.pt'))).toBe(sha256Buf(b200Pt));
-    expect(computeFileSha256(local300)).toBe(sha300);
+    expect(await computeFileSha256(path.join(h.checkpointsDir, 'ckpt_100.safetensors'))).toBe(sha256Buf(b100));
+    expect(await computeFileSha256(path.join(h.checkpointsDir, 'ckpt_200.pt'))).toBe(sha256Buf(b200Pt));
+    expect(await computeFileSha256(local300)).toBe(sha300);
     expect(listPartFiles(h.localOutputDir)).toEqual([]);
     expect(hasForbiddenArchiveStageDir(h.localOutputDir)).toBe(false);
 

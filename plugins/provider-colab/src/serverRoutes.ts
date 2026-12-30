@@ -5,8 +5,19 @@ import type { ColabDriver } from './driver.js';
 import { buildPoolSummary } from './driverPool.js';
 import { withLockOwners } from './sessionOwnership.js';
 import { parseAutoSelectPayload } from './routeValidators.js';
-import { isValidAccountId } from './validators.js';
-import type { CliInstallMethod } from './wslHost.js';
+import { accountAlias, accountWrite, emptyWrite, installWrite, invalidWrite, oauthCode, oauthOptions } from './writeSchemas.js';
+
+const autoSelectWrite = z
+  .record(z.unknown(), { invalid_type_error: '请求体必须是 JSON 对象' })
+  .nullish()
+  .transform((raw, zCtx) => {
+    try {
+      return parseAutoSelectPayload(raw);
+    } catch (err) {
+      zCtx.addIssue({ code: z.ZodIssueCode.custom, message: err instanceof Error ? err.message : String(err) });
+      return z.NEVER;
+    }
+  });
 
 export function registerCoreAndAccountRoutes(ctx: PluginContext, driver: ColabDriver): void {
   registerPendingRoutes(ctx, driver);
@@ -17,7 +28,7 @@ export function registerCoreAndAccountRoutes(ctx: PluginContext, driver: ColabDr
     handler: async (req) => {
       const fresh = req.query.fresh === '1';
       const local = !fresh && driver.getKnownEmptySessionsOverview?.();
-      return { body: withLockOwners(ctx, local || await driver.getOverview(fresh)) };
+      return { body: withLockOwners(ctx, local || await driver.getOverview(fresh), driver.listPendingAllocations?.()) };
     },
   });
   ctx.registerRoute({
@@ -40,8 +51,8 @@ export function registerCoreAndAccountRoutes(ctx: PluginContext, driver: ColabDr
     path: '/state',
     handler: async (req) => {
       const fresh = req.query.fresh === '1';
-      const environment = await driver.getEnvironment(fresh);
-      const overview = withLockOwners(ctx, await driver.getOverview(fresh));
+      const overview = withLockOwners(ctx, await driver.getOverview(fresh), driver.listPendingAllocations?.());
+      const environment = await driver.getEnvironment(false);
       const slotStatus = environment.cliOk ? driver.getCachedSlotStatus() ?? (await driver.getSlotStatus(fresh)) : null;
       const poolSummary = buildPoolSummary({ env: environment, overview, slotStatus });
       return {
@@ -77,16 +88,16 @@ export function registerCoreAndAccountRoutes(ctx: PluginContext, driver: ColabDr
     method: 'POST',
     path: '/install-cli',
     handler: async (req) => {
-      const body = (req.body ?? {}) as { method?: CliInstallMethod };
-      const method =
-        body.method === 'uv' || body.method === 'uv_install' || body.method === 'pip_user' ? body.method : 'uv';
-      return { body: { ok: true, state: await driver.startCliInstall(method) } };
+      const input = installWrite.safeParse(req.body ?? {});
+      return input.success ? { body: { ok: true, state: await driver.startCliInstall(input.data.method) } } : invalidWrite('安装方式无效');
     },
   });
   ctx.registerRoute({
     method: 'POST',
     path: '/install-cli/cancel',
-    handler: () => {
+    handler: (req) => {
+      const input = emptyWrite.safeParse(req.body ?? {});
+      if (!input.success) return invalidWrite();
       driver.cancelCliInstall();
       return { body: { ok: true } };
     },
@@ -108,12 +119,18 @@ export function registerCoreAndAccountRoutes(ctx: PluginContext, driver: ColabDr
   ctx.registerRoute({
     method: 'POST',
     path: '/accounts/adopt',
-    handler: async () => ({ body: { ok: true, account: await driver.adoptCliAccount() } }),
+    handler: async (req) => {
+      const input = emptyWrite.safeParse(req.body ?? {});
+      if (!input.success) return invalidWrite();
+      return { body: { ok: true, account: await driver.adoptCliAccount() } };
+    },
   });
   ctx.registerRoute({
     method: 'POST',
     path: '/accounts/clear-legacy',
-    handler: async () => {
+    handler: async (req) => {
+      const input = emptyWrite.safeParse(req.body ?? {});
+      if (!input.success) return invalidWrite();
       await driver.clearLegacyToken();
       return { body: { ok: true } };
     },
@@ -122,30 +139,26 @@ export function registerCoreAndAccountRoutes(ctx: PluginContext, driver: ColabDr
     method: 'POST',
     path: '/accounts/oauth/start',
     handler: async (req) => {
-      const body = (req.body ?? {}) as { forceReplaceUnadopted?: boolean };
-      return {
-        body: {
-          ok: true,
-          state: await driver.startOAuthLogin({ forceReplaceUnadopted: Boolean(body.forceReplaceUnadopted) }),
-        },
-      };
+      const input = oauthOptions.safeParse(req.body ?? {});
+      if (!input.success) return invalidWrite('授权参数无效');
+      return { body: { ok: true, state: await driver.startOAuthLogin(input.data) } };
     },
   });
   ctx.registerRoute({
     method: 'POST',
     path: '/accounts/oauth/submit',
     handler: async (req) => {
-      const body = (req.body ?? {}) as { code?: unknown };
-      if (typeof body.code !== 'string' || !body.code.trim()) {
-        return { status: 400, body: { ok: false, error: '请填写 Google 授权码' } };
-      }
-      return { body: { ok: true, account: await driver.submitOAuthCode(body.code) } };
+      const input = oauthCode.safeParse(req.body);
+      if (!input.success) return invalidWrite('请填写有效的 Google 授权码');
+      return { body: { ok: true, account: await driver.submitOAuthCode(input.data.code) } };
     },
   });
   ctx.registerRoute({
     method: 'POST',
     path: '/accounts/oauth/cancel',
-    handler: async () => {
+    handler: async (req) => {
+      const input = emptyWrite.safeParse(req.body ?? {});
+      if (!input.success) return invalidWrite();
       await driver.cancelOAuthLogin();
       return { body: { ok: true } };
     },
@@ -154,25 +167,21 @@ export function registerCoreAndAccountRoutes(ctx: PluginContext, driver: ColabDr
     method: 'POST',
     path: '/accounts/switch-preview',
     handler: (req) => {
-      const body = (req.body ?? {}) as { accountId?: unknown };
-      if (typeof body.accountId !== 'string' || !body.accountId.trim()) {
-        return { status: 400, body: { ok: false, error: '缺少 accountId' } };
-      }
-      return { body: { ok: true, impact: driver.previewSwitchImpact(body.accountId.trim()) } };
+      const input = accountWrite.safeParse(req.body);
+      if (!input.success) return invalidWrite('账号标识无效');
+      return { body: { ok: true, impact: driver.previewSwitchImpact(input.data.accountId) } };
     },
   });
   ctx.registerRoute({
     method: 'POST',
     path: '/accounts/auto-select',
     handler: async (req) => {
-      let opts;
-      try {
-        opts = parseAutoSelectPayload(req.body);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+      const input = autoSelectWrite.safeParse(req.body);
+      if (!input.success) {
+        const msg = input.error.issues[0]?.message ?? '请求参数无效';
         return { status: 400, body: { ok: false, accountId: null, switched: false, reason: msg, error: msg } };
       }
-      const res = await driver.autoSelectAccount(opts);
+      const res = await driver.autoSelectAccount(input.data);
       const { status, ...payload } = res;
       return { status, body: payload };
     },
@@ -181,23 +190,28 @@ export function registerCoreAndAccountRoutes(ctx: PluginContext, driver: ColabDr
     method: 'POST',
     path: '/switch-account',
     handler: async (req) => {
-      const body = (req.body ?? {}) as { accountId?: unknown };
-      if (typeof body.accountId !== 'string' || !body.accountId.trim()) {
-        return { status: 400, body: { ok: false, error: '缺少 accountId' } };
-      }
-      const account = await driver.switchAccount(body.accountId.trim());
+      const input = accountWrite.safeParse(req.body);
+      if (!input.success) return invalidWrite('账号标识无效');
+      const account = await driver.switchAccount(input.data.accountId);
       return { body: { ok: true, account, message: `已切换至 ${account.email}` } };
+    },
+  });
+  ctx.registerRoute({
+    method: 'POST', path: '/accounts/rename',
+    handler: (req) => {
+      const input = accountAlias.safeParse(req.body);
+      if (!input.success || !driver.renameAccount) return invalidWrite('账号或别名无效');
+      driver.renameAccount(input.data.accountId, input.data.alias);
+      return { body: { ok: true } };
     },
   });
   ctx.registerRoute({
     method: 'POST',
     path: '/accounts/remove',
     handler: async (req) => {
-      const body = (req.body ?? {}) as { accountId?: unknown };
-      if (!isValidAccountId(body.accountId)) {
-        return { status: 400, body: { ok: false, error: '无效的 accountId' } };
-      }
-      await driver.removeAccount(body.accountId);
+      const input = accountWrite.safeParse(req.body);
+      if (!input.success) return invalidWrite('账号标识无效');
+      await driver.removeAccount(input.data.accountId);
       return { body: { ok: true } };
     },
   });

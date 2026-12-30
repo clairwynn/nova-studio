@@ -1,3 +1,4 @@
+import { readExecStream } from './execStream.js';
 import React, { useEffect, useRef, useState } from 'react';
 import { Play, Square, Terminal } from 'lucide-react';
 import type { ComputeSession, PluginClientHost } from '@stelaxis/plugin-sdk';
@@ -25,8 +26,18 @@ export const QuickExecDrawer: React.FC<QuickExecDrawerProps> = ({ session, onClo
   const [exitCode, setExitCode] = useState<number | null>(null);
   const [outputLines, setOutputLines] = useState<{ seq: number; level?: string; message: string }[]>([]);
   const abortRef = useRef<AbortController | null>(null);
+  const requestIdRef = useRef<string | null>(null);
+
+  const cancelRemote = (runId: string | null) => {
+    if (!runId) return;
+    void host.fetchJson<{ ok: boolean }>('/api/plugins/' + pluginId + '/exec/cancel', {
+      method: 'POST', body: JSON.stringify({ runId }),
+    }).catch(() => {});
+  };
 
   useEffect(() => {
+    cancelRemote(requestIdRef.current);
+    requestIdRef.current = null;
     abortRef.current?.abort();
     abortRef.current = null;
     setRunning(false);
@@ -36,41 +47,53 @@ export const QuickExecDrawer: React.FC<QuickExecDrawerProps> = ({ session, onClo
 
   useEffect(() => {
     return () => {
+      cancelRemote(requestIdRef.current);
+      requestIdRef.current = null;
       abortRef.current?.abort();
       abortRef.current = null;
     };
   }, []);
 
-  const handleCancel = () => {
-    abortRef.current?.abort();
+  const handleCancel = async () => {
+    const runId = requestIdRef.current;
+    if (!runId) { abortRef.current?.abort(); return; }
+    try {
+      const result = await host.fetchJson<{ ok: boolean }>('/api/plugins/' + pluginId + '/exec/cancel', {
+        method: 'POST', body: JSON.stringify({ runId }),
+      });
+      if (!result.ok) abortRef.current?.abort();
+    } catch {
+      abortRef.current?.abort();
+    }
   };
 
   const handleRun = async () => {
     if (!session || !code.trim()) return;
+    cancelRemote(requestIdRef.current);
+    requestIdRef.current = null;
     abortRef.current?.abort();
     const ac = new AbortController();
     abortRef.current = ac;
     setRunning(true);
     setExitCode(null);
-    setOutputLines([{ seq: 1, message: `[*] 正在在 ${session.name} 上执行 ${language} 命令...` }]);
+    setOutputLines([{ seq: 1, message: `[*] 正在 ${session.name} 上执行 ${language} 命令...` }]);
+    let partial = '';
     try {
-      const res = await host.fetchJson<{ ok: boolean; exitCode: number | null; stdout: string; stderr: string; error?: string }>(
-        `/api/plugins/${pluginId}/exec`,
-        {
-          method: 'POST',
-          signal: ac.signal,
-          body: JSON.stringify({
-            sessionName: session.name,
-            accountId: session.accountId,
-            language,
-            code,
-            timeoutSec: 120,
-          }),
-        },
-      );
+      const { ticket } = await host.fetchJson<{ ticket: string }>('/api/plugins/' + pluginId + '/exec/prepare', {
+        method: 'POST', signal: ac.signal,
+        body: JSON.stringify({ sessionName: session.name, accountId: session.accountId, language, code, timeoutSec: 120 }),
+      });
+      if (abortRef.current !== ac) return;
+      requestIdRef.current = ticket;
+      const res = await readExecStream({ host, pluginId, ticket, signal: ac.signal, onOutput: (output) => {
+        if (abortRef.current !== ac) return;
+        partial = (partial + output).slice(-200_000);
+        setOutputLines(partial.split(/\r?\n/).map((message, index) => ({ seq: index + 1, message })));
+      }});
       if (abortRef.current !== ac) return;
       setExitCode(res.exitCode);
-      const raw = [res.stdout, res.stderr, res.error].filter(Boolean).join('\n').trim() || '(无输出)';
+      const body = [res.stdout, res.stderr].filter(Boolean).join('\n').trim() || partial.trim();
+      const raw = [body, res.error].filter(Boolean).join('\n').trim() || '(无输出)';
       setOutputLines(
         raw.split(/\r?\n/).map((line, i) => ({
           seq: i + 1,
@@ -81,16 +104,13 @@ export const QuickExecDrawer: React.FC<QuickExecDrawerProps> = ({ session, onClo
     } catch (err) {
       if (abortRef.current !== ac) return;
       const isAborted = ac.signal.aborted || (err instanceof Error && err.name === 'AbortError');
-      setOutputLines([
-        {
-          seq: 1,
-          level: isAborted ? 'warning' : 'error',
-          message: isAborted ? '[!] 已中止云端命令执行' : err instanceof Error ? err.message : String(err),
-        },
-      ]);
+      const tail = isAborted ? '[!] 已中止云端命令执行' : err instanceof Error ? err.message : String(err);
+      const prior = partial.trim() ? partial.trim().split(/\r?\n/).map((message, i) => ({ seq: i + 1, message })) : [];
+      setOutputLines([...prior, { seq: prior.length + 1, level: isAborted ? 'warning' : 'error', message: tail }]);
     } finally {
       if (abortRef.current === ac) {
         abortRef.current = null;
+        requestIdRef.current = null;
         setRunning(false);
       }
     }
@@ -102,6 +122,8 @@ export const QuickExecDrawer: React.FC<QuickExecDrawerProps> = ({ session, onClo
       title="云端快捷命令执行"
       subtitle={session ? `${session.name} · ${session.gpuName || session.hardware}` : undefined}
       onClose={() => {
+        cancelRemote(requestIdRef.current);
+        requestIdRef.current = null;
         abortRef.current?.abort();
         onClose();
       }}
@@ -152,7 +174,7 @@ export const QuickExecDrawer: React.FC<QuickExecDrawerProps> = ({ session, onClo
             {running ? '云端执行中...' : '立即执行'}
           </Button>
           {running ? (
-            <Button variant="danger" onClick={handleCancel}>
+            <Button variant="danger" onClick={() => void handleCancel()}>
               <Square className="w-3 h-3" />
               中止
             </Button>

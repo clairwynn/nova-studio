@@ -4,6 +4,7 @@ import type { EngineConfig, StelaxisTrainConfig } from './schema.js';
 
 export interface EstimateContext {
   hardware?: GpuTier;
+  gpuName?: string;
   availableVramGb?: number;
   cudaAvailable?: boolean;
   batchesPerEpoch?: number;
@@ -22,6 +23,7 @@ export interface TrainingEstimate {
   headroomGb: number | null;
   estimatedSteps: number | null;
   estimatedSeconds: number | null;
+  durationSource?: 'measured' | 'theoretical' | 'uncalibrated';
   worldSize: number;
   effectiveBatchSize: number;
   precision: 'estimate' | 'incomplete' | 'unknown' | 'script';
@@ -36,6 +38,43 @@ export interface TrainingEstimate {
     networkOverheadGb: number;
     cudaBaselineGb: number;
   } | null;
+}
+
+/** Step-time multiplier relative to a single L4 GPU (< 1.0 means faster than L4). */
+const TIER_STEP_MULTIPLIER: Readonly<Record<string, number>> = {
+  T4: 1.8,
+  L4: 1.0,
+  G4: 0.5,
+  A100: 0.45,
+  H100: 0.25,
+  V5E1: 0.8,
+  V6E1: 0.5,
+  CPU: 8.0,
+};
+
+function gpuStepMultiplier(hardware?: string, gpuName?: string): number {
+  const name = (gpuName ?? '').toUpperCase();
+  if (name) {
+    if (/\bH200\b/.test(name)) return 0.2;
+    if (/\bH100\b/.test(name)) return 0.25;
+    if (/\bA100\b/.test(name)) return 0.45;
+    if (/RTX[\s_-]*PRO[\s_-]*6000|RTX[\s_-]*5090/.test(name)) return 0.5;
+    if (/RTX[\s_-]*4090|\bL40S?\b/.test(name)) return 0.55;
+    if (/RTX[\s_-]*4080|RTX[\s_-]*3090|\bA6000\b/.test(name)) return 0.8;
+    if (/RTX[\s_-]*4070|RTX[\s_-]*3080|RTX[\s_-]*3070/.test(name)) return 1.1;
+    if (/RTX[\s_-]*4060|RTX[\s_-]*3060/.test(name)) return 1.5;
+    if (/\bL4\b/.test(name)) return 1.0;
+    if (/\bT4\b/.test(name)) return 1.8;
+  }
+  const tier = (hardware ?? 'L4').toUpperCase();
+  return TIER_STEP_MULTIPLIER[tier] ?? 1.0;
+}
+
+function multiGpuScaling(worldSize: number, distributedMode: EngineConfig['runtime']['distributedMode']): number {
+  if (worldSize <= 1) return 1.0;
+  // Sub-linear throughput scaling accounting for gradient all-reduce / parameter sharding overhead.
+  const exponent = distributedMode === 'ddp' ? 0.85 : 0.78;
+  return Math.pow(worldSize, exponent);
 }
 const positive = (value?: number | null): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0;
@@ -111,12 +150,18 @@ export function estimateVram(
     - parts.offloadSavingGb - parts.shardingSavingGb + parts.batchActivationGb
     + parts.networkOverheadGb + parts.cudaBaselineGb);
   if (!positive(total)) return { ...result, uncalibrated: ['modelPack.vram'] };
-  const perStep = context.measuredSecPerStep ??
-    (context.hardware === 'L4' && worldSize === 1 ? pack.estimatedSecPerStepL4 : null);
+  const measured = positive(context.measuredSecPerStep) ? context.measuredSecPerStep : null;
+  const theoretical = !measured && positive(pack.estimatedSecPerStepL4)
+    ? (pack.estimatedSecPerStepL4 * gpuStepMultiplier(context.hardware ?? pack.defaultHardware, context.gpuName))
+      / multiGpuScaling(worldSize, config.runtime.distributedMode)
+    : null;
+  const perStep = measured ?? theoretical;
   const duration = estimatedSteps && positive(perStep) ? estimatedSteps * perStep : null;
+  const durationSource: TrainingEstimate['durationSource'] = !positive(duration)
+    ? 'uncalibrated' : measured ? 'measured' : 'theoretical';
   return {
     ...result, parts, estimatedGb: total, precision: missing.size ? 'incomplete' : 'estimate',
-    estimatedSeconds: positive(duration) ? Math.ceil(duration) : null, uncalibrated: [...missing],
+    estimatedSeconds: positive(duration) ? Math.ceil(duration) : null, durationSource, uncalibrated: [...missing],
     headroomGb: positive(context.availableVramGb) ? round(context.availableVramGb - total) : null,
   };
 }

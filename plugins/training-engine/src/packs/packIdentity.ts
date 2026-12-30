@@ -17,7 +17,7 @@ const sourceSchema = z.discriminatedUnion('kind', [
 ]);
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
 const receiptSchema = configTree.pipe(z.object({
-  installationId: z.string().uuid(), source: sourceSchema, sha256: digestSchema,
+  installationId: z.string().uuid(), source: sourceSchema, sha256: digestSchema, inventoryStamp:digestSchema.optional(),
 }).strict());
 const approvalSchema = z.object({
   packId: PackIdSchema, installationId: z.string().uuid(), sha256: digestSchema, accepted: z.literal(true),
@@ -49,18 +49,22 @@ function provenanceDigest(files: PackFile[], source: PackProvenance): string {
   ]));
 }
 
-export function writeReceipt(directory: string, files: PackFile[], source: ImportedSource): void {
-  const record = receiptSchema.parse({ installationId: randomUUID(), source, sha256: provenanceDigest(files, source) });
+export function writeReceipt(directory: string, files: PackFile[], source: ImportedSource,inventoryStamp?:string): void {
+  const record = receiptSchema.parse({ installationId: randomUUID(), source, sha256: provenanceDigest(files, source),inventoryStamp });
   fs.writeFileSync(path.join(directory, ORIGIN), JSON.stringify(record), { mode: 0o600, flag: 'wx' });
 }
 
-function readReceipt(directory: string, files: PackFile[]) {
-  try {
-    const raw = checkedText(readPlainFile(path.join(directory, ORIGIN), 16 * 1024));
-    const receipt = receiptSchema.parse(parseRawConfig(raw, 'json'));
-    if (receipt.sha256 === provenanceDigest(files, receipt.source)) return receipt;
-  } catch { /* keep filesystem details and parser input out of public errors */ }
-  throw new PackError('PACK_INTEGRITY', '模型包来源或文件摘要已变化，需要重新导入', 409);
+export function readInstalledReceipt(directory:string){
+  try{
+    const raw=checkedText(readPlainFile(path.join(directory,ORIGIN),16*1024));
+    return receiptSchema.parse(parseRawConfig(raw,'json'));
+  }catch{throw new PackError('PACK_INTEGRITY','模型包来源记录无法核实，需要重新导入',409);}
+}
+export function verifiedPackReceipt(directory:string,files:PackFile[]){
+  const receipt=readInstalledReceipt(directory);
+  if(receipt.sha256!==provenanceDigest(files,receipt.source))
+    throw new PackError('PACK_INTEGRITY','模型包来源或文件摘要已变化，需要重新导入',409);
+  return receipt;
 }
 
 function approvalPath(root: string, installationId: string, create: boolean): string | null {
@@ -77,17 +81,19 @@ export function describePack(root: string, directory: string, data: CheckedFiles
     const source: PackProvenance = { kind: 'builtin', label: meta.id };
     return { meta, files, source, installationId: 'builtin:' + meta.id, sha256: provenanceDigest(files, source), approved: true };
   }
-  const receipt = readReceipt(directory, files);
-  let approved = false;
+  const receipt = verifiedPackReceipt(directory, files);
+  const {source,installationId,sha256}=receipt;
+  return {meta,files,source,installationId,sha256,approved:receiptIsApproved(root,meta.id,receipt)};
+}
+
+export function receiptIsApproved(root:string,id:string,receipt:Pick<ModelPackReview,'installationId'|'sha256'>):boolean {
   try {
-    const filename = approvalPath(root, receipt.installationId, false);
-    if (filename) {
-      const raw = checkedText(readPlainFile(filename, 4096));
-      const choice = approvalSchema.parse(parseRawConfig(raw, 'json'));
-      approved = choice.packId === meta.id && choice.installationId === receipt.installationId && choice.sha256 === receipt.sha256;
-    }
-  } catch { /* Unreadable or previously formatted consent never authorizes execution. */ }
-  return { meta, files, ...receipt, approved };
+    const filename=approvalPath(root,receipt.installationId,false);
+    if(!filename)return false;
+    const raw=checkedText(readPlainFile(filename,4096));
+    const choice=approvalSchema.parse(parseRawConfig(raw,'json'));
+    return choice.packId===id&&choice.installationId===receipt.installationId&&choice.sha256===receipt.sha256;
+  }catch{return false;}
 }
 
 export function confirmPack(root: string, details: ModelPackReview, input: PackConfirmation): void {

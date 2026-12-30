@@ -143,8 +143,8 @@ describe('plugin host UI exposure and build-plugins shim compatibility', () => {
     globalThis.__STELAXIS_HOST__ = prevHost;
   });
 
-  it('exposes all 4 new P03 components and all 22 legacy @stelaxis/ui exports on __STELAXIS_HOST__.ui', () => {
-    installPluginHostGlobals();
+  it('exposes all 4 new P03 components and all 22 legacy @stelaxis/ui exports on __STELAXIS_HOST__.ui', async () => {
+    await installPluginHostGlobals();
     expect(globalThis.__STELAXIS_HOST__).toBeDefined();
     const uiMap = globalThis.__STELAXIS_HOST__!.ui as Record<string, unknown>;
     for (const name of [...LEGACY_UI_EXPORTS, ...NEW_P03_UI_EXPORTS]) {
@@ -257,7 +257,7 @@ describe('host pages and modals UX/security contracts', () => {
     expect(src).toContain('resolveSidebarGroups');
     expect(src).toContain('/plugins');
     expect(src).toContain('/settings');
-    expect(src).toContain('QuitGuardModal');
+    expect(src).toContain('QuitGuardEntry');
     expect(src).toContain('PluginTopbarSlot');
     expect(src).toContain('SpotlightModal');
     expect(src).not.toContain('切换 Apple 浅色模式');

@@ -1,26 +1,43 @@
 import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
 import { defineServerPlugin, type PluginContext } from '@stelaxis/plugin-sdk';
 import { WslColabDriver, type ColabDriver } from './driver.js';
 import { inspectLocalTools } from './localTools.js';
-import type { ColabDefaults } from './ledger.js';
 import { createColabComputeProvider } from './computeProvider.js';
-import { claimManualSession } from './sessionOwnership.js';
-import { optionalAccountId, parseStartSessionPayload } from './routeValidators.js';
+import { claimManualSession, withManualSession } from './sessionOwnership.js';
+import { parseStartSessionPayload } from './routeValidators.js';
 import { registerCoreAndAccountRoutes } from './serverRoutes.js';
-import { assertOptionalHealthPath, isValidSessionName, parseFiniteNumber } from './validators.js';
+import { registerExecStreamRoutes } from './execStreamRoutes.js';
+import {
+  autoStopWrite, closeForwardWrite, defaultsWrite, emptyWrite, execCancelWrite, execWrite, extendWrite,
+  forwardWrite, invalidWrite, provisionCancelWrite, targetWrite,
+} from './writeSchemas.js';
 export * from './computeProvider.js';
+
+const startSessionWrite = z
+  .record(z.unknown(), { invalid_type_error: '请求体必须是 JSON 对象' })
+  .nullish()
+  .transform((raw, zCtx) => {
+    try {
+      return parseStartSessionPayload(raw);
+    } catch (err) {
+      zCtx.addIssue({ code: z.ZodIssueCode.custom, message: err instanceof Error ? err.message : String(err) });
+      return z.NEVER;
+    }
+  });
 
 export function registerColabRoutes(ctx: PluginContext, driver: ColabDriver): void {
   registerCoreAndAccountRoutes(ctx, driver);
+  const manualCommands = new Map<string, AbortController>();
+  registerExecStreamRoutes(ctx, driver, manualCommands);
 
   // --- Sessions, Provisioning & Auto-Stop Guard ---
   ctx.registerRoute({
     method: 'POST', path: '/sessions/start',
     handler: async (req) => {
-      let startReq;
-      try { startReq = parseStartSessionPayload(req.body); } catch (err) {
-        return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
-      }
+      const parsed = startSessionWrite.safeParse(req.body);
+      if (!parsed.success) return invalidWrite(parsed.error.issues[0]?.message || '开卡参数无效');
+      const startReq = parsed.data;
       const lock = ctx.runs?.acquireGlobalGrabLock?.('manual-' + randomUUID());
       if (lock === null) return { status: 409, body: { ok: false, error: '有其他任务正在申请算力' } };
       let delegated = false;
@@ -28,7 +45,7 @@ export function registerColabRoutes(ctx: PluginContext, driver: ColabDriver): vo
         const pre = await driver.validateStartRequest(startReq);
         if (!pre.ok) return { status: pre.status, body: { ok: false, error: pre.error } };
         const claim = startReq.reuseSession
-          ? await claimManualSession(ctx, driver, { name: startReq.reuseSession, accountId: startReq.expectedAccountId }, '复用会话')
+          ? await claimManualSession(ctx, driver, { name: startReq.reuseSession, accountId: startReq.expectedAccountId }, '复用会话', 'lock_only')
           : { ok: true as const, lock: undefined, session: undefined };
         if (!claim.ok) return { status: claim.status, body: claim.body };
         const approved = claim.session
@@ -56,141 +73,130 @@ export function registerColabRoutes(ctx: PluginContext, driver: ColabDriver): vo
   ctx.registerRoute({
     method: 'POST', path: '/sessions/cancel-provision',
     handler: (req) => {
-      const body = (req.body ?? {}) as { taskId?: unknown };
-      if (typeof body.taskId !== 'string' || !body.taskId.trim()) return { status: 400, body: { ok: false, error: '缺少 taskId' } };
-      return { body: { ok: driver.cancelProvision(body.taskId.trim()) } };
+      const input = provisionCancelWrite.safeParse(req.body);
+      return input.success ? { body: { ok: driver.cancelProvision(input.data.taskId) } } : invalidWrite('缺少有效的 taskId');
     },
   });
   ctx.registerRoute({
     method: 'POST', path: '/stop',
-    handler: async (req) => {
-      const body = (req.body ?? {}) as { sessionName?: unknown; endpoint?: unknown; accountId?: unknown };
-      const sessionName = typeof body.sessionName === 'string' ? body.sessionName.trim() : '';
-      const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
-      if (!sessionName && !endpoint) return { status: 400, body: { ok: false, error: '缺少 sessionName 或 endpoint' } };
-      let accountId: string | undefined;
-      try { accountId = optionalAccountId(body.accountId); } catch (err) {
-        return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
-      }
-      const target = { name: sessionName || endpoint, endpoint: endpoint || undefined, accountId };
-      const claim = await claimManualSession(ctx, driver, target, '手动停卡');
-      if (!claim.ok) return { status: claim.status, body: claim.body };
-      try {
-        await driver.stopSession(claim.session ?? target, 'user');
-      } finally {
-        await claim.lock?.dispose();
-      }
-      return { body: { ok: true } };
+    handler: (req) => {
+      const input = targetWrite.safeParse(req.body);
+      if (!input.success) return invalidWrite('缺少有效的会话标识');
+      return withManualSession(ctx, driver, input.data, '手动停卡', 'manual_stop', async (target) => {
+        await driver.stopSession(target, 'user');
+        return { ok: true };
+      });
     },
   });
   ctx.registerRoute({
     method: 'POST', path: '/extend',
     handler: async (req) => {
-      const body = (req.body ?? {}) as { sessionName?: unknown; endpoint?: unknown; accountId?: unknown; bySec?: unknown };
-      const key = (typeof body.endpoint === 'string' && body.endpoint.trim()) || (typeof body.sessionName === 'string' && body.sessionName.trim()) || '';
-      if (!key) return { status: 400, body: { ok: false, error: '缺少 sessionName' } };
+      const input = extendWrite.safeParse(req.body);
+      if (!input.success) return invalidWrite('会话标识或续期时长无效');
       try {
-        const accountId = optionalAccountId(body.accountId);
-        const bySec = body.bySec === undefined || body.bySec === null
-          ? undefined : parseFiniteNumber(body.bySec, { min: 300, max: 86_400, integer: true, label: '续期时长(秒)' });
-        return { body: await driver.extendSession(key, accountId, bySec, 'additive') };
-      } catch (err) { return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } }; }
+        return await withManualSession(ctx, driver, input.data, '会话续期', 'deadline',
+          (target) => driver.extendSession(target.endpoint || target.name, target.accountId, input.data.bySec, 'additive'));
+      } catch (err) {
+        return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+      }
     },
   });
   ctx.registerRoute({
     method: 'POST', path: '/sessions/set-auto-stop',
     handler: async (req) => {
-      const body = (req.body ?? {}) as { sessionName?: unknown; endpoint?: unknown; accountId?: unknown; inSec?: unknown };
-      const key = (typeof body.endpoint === 'string' && body.endpoint.trim()) || (typeof body.sessionName === 'string' && body.sessionName.trim()) || '';
-      if (!key) return { status: 400, body: { ok: false, error: '缺少会话标识' } };
+      const input = autoStopWrite.safeParse(req.body);
+      if (!input.success) return invalidWrite('会话标识或自动停卡时长无效');
       try {
-        const accountId = optionalAccountId(body.accountId);
-        const inSec = parseFiniteNumber(body.inSec, { min: 300, max: 86_400, integer: true, label: '自动停卡时长(秒)' });
-        return { body: await driver.setAutoStop(key, accountId, inSec) };
-      } catch (err) { return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } }; }
+        return await withManualSession(ctx, driver, input.data, '设置自动停卡', 'deadline',
+          (target) => driver.setAutoStop(target.endpoint || target.name, target.accountId, input.data.inSec));
+      } catch (err) {
+        return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+      }
     },
   });
   ctx.registerRoute({
     method: 'POST', path: '/sessions/cancel-auto-stop',
     handler: async (req) => {
-      const body = (req.body ?? {}) as { sessionName?: unknown; endpoint?: unknown; accountId?: unknown };
-      const key = (typeof body.endpoint === 'string' && body.endpoint.trim()) || (typeof body.sessionName === 'string' && body.sessionName.trim()) || '';
-      if (!key) return { status: 400, body: { ok: false, error: '缺少会话标识' } };
-      try { return { body: await driver.cancelAutoStop(key, optionalAccountId(body.accountId)) }; } catch (err) {
+      const input = targetWrite.safeParse(req.body);
+      if (!input.success) return invalidWrite('缺少有效的会话标识');
+      try {
+        return await withManualSession(ctx, driver, input.data, '取消自动停卡', 'lock_only',
+          (target) => driver.cancelAutoStop(target.endpoint || target.name, target.accountId));
+      } catch (err) {
         return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
       }
     },
   });
-
-  // --- OpenSSH Port Forwarding ---
   ctx.registerRoute({
     method: 'POST', path: '/forward',
     handler: async (req) => {
-      const body = (req.body ?? {}) as { sessionName?: unknown; accountId?: unknown; remotePort?: unknown; localPort?: unknown; healthPath?: unknown };
-      if (typeof body.sessionName !== 'string' || !isValidSessionName(body.sessionName.trim())) return { status: 400, body: { ok: false, error: '无效的 sessionName' } };
+      const input = forwardWrite.safeParse(req.body);
+      if (!input.success) return invalidWrite('会话名、端口或探活路径无效');
+      const { remotePort, localPort, healthPath } = input.data;
       try {
-        const accountId = optionalAccountId(body.accountId);
-        const remotePort = parseFiniteNumber(body.remotePort, { min: 1, max: 65535, integer: true, label: '云端端口' });
-        const localPort = body.localPort === undefined || body.localPort === null || body.localPort === ''
-          ? remotePort : parseFiniteNumber(body.localPort, { min: 1, max: 65535, integer: true, label: '本机端口' });
-        const healthPath = assertOptionalHealthPath(body.healthPath);
-        const fwd = await driver.openPortForward(
-          { id: body.sessionName.trim(), name: body.sessionName.trim(), providerId: ctx.pluginId, accountId, hardware: 'GPU', status: 'running' },
-          remotePort, localPort, healthPath,
-        );
-        return { body: { ok: true, forward: fwd } };
-      } catch (err) { return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } }; }
+        return await withManualSession(ctx, driver, input.data, '创建隧道', 'lock_only', async (target, session) => ({
+          ok: true,
+          forward: await driver.openPortForward(
+            session ?? { ...target, id: target.name, providerId: ctx.pluginId, hardware: 'GPU', status: 'running' },
+            remotePort, localPort ?? remotePort, healthPath,
+          ),
+        }));
+      } catch (err) {
+        return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+      }
     },
   });
   ctx.registerRoute({
     method: 'POST', path: '/close-forward',
     handler: async (req) => {
-      const body = (req.body ?? {}) as { localPort?: unknown };
-      let port: number;
-      try { port = parseFiniteNumber(body.localPort, { min: 1, max: 65535, integer: true, label: '本地端口' }); } catch (err) {
-        return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
-      }
-      await driver.closePortForward(port);
+      const input = closeForwardWrite.safeParse(req.body);
+      if (!input.success) return invalidWrite('本机端口无效');
+      await driver.closePortForward(input.data.localPort);
       return { body: { ok: true } };
     },
   });
-
-  // --- Quick Command Execution ---
   ctx.registerRoute({
     method: 'POST', path: '/exec',
-    handler: async (req) => {
-      const body = (req.body ?? {}) as { sessionName?: unknown; accountId?: unknown; language?: unknown; code?: unknown; timeoutSec?: unknown };
-      if (typeof body.sessionName !== 'string' || !isValidSessionName(body.sessionName.trim()) || typeof body.code !== 'string' || !body.code.trim()) {
-        return { status: 400, body: { ok: false, error: '缺少或无效的会话名或执行命令' } };
-      }
-      let accountId: string | undefined;
-      let timeoutSec = 120;
-      try {
-        accountId = optionalAccountId(body.accountId);
-        if (body.timeoutSec !== undefined && body.timeoutSec !== null && body.timeoutSec !== '') {
-          timeoutSec = parseFiniteNumber(body.timeoutSec, { min: 15, max: 600, integer: true, label: '超时秒数' });
-        }
-      } catch (err) { return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } }; }
-      const res = await driver.exec(
-        { id: body.sessionName.trim(), name: body.sessionName.trim(), providerId: ctx.pluginId, accountId, hardware: 'GPU', status: 'running' },
-        body.code, { timeoutMs: timeoutSec * 1000, signal: req.signal }, body.language === 'python' ? 'python' : 'bash',
-      );
-      return { body: res };
+    handler: (req) => {
+      const input = execWrite.safeParse(req.body);
+      if (!input.success) return invalidWrite('会话名、语言、命令或超时设置无效');
+      const { code, timeoutSec, language, requestId } = input.data;
+      if (requestId && manualCommands.has(requestId)) return invalidWrite('命令请求已经存在');
+      const controller = new AbortController();
+      if (requestId) manualCommands.set(requestId, controller);
+      const signal = AbortSignal.any(req.signal ? [req.signal, controller.signal] : [controller.signal]);
+      return withManualSession(ctx, driver, input.data, '快速执行', 'lock_only', (target, session) =>
+        driver.exec(session ?? { ...target, id: target.name, providerId: ctx.pluginId, hardware: 'GPU', status: 'running' },
+          code, { timeoutMs: timeoutSec * 1000, signal }, language))
+        .finally(() => { if (requestId) manualCommands.delete(requestId); });
     },
   });
   ctx.registerRoute({
     method: 'POST', path: '/exec/cancel',
     handler: async (req) => {
-      const body = (req.body ?? {}) as { runId?: unknown };
-      if (typeof body.runId !== 'string' || !body.runId.trim()) return { status: 400, body: { ok: false, error: '缺少 runId' } };
-      return { body: { ok: await driver.cancelExec(body.runId.trim()) } };
+      const input = execCancelWrite.safeParse(req.body);
+      if (!input.success) return invalidWrite('缺少有效的 runId');
+      const pending = manualCommands.get(input.data.runId);
+      if (pending) { pending.abort(); return { body: { ok: true } }; }
+      return { body: { ok: await driver.cancelExec(input.data.runId) } };
     },
   });
-
-  // --- 15 Guard & Provisioning Defaults ---
   ctx.registerRoute({ method: 'GET', path: '/defaults', handler: () => ({ body: { defaults: driver.getDefaults() } }) });
-  ctx.registerRoute({ method: 'PUT', path: '/defaults', handler: (req) => ({ body: { ok: true, defaults: driver.updateDefaults((req.body ?? {}) as Partial<ColabDefaults>) } }) });
-  ctx.registerRoute({ method: 'POST', path: '/defaults/reset', handler: () => ({ body: { ok: true, defaults: driver.resetDefaults() } }) });
+  ctx.registerRoute({
+    method: 'PUT', path: '/defaults',
+    handler: (req) => {
+      const input = defaultsWrite.safeParse(req.body ?? {});
+      return input.success ? { body: { ok: true, defaults: driver.updateDefaults(input.data) } } : invalidWrite('守卫设置超出有效范围');
+    },
+  });
+  ctx.registerRoute({
+    method: 'POST', path: '/defaults/reset',
+    handler: (req) => {
+      const input = emptyWrite.safeParse(req.body ?? {});
+      if (!input.success) return invalidWrite();
+      return { body: { ok: true, defaults: driver.resetDefaults() } };
+    },
+  });
 }
 
 export default defineServerPlugin({
@@ -203,6 +209,8 @@ export default defineServerPlugin({
       getProxyUrl: () => ctx.settings.get<string>('proxyUrl', '').trim(),
       onChanged: () => ctx.events.emit({ type: 'compute.changed', providerId: ctx.pluginId }),
       onNotify: (level, title, body) => ctx.events.emit({ type: 'notification', level, title, body }),
+      getSessionReleaseHold: (session) => ctx.runs?.getSessionReleaseHold?.(session),
+      getSessionLockOwner: (sessionKey) => ctx.runs?.getSessionLockOwner?.(sessionKey) ?? null,
     });
     ctx.subscriptions.push({ dispose: () => driver.dispose() });
     ctx.subscriptions.push(ctx.events.on('settings.changed', (ev) => { if (ev.scope === ctx.pluginId) driver.onSettingsChanged(); }));

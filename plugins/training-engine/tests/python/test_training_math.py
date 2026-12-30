@@ -92,6 +92,14 @@ class Math(unittest.TestCase):
         self.assertEqual(s.base_lrs[:2], [0.003, 0.012])
         self.assertEqual([g["initial_lr"] for g in opt.param_groups], s.base_lrs)
 
+        from stelaxis_train.control import apply_patch
+        apply_patch(cfg, {"textEncoder2Lr":0.04, "loraPlusLrRatio":2, "weightDecay":0.01, "maxGradNorm":0}, s)
+        self.assertEqual(cfg["optimizer"]["maxGradNorm"], 0)
+        self.assertTrue(all(g["weight_decay"] == 0.01 for g in opt.param_groups))
+        self.assertEqual([g["initial_lr"] for g in opt.param_groups if g["component"] == "te2"], [0.04, 0.08])
+        apply_patch(cfg, {"loraPlusLrRatio":3}, s)
+        self.assertEqual([g["initial_lr"] for g in opt.param_groups if g["component"] == "te2"], [0.04, 0.12])
+
     def test_scheduler_shapes_and_resume(self):
         for name in KINDS:
             with self.subTest(name=name):

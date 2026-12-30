@@ -171,11 +171,11 @@ export async function uploadResumeIfNeeded(
   const remoteRelPath = remoteCkptPath.startsWith(outPrefix)
     ? normalizeArtifactRelPath(remoteCkptPath.slice(outPrefix.length))
     : undefined;
-  const current = computeWeightFingerprint(resumePath, remoteRelPath);
+  const current = await computeWeightFingerprint(resumePath, remoteRelPath);
   if (relayCheckpoint && (current?.size !== relayCheckpoint.bytes || current?.sha256 !== relayCheckpoint.sha256)) {
     throw new Error('批准的接力检查点在上传前发生变化，请手动恢复');
   }
-  const baseFp = current ?? resolveResumeInputFingerprint(run, ctrl.resumeInputFingerprint);
+  const baseFp = current ?? await resolveResumeInputFingerprint(run, ctrl.resumeInputFingerprint);
   const resumeFp: WeightFingerprint | undefined = baseFp ? { ...baseFp, ...(remoteRelPath ? { remoteRelPath } : {}) } : undefined;
   if (resumeFp) {
     ctrl.resumeInputFingerprint = resumeFp;

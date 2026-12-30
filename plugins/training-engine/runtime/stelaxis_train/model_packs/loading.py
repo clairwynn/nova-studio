@@ -74,7 +74,7 @@ def _strict_load(module, tensors, dtype, device):
     for key in tensors:
         item = tensors[key]
         target = dtype if item.is_floating_point() else item.dtype
-        if key.endswith((".norm_q.weight", ".norm_k.weight", "rope.bands")):
+        if key.endswith((".norm_q.weight", ".norm_k.weight", ".q_norm.weight", ".k_norm.weight", "rope.bands")):
             target = torch.float32
         tensors[key] = item.to(dtype=target, device=device)
     module.load_state_dict(tensors, strict=True, assign=True)
@@ -192,19 +192,32 @@ def load_components(pack, asset_paths, cfg, decision, device):
     if runtime.get("gradientCheckpointing", True):
         net.enable_gradient_checkpointing()
     encoder_name = {"moss_image": "Qwen3_5Model", "krea2": "Qwen3VLModel", "anima": "Qwen3Model"}[pack.pack_id]
-    text = _local(getattr(transformers, encoder_name), source.location("text_encoder"),
-                  dtype=dtype, device=load_device, transformers=True)
+    evidence = report["evidence"]
+    text_path = source.location("text_encoder")
+    if pack.pack_id == "moss_image" and evidence.get("moss_text_only"):
+        from .moss_components import load_text
+        folder = text_path if text_path.is_dir() else text_path.parent
+        text = load_text(text_path, folder / "config.json", load_device, dtype)
+    else:
+        text = _local(getattr(transformers, encoder_name), text_path,
+                      dtype=dtype, device=load_device, transformers=True)
     text = stage_linear_layers(text, runtime, device, text=True)
     def tokenizer(slot):
         return transformers.AutoTokenizer.from_pretrained(str(source.location(slot)), local_files_only=True,
                                                           trust_remote_code=False, padding_side="right")
     vae_type = diffusers.AutoencoderKLFlux2 if pack.pack_id == "moss_image" else diffusers.AutoencoderKLQwenImage
-    vae = _local(vae_type, source.location("vae"), dtype=torch.float32, device=device)
+    if pack.pack_id == "moss_image" and evidence.get("moss_original_vae"):
+        from .moss_components import load_vae
+        vae = load_vae(source.location("vae"), device)
+    else:
+        vae = _local(vae_type, source.location("vae"), dtype=torch.float32, device=device)
     if runtime.get("vaeTiling"):
         vae.enable_tiling()
     if runtime.get("vaeSlicing"):
         vae.enable_slicing()
     te_active = bool(cfg.get("network", {}).get("trainTextEncoder"))
+    if te_active and runtime.get("gradientCheckpointing", True):
+        text.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     return Components(TrainModules(net, text, te_active), tokenizer("tokenizer"), vae, cfg.get("packOptions", {}),
                       conditioner, tokenizer("t5_tokenizer") if conditioner is not None else None,
                       report["artifactSha256"], compute_device=torch.device(device), compute_dtype=dtype)

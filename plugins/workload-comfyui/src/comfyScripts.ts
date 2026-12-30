@@ -6,7 +6,8 @@ import path from 'node:path';
 import type { ComputeProvider, ComputeSession, ModelAssetSource, PluginContext } from '@stelaxis/plugin-sdk';
 import type { ComfyCustomNodeSpec } from './comfyPresets.js';
 import { buildRemoteLoraPath, shQuote } from './helpers.js';
-import { resolveLocalLoraFile, resolveWorkflowFiles } from './localDesktopReader.js';
+import { resolveLocalLoraFile } from './localDesktopReader.js';
+import { resolveWorkflowFilesAsync } from './localDesktopAsync.js';
 
 export async function defaultProbeComfyLocal(localPort: number): Promise<boolean> {
   try {
@@ -28,31 +29,6 @@ export function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> 
 }
 
 export {buildInstallScript,buildStartComfyScript} from './processScripts.js';
-
-export async function uploadComfySecrets(
-  provider: ComputeProvider,
-  session: ComputeSession,
-  hfToken: string,
-  signal?: AbortSignal,
-): Promise<boolean> {
-  if (!hfToken) return false;
-  const tmpSec = path.join(os.tmpdir(), `stelaxis-comfy-sec-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.env`);
-  fs.writeFileSync(tmpSec, `export HF_TOKEN=${shQuote(hfToken)}\n`, 'utf8');
-  let uploaded = false;
-  try {
-    await provider.uploadFile(session, tmpSec, '/content/comfy_secrets.env', { signal });
-    uploaded = true;
-    await provider.exec(session, 'chmod 600 /content/comfy_secrets.env', { timeoutMs: 15_000, signal });
-    return true;
-  } catch (err) {
-    if (uploaded) {
-      await provider.exec(session, 'rm -f /content/comfy_secrets.env', { timeoutMs: 15_000, ignoreCancel: true }).catch(() => {});
-    }
-    throw err;
-  } finally {
-    fs.rmSync(tmpSec, { force: true });
-  }
-}
 
 export async function mountDriveInteractive(
   ctx: PluginContext,
@@ -91,25 +67,28 @@ export async function ensureCloudModelAssets(
     runId: string;
     session: ComputeSession;
     assets: ModelAssetSource[];
-    hfToken: string;
+    preferMirror?: boolean;
+    useRemoteCache?: boolean;
     signal: AbortSignal;
     favorite?: import('./comfySelections.js').ResolvedComfyFavorite;
   },
 ): Promise<void> {
   if (opts.assets.length === 0) return;
   const storage = opts.favorite?.provider ?? ctx.registry.getStorageProvider();
-  if (!storage) {
-    ctx.runs.appendLog(opts.runId, 'warn', `[!] 未启用 storage-cloud 插件，已跳过 ${opts.assets.length} 项云端底模直下`);
-    return;
-  }
+  if (!storage) throw new Error('需要启用模型与存储插件');
   ctx.runs.updateRun(opts.runId, { status: 'downloading', metrics: { message: '正在云端直下底模资产...' } });
+  let nextProgressAt = 0;
   const ensured = await storage.ensureAssetsOnSession({
     session: opts.session,
     assets: opts.assets,
     remoteTargetDir: opts.favorite?.targetDir ?? '/content/ComfyUI/models',
-    hfToken: opts.hfToken || undefined,
+    preferMirror: opts.preferMirror,
+    useRemoteCache: opts.useRemoteCache,
     signal: opts.signal,
     onProgress: (p) => {
+      const now = Date.now();
+      if (now < nextProgressAt && p.stage !== 'done' && p.stage !== 'failed') return;
+      nextProgressAt = now + 200;
       const progress = opts.favorite ? {
         taskId: p.taskId, assetRole: p.assetRole, sourceLabel: '已选模型收藏',
         downloadedBytes: p.downloadedBytes, totalBytes: p.totalBytes, speedBytesPerSec: p.speedBytesPerSec,
@@ -168,21 +147,21 @@ export async function syncAssetsToSession(
   let workflowFiles = 0;
   const uploaded: { relPath: string; remotePath: string }[] = [];
   if (opts.syncWorkflows && opts.workflowsDir && opts.provider.packAndUploadDir) {
-    const files = resolveWorkflowFiles(opts.workflowsDir, opts.syncWorkflows);
+    const files = await resolveWorkflowFilesAsync(opts.workflowsDir, opts.syncWorkflows);
     if (files.length > 0) {
-      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stelaxis-wf-'));
+      const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'stelaxis-wf-'));
       try {
         for (const f of files) {
           const dest = path.join(tmpDir, f.relPath);
-          fs.mkdirSync(path.dirname(dest), { recursive: true });
-          fs.copyFileSync(f.fullPath, dest);
+          await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+          await fs.promises.copyFile(f.fullPath, dest);
         }
         const up = await opts.provider.packAndUploadDir(
           opts.session, tmpDir, '/content/ComfyUI/user/default/workflows', { signal: opts.signal },
         );
         workflowFiles = up.fileCount;
         ctx.runs.appendLog(opts.runId, 'info', `[+] 已同步本机 .json 工作流（${up.fileCount} 文件）`);
-      } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
+      } finally { await fs.promises.rm(tmpDir, { recursive: true, force: true }); }
     }
   }
 

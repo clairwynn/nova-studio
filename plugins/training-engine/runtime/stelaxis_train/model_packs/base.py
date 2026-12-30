@@ -83,9 +83,13 @@ class BaseModelPack(abc.ABC):
     @abc.abstractmethod
     def eligible(self, name: str) -> bool: ...
 
-    def target_linear_modules(self, components: Components):
+    def target_linear_modules(self, components: Components, *, include_convolutions=False):
         target = []
         for name, layer in components.trainable.named_modules():
+            if (include_convolutions and name.startswith("transformer.") and isinstance(layer, nn.Conv2d)
+                    and layer.groups == 1):
+                target.append(name)
+                continue
             if not isinstance(layer, nn.Linear):
                 continue
             if name.startswith("transformer.") and self.eligible(name[len("transformer."):]):
@@ -106,27 +110,38 @@ class BaseModelPack(abc.ABC):
         options = cfg.get("diffusion", {})
         if options.get("noiseScheduler", "flowmatch") != "flowmatch":
             raise ValueError("these image packs require a flow-matching objective")
-        noisy = add_noise(latents.float(), options)
+        noisy = add_noise(latents.float(), options, time_profile=getattr(self, "time_profile", None))
         prediction = self.predict(noisy.inputs.to(components.dtype), noisy.timesteps,
                                   cond.to(components.device, components.dtype), components)
         mask = functional.interpolate(batch.masks.float(), size=latents.shape[2:], mode="area")
-        return prediction_loss(prediction, noisy, options, weights=batch.weights, mask=mask)
+        scale = options.get("regLossWeight", 1.)
+        weights = batch.weights
+        if scale != 1:
+            weights = weights * torch.where(batch.is_reg.to(weights.device), scale, 1.)
+        return prediction_loss(prediction, noisy, options, weights=weights, mask=mask)
 
     def batch_loss(self, model, batch, cfg, *, components):
         if model is not components.trainable:
             raise ValueError("the model to optimize is not bound to these assets")
         options = cfg.get("caching", {})
         cache = components.cache
-        if cache is not None and options.get("cacheLatents", True):
-            def encode():
-                return {"z": self.encode_latents(batch, components)}
-            latents = cache.get("latents", batch.image_ids, encode)["z"].to(components.device)
+        if getattr(batch, "cached_latents", None) is not None:
+            latents = batch.cached_latents.to(components.device, non_blocking=True)
+        elif cache is not None and options.get("cacheLatents", True):
+            from dataclasses import replace
+            def encode(i):
+                return {"z": self.encode_latents(replace(batch, pixels=batch.pixels[i:i+1]), components)[0]}
+            latents = torch.stack([cache.get("latents", identity, lambda: encode(i))["z"]
+                                   for i, identity in enumerate(batch.image_ids)]).to(components.device)
         else:
             latents = self.encode_latents(batch, components)
-        if cache is not None and options.get("cacheTextEmbeddings"):
-            features = cache.get("text", batch.captions,
-                                 lambda: self.encode_text(batch.captions, components).tensors())
-            cond = TextCond(**features)
+        if getattr(batch, "cached_text", None) is not None:
+            cond = TextCond(**batch.cached_text)
+        elif cache is not None and options.get("cacheTextEmbeddings"):
+            from ..data.features import combine_text, _trim_text
+            rows = [cache.get("text", caption, lambda: _trim_text(self.encode_text([caption], components), 0))
+                    for caption in batch.captions]
+            cond = combine_text(rows)
         else:
             cond = self.encode_text(batch.captions, components)
         return self.compute_loss(latents, cond, batch, components, cfg)
@@ -141,7 +156,12 @@ class BaseModelPack(abc.ABC):
         if opts.get("cacheLatents", True) and components.options.get("vaeLatentMode") == "sample":
             raise ValueError("stochastic posterior sampling cannot use the deterministic cache")
         root = None
-        if opts.get("cacheLatentsToDisk", True):
+        disk_kinds = set()
+        if opts.get("cacheLatents", True) and opts.get("cacheLatentsToDisk", True):
+            disk_kinds.add("latents")
+        if opts.get("cacheTextEmbeddings") and opts.get("cacheTextEmbeddingsToDisk", False):
+            disk_kinds.add("text")
+        if disk_kinds:
             root = Path(opts.get("cacheDirOverride") or run_dir / "cache")
             from ..parallel import active, rank
             if active():
@@ -151,16 +171,17 @@ class BaseModelPack(abc.ABC):
         runtime = cfg.get("runtime", {})
         namespace = digest([self.pack_id, components.binding, components.options, str(components.dtype),
                             runtime.get("quantizeMode"), runtime.get("quantizeGranularity"),
-                            runtime.get("quantizeTextEncoder")])
-        components.cache = TensorCache(namespace, root)
+                            runtime.get("quantizeTextEncoder"), runtime.get("quantizeBackend"),
+                            getattr(components.trainable.text_encoder, "stelaxis_quantization", ())])
+        components.cache = TensorCache(namespace, root, opts.get("ramCacheMb", 512) * 1024**2, disk_kinds=disk_kinds)
 
     def save_adapter(self, state, path, cfg):
-        if not state or not all(torch.isfinite(t).all() for t in state.values()):
+        if not state or not all(torch.isfinite(t.float()).all() for t in state.values()):
             raise ValueError("invalid network tensors")
         precision = cfg.get("runtime", {}).get("savePrecision", "fp32")
-        dt = {"fp16": torch.float16, "fp32": torch.float32, "bf16": torch.bfloat16}[precision]
+        dt = {"fp16": torch.float16, "fp32": torch.float32, "bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn}[precision]
         data = {key: tensor.detach().to(device="cpu", dtype=dt).contiguous() for key, tensor in state.items()}
-        if not all(torch.isfinite(t).all() for t in data.values()):
+        if not all(torch.isfinite(t.float()).all() for t in data.values()):
             raise ValueError("nonfinite values at export precision")
         save_file(data, native(path), metadata={"stelaxis_family": self.pack_id, "format": "pt"})
 
@@ -169,13 +190,19 @@ class BaseModelPack(abc.ABC):
 
     @torch.no_grad()
     def generate_sample(self, prompt, components: Components, sample_cfg: dict):
+        from ..data.features import encoder_on_device
+        with encoder_on_device(components.trainable.text_encoder, components), encoder_on_device(components.vae, components):
+            return self._sample(prompt, components, sample_cfg)
+
+    def _sample(self, prompt, components: Components, sample_cfg: dict):
         scale = float(sample_cfg.get("guidanceScale", 4.0))
         h, w = (int(sample_cfg.get(k, 1024)) for k in ("height", "width"))
         steps = int(sample_cfg.get("steps", 20))
-        if any(x < 16 or x % 16 or x > 8192 for x in (h, w)) or not 1 <= steps <= 1000:
+        if any(x < 64 or x % 16 or x > 8192 for x in (h, w)) or not 1 <= steps <= 1000:
             raise ValueError("invalid sample geometry or step count")
-        if sample_cfg.get("sampler", "euler") not in ("euler", "flowmatch", "flowmatch_euler"):
-            raise ValueError("this pack currently samples with Euler integration")
+        sampler = sample_cfg.get("sampler", "euler")
+        if sampler not in ("euler", "flowmatch", "flowmatch_euler"):
+            raise ValueError("this pack currently samples with Euler or FlowMatch Heun integration")
         device, dtype = components.device, components.dtype
         seed = sample_cfg.get("seed")
         gen = torch.Generator(device=device)
@@ -186,14 +213,22 @@ class BaseModelPack(abc.ABC):
         reference = 0.0 if self.cfg_origin == "positive" else 1.0
         negative = (self.encode_text([sample_cfg.get("negativePrompt", "")], components).to(device, dtype)
                     if scale != reference else None)
+
+        def velocity_at(state, t):
+            data = state.to(dtype)
+            vel = self.predict(data, t.view(1), positive, components).float()
+            if negative is not None:
+                other = self.predict(data, t.view(1), negative, components).float()
+                vel = vel + (scale - reference) * (vel - other)
+            return vel
+
         timeline = self.time_grid(steps, device)
         for current, following in zip(timeline[:-1], timeline[1:]):
-            data = z.to(dtype)
-            velocity = self.predict(data, current.view(1), positive, components).float()
-            if negative is not None:
-                other = self.predict(data, current.view(1), negative, components).float()
-                velocity = velocity + (scale - reference) * (velocity - other)
-            z = z + (following - current) * velocity
+            dt = following - current
+            velocity = velocity_at(z, current)
+            if sampler == "flowmatch" and float(following) > 0.0:
+                velocity = 0.5 * (velocity + velocity_at(z + dt * velocity, following))
+            z = z + dt * velocity
         pixels = decode_image(components.vae, z, self.pack_id)
         rgb = (pixels[0].permute(1, 2, 0) * 127.5 + 127.5).round().byte().cpu().numpy()
         return Image.fromarray(rgb)

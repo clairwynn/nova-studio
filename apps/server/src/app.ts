@@ -3,10 +3,11 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyStatic from '@fastify/static';
-import { PluginActionOptionsSchema, type ComputeSession } from '@stelaxis/plugin-sdk';
+import { PluginActionOptionsSchema } from '@stelaxis/plugin-sdk';
 import {
   CoreCapabilityRegistry,
   LegacyRunHistory,
+  type LegacyImportResult,
   EventBus,
   StelaxisDatabase,
   PluginInUseError,
@@ -28,8 +29,10 @@ import { registerPluginInstallRoutes } from './pluginInstallRoutes.js';
 import { registerErrorResponses } from './errorResponses.js';
 import { registerLoopbackAccess } from './loopbackAccess.js';
 import { registerEventStream } from './eventStream.js';
+import { createServiceLog } from './serviceLog.js';
 import { serverVersion } from './serverVersion.js';
-import { confirmReleaseTarget, readComputeSessions } from './computeSessionOverview.js';
+import { registerComputeRoutes } from './computeRoutes.js';
+import type { LegacyImportPaths } from './legacyImportWorker.js';
 
 export interface StelaxisServerOptions {
   rootDir: string;
@@ -39,6 +42,8 @@ export interface StelaxisServerOptions {
   webDistDir?: string;
   dbPath?: string;
   legacyDbPath?: string;
+  legacyImporter?: (paths: LegacyImportPaths) => Promise<LegacyImportResult>;
+  kernelLogPath?: string;
   deferReady?: boolean;
 }
 
@@ -56,6 +61,7 @@ export interface StelaxisServerContext {
   instance: Readonly<KernelInstance>;
   getEventStreamSnapshot: ReturnType<typeof registerEventStream>['snapshot'];
   publishControlToken: (port: number) => void;
+  importLegacyHistory: () => void;
   close: () => Promise<void>;
 }
 
@@ -71,10 +77,13 @@ export async function createStelaxisServer(opts: StelaxisServerOptions): Promise
 
   const db = new StelaxisDatabase(dbPath, { legacyDbPath: opts.legacyDbPath });
   const history = new LegacyRunHistory(db);
-  const historyStatus = history.importOnce(opts.legacyDbPath);
+  let historyStatus: LegacyImportResult = opts.deferReady
+    ? { status: opts.legacyDbPath ? 'pending' : 'missing', runs: 0, events: 0 }
+    : history.importOnce(opts.legacyDbPath);
+  let importing: Promise<void> | undefined;
   const events = new EventBus();
   const registry = new CoreCapabilityRegistry();
-  const runs = new RunOrchestrator(db, events);
+  const runs = new RunOrchestrator(db, events, opts.deferReady);
   const plugins = new PluginManager(
     { builtinPluginsDir, userPluginsDir, appDataRoot: dataDir },
     db,
@@ -83,7 +92,13 @@ export async function createStelaxisServer(opts: StelaxisServerOptions): Promise
     runs,
   );
 
-  const app = Fastify({ logger: false, bodyLimit: 16 * 1024 * 1024 });
+  const logFiles = { server: path.join(dataDir, 'logs', 'server.log'), kernel: opts.kernelLogPath };
+  const serviceLog = createServiceLog(logFiles.server);
+  const app = Fastify({
+    logger: { level: 'info', stream: serviceLog },
+    logController: new Fastify.LogController({ disableRequestLogging: true }),
+    bodyLimit: 4 * 1024 * 1024,
+  });
 
   let ready = !opts.deferReady;
   const instance: Readonly<KernelInstance> = Object.freeze({
@@ -125,7 +140,7 @@ export async function createStelaxisServer(opts: StelaxisServerOptions): Promise
   registerCapabilities(app, registry);
   registerCoreDiscoveryRoutes({ app, plugins, registry, serverVersion, getCompatibility: () => pluginCompatibilityMap(plugins, db) });
   registerPluginDiagnosticsExport(app, plugins, db);
-  registerSystemRoutes(app, { dataDir, plugins, db, registry });
+  registerSystemRoutes(app, { dataDir, plugins, db, registry, logFiles });
   app.get('/api/core/dashboard', async () => getDashboardBusiness(registry));
 
   // --- Plugin Management API ---
@@ -134,11 +149,12 @@ export async function createStelaxisServer(opts: StelaxisServerOptions): Promise
     return { ok: true, plugins: list };
   });
 
-  registerPluginInstallRoutes(app, plugins);
+  registerPluginInstallRoutes(app, plugins, dataDir);
 
+  const pluginActionBody = PluginActionOptionsSchema.optional().default({});
   app.post('/api/core/plugins/:pluginId/:action', async (req, reply) => {
     const { pluginId, action } = req.params as { pluginId: string; action: string };
-    const parsed = PluginActionOptionsSchema.safeParse(req.body === undefined ? {} : req.body);
+    const parsed = pluginActionBody.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ ok: false, code: 'INVALID_PLUGIN_ACTION', error: '插件操作参数无效' });
     const force = parsed.data.force === true;
     try {
@@ -193,58 +209,14 @@ export async function createStelaxisServer(opts: StelaxisServerOptions): Promise
     }
   });
 
-  const isReusedSession = (session: ComputeSession): boolean => session.reused === true ||
-    runs.listActiveRunsForPlugin(session.providerId).some((run) => {
-      const attached = run.session;
-      if (!attached?.reused || attached.providerId !== session.providerId) return false;
-      if (attached.accountId && session.accountId && attached.accountId !== session.accountId) return false;
-      return attached.endpoint && session.endpoint ? attached.endpoint === session.endpoint : attached.id === session.id;
-    });
-
-  // --- Provider-Agnostic Compute Aggregation (used by QuitGuard & multi-provider tooling) ---
-  app.get('/api/core/compute/sessions', async (req) => {
-    const q = req.query as { fresh?: string };
-    const bypassCache = q.fresh === '1' || q.fresh === 'true';
-    const overview = await readComputeSessions(registry.listComputeProviders(), bypassCache);
-    return { ...overview, sessions: overview.sessions.map((session) =>
-      isReusedSession(session) ? { ...session, reused: true } : session) };
-  });
-
-  app.post('/api/core/compute/stop', async (req, reply) => {
-    const body = (req.body ?? {}) as { providerId?: unknown; session?: unknown };
-    if (typeof body.providerId !== 'string' || !body.providerId || body.session === undefined) {
-      return reply.code(400).send({ ok: false, error: '缺少 providerId 或 session 参数' });
-    }
-    const provider = registry.getComputeProvider(body.providerId);
-    const changed = () => reply.code(409).send({
-      ok: false, code: 'compute_session_changed', error: '云端会话无法核实或已变化，本次未发出停卡命令',
-    });
-    if (!provider?.releaseConfirmedSession) return changed();
-    const target = await confirmReleaseTarget(provider, body.session);
-    if (!target || isReusedSession(target.session) || registry.getComputeProvider(body.providerId) !== provider || reply.raw.destroyed) return changed();
-
-    const cancellation = new AbortController();
-    const abort = () => cancellation.abort();
-    reply.raw.once('close', abort);
-    try {
-      await provider.releaseConfirmedSession({
-        ...target, deadlineMs: Date.now() + 8_000, signal: cancellation.signal,
-      });
-      return { ok: true };
-    } catch (error) {
-      if (error instanceof Error && 'code' in error && error.code === 'compute_session_changed') return changed();
-      return reply.code(502).send({ ok: false, error: '停卡结果未能确认，请重新核查会话状态' });
-    } finally {
-      reply.raw.off('close', abort);
-    }
-  });
+  registerComputeRoutes(app, registry, runs);
 
   // --- Core & Plugin Settings ---
   registerCoreSettingsRoutes({ app, db, events, plugins });
 
   registerRunSearchRoute({ app, db, plugins });
 
-  registerRunRoutes(app, runs, history, historyStatus);
+  registerRunRoutes(app, runs, history, async () => { await importing; return historyStatus; });
 
   // --- External CLI / MCP Control Plane (two-stage gated + Bearer token) ---
   const controlApi = registerControlApi({ app, db, registry, plugins, dataDir, launchId: instance.launchId });
@@ -272,6 +244,18 @@ export async function createStelaxisServer(opts: StelaxisServerOptions): Promise
       if (closing) throw new Error('微内核正在退出');
       controlApi.publishTokenFile(port);
       ready = true;
+      app.log.info({ code: 'SERVER_READY' });
+    },
+    importLegacyHistory: () => {
+      if (closing || importing || !opts.deferReady || !opts.legacyDbPath) return;
+      const source = opts.legacyDbPath;
+      importing = Promise.resolve().then(() => opts.legacyImporter && dbPath !== ':memory:'
+        ? opts.legacyImporter({ source, destination: db.dbPath }) : history.importInBackground(source))
+        .catch((): LegacyImportResult => ({ status: 'unavailable', runs: 0, events: 0 }))
+        .then(status => {
+          historyStatus = status;
+          if (status.status === 'unavailable') app.log.warn({ code: 'LEGACY_IMPORT_FAILED' });
+        });
     },
     close: () => {
       if (closing) return closing;
@@ -279,14 +263,16 @@ export async function createStelaxisServer(opts: StelaxisServerOptions): Promise
       closing = (async () => {
         try {
           await eventStream.close();
+          await importing;
           await plugins.shutdownAll();
         } finally {
           try {
             app.server.closeAllConnections?.();
             await app.close();
           } finally {
+            await serviceLog.close();
             controlApi.cleanup();
-            db.close();
+            try { runs.flushLogs(); } finally { db.close(); }
           }
         }
       })();

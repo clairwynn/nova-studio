@@ -56,13 +56,13 @@ export async function computeFileSha256(filePath: string): Promise<string> {
   return hash.digest('hex');
 }
 
-function componentFeatures(dir: string, entry: AlbumMedia): RepFeatures[] {
+async function componentFeatures(dir: string, entry: AlbumMedia): Promise<RepFeatures[]> {
   const keys = entry.peer ? [entry.filename, entry.peer] : [entry.filename];
-  return entry.components.map((header, i) => {
+  return Promise.all(entry.components.map(async (header, i) => {
     const fullPath = mediaFile(dir, keys[i]!);
-    return { file: { fullPath, size: fs.statSync(fullPath).size }, format: header.format,
+    return { file: { fullPath, size: (await fs.promises.stat(fullPath)).size }, format: header.format,
       pngRgbFp: null, jpegScanHash: null, byteHist: null, loaded: false };
-  });
+  }));
 }
 
 async function loadRepFeatures(rep:RepFeatures){
@@ -180,7 +180,7 @@ export async function analyzeDatasetDuplicates(dirPath: string, opts: DedupeOpti
       try {
         const key = [first.kind, ...first.components.map(h => `${h.format}:${h.width}x${h.height}`)].join('/');
         const group = buckets.get(key) ?? [];
-        group.push({ idx, reps: componentFeatures(dirPath, first) });
+        group.push({ idx, reps: await componentFeatures(dirPath, first) });
         buckets.set(key, group);
       } catch {
         // A disappearing component cannot be compared.

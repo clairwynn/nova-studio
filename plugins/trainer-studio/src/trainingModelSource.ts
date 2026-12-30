@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import {
   ModelAssetSourceSchema,
   StorageFavoriteIdSchema,
@@ -69,11 +70,20 @@ export async function isTrainingModelSourceStillBound(ctx: PluginContext, source
   } catch { return false; }
 }
 
+const StorageFavoriteBodySchema = z.object({
+  engineId: z.unknown().optional(),
+  profileId: z.unknown().optional(),
+  storageFavorite: z.unknown().optional(),
+  storageFavoriteIdentity: z.unknown().optional(),
+}).passthrough().nullish();
+
 export function registerTrainingFavoritePreview(ctx: PluginContext): void {
   ctx.registerRoute({
     method: 'POST', path: '/storage-favorite',
     handler: async (req) => {
-      const input = req.body as { engineId?: unknown; profileId?: unknown; storageFavorite?: unknown; storageFavoriteIdentity?: unknown } | undefined;
+      const parsedBody = StorageFavoriteBodySchema.safeParse(req.body);
+      if (!parsedBody.success) return { body: { ok: false, error: '请选择可用的训练引擎与模型画像' } };
+      const input = parsedBody.data;
       const engine = typeof input?.engineId === 'string' ? ctx.registry.getTrainingEngine(input.engineId) : null;
       const profile = engine && typeof input?.profileId === 'string' ? await resolveEngineProfile(engine, input.profileId) : null;
       if (!engine || !profile) return { body: { ok: false, error: '请选择可用的训练引擎与模型画像' } };

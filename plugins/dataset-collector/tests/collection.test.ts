@@ -137,3 +137,49 @@ it('locally sorts only the fetched two-tag results by the requested metric',asyn
   expect(query.url?.searchParams.get('tags')).toBe('cat_ears blue_eyes');
   expect(fetched.entries.map(x=>x.id)).toEqual([2,1]);
 });
+
+it('attributes local readMedia failures separately from remote download errors and does not retry broken local files',async()=>{
+  const saved=new Map<string,unknown>(),events:StelaxisEvent[]=[];
+  let readCalls=0;
+  const album={
+    getDataset:async()=>({id:'演示'}),
+    listMedia:async()=>[{filename:'broken_local.png',kind:'image',size:4,revision:'r1'}],
+    readMedia:async()=>{readCalls++;throw new Error('磁盘只读错误');},
+    collectMedia:async()=>{},
+  };
+  let finish!:()=>void;
+  const done=new Promise<void>(ok=>{finish=ok;});
+  const ctx={
+    settings:{get:(k:string,fb?:unknown)=>saved.get(k)??fb,set:(k:string,v:unknown)=>saved.set(k,v)},
+    subscriptions:[],registry:{getDatasetProvider:()=>album,listResourceRefs:async()=>[]},
+    events:{emit:(e:StelaxisEvent)=>{events.push(e);if(e.type==='dataset.collector.progress'&&e.stage!=='running')finish();}},
+  } as unknown as PluginContext;
+  const jobs=collector(ctx,network(async url=>{
+    const u=String(url);
+    if(u.includes('posts.json'))return Response.json([post(10),post(11),post(12)]);
+    if(u.endsWith('11.png'))return new Response(null,{status:500});
+    return reply('data');
+  },0));
+  const {jobId}=await jobs.start(input);
+  await done;
+  const state=jobs.get(jobId)!;
+  expect(readCalls).toBe(1);
+  expect(state.errors).toContain('本机校验 · broken_local.png · 磁盘只读错误');
+  expect(state.errors).toContain('远端下载 · #11 · 站点返回 HTTP 500');
+  expect(state.done).toBe(1);
+  await ctx.subscriptions[0]!.dispose();
+});
+
+it('handles headerless BOM CSV, large indexed dictionary queries, and Retry-After backoff',async()=>{
+  const rows=parseDictionaryCsv('\uFEFFstarry_sky,星空,夜空|star_sky\n');
+  expect(rows).toEqual([{tag:'starry_sky',zh:'星空',aliases:['夜空','star_sky']}]);
+  const bulk=Array.from({length:2500},(_,i)=>({tag:`custom_tag_${i}`,zh:`测试词_${i}`,aliases:[`alias_${i}`]}));
+  const {createDictionary}=await import('../src/dictionary.js');
+  const dict=createDictionary([...rows,...bulk]);
+  expect(dict.canonical('夜空')).toBe('starry_sky');
+  expect(dict.search('alias_2499')[0]?.tag).toBe('custom_tag_2499');
+  expect(dict.search('starry_skx')[0]?.tag).toBe('starry_sky');
+
+  const api=network(async()=>new Response(null,{status:429,headers:{'retry-after':' 2 '}}),0);
+  await expect(api.image(post(1),new AbortController().signal)).rejects.toThrow('2 秒');
+});

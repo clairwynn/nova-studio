@@ -4,12 +4,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 
+from .custom_source import inspect_custom_source
 from .inspection import classify_artifact
 from .inspection.inventory import SLOTS, ALIASES
 from ..data.index import digest, is_link, hash_stream
 
+REGISTERED_INSPECTORS = frozenset(("moss_image", "krea2", "anima"))
 FAMILIES = ("moss_image", "krea2", "anima")
+ALLOWED_MODALITIES = frozenset(("image", "video", "edit"))
+_FAMILY_RE = re.compile(r"[a-z][a-z0-9_]{1,47}")
+_DENY_FAMILIES = frozenset(("__proto__", "prototype", "constructor"))
 _ACCEPTED = {"moss_image": ("base", "sft", "fp16_healed"), "krea2": ("raw",),
              "anima": ("base", "aesthetic", "preview")}
 
@@ -86,6 +92,8 @@ class Source:
                         yield label + "/" + item.name, item
             else:
                 yield label, path
+                if self.family == "moss_image" and label == "text_encoder":
+                    yield "text_encoder/config.json", absolute(path.parent / "config.json")
                 # A standalone shard/index binds all referenced files, not just the selected name.
                 index = path if path.name.endswith(".index.json") else None
                 if index is None and path.suffix == ".safetensors":
@@ -125,10 +133,25 @@ class Source:
         return digest([self.family, entries])
 
 
-def resolve_source(family: str, choices: dict[str, str]) -> Source:
-    if family not in FAMILIES:
-        raise ValueError("unknown built-in model family")
-    allowed = SLOTS | set(ALIASES) | {"repo", "pipeline", "model"}
+def registered_family(family, modality, execution=None, adapter_family=None):
+    if modality not in ALLOWED_MODALITIES or execution == "catalog":
+        raise ValueError("no registered inspection/runtime implementation for this model pack")
+    candidate = adapter_family if adapter_family is not None else family
+    if not isinstance(candidate, str) or not _FAMILY_RE.fullmatch(candidate) or candidate in _DENY_FAMILIES:
+        raise ValueError("no registered inspection/runtime implementation for this model pack")
+    if candidate in REGISTERED_INSPECTORS:
+        if modality != "image" and execution != "adapter":
+            raise ValueError("no registered inspection/runtime implementation for this model pack")
+        return candidate
+    if execution == "adapter":
+        return candidate
+    raise ValueError("no registered inspection/runtime implementation for this model pack")
+
+
+def resolve_source(family: str, choices: dict[str, str], *, modality: str = "image",
+                   execution: str | None = None) -> Source:
+    family = registered_family(family, modality, execution)
+    allowed = SLOTS | set(ALIASES) | {"repo", "pipeline", "model", "text_encoder_2", "auxiliary"}
     if not isinstance(choices, dict) or set(choices) - allowed:
         raise ValueError("unsupported model component role")
     paths = {}
@@ -150,17 +173,27 @@ def resolve_source(family: str, choices: dict[str, str]) -> Source:
     return Source(family, primary or repo, paths)
 
 
-def required_directories(source: Source, layout: str):
+def required_directories(source: Source, layout: str, evidence=None):
     """Mirror the directories consumed by from_pretrained, before hashing and allocation."""
     slots = {"vae": "config.json", "text_encoder": "config.json", "tokenizer": None}
     if source.family == "anima":
         slots["t5_tokenizer"] = None
         if layout != "comfy_embedded_llm_adapter":
             slots.update(transformer="config.json", text_conditioner="config.json")
+    evidence = evidence or {}
+    if source.family == "moss_image" and evidence.get("moss_original_vae"):
+        # Its fixed topology is checked from the header, not a sibling config.
+        slots.pop("vae")
     gaps = []
     for role, config in slots.items():
         try:
             folder = source.location(role)
+            if (source.family == "moss_image" and role == "text_encoder" and folder.is_file()
+                    and evidence.get("moss_text_only")):
+                cfg = absolute(folder.parent / "config.json")
+                if not cfg.is_file() or cfg.stat().st_size > 2 * 1024**2:
+                    gaps.append(role)
+                continue
             if not folder.is_dir() or (config and not (folder / config).is_file()):
                 gaps.append(role)
         except (OSError, ValueError):
@@ -169,10 +202,13 @@ def required_directories(source: Source, layout: str):
 
 
 def inspect(source: Source, decision: dict | None = None, *, verified_files=None):
+    if source.family not in REGISTERED_INSPECTORS:
+        return inspect_custom_source(source, deployable, decision, verified_files=verified_files)
     unverified = classify_artifact(source.root, asset_slots=source.slots, expected_family=source.family)
     if unverified["train_gate"].startswith("block_") or unverified["completeness"] != "complete":
         return unverified
-    missing = required_directories(source, unverified.get("evidence", {}).get("layout_variant", ""))
+    evidence = unverified.get("evidence", {})
+    missing = required_directories(source, evidence.get("layout_variant", ""), evidence)
     if missing:
         return {**unverified, "can_train": False, "completeness": "missing_required_components",
                 "train_gate": "block_missing_components", "missing_components": missing,
@@ -222,7 +258,12 @@ def transfer_plan(source, choices, decision):
                       if (item.is_relative_to(m) if m.is_dir() else item.parent == m.parent)]
         if not candidates:
             raise ValueError("unbound model component")
-        _, _, key, selected = max(candidates)
+        encoder = slots.get("text_encoder")
+        if (source.family == "moss_image" and encoder and encoder.is_file()
+                and item == encoder.parent / "config.json"):
+            key, selected = "text_encoder", encoder
+        else:
+            _, _, key, selected = max(candidates)
         relative = item.relative_to(selected if selected.is_dir() else selected.parent)
         if not size or len(relative.parts) > 16 or any(p.startswith('.') for p in relative.parts):
             raise ValueError("invalid component path")

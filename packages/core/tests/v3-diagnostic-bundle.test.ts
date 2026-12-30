@@ -1,8 +1,11 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import AdmZip from 'adm-zip';
 import { expect,it } from 'vitest';
 import type { PluginDescriptor } from '@stelaxis/plugin-sdk';
 import { StelaxisDatabase } from '../src/db/database.js';
-import { diagnosticBundle } from '../src/diagnosticBundle.js';
+import { diagnosticBundle, diagnosticBundleWithLogs } from '../src/diagnosticBundle.js';
 
 it('exports bounded, typed diagnostics without paths, custom IDs, account data or log text', () => {
   const db = new StelaxisDatabase(':memory:');
@@ -30,4 +33,33 @@ it('exports bounded, typed diagnostics without paths, custom IDs, account data o
     expect(JSON.parse(archive.readAsText('system.json'))).toMatchObject({wsl2:null,colabCli:false,freeBytes:0});
     expect(JSON.parse(archive.readAsText('plugins.json'))[0]).toMatchObject({version:'1.2.3',enabled:true});
   } finally { db.close(); }
+});
+
+it('includes only recognized log facts in the asynchronous archive', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'stelaxis-log-tail-fixture-'));
+  const db = new StelaxisDatabase(':memory:');
+  const kernel = path.join(root, 'kernel.log');
+  try {
+    await fs.writeFile(kernel, Array.from({ length: 510 }, (_, i) =>
+      JSON.stringify({
+        at: i, level: 'error', code: 'SQLITE_BUSY',
+        summary: 'private.path@example.invalid', token: 'local-private-fixture',
+      })
+    ).join('\n') + '\n');
+    const bytes = await diagnosticBundleWithLogs(db, [], {
+      node: '24.21.0', version: '3.0.0', wsl2: null, colabCli: false,
+      dataWritable: true, providerActive: false, freeBytes: null,
+    }, { kernel, server: path.join(root, 'missing.log') });
+    const archive = new AdmZip(bytes);
+    const text = archive.readAsText('kernel-log.json');
+    expect(text).not.toMatch(/private|example|token/);
+    const logs = JSON.parse(text) as Array<{ at: number; code: string }>;
+    expect(logs).toHaveLength(500);
+    expect(logs[0]).toMatchObject({ at: 10, code: 'SQLITE_BUSY' });
+    expect(logs.at(-1)).toMatchObject({ at: 509, code: 'SQLITE_BUSY' });
+    expect(archive.readAsText('server-log.json')).toBe('[]');
+  } finally {
+    db.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });

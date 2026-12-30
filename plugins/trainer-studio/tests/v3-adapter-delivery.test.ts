@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { expect, it, vi } from 'vitest';
 import type { ComputeProvider, ComputeSession, PluginContext, RunRecord } from '@stelaxis/plugin-sdk';
 import { executeDeliveryTransaction } from '../src/delivery.js';
@@ -47,7 +47,19 @@ it('verifies the complete adapter package locally and on the backup target with 
     async exec(_s: ComputeSession, script: string) {
       expect(script).not.toContain('google.colab');
       const shell = process.platform === 'win32' ? 'C:\\Program Files\\Git\\bin\\bash.exe' : '/bin/bash';
-      const r = spawnSync(shell, ['--noprofile','--norc','-s'], {input:script,encoding:'utf8',timeout:60000,windowsHide:true});
+      const r = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+        const child = spawn(shell, ['--noprofile','--norc','-s'], { stdio: ['pipe','pipe','pipe'], windowsHide: true });
+        let stdout = '', stderr = '', timedOut = false;
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        child.stdout.on('data', (c: string) => { stdout += c; });
+        child.stderr.on('data', (c: string) => { stderr += c; });
+        const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, 60000);
+        child.stdin.on('error', () => {});
+        child.stdin.end(script);
+        child.on('error', (err) => { clearTimeout(timer); reject(err); });
+        child.on('close', (code) => { clearTimeout(timer); resolve({ status: timedOut ? null : code, stdout, stderr }); });
+      });
       return {ok:r.status===0,exitCode:r.status,stdout:r.stdout,stderr:r.stderr};
     },
     async downloadFile(_s: ComputeSession, source: string, target: string) {
