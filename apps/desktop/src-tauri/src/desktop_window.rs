@@ -66,7 +66,7 @@ pub fn desktop_first_paint(window: tauri::WebviewWindow) -> Result<(), String> {
         }
         super::splash::dismiss(&handle, true);
         if let Some(tray) = handle.tray_by_id(super::TRAY_ID) {
-            let _ = tray.set_tooltip(Some("Stelaxis 3.1 候选版"));
+            let _ = tray.set_tooltip(Some("Stelaxis"));
         }
         if super::interactive() {
             super::placement::observe(&handle);

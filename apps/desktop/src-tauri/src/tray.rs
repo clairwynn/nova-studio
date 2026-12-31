@@ -53,8 +53,8 @@ pub fn refresh(app: &AppHandle, theme: Theme) {
 }
 
 pub fn create_startup_tray(app: &AppHandle) -> tauri::Result<()> {
-    let show_item = MenuItem::with_id(app, "show", "显示 Stelaxis 3.1 候选版", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit", "退出 Stelaxis 3.1 候选版…", true, None::<&str>)?;
+    let show_item = MenuItem::with_id(app, "show", "显示 Stelaxis", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "退出 Stelaxis…", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
     let tray = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)

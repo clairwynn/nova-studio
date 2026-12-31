@@ -7,7 +7,7 @@
 <p>Plugin-based Windows x64 desktop workspace for cloud GPU training, datasets, and ComfyUI</p>
 
 <p>
-  <a href="https://github.com/clairwynn/stelaxis/releases/tag/v3.1.0"><img src="https://img.shields.io/badge/release-v3.1.0-3B82F6" alt="Release v3.1.0"></a>
+  <a href="https://github.com/clairwynn/stelaxis/releases/tag/v3.1.1"><img src="https://img.shields.io/badge/release-v3.1.1-3B82F6" alt="Release v3.1.1"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0F172A" alt="Windows x64">
   <img src="https://img.shields.io/badge/plugins-9%20official%20(API%20v3)-0EA5E9" alt="9 Official Plugins">
   <img src="https://img.shields.io/badge/license-MIT-10B981" alt="MIT License">
@@ -27,18 +27,16 @@
 
 Stelaxis is a microkernel desktop workspace built with **Tauri 2, Node.js 24, and React**. The core manages plugin lifecycles, local SQLite storage, the capability registry, and a single SSE event stream. All workflows are implemented as 9 independently toggleable `stelaxis.*` plugins.
 
-This branch builds the **Stelaxis 3.1.0 Windows x64 candidate**. It has a separate executable, installer identity, WebView2 profile and data directory. The release badge above and manual update checks refer to stable releases.
-
-The unsigned package includes Node.js `24.21.0`, the web UI, all 9 official plugins, Python training sources, and 3 built-in model packs. Model weights, cloud accounts, and remote Python training environments are supplied separately. Local file inspection requires Python `3.10+`.
+The **3.1.1** desktop release is an **unsigned** Windows x64 package bundling Node.js `24.21.0`, the web UI, all 9 official plugins, Python training sources, and 3 built-in model packs. Model weights, cloud accounts, and remote Python training environments are supplied separately. Local file inspection requires Python `3.10+`.
 
 ## Download & Verify
 
-- Check `Stelaxis 3.1 Candidate_3.1.0_x64-setup.exe` against the `SHA256SUMS.txt` supplied by the same build.
+- Download `Stelaxis_3.1.1_x64-setup.exe` and `SHA256SUMS.txt` from [Releases](https://github.com/clairwynn/stelaxis/releases/tag/v3.1.1).
 - Requirements: Windows 10/11 x64 with the WebView2 Runtime installed.
 - Checksum verification (PowerShell):
 
 ```powershell
-Get-FileHash -LiteralPath '.\Stelaxis 3.1 Candidate_3.1.0_x64-setup.exe' -Algorithm SHA256
+Get-FileHash -LiteralPath '.\Stelaxis_3.1.1_x64-setup.exe' -Algorithm SHA256
 ```
 
 > This installer is unsigned. Full weights, live cloud accounts, WSL2, GPU acceleration, and installed Windows behavior require separate verification.
@@ -82,8 +80,8 @@ Originals, fine-tunes, and merges must match the declared architecture. Filename
 
 ## Data & Rollback
 
-- The candidate stores data under `%LOCALAPPDATA%\app.stelaxis.desktop.candidate31\data` and logs in the adjacent `logs` directory.
-- This desktop profile starts empty. It does not import historical records, credentials, settings, or templates from an existing installation.
+- Desktop data is stored in `%LOCALAPPDATA%\Stelaxis\data`; logs are in the adjacent `logs` directory.
+- Only run history and events are imported read-only from a prior database; legacy credentials, settings, and templates are not migrated automatically.
 - Exit the application and back up the full data directory (plus external albums, scripts, and weights) before upgrading or rolling back. Restore the matching backup when reverting and retain newer data for inspection.
 
 ## Develop from Source

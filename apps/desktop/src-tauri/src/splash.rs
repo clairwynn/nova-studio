@@ -119,7 +119,7 @@ mod native {
         DeleteObject(brush);
         SetBkMode(hdc, TRANSPARENT as i32);
         let face = wide("Segoe UI");
-        let heading = wide("Stelaxis 3.1");
+        let heading = wide("Stelaxis");
         for (text, len, y, height, weight, fg) in [
             (&heading[..], (heading.len() - 1) as i32, 83, 44, FW_SEMIBOLD, title),
             (status, status.len() as i32, 150, 22, FW_NORMAL, detail),

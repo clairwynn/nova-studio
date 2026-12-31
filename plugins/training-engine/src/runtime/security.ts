@@ -3,7 +3,7 @@ import type { RemoteTrainContext } from '@stelaxis/plugin-sdk';
 import { z } from 'zod';
 
 export const ENGINE_ID = 'stelaxis.training-engine';
-export const ENGINE_VERSION = '3.1.0';
+export const ENGINE_VERSION = '3.1.1';
 export const runId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/);
 export const remotePath = z.string().min(2).max(2048).refine((value) =>
   value.startsWith('/') && !value.startsWith('//') && !/[\0-\x1f\\\x60]/u.test(value)

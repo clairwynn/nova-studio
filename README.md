@@ -7,7 +7,7 @@
 <p>插件化 Windows x64 云端 AI 算力、模型训练与 ComfyUI 桌面工作台</p>
 
 <p>
-  <a href="https://github.com/clairwynn/stelaxis/releases/tag/v3.1.0"><img src="https://img.shields.io/badge/release-v3.1.0-3B82F6" alt="Release v3.1.0"></a>
+  <a href="https://github.com/clairwynn/stelaxis/releases/tag/v3.1.1"><img src="https://img.shields.io/badge/release-v3.1.1-3B82F6" alt="Release v3.1.1"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0F172A" alt="Windows x64">
   <img src="https://img.shields.io/badge/plugins-9%20official%20(API%20v3)-0EA5E9" alt="9 Official Plugins">
   <img src="https://img.shields.io/badge/license-MIT-10B981" alt="MIT License">
@@ -27,18 +27,16 @@
 
 Stelaxis 是基于 **Tauri 2 + Node.js 24 + React** 的微内核桌面工作台。核心负责插件生命周期、SQLite 本地存储、能力注册表与单条 SSE 事件通道；全部业务功能由 9 个可独立启停的 `stelaxis.*` 官方插件实现。
 
-此分支提供 **Stelaxis 3.1.0 Windows x64 独立候选版**。它与已有正式版分开安装，使用独立的程序名、快捷方式、卸载项、WebView2 配置及本机数据库。手动检查更新只查询正式发布记录。
-
-随包提供 Node.js `24.21.0` Windows x64、网页前端、9 个官方插件、Python 训练内核源码与 3 组内置模型包。权重、第三方账号和远端训练环境需要另备。本机文件检查使用 Python `3.10+`。[候选版使用说明](./docs/CANDIDATE_31.md)
+当前发行版为 **3.1.1 未签名桌面包**，内置 Node.js `24.21.0` Windows x64、网页前端、9 个官方插件、Python 训练内核源码与 3 组内置模型包。权重文件、第三方服务账号与远端训练环境需另备；本机离线检查文件需 Python `3.10+`。
 
 ## 下载与校验
 
-- 本分支的安装包为 `Stelaxis 3.1 Candidate_3.1.0_x64-setup.exe`，使用同一构建生成的 `SHA256SUMS.txt` 核对。页首链接指向正式版，与独立候选包分开。
+- 前往 [Releases](https://github.com/clairwynn/stelaxis/releases/tag/v3.1.1) 获取 `Stelaxis_3.1.1_x64-setup.exe` 与配套 `SHA256SUMS.txt`。
 - 运行前提：Windows 10/11 x64（系统已安装 WebView2 Runtime）。
 - 完整性核对（PowerShell）：
 
 ```powershell
-Get-FileHash -LiteralPath '.\Stelaxis 3.1 Candidate_3.1.0_x64-setup.exe' -Algorithm SHA256
+Get-FileHash -LiteralPath '.\Stelaxis_3.1.1_x64-setup.exe' -Algorithm SHA256
 ```
 
 > 本安装包未进行代码签名。真实权重、WSL2、云端账号、GPU 加速及安装后的 Windows 实机行为需独立验收。
@@ -82,8 +80,8 @@ Get-FileHash -LiteralPath '.\Stelaxis 3.1 Candidate_3.1.0_x64-setup.exe' -Algori
 
 ## 数据目录与回退
 
-- 本分支桌面端数据位于 `%LOCALAPPDATA%\app.stelaxis.desktop.candidate31\data`，运行日志位于相邻 `logs` 目录。
-- 候选版首次启动使用空白配置。它不会自动导入旧数据库、账号、历史或预设。
+- 桌面端数据位于 `%LOCALAPPDATA%\Stelaxis\data`，运行日志位于相邻 `logs` 目录。
+- 首次启动仅从旧库只读导入运行历史与事件；旧凭据、设置与模板不会自动导入。
 - 升级或回退前先退出程序，完整备份数据目录并另存外部相册、脚本与权重。回退时恢复与原版本匹配的备份，并保留新数据备查。
 
 ## 从源码运行

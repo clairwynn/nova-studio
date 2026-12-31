@@ -1,7 +1,7 @@
 {
   "id": "stelaxis.dataset-collector",
   "name": "采集",
-  "version": "3.1.0",
+  "version": "3.1.1",
   "category": "dataset",
   "apiVersion": "3",
   "description": "双语标签词典与 Danbooru 素材筛选",

@@ -141,8 +141,8 @@ export function buildColabCmdSnippet(
 ): string {
   const safeSess = shellQuote(sessionName);
   const accLine = accountId
-    ? `CFG="\${XDG_DATA_HOME:-$HOME/.local/share}/stelaxis-candidate31/accounts/${assertAccountId(accountId)}/sessions.json"`
-    : `CFG="$(grep -rl -- ${safeSess} "\${XDG_DATA_HOME:-$HOME/.local/share}/stelaxis-candidate31/accounts" 2>/dev/null | head -n 1 || true)"`;
+    ? `CFG="\${XDG_DATA_HOME:-$HOME/.local/share}/stelaxis/accounts/${assertAccountId(accountId)}/sessions.json"`
+    : `CFG="$(grep -rl -- ${safeSess} "\${XDG_DATA_HOME:-$HOME/.local/share}/stelaxis/accounts" 2>/dev/null | head -n 1 || true)"`;
   const binLine = colabPath?.trim() ? `COLAB_BIN=${shellQuote(colabPath.trim())}` : `COLAB_BIN="$(command -v colab)"`;
   const proxyLine = proxyUrl?.trim()
     ? `STELAXIS_PROXY=${shellQuote(proxyUrl.trim())}\nexport HTTP_PROXY="$STELAXIS_PROXY" HTTPS_PROXY="$STELAXIS_PROXY" ALL_PROXY="$STELAXIS_PROXY" http_proxy="$STELAXIS_PROXY" https_proxy="$STELAXIS_PROXY" all_proxy="$STELAXIS_PROXY"`

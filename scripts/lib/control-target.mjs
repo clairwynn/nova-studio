@@ -28,7 +28,7 @@ function isPidAlive(pid) {
 function controlOwner() {
   const explicit = process.env.STELAXIS_DATA_DIR;
   const dirs = explicit ? [path.resolve(explicit)] : [path.resolve(scriptsDir, '../data')];
-  if (!explicit && process.env.LOCALAPPDATA) dirs.push(path.join(process.env.LOCALAPPDATA, 'app.stelaxis.desktop.candidate31', 'data'));
+  if (!explicit && process.env.LOCALAPPDATA) dirs.push(path.join(process.env.LOCALAPPDATA, 'Stelaxis', 'data'));
 
   let invalid = false;
   for (const dir of dirs) {

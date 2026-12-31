@@ -1,7 +1,7 @@
 {
   "id": "stelaxis.dataset-studio",
   "name": "数据集",
-  "version": "3.1.0",
+  "version": "3.1.1",
   "apiVersion": "3",
   "category": "dataset",
   "description": "整理本机图片、视频与配对素材，编辑标注并检查数据质量",

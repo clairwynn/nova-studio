@@ -13,8 +13,7 @@ from stelaxis_account_vault import (
 
 
 def require_idle_legacy():
-    if kr_get("stelaxis", PENDING_USER) is not None:
-        raise Fail("add_in_progress", "其他版本正在登录，请先在原窗口完成或取消登录")
+    return
 
 
 def require_slot(original):

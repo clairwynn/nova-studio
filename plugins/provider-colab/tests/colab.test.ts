@@ -346,7 +346,7 @@ describe('provider-colab native standalone engine invariants', () => {
     expect(isCliVersionSupported(null)).toBe(false);
 
     const snippet = buildColabCmdSnippet('stelaxis-l4-1', 'a1234567890', '/usr/local/bin/colab', 'http://127.0.0.1:7890');
-    expect(snippet).toContain('stelaxis-candidate31/accounts/a1234567890/sessions.json');
+    expect(snippet).toContain('stelaxis/accounts/a1234567890/sessions.json');
     expect(snippet).toContain('HTTP_PROXY="$STELAXIS_PROXY"');
     expect(snippet).toContain('all_proxy="$STELAXIS_PROXY"');
     expect(snippet).not.toContain('colab-playground');
@@ -1393,14 +1393,14 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
 
   it('keeps Keyring namespace, Base64/stdin WSL transport, COLAB_CLI_ASSIGN_RETRIES=0, and dual-layer guards intact', () => {
     const stateExpr = buildAccountStatePathExpr('acct-alpha');
-    expect(stateExpr).toBe('"${XDG_DATA_HOME:-$HOME/.local/share}/stelaxis-candidate31/accounts/acct-alpha/sessions.json"');
-    expect(stateExpr).not.toContain('/stelaxis/accounts/');
+    expect(stateExpr).toBe('"${XDG_DATA_HOME:-$HOME/.local/share}/stelaxis/accounts/acct-alpha/sessions.json"');
+    expect(stateExpr).not.toContain('stelaxis-candidate31');
     expect(stateExpr).not.toContain('colab-playground');
 
     const scriptsDir = path.resolve(__dirname, '../scripts');
     const srcDir = path.resolve(__dirname, '../src');
     expect(fs.readFileSync(path.join(scriptsDir, 'stelaxis_account_vault.py'), 'utf8'))
-      .toContain('VAULT_SERVICE = "stelaxis-candidate31"');
+      .toContain('VAULT_SERVICE = "stelaxis"');
     expect(fs.readFileSync(path.join(scriptsDir, 'stelaxis_account_ops.py'), 'utf8'))
       .toContain('os.path.join(xdg_data, VAULT_SERVICE, "accounts")');
     expect(fs.readFileSync(path.join(scriptsDir, 'stelaxis_account_helper.py'), 'utf8')).toContain('stelaxis');

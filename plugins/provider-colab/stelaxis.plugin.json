@@ -1,7 +1,7 @@
 {
   "id": "stelaxis.provider-colab",
   "name": "云端算力",
-  "version": "3.1.0",
+  "version": "3.1.1",
   "apiVersion": "3",
   "category": "compute-provider",
   "description": "管理 Colab 账号、会话、预算与计费保护",

@@ -1,7 +1,7 @@
 {
   "id": "stelaxis.training-engine",
   "name": "训练引擎",
-  "version": "3.1.0",
+  "version": "3.1.1",
   "apiVersion": "3",
   "category": "training-engine",
   "description": "管理训练模型包、自定义脚本和运行环境",

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Stelaxis 3.1 Candidate",
-  "version": "3.1.0",
-  "identifier": "app.stelaxis.desktop.candidate31",
+  "productName": "Stelaxis",
+  "version": "3.1.1",
+  "identifier": "app.stelaxis.desktop",
   "build": {
     "beforeDevCommand": "pnpm --filter @stelaxis/web dev",
     "devUrl": "http://localhost:5173",
@@ -13,7 +13,7 @@
       {
         "label": "main",
         "create": false,
-        "title": "Stelaxis 3.1 Candidate",
+        "title": "Stelaxis",
         "width": 1320,
         "height": 840,
         "minWidth": 1024,
@@ -34,8 +34,7 @@
     "windows": {
       "allowDowngrades": false,
       "nsis": {
-        "installMode": "currentUser",
-        "installerHooks": "candidate.nsh"
+        "installMode": "currentUser"
       }
     },
     "resources": {

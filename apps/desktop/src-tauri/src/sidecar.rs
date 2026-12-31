@@ -127,8 +127,12 @@ impl OwnedKernel {
             .env("STELAXIS_SHUTDOWN_ON_STDIN_EOF", "1");
         #[cfg(not(debug_assertions))]
         cmd.env_remove("NODE_OPTIONS").env_remove("NODE_PATH");
-        // A side-by-side build must never discover or import another profile's history.
         cmd.env_remove("STELAXIS_LEGACY_DB_PATH");
+        if let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            if base.is_absolute() && data == base.join("Stelaxis/data") {
+                cmd.env("STELAXIS_LEGACY_DB_PATH", base.join("NovaStudio/data/nova.db"));
+            }
+        }
         #[cfg(target_os = "windows")]
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
 

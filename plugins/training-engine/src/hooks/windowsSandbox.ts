@@ -114,7 +114,7 @@ def restricted_process(command, cwd, env, timeout, cancellation):
                 for package in ("json", "collections", "re", "urllib"):
                     for f in (lib/package).glob("*.py"):
                         bundle.write(f, f.relative_to(lib).as_posix())
-                modules = ("encodings/__init__ encodings/aliases encodings/ascii encodings/utf_8 encodings/utf_8_sig "
+                modules = ("encodings/__init__ encodings/aliases encodings/_win_cp_codecs encodings/ascii encodings/utf_8 encodings/utf_8_sig "
                            "encodings/utf_16 encodings/utf_16_le encodings/latin_1 encodings/mbcs encodings/gbk "
                            "encodings/cp1252 enum functools reprlib keyword operator types copyreg abc io codecs "
                            "warnings stat ntpath genericpath os _collections_abc pathlib fnmatch ipaddress contextlib "

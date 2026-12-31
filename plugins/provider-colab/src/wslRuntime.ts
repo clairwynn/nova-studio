@@ -68,7 +68,7 @@ export function isCliVersionSupported(raw: string | null): boolean {
 
 export function buildAccountStatePathExpr(accountId: string): string {
   const safeId = assertAccountId(accountId);
-  return `"\${XDG_DATA_HOME:-$HOME/.local/share}/stelaxis-candidate31/accounts/${safeId}/sessions.json"`;
+  return `"\${XDG_DATA_HOME:-$HOME/.local/share}/stelaxis/accounts/${safeId}/sessions.json"`;
 }
 
 export function buildColabResolveSnippet(colabPath?: string, pythonPath?: string, proxyUrl?: string): string {

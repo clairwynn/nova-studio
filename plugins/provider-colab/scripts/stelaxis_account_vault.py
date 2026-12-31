@@ -9,9 +9,9 @@ import threading
 
 COLAB_SERVICE = "google-colab-cli"
 COLAB_USER = "oauth_token"
-VAULT_SERVICE = "stelaxis-candidate31"
+VAULT_SERVICE = "stelaxis"
 PENDING_USER = "pending-add"
-PENDING_LOGIN = "pending-candidate-login"
+PENDING_LOGIN = "pending-login"
 NO_TOKEN_SENTINEL = '{"stelaxis_no_token": true}'
 TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
 CCU_INFO_URL = "https://colab.research.google.com/tun/m/ccu-info"
@@ -131,8 +131,6 @@ def read_account(account_id):
 
 
 def pending_backup():
-    if kr_get("stelaxis", PENDING_USER) is not None:
-        raise Fail("add_in_progress", "其他版本正在登录，请先完成或取消登录")
     return kr_get(VAULT_SERVICE, PENDING_USER)
 
 

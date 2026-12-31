@@ -25,11 +25,11 @@ struct MicrokernelProcess(Mutex<Option<OwnedKernel>>);
 struct CloseToTray(AtomicBool);
 
 const TRAY_ID: &str = "stelaxis-main";
-const STARTING: &str = "Stelaxis 3.1 候选版正在启动本机后端";
+const STARTING: &str = "正在启动本机后端";
 
 fn profile_dir(app: &AppHandle) -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|path| path.is_absolute())
-        .map(|base| base.join(&app.config().identifier))
+        .map(|base| base.join("Stelaxis"))
         .or_else(|| app.path().app_local_data_dir().ok())
 }
 
@@ -99,7 +99,7 @@ fn report_failure(app: &AppHandle, reason: &'static str) {
             return;
         }
         let on_close = handle.clone();
-        handle.dialog().message(reason).title("Stelaxis 3.1 Candidate").kind(MessageDialogKind::Error)
+        handle.dialog().message(reason).title("Stelaxis").kind(MessageDialogKind::Error)
             .show(move |_| on_close.exit(1));
     });
     let log_dir = profile_dir(app).map(|dir| dir.join("logs"));

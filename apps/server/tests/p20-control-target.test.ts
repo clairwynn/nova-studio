@@ -66,7 +66,7 @@ it('sends no Bearer or mutation to a service reusing the token port', async () =
     const mcp = await runClient(dataDir, 'stelaxis-mcp.mjs', [], requests);
     expect(mcp.status).toBe(0);
     const responses = mcp.stdout.trim().split(/\r?\n/).map((line) => JSON.parse(line));
-    expect(responses[0]).toMatchObject({ jsonrpc: '2.0', id: 0, result: { serverInfo: { version: '3.1.0' } } });
+    expect(responses[0]).toMatchObject({ jsonrpc: '2.0', id: 0, result: { serverInfo: { version: '3.1.1' } } });
     expect(responses[1]).toMatchObject({ jsonrpc: '2.0', id: 1, result: { isError: true } });
     expect(JSON.parse(responses[1].result.content[0].text).error.code).toBe('target_unverified');
     expect(mcp.stdout).not.toContain(token);

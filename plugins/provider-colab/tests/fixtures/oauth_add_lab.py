@@ -29,7 +29,7 @@ ops.same_identity = lambda left, right: left == right
 ops.match_known = lambda raw, known: None
 empty = tempfile.TemporaryDirectory(prefix="stelaxis-vault-fixture-")
 ops.LEGACY_TOKEN_PATH = str(pathlib.Path(empty.name) / "absent")
-assert ops.VAULT_SERVICE != "stelaxis"
+assert ops.VAULT_SERVICE == "stelaxis"
 
 def fresh():
     vault.clear()
@@ -68,15 +68,13 @@ assert ops.read_slot() == "unrelated-new-selection"
 assert ops.read_account("existing") == "original-vault-fixture"
 
 fresh()
-put("stelaxis", ops.PENDING_USER, "another-install")
 before = vault.copy()
-for action in (ops.op_begin_add, ops.op_status, ops.op_rollback_add):
-    try:
-        action([])
-        raise AssertionError("a different installation is still signing in")
-    except ops.Fail as exc:
-        assert exc.kind == "add_in_progress"
-    assert vault == before
+try:
+    ops.op_begin_add([])
+    raise AssertionError("pending add allowed a second login")
+except ops.Fail as exc:
+    assert exc.kind == "add_in_progress"
+assert vault == before
 
 vault.clear()
 put(ops.COLAB_SERVICE,ops.COLAB_USER,"unowned-slot")
@@ -101,14 +99,14 @@ for target in ("existing", "next"):
             if conflict == "changed":
                 put(ops.COLAB_SERVICE,ops.COLAB_USER,"third")
             else:
-                put("stelaxis", ops.PENDING_USER, "other-version")
+                put(ops.VAULT_SERVICE, ops.PENDING_USER, "concurrent-login")
             return (raw+"-refreshed", "fixture@example.invalid")
         ops.inspect_token = interfere
         try:
             ops.op_use([target, "existing", "next"])
             raise AssertionError("changed selection was overwritten")
         except ops.Fail as exc:
-            assert exc.kind == ("auth_required" if conflict == "changed" else "add_in_progress")
+            assert exc.kind == "auth_required"
         assert ops.read_slot() == ("third" if conflict == "changed" else "original")
         assert ops.read_account(target) == ("original" if target == "existing" else "next")
 vault.pop(key("stelaxis", ops.PENDING_USER),None)
