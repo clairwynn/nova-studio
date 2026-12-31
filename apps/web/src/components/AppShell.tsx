@@ -8,10 +8,9 @@ import { StatusDot, cn, hasActiveOverlay, hasLockedOverlay } from '@stelaxis/ui'
 import { apiFetch } from '../lib/api.js';
 import { closeOrHideWindow, isTauriDesktop, minimizeWindow, setCloseToTray, toggleMaximizeWindow } from '../lib/desktopBridge.js';
 import { useEventStream } from '../lib/eventStream.js';
-import { resolveSidebarGroups } from '../lib/hostDiscovery.js';
 import { PluginTopbarSlot } from '../lib/pluginHost.js';
 import { useSidebarIcons } from '../lib/useSidebarIcons.js';
-import { shortcutDestination, spotlightDestinations } from '../lib/spotlightSearch.js';
+import { resolveSidebarGroups, shortcutDestination, spotlightDestinations } from '../lib/shellNavigation.js';
 import { useTheme } from '../lib/theme.js';
 import { QuitGuardEntry } from './QuitGuardEntry.js';
 import { ShellFeedback } from './ShellFeedback.js';
@@ -214,7 +213,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           {icb(collapsed ? '展开侧边栏' : '收起侧边栏', () => setCollapsed((c) => !c), collapsed ? PanelLeft : PanelLeftClose, 'w-4 h-4', !collapsed)}
           <div data-tauri-drag-region className="flex items-center gap-2 min-w-0 pointer-events-none">
             <img src="/stelaxis.svg" width={23} height={23} className="shrink-0" alt="" draggable={false} />
-            <span className="text-[13px] font-semibold tracking-tight whitespace-nowrap">Stelaxis</span>
+            <span className="text-[13px] font-semibold tracking-tight whitespace-nowrap">Stelaxis <span className="font-normal opacity-75">候选版</span></span>
           </div>
         </div>
         {DRAG}

@@ -1,11 +1,13 @@
 import {
   computeSessionKey, pendingForSession, rollbackStartup, sameComputeSession, VALID_GPU_TIERS,
-  type ComputeProvider, type ComputeSession, type GpuTier, type PluginContext,
+  type ComputeOverview, type ComputeProvider, type ComputeSession, type GpuTier, type PluginContext, type RunRecord,
 } from '@stelaxis/plugin-sdk';
 import { isProtectedGpu, shouldAutoStopAfterFinish } from '../policy.js';
 import { resolveGpuVramGb } from '../requestSchemas.js';
+import { effectiveMinimum, meetsFallbackMinimum, primaryCapacityGb, providerMinimum } from '../fallbackLimits.js';
 import type { RunDeliveryState } from '../delivery.js';
 import { readRunDeliveryState } from '../deliveryState.js';
+import { hourlyQuote, type RateSource } from './pricing.js';
 
 export const text = (v: unknown) => typeof v === 'string' ? v.trim() : '';
 export const record = (v: unknown): Record<string, unknown> =>
@@ -19,28 +21,60 @@ export function tier(v: unknown): GpuTier {
 
 export const sameSession = sameComputeSession;
 
+function pending(view: ComputeOverview, provider: ComputeProvider, session: ComputeSession) {
+  return pendingForSession(view, session) ||
+    pendingForSession({ ...view, pendingAllocations: provider.listPendingAllocations?.() }, session);
+}
+
+/** Only the same paused owner may explicitly retire its session after rechecking its local checkpoint. */
+export function canReleasePaused(ctx: PluginContext, run: RunRecord, fresh: RunRecord,
+  provider: ComputeProvider, view: ComputeOverview) {
+  const session = run.session;
+  if (!session?.endpoint || !session.accountId || !session.startedAt || session.providerId !== provider.id ||
+      run.providerId !== provider.id || fresh.providerId !== provider.id || fresh.id !== run.id ||
+      run.status !== 'paused' || fresh.status !== 'paused' || run.config.launchPending || fresh.config.launchPending ||
+      run.config.reuseSession || fresh.config.reuseSession || fresh.config.launchAttempt !== run.config.launchAttempt ||
+      run.remoteRunDir !== fresh.remoteRunDir || fresh.config.hardware !== session.hardware ||
+      !fresh.session || !sameSession(fresh.session, session) || fresh.session.reused !== false ||
+      session.reused !== false || !view.connected || !view.canMutate || view.sessionsFresh !== true ||
+      view.activeAccountId !== session.accountId || pending(view, provider, session) ||
+      ctx.runs.getSessionLockOwner?.(computeSessionKey(session))?.ownerRunId !== run.id) return false;
+  const matches = view.sessions.filter(item => item.endpoint === session.endpoint);
+  const live = matches[0];
+  if (matches.length !== 1 || !live || !sameSession(live, session)) return false;
+  return [session, fresh.session, live].every(s => s.status === 'running' && !s.reused && !s.unmanaged &&
+    /^(T4|L4|A100|H100|CPU)$/.test(s.hardware) && !isProtectedGpu(s.hardware, s.gpuName) &&
+    (!s.lockOwner || s.lockOwner.ownerRunId === run.id) &&
+    [s.releaseHold, ctx.runs.getSessionReleaseHold?.(s)].every(hold => !hold || hold === 'paused' || hold === 'busy'));
+}
+
 export interface Target {
   provider: ComputeProvider;
   accountId: string;
   hardware: GpuTier;
   fallbackTiers?: GpuTier[];
   minVramMib?: number;
+  inheritedMinVramMib?: number;
   availableVramGb: number;
   reuse?: ComputeSession;
   autoStop: boolean;
   balanceCu: number;
   minBalanceCu: number;
   rate: number | null;
+  rateSource?: RateSource;
+  estimatedCu?: number;
 }
 
-export function parseFallbacks(raw: unknown, hardware: GpuTier, minMib: number, hasReuse: boolean): GpuTier[] | undefined {
+export function parseFallbacks(raw: unknown, hardware: GpuTier, minMib: number, hasReuse: boolean,
+  limits?: ComputeProvider['fallbackVramMib']): GpuTier[] | undefined {
   if (hasReuse || isProtectedGpu(hardware) || !Array.isArray(raw) || !raw.length) return undefined;
   let prevGb = resolveGpuVramGb(hardware);
   const out: GpuTier[] = [];
   for (const item of raw) {
     const t = VALID_GPU_TIERS.find(x => x === item);
     const gb = t ? resolveGpuVramGb(t) : 0;
-    if (!t || t === hardware || t === 'V5E1' || t === 'V6E1' || isProtectedGpu(t) || gb <= 0 || gb >= prevGb || (minMib && gb * 1024 < minMib)) {
+    if (!t || t === hardware || t === 'V5E1' || t === 'V6E1' || isProtectedGpu(t) || gb >= prevGb ||
+        !meetsFallbackMinimum(t, gb, minMib, limits)) {
       throw new Error('备选档位必须按显存严格降序排列，且不得包含受保护或不满足显存下限的显卡');
     }
     prevGb = gb;
@@ -76,21 +110,41 @@ export async function inspectTarget(ctx: PluginContext, payload: Record<string, 
     if (!reuse || reuse.status !== 'running' || !reuse.endpoint || !reuse.startedAt || reuse.hardware !== hardware || reuse.unmanaged) {
       throw new Error('复用会话已变更或无法确认身份，请重新选择显卡');
     }
-    for (const lock of [reuse.lockOwner, ctx.runs.getSessionLockOwner?.(computeSessionKey(reuse))]) {
+    const currentLock = ctx.runs.getSessionLockOwner?.(computeSessionKey(reuse));
+    for (const lock of [reuse.lockOwner, currentLock]) {
       if (lock && lock.ownerRunId !== ownerId) throw new Error('会话已被占用 · ' + lock.label);
+    }
+    const owner = ownerId ? ctx.runs.getRun(ownerId) : null;
+    const ownPause = !!owner && owner.status === 'paused' && owner.pluginId === ctx.pluginId &&
+      !owner.config.launchPending && !!owner.session && sameSession(owner.session, reuse) &&
+      currentLock?.ownerRunId === owner.id;
+    if (pending(view, provider, reuse) || view.sessions.filter(s => s.endpoint === reuse.endpoint).length !== 1 ||
+        [reuse.releaseHold, ctx.runs.getSessionReleaseHold?.(reuse)].some(hold =>
+          hold && hold !== 'reused' && !(ownPause && (hold === 'busy' || hold === 'paused')))) {
+      throw new Error('会话仍在使用、待核实或尚未完成归档');
     }
   }
   if (min && reuse && (!reuse.vramMib || reuse.vramMib < min)) throw new Error('当前会话不满足最小显存要求');
-  const fallbackTiers = parseFallbacks(payload.fallbackTiers, hardware, min, Boolean(reuse));
-  const availableVramGb = reuse?.vramMib ? reuse.vramMib / 1024 : resolveGpuVramGb(hardware);
-  const rate = reuse?.estimatedRateCuPerHour;
+  const providerDefault = provider.defaultMinVramMib;
+  const bound = effectiveMinimum(hardware, min, Boolean(reuse), providerDefault);
+  const fallbackTiers = parseFallbacks(payload.fallbackTiers, hardware, bound, Boolean(reuse), provider.fallbackVramMib);
+  const nominal = resolveGpuVramGb(hardware);
+  const availableVramGb = reuse ? (reuse.vramMib ? reuse.vramMib / 1024 : nominal)
+    : primaryCapacityGb(hardware, nominal, bound, provider.largerTierVramMib);
+  if (!reuse && bound > availableVramGb * 1024) throw new Error('最小显存超过所选档位容量');
+  const quote = hourlyQuote(provider, view, hardware, reuse, !reuse && availableVramGb > nominal
+    ? { minimum: bound, reference: availableVramGb * 1024 } : undefined);
   return { provider, accountId: active.id, hardware, ...(fallbackTiers ? { fallbackTiers } : {}), reuse, balanceCu: balance, minBalanceCu,
-    minVramMib: min || undefined, availableVramGb, rate: typeof rate === 'number' && Number.isFinite(rate) && rate >= 0 ? rate : null,
+    minVramMib: bound || undefined, availableVramGb, ...quote,
+    ...(!min && !reuse && hardware !== 'CPU' && providerDefault !== undefined ? { inheritedMinVramMib: bound } : {}),
     autoStop: payload.autoStopOnFinish === true && !reuse && !isProtectedGpu(hardware) };
 }
 
 export async function allocate(ctx: PluginContext, id: string, target: Target, signal: AbortSignal, idempotencyKey = id) {
   const { provider, accountId, hardware, reuse } = target;
+  if (target.inheritedMinVramMib !== undefined && target.inheritedMinVramMib !== providerMinimum(provider.defaultMinVramMib)) {
+    throw new Error('算力插件的最小显存设置已变化，请重新核对');
+  }
   const fallbacks = !reuse && !isProtectedGpu(hardware) && target.fallbackTiers?.length ? target.fallbackTiers : undefined;
   const allowedHardware = new Set<string>([hardware, ...(fallbacks ?? [])]);
   const grab = ctx.runs.acquireGlobalGrabLock(id);
@@ -99,7 +153,8 @@ export async function allocate(ctx: PluginContext, id: string, target: Target, s
   try {
     signal.throwIfAborted();
     session = await provider.acquire({ hardware, ...(fallbacks ? { fallbackTiers: fallbacks } : {}), expectedAccountId: accountId,
-      minVramMib: target.minVramMib, idempotencyKey, minBalanceCu: target.minBalanceCu, reuseSession: reuse?.name,
+      minVramMib: target.minVramMib ?? target.inheritedMinVramMib, idempotencyKey, minBalanceCu: target.minBalanceCu, reuseSession: reuse?.name,
+      ...(target.estimatedCu !== undefined ? { estimatedCu: target.estimatedCu } : {}),
       autoRetry: !!fallbacks, maxAttempts: fallbacks ? 1 + fallbacks.length : 1, onExhausted: 'keep_last',
       maxRuntimeSec: !reuse && !isProtectedGpu(hardware) && provider.completeStartup ? 7200 : null,
       idleTimeoutSec: null, maxSpendCu: null },
@@ -131,6 +186,8 @@ function allTargetsArchived(state: RunDeliveryState | null): state is RunDeliver
     typeof state.manifestSha256 === 'string' && /^[0-9a-f]{64}$/.test(state.manifestSha256);
 }
 
+const finishing = new WeakMap<ComputeProvider, Set<string>>();
+
 export async function finishSession(ctx: PluginContext, id: string, provider: ComputeProvider, session: ComputeSession,
   receipt: RunDeliveryState, signal: AbortSignal) {
   const run = ctx.runs.getRun(id);
@@ -148,6 +205,8 @@ export async function finishSession(ctx: PluginContext, id: string, provider: Co
         current.config.reuseSession || current.config.hardware !== session.hardware ||
         current.session.reused !== false || current.session.unmanaged || current.session.status !== 'running' ||
         !sameSession(current.session,session) || isProtectedGpu(current.session.hardware,current.session.gpuName) ||
+        [session, current.session].some(s => (s.lockOwner && s.lockOwner.ownerRunId !== id) ||
+          [s.releaseHold, ctx.runs.getSessionReleaseHold?.(s)].some(hold => hold && hold !== 'busy')) ||
         ctx.runs.getSessionLockOwner?.(computeSessionKey(session))?.ownerRunId !== id) return false;
     const saved = readRunDeliveryState(current);
     if (!allTargetsArchived(saved) || saved.manifestSha256 !== receipt.manifestSha256 ||
@@ -162,17 +221,23 @@ export async function finishSession(ctx: PluginContext, id: string, provider: Co
   const view = await provider.getOverview({ bypassCache: true });
   const live = view.sessions.filter(s => s.endpoint === session.endpoint);
   const found = live[0];
-  const hasPending = pendingForSession(view, session) ||
-    pendingForSession({ ...view, pendingAllocations: provider.listPendingAllocations?.() }, session);
+  const hasPending = pending(view, provider, session);
   if (!view.connected || !view.canMutate || view.sessionsFresh !== true || view.activeAccountId !== session.accountId ||
       hasPending ||
       live.length !== 1 || !found || !sameSession(found,session) || found.status !== 'running' ||
       found.reused || found.unmanaged || (found.releaseHold && found.releaseHold !== 'busy') ||
       (found.lockOwner && found.lockOwner.ownerRunId !== id) ||
       isProtectedGpu(found.hardware, found.gpuName) || !owner()) return false;
-  await provider.releaseConfirmedSession({
-    session: { ...session, accountId: session.accountId, endpoint: session.endpoint, startedAt: session.startedAt },
-    expectedActiveAccountId: session.accountId, deadlineMs: Date.now() + 30_000, signal,
-  });
-  return true;
+  const releasing = finishing.get(provider) ?? new Set<string>();
+  const key = computeSessionKey(session);
+  if (releasing.has(key)) return false;
+  finishing.set(provider, releasing);
+  releasing.add(key);
+  try {
+    await provider.releaseConfirmedSession({
+      session: { ...session, accountId: session.accountId, endpoint: session.endpoint, startedAt: session.startedAt },
+      expectedActiveAccountId: session.accountId, deadlineMs: Date.now() + 30_000, signal,
+    });
+    return true;
+  } finally { releasing.delete(key); }
 }

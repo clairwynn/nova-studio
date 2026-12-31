@@ -64,16 +64,19 @@ def isolation(runtime=None):
                 if hasattr(os, "getuid") and (folder.stat().st_uid != os.getuid() or folder.stat().st_mode & 0o022):
                     raise ValueError("shared compiler cache is not trusted")
                 env[variable] = str(folder)
-        env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
-                   HF_HUB_DISABLE_IMPLICIT_TOKEN="1", TOKENIZERS_PARALLELISM="false", PYTHONDONTWRITEBYTECODE="1")
+        # Keep the Hub's public switches together, separate from credential-shaped values.
+        hub_flags = ("OFFLINE", "DISABLE_TELEMETRY", "DISABLE_IMPLICIT_TOKEN")
+        env.update({"HF_HUB_" + flag: "1" for flag in hub_flags})
+        env.update(TRANSFORMERS_OFFLINE="1", TOKENIZERS_PARALLELISM="false", PYTHONDONTWRITEBYTECODE="1")
         secret = [k for k in os.environ if re.search(r"(TOKEN|PASSWORD|API_KEY|SECRET|COOKIE|AUTHORIZATION)", k, re.I)]
         previous = {k: os.getenv(k) for k in (*env, *secret)}
         old_temp = tempfile.tempdir
         try:
             tempfile.tempdir = name
-            os.environ.update(env)
             for k in secret:
                 os.environ.pop(k, None)
+            # Some safe switches also contain TOKEN. Apply them after removing inherited secrets.
+            os.environ.update(env)
             yield Path(name)
         finally:
             tempfile.tempdir = old_temp
@@ -103,25 +106,34 @@ def training_inputs(job: Job, device, smoke=False, stop=None):
     if smoke:
         cfg["caching"] = {**cfg.get("caching", {}), "cacheDirOverride": "",
                           "cacheLatentsToDisk": False, "cacheTextEmbeddingsToDisk": False}
-    batches, validation = split_albums(cfg, job.pack_alignment)
+    media = job.modality != "image"
+    if media:
+        from .data.media import verified_samples, batch_stream
+        from .data.media_contract import check_weights
+        records = verified_samples(job, stop)
+        validation = None
+    else:
+        batches, validation = split_albums(cfg, job.pack_alignment)
+        prepare(cfg, batches)
     if not smoke and cfg.get("saving", {}).get("embedTagFrequency"):
         cfg["saving"]["metadata"] = {**cfg["saving"].get("metadata", {}),
-                                     "ss_tag_frequency": tag_frequency(batches.items)}
-    prepare(cfg, batches)
+                                     "ss_tag_frequency": tag_frequency(records if media else batches.items, for_export=True)}
+    source = resolve_source(job.family, job.assets, modality=job.modality, execution=job.execution)
+    if cfg["modelPackId"] not in BUILTIN_PACK_IDS or cfg["modelPackId"] != job.family:
+        authorize(source, job.decision)
+    if media:
+        check_weights(source)
     module = importlib.import_module(".model_packs.builtin." + cfg["modelPackId"] + ".adapter", __package__)
     if Path(module.__file__).resolve() != job.pack_dir / "adapter.py":
         raise ValueError("unexpected adapter path")
     pack = module.Pack()
-    if not isinstance(pack, BaseModelPack) or pack.pack_id != job.family:
+    if not isinstance(pack, BaseModelPack) or pack.pack_id != job.family or pack.modality != job.modality:
         raise ValueError("pack must implement the selected model family")
-    source = resolve_source(job.family, job.assets, modality=job.modality, execution=job.execution)
-    if cfg["modelPackId"] not in BUILTIN_PACK_IDS or cfg["modelPackId"] != job.family:
-        authorize(source, job.decision)
     components = pack.load_components(job.assets, cfg, decision=job.decision, device=device)
     if not components.binding or components.binding != job.decision["artifactSha256"] or source.fingerprint() != components.binding:
         raise ValueError("model content changed during load")
     pack.configure_cache(cfg, components, job.root)
-    if components.cache is not None:
+    if not media and components.cache is not None:
         from .data.features import FeatureReader
         batches.features = FeatureReader(batches.cfg, pack, components)
         if not smoke:
@@ -133,7 +145,11 @@ def training_inputs(job: Job, device, smoke=False, stop=None):
             isinstance(components.trainable.get_submodule(name), torch.nn.Conv2d) for name in names)):
         raise ValueError("LoCon requires positive convDim and an eligible Conv2d projection")
     targets = {name: "te1" if name.startswith("text_encoder.") else "main" for name in names}
+    if media:
+        batches = batch_stream(pack, cfg, records, components)
     identities = [components.binding, batches.fingerprint, job.pack_digest, job.decision["variant"]]
+    if media:
+        identities.append(job.media_digests)
     if validation is not None:
         identities.append(validation.fingerprint)
     key = digest(identities)
@@ -144,7 +160,7 @@ def training_inputs(job: Job, device, smoke=False, stop=None):
         image = pack.generate_sample(options["prompt"], components, options)
         image.save(path, format="PNG")
 
-    result = dict(model=components.trainable, target_modules=targets, batches=batches, sample=sample,
+    result = dict(model=components.trainable, target_modules=targets, batches=batches, sample=None if media else sample,
                   compute_loss=partial(pack.batch_loss, components=components), fingerprint=key)
     if validation is not None and not smoke:
         result["validate_model"] = validation_callback(pack, components, validation)

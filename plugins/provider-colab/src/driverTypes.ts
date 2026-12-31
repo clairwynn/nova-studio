@@ -13,6 +13,7 @@ import type {
   TransferOptions,
 } from '@stelaxis/plugin-sdk';
 import type { AccountCooldownEntry, AccountRoutingResult } from './accountRouter.js';
+import type { DeadlineClaim } from './sessionOwnership.js';
 import type { KeyringSlotStatus, PendingOAuthState, SavedAccountMeta } from './accountStore.js';
 import type { CliInstallState } from './driverCliInstall.js';
 import type {
@@ -75,11 +76,13 @@ export interface ColabDriver {
     accountId?: string,
     bySec?: number,
     mode?: 'additive' | 'sliding',
+    claim?: DeadlineClaim,
   ): Promise<{ ok: boolean; autoStopAtMs: number | null; message?: string }>;
   setAutoStop(
     nameOrEp: string,
     accountId: string | undefined,
     inSec: number,
+    claim?: DeadlineClaim,
   ): Promise<{ ok: boolean; autoStopAtMs: number; watchdogArmed: boolean }>;
   cancelAutoStop(nameOrEp: string, accountId?: string): Promise<{ ok: boolean }>;
   openPortForward(session: ComputeSession, remotePort: number, localPort: number, healthPath?: string): Promise<PortForwardInfo>;

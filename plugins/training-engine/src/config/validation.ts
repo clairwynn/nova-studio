@@ -115,6 +115,19 @@ function engineChecks(
 ): void {
   const { network, caching, datasets, optimizer, runtime, bucketing, saving, sampling, scheduler } = cfg;
   const { modelPack, installedPackIds } = context;
+  if (modelPack?.modality === 'video' || modelPack?.modality === 'edit') {
+    if (modelPack.isBuiltin !== false || modelPack.execution !== 'adapter' || modelPack.adapterFamily ||
+        builtInPacks.includes(modelPack.id) || builtInPacks.includes(modelPack.family) ||
+        !('datasetAdapter' in modelPack) || modelPack.datasetAdapter !== 'media-v1') {
+      block('modelPackId','MEDIA_ADAPTER','视频或配对训练需要单独声明 media-v1 的外装适配器，资料包仅供浏览');
+    } else if (modelPack.trust !== 'approved') block('modelPackId','PACK_TRUST','请先核对并批准外装模型包');
+    if (datasets.some(d => !d.id || d.localPath || d.captionExt !== 'txt'))
+      block('datasets','MEDIA_ALBUM','请使用已登记相册和相册的 txt 标注，不能直接上传目录');
+    if (cfg.validationDataset) block('validationDataset','MEDIA_VALIDATION','外装数据接口暂不支持单独验证集');
+    if (sampling.enabled) block('sampling.enabled','MEDIA_SAMPLING','外装数据接口暂不支持引擎的图像采样，请关闭采样');
+    if (runtime.distributedMode !== 'single') block('runtime.distributedMode','MEDIA_WORKER','外装数据接口仅支持单进程训练');
+    if (caching.cacheDirOverride) block('caching.cacheDirOverride','MEDIA_CACHE','外装数据接口请使用本任务内的缓存目录');
+  }
   nativeChecks(cfg, context, block, risk);
   if (cfg.extraArgs.length) block('extraArgs','SCRIPT_ONLY','额外命令行参数仅自定义脚本模式生效');
   if (cfg.validationDataset) {
@@ -233,5 +246,16 @@ export function validateTrainConfig(input: unknown, context: ValidationContext =
   });
   const estimate = estimateVram(cfg, context.modelPack, context);
   if (cfg.mode === 'engine') engineChecks(cfg, context, estimate, block, risk);
+  else if (['diffusers-entrypoint', 'kohya-entrypoint'].includes(cfg.scriptMode.templateId ?? '')) {
+    // Both preflight and job compilation use this check. Editing a template may remove either input.
+    const { launchCommand, env } = cfg.scriptMode;
+    const references = new Set(Array.from(launchCommand.matchAll(/(?<![\\$])\$(?:\{(TRAIN_ENTRYPOINT|BASE_MODEL)\}|(TRAIN_ENTRYPOINT|BASE_MODEL)\b)/gu),
+      match => match[1] ?? match[2]));
+    for (const key of ['TRAIN_ENTRYPOINT', 'BASE_MODEL']) {
+      if (references.has(key) && !env[key]?.trim()) {
+        block('scriptMode.env.' + key, 'SCRIPT_INPUT', '启动命令使用了 ' + key + '，请在脚本环境变量中填写');
+      }
+    }
+  }
   return { ok: !errors.length, config: errors.length ? undefined : cfg, errors, risks, estimate };
 }

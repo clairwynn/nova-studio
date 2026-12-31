@@ -75,7 +75,7 @@ export async function createStelaxisServer(opts: StelaxisServerOptions): Promise
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(userPluginsDir, { recursive: true });
 
-  const db = new StelaxisDatabase(dbPath, { legacyDbPath: opts.legacyDbPath });
+  const db = await StelaxisDatabase.open(dbPath, { legacyDbPath: opts.legacyDbPath });
   const history = new LegacyRunHistory(db);
   let historyStatus: LegacyImportResult = opts.deferReady
     ? { status: opts.legacyDbPath ? 'pending' : 'missing', runs: 0, events: 0 }
@@ -106,17 +106,6 @@ export async function createStelaxisServer(opts: StelaxisServerOptions): Promise
   });
   registerErrorResponses(app);
   await registerLoopbackAccess(app, () => ready);
-
-  // Accept raw octet-stream & zip MIME variants for plugin installs & archive streaming
-  app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer' }, (_req, body, done) => {
-    done(null, body);
-  });
-  app.addContentTypeParser('application/zip', { parseAs: 'buffer' }, (_req, body, done) => {
-    done(null, body);
-  });
-  app.addContentTypeParser('application/x-zip-compressed', { parseAs: 'buffer' }, (_req, body, done) => {
-    done(null, body);
-  });
 
   // --- Core Health ---
   app.get('/api/core/health', async () => {
@@ -219,9 +208,9 @@ export async function createStelaxisServer(opts: StelaxisServerOptions): Promise
   registerRunRoutes(app, runs, history, async () => { await importing; return historyStatus; });
 
   // --- External CLI / MCP Control Plane (two-stage gated + Bearer token) ---
-  const controlApi = registerControlApi({ app, db, registry, plugins, dataDir, launchId: instance.launchId });
+  const controlApi = registerControlApi({ app, db, registry, plugins, runs, dataDir, launchId: instance.launchId });
 
-  registerPluginRoutes(app, plugins);
+  registerPluginRoutes(app, plugins, dataDir);
 
   // --- Static Web Frontend (production) ---
   if (fs.existsSync(path.join(webDistDir, 'index.html'))) {

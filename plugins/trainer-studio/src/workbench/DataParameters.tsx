@@ -1,6 +1,7 @@
 import React from 'react';
 import { FieldGrid, Group, Pairs, quiet, type Field } from './Controls.js';
 import { KeyValueEditor } from './KeyValueEditor.js';
+import { cacheSummary } from './VramBudgetBar.js';
 import { get, numeric, rows, value, type Form } from './state.js';
 
 const backbones = {
@@ -24,11 +25,7 @@ export function DataParameters({form}:{form:Form}) {
   const datasets=rows(cfg.datasets);
   const dim=numeric(get(cfg,'network.linearDim')), alpha=numeric(get(cfg,'network.linearAlpha'));
   const ratio=get(cfg,'network.type')!=='full'&&dim&&alpha?'缩放比 α/r = '+(alpha/dim).toFixed(2):undefined;
-  const pack=form.catalog.packs.find(p=>p.id===cfg.modelPackId);
-  const teSaving=pack?.vram?.teOffloadSavingGb;
-  const cacheSub=teSaving&&teSaving>0
-    ?`预计算完成后卸载冻结的 VAE / TE，约省显存 ${teSaving.toFixed(1)} GB`
-    :'预计算完成后卸载冻结的 VAE / 文本编码器';
+  const cacheSub=cacheSummary(form);
   const cacheLatents=get(cfg,'caching.cacheLatents')===true;
   const cacheText=get(cfg,'caching.cacheTextEmbeddings')===true;
   return <>

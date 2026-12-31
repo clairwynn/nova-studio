@@ -25,6 +25,12 @@ it('persists a reviewed executable across instances and revokes it for existing 
     expect(next.list()[0]).not.toHaveProperty('config');
     expect(() => next?.check(script(11))).not.toThrow();
     expect(() => next?.check(script(11,'other.py'))).toThrow('尚未确认');
+    if (config.mode !== 'script') throw new Error('expected script config');
+    const declared = {...config,scriptMode:{...config.scriptMode,artifactExtensions:['.gguf','.lora']}};
+    expect(() => next?.check(declared)).toThrow('尚未确认');
+    for(const ext of ['.exe','.lnk','.ps1','.json','.png','../model']) {
+      expect(()=>parseTrainConfig({...config,scriptMode:{...config.scriptMode,artifactExtensions:[ext]}})).toThrow();
+    }
     expect(next.revoke(review.sha256)).toBe(true);
     expect(() => first.check(config)).toThrow('尚未确认');
     first.close();

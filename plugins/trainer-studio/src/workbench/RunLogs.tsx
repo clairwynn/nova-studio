@@ -8,7 +8,9 @@ import { border, quiet, red } from './Controls.js';
 import { saveText } from './Presets.js';
 
 const flatten=(s:string)=>s.replace(/[\r\n]+/g,' ');
-const stamp=(x:RunEventRecord)=>new Date(x.createdAt).toLocaleTimeString('zh-CN',{hour12:false});
+// Layout and filtering also format rows outside the rendered viewport.
+const logTime=new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+const stamp=(x:RunEventRecord)=>Number.isFinite(x.createdAt)&&Math.abs(x.createdAt)<=8.64e15?logTime.format(x.createdAt):'—';
 const format=(x:RunEventRecord)=>'['+stamp(x)+'] '+x.level.toUpperCase()+'  '+x.message;
 type Level=RunEventRecord['level'];
 const levels:Level[]=['info','metric','warn','error'];

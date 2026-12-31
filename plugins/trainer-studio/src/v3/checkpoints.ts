@@ -10,6 +10,13 @@ import { validateSafetensorsFile } from '../safetensorsCheck.js';
 
 const manifestName = 'state_manifest.json';
 
+/** Preserve Diffusers' normalized format tag on older exports. Never use a user-supplied basename as a target. */
+export function initialWeightName(source: string): string {
+  const name = path.basename(source).toLowerCase();
+  if (name === 'training.safetensors') throw new Error('训练状态不能作为初始化权重');
+  return name === 'pytorch_lora_weights.safetensors' ? 'pytorch_lora_weights.safetensors' : 'init.safetensors';
+}
+
 async function direct(p: string, directory = false) {
   const st = await fs.promises.lstat(p);
   if (!path.isAbsolute(p) || await fs.promises.realpath(p) !== path.resolve(p) || st.isSymbolicLink()

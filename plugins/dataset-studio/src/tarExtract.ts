@@ -4,6 +4,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import { validateArchiveEntryPath } from './pathSafety.js';
+import { archiveSize,archiveStream,readArchive,type ArchiveSource } from './archiveSource.js';
 
 const BLOCK = 512;
 const ZERO = Buffer.alloc(BLOCK);
@@ -77,16 +78,18 @@ function pax(data: Buffer) {
   return fields;
 }
 
-export async function extractTar(buffer: Buffer, dst: string, maxBytes: number, maxFiles: number) {
-  const source=Readable.from((function*(){
-    for(let i=0;i<buffer.length;i+=64*1024)yield buffer.subarray(i,i+64*1024);
-  })());
-  const compressed=buffer[0]===31&&buffer[1]===139;
+export async function extractTar(archive: ArchiveSource, dst: string, maxBytes: number, maxFiles: number,signal?:AbortSignal) {
+  const size=archiveSize(archive);
+  const magic=await readArchive(archive,0,Math.min(size,2),signal);
+  const source=archiveStream(archive,0,size,signal);
+  const compressed=magic[0]===31&&magic[1]===139;
   const input=compressed?source.pipe(createGunzip()):source;
+  if(compressed)source.once('error',error=>input.destroy(error));
   const reader=new TarReader(input);
   let entries=0,files=0,total=0,extended=new Map<string,string>(),longName:string|undefined;
   try {
     for(;;){
+      signal?.throwIfAborted();
       const header=await reader.buffer(BLOCK);
       if(header.equals(ZERO)){
         if(!(await reader.buffer(BLOCK)).equals(ZERO)||extended.size||longName)throw new Error('TAR 结束标记无效');
@@ -120,7 +123,7 @@ export async function extractTar(buffer: Buffer, dst: string, maxBytes: number, 
         }else{
           if(!target)throw new Error('TAR 文件路径为空');
           await fs.promises.mkdir(path.dirname(target),{recursive:true});
-          await pipeline(Readable.from(reader.take(size)),fs.createWriteStream(target,{flags:'wx',mode:0o600}));
+          await pipeline(Readable.from(reader.take(size)),fs.createWriteStream(target,{flags:'wx',mode:0o600}),{signal});
           total+=size;
           files++;
         }

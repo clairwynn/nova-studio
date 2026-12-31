@@ -13,12 +13,13 @@ import { getQuitSessionProtection, recheckQuitStopTargets } from './quitGuardSes
 import { renderQuitSessions } from './QuitSessionList.js';
 
 export interface QuitGuardModalProps {
+  withRunSnapshot?: boolean;
   onActiveChange?: (active: boolean) => void;
   subscribeToQuit?: typeof onDesktopQuitRequested;
 }
 
 export const QuitGuardModal: React.FC<QuitGuardModalProps> = ({
-  onActiveChange, subscribeToQuit = onDesktopQuitRequested } = {}) => {
+  onActiveChange, withRunSnapshot = false, subscribeToQuit = onDesktopQuitRequested } = {}) => {
   const [open, setOpen] = useState(false);
   const [billingSessions, setBillingSessions] = useState<ComputeSession[]>([]);
   const [providerErrors, setProviderErrors] = useState<{ providerId: string; error: string }[]>([]);
@@ -47,6 +48,7 @@ export const QuitGuardModal: React.FC<QuitGuardModalProps> = ({
   const [controller] = useState(() =>
     createQuitGuardController({
       fetchJson: apiFetch,
+      withRunSnapshot,
       confirmQuit: confirmDesktopQuit,
       onDesktopQuitRequested: (handler) =>
         subscribeToQuit(() => {
@@ -125,7 +127,8 @@ export const QuitGuardModal: React.FC<QuitGuardModalProps> = ({
   const handleStopAllAndQuit = async () => {
     if (stoppingRef.current || promptEpoch === null || !controller.isActionable(promptEpoch)) return;
     const current = controller.getLatestPromptState(promptEpoch);
-    if (!current?.billingSessions.length || current.sessionsIncomplete || current.billingSessions.some(getQuitSessionProtection)) return;
+    if (!current?.billingSessions.length || current.sessionsIncomplete || current.activeRunsCount === null ||
+      current.billingSessions.some(getQuitSessionProtection)) return;
     const requestId = getDesktopQuitRequest();
     stoppingRef.current = true;
     setStopping(true);
@@ -261,7 +264,7 @@ export const QuitGuardModal: React.FC<QuitGuardModalProps> = ({
             <>
               {hasQueryFailure ? <Button variant="secondary" disabled={actionDisabled} onClick={handleRetryCheck}>重试核查</Button> : null}
               <Button variant="secondary" disabled={actionDisabled} onClick={handleExplicitQuit}>保留会话并退出</Button>
-              {sessionsIncomplete || billingSessions.some(getQuitSessionProtection) ? null : (
+              {sessionsIncomplete || activeRunsCount === null || billingSessions.some(getQuitSessionProtection) ? null : (
                 <Button variant="danger" disabled={actionDisabled} onClick={handleStopAllAndQuit}>{stopping ? '正在全部释放...' : '全部停卡并退出'}</Button>
               )}
             </>

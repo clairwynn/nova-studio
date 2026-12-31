@@ -11,7 +11,7 @@ import {
 import { configTree, count, positive } from './config/fields.js';
 import { createTrainingEngine, engineStatus } from './engine.js';
 import { ExecutionApprovals, executionReview, approvalDigest } from './hooks/executionApprovals.js';
-import { localHookSyntaxPort, testHook } from './hooks/hookTest.js';
+import { localHookPort, testHook } from './hooks/hookTest.js';
 import { localPython } from './runtime/localPython.js';
 import { createCloudReviewPorts } from './cloudProof/storagePort.js';
 import { confirmation as cloudConfirmSchema, proofLookup as cloudProofLookup } from './cloudProof/schema.js';
@@ -111,7 +111,7 @@ export function activate(ctx: PluginContext): void {
   route('POST', '/hooks/test', async req => {
     const python = await localPython();
     if (!python) throw new RequestError('PYTHON_NOT_FOUND','找不到可用于本机语法检查的 Python 解释器',503);
-    return testHook(req.body,approvals,localHookSyntaxPort(python),req.signal);
+    return testHook(req.body,approvals,localHookPort(python),req.signal);
   });
   route('POST', '/models/inspect', (req) => reviews.inspect(modelInspectInput.parse(req.body), req.signal));
   route('POST', '/models/confirm', (req) => reviews.confirm(modelConfirmInput.parse(req.body), req.signal));

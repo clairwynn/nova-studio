@@ -346,7 +346,7 @@ describe('provider-colab native standalone engine invariants', () => {
     expect(isCliVersionSupported(null)).toBe(false);
 
     const snippet = buildColabCmdSnippet('stelaxis-l4-1', 'a1234567890', '/usr/local/bin/colab', 'http://127.0.0.1:7890');
-    expect(snippet).toContain('stelaxis/accounts/a1234567890/sessions.json');
+    expect(snippet).toContain('stelaxis-candidate31/accounts/a1234567890/sessions.json');
     expect(snippet).toContain('HTTP_PROXY="$STELAXIS_PROXY"');
     expect(snippet).toContain('all_proxy="$STELAXIS_PROXY"');
     expect(snippet).not.toContain('colab-playground');
@@ -1393,11 +1393,16 @@ describe('P04 provisioner, ledger anti-overwrite, cancel & auto-switch', () => {
 
   it('keeps Keyring namespace, Base64/stdin WSL transport, COLAB_CLI_ASSIGN_RETRIES=0, and dual-layer guards intact', () => {
     const stateExpr = buildAccountStatePathExpr('acct-alpha');
-    expect(stateExpr).toMatch(/stelaxis\/accounts\/acct-alpha\/sessions\.json/);
+    expect(stateExpr).toBe('"${XDG_DATA_HOME:-$HOME/.local/share}/stelaxis-candidate31/accounts/acct-alpha/sessions.json"');
+    expect(stateExpr).not.toContain('/stelaxis/accounts/');
     expect(stateExpr).not.toContain('colab-playground');
 
     const scriptsDir = path.resolve(__dirname, '../scripts');
     const srcDir = path.resolve(__dirname, '../src');
+    expect(fs.readFileSync(path.join(scriptsDir, 'stelaxis_account_vault.py'), 'utf8'))
+      .toContain('VAULT_SERVICE = "stelaxis-candidate31"');
+    expect(fs.readFileSync(path.join(scriptsDir, 'stelaxis_account_ops.py'), 'utf8'))
+      .toContain('os.path.join(xdg_data, VAULT_SERVICE, "accounts")');
     expect(fs.readFileSync(path.join(scriptsDir, 'stelaxis_account_helper.py'), 'utf8')).toContain('stelaxis');
     expect(fs.readFileSync(path.join(scriptsDir, 'stelaxis_proxy_guard.py'), 'utf8')).toContain('Client.assign');
     const watchdogPy = fs.readFileSync(path.join(scriptsDir, 'stelaxis_watchdog.py'), 'utf8');
@@ -2421,7 +2426,7 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
     expect(hConc.ledger.getManaged('other-device-g4', ACCT_ALPHA.id)).toBeNull();
   }, 20_000);
 
-  it('protects G4 against automatic ComputeProvider.release() for P13 interop while allowing non-G4 release and explicit manual POST /stop', async () => {
+  it('protects G4 on both release and manual POST /stop, while ordinary L4 release still works', async () => {
     const dir = makeTempDir('p04-23-release-guard-');
     const seedLedger = new ColabLedgerStore(dir);
     seedLedger.upsertManaged(makeManaged({ name: 'g4-train', accountId: ACCT_ALPHA.id, endpoint: 'ep-g4-train', hardware: 'G4', gpuName: 'RTX PRO 6000' }));
@@ -2442,6 +2447,13 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
     });
 
     const startSpy = vi.spyOn(UsageTracker.prototype, 'start').mockImplementation(() => {});
+    // Activating with a pending record reconciles immediately. Never start the host CLI in this fixture.
+    const helper = vi.spyOn(AccountStore.prototype, 'callHelper').mockResolvedValue({
+      ok: false, error: { kind: 'not_installed', detail: 'offline test' },
+    });
+    const overview = vi.spyOn(WslColabDriver.prototype, 'getOverview');
+    const unlock = vi.fn();
+    const lock = vi.fn(() => ({ dispose: unlock }));
     const stopCalls: { target: Pick<ComputeSession, 'name' | 'endpoint' | 'accountId'>; reason?: string }[] = [];
     const stopSpy = vi.spyOn(WslColabDriver.prototype, 'stopSession').mockImplementation(async (target, reason) => {
       stopCalls.push({ target, reason });
@@ -2457,6 +2469,7 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
       rootDir: 'C:\\fake-plugin',
       dataDir: dir,
       settings: { get: <T>(_key: string, fallback: T): T => fallback },
+      runs: { getSessionReleaseHold: () => undefined, getSessionLockOwner: () => null, acquireSessionLock: lock },
       subscriptions,
       events: {
         emit: (ev: unknown) => { emitted.push(ev); },
@@ -2553,30 +2566,44 @@ describe('P04 0023 regressions: unknown/probe suspension & persistence, control/
       expect(stopCalls).toHaveLength(1);
       expect(stopCalls[0]?.target.endpoint).toBe('ep-l4-train');
 
-      // 4) Explicit manual user stop route POST /stop on G4 MUST still work
+      // 4) Require a fresh overview and exercise the real host-lock path for both targets.
+      overview.mockResolvedValue({
+        providerId: 'stelaxis.provider-colab', activeAccountId: ACCT_ALPHA.id, connected: true, canMutate: true,
+        accounts: [], forwards: [], sessionsFresh: true, sessions: [g4Session, l4Session],
+      });
       const stopRoute = routes.get('POST /stop');
       expect(stopRoute).toBeDefined();
-      const manualRes = await stopRoute!.handler({
+      const requestStop = (session: ComputeSession) => stopRoute!.handler({
         method: 'POST',
         path: '/stop',
         params: {},
         query: {},
         headers: {},
-        body: { sessionName: 'g4-train', endpoint: 'ep-g4-train', accountId: ACCT_ALPHA.id },
+        body: { sessionName: session.name, endpoint: session.endpoint, accountId: ACCT_ALPHA.id },
         signal: new AbortController().signal,
       });
+      expect((await requestStop(g4Session)).status).toBe(409);
+      expect(stopCalls).toHaveLength(1);
+      expect(lock).not.toHaveBeenCalled();
+      const manualRes = await requestStop(l4Session);
       expect(manualRes.status ?? 200).toBe(200);
       expect(manualRes.body).toEqual({ ok: true });
       expect(stopCalls).toHaveLength(2);
       expect(stopCalls[1]).toMatchObject({
-        target: { name: 'g4-train', endpoint: 'ep-g4-train', accountId: ACCT_ALPHA.id },
+        target: { name: 'l4-train', endpoint: 'ep-l4-train', accountId: ACCT_ALPHA.id },
         reason: 'user',
       });
+      expect(lock).toHaveBeenCalledTimes(1);
+      expect(unlock).toHaveBeenCalledTimes(1);
+      expect(overview).toHaveBeenCalledTimes(2);
+      expect(helper).toHaveBeenCalledWith('assignments', [ACCT_ALPHA.id], undefined, 25_000);
     } finally {
       for (const sub of subscriptions) {
         await Promise.resolve(sub.dispose());
       }
       stopSpy.mockRestore();
+      overview.mockRestore();
+      helper.mockRestore();
       startSpy.mockRestore();
     }
   });

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { expect,it } from 'vitest';
+import { computeSessionKey } from '@stelaxis/plugin-sdk';
 import type { HostWorld } from './v3-trainer-lifecycle.test.js';
 
 const plugin='stelaxis.training-engine';
@@ -14,6 +15,72 @@ async function read(h:HostWorld):Promise<Snapshot> {
   return r.json() as Snapshot;
 }
 export function registerWorkbenchTests(boot:(actual:boolean)=>Promise<HostWorld>){
+  it('reconfirms changed risks only for the same paused session and checkpoint',async()=>{
+    const h=await boot(false);
+    const engine=h.current().registry.getTrainingEngine(plugin)!;
+    const original=engine.prepareTraining!.bind(engine);
+    engine.prepareTraining=(config,options)=>{
+      const plan=original(config,options);
+      plan.estimate.estimatedGb=20;
+      return plan;
+    };
+    const base=h.payload('A100');
+    const config={...base.extraConfig.stelaxisV3,runtime:{mixedPrecision:'fp16'}};
+    const input={...base,prepareEnv:true,fallbackTiers:['T4'],extraConfig:{...base.extraConfig,stelaxisV3:config}};
+    const report=await h.post('/v3/preflight',input);
+    expect(report.status).toBe(200);
+    expect(report.body.risks).toContainEqual(expect.objectContaining({code:'VRAM',fact:expect.stringContaining('备选 T4')}));
+    expect(report.body.risks).toContainEqual(expect.objectContaining({code:'INSTALL_WHEELS'}));
+    const r=await h.start({...input,acceptedRiskId:report.body.riskId});
+    const key=computeSessionKey(r.session!);
+    expect((await h.workload().pauseTraining!(r.id)).accepted).toBe(true);
+    h.mock.end('paused',3);
+    await h.wait(r.id,'paused');
+    const url='/v3/runs/'+r.id+'/resume';
+    const check=await h.post(url,{});
+    expect(check.status).toBe(200);
+    expect(check.body).toMatchObject({accepted:false,liveReview:{step:3,hardware:'A100'}});
+    const review=check.body.liveReview as {confirmation:string;facts:string[]};
+    expect(review.confirmation).toMatch(/^[a-f0-9]{64}$/);
+    expect(review.facts.join(' ')).toContain('缺少依赖');
+    expect(review.facts.join(' ')).not.toContain('备选 T4');
+    const ack={confirmLiveRisk:review.confirmation};
+    expect((await h.post(url,{...ack,target:{providerId:base.providerId,hardware:'A100'}})).status).toBe(400);
+    expect((await h.post(url,{confirmLiveRisk:'f'.repeat(64)})).status).toBe(409);
+    const live=h.mock.state.session!;
+    h.mock.state.session=null;
+    expect((await h.post(url,ack)).status).toBe(409);
+    h.mock.state.session=live;
+    h.mock.state.locked=true;
+    expect((await h.post(url,ack)).status).toBe(409);
+    h.mock.state.locked=false;
+    const overview=h.mock.provider.getOverview.bind(h.mock.provider);
+    let reads=0;
+    h.mock.provider.getOverview=async options=>{
+      const snapshot=await overview(options);
+      if(++reads===1)return snapshot;
+      return {...snapshot,sessions:snapshot.sessions.map(s=>({...s,endpoint:'replacement',startedAt:'new-start'}))};
+    };
+    try{
+      const swapped=await h.post(url,ack);
+      expect(reads).toBeGreaterThanOrEqual(2);
+      expect(swapped.status).toBe(409);
+      expect(swapped.body.error).toContain('原会话身份或占用已变化');
+    }finally{h.mock.provider.getOverview=overview;}
+    expect(h.read(r.id).status).toBe('paused');
+    expect(h.current().runs.getSessionLockOwner(key)?.ownerRunId).toBe(r.id);
+    expect(h.mock.state).toMatchObject({acquired:1,launches:1,releases:0,wrongRelease:0});
+    expect((await h.post(url,ack)).body).toMatchObject({accepted:true});
+    await h.wait(r.id,'running');
+    expect((await h.post(url,ack)).status).toBe(409);
+    expect(h.mock.state).toMatchObject({acquired:1,launches:2,releases:0,wrongRelease:0});
+    expect(h.current().runs.listRuns({kind:'train'})).toHaveLength(1);
+    h.mock.end('completed');
+    await h.wait(r.id,'completed');
+    expect(h.current().runs.getSessionLockOwner(key)).toBeNull();
+    expect(h.mock.state.releases).toBe(0);
+  },30000);
+
   it('keeps both drafts and presets encrypted through SQLite reopen and refuses older writes',async()=>{
     const h=await boot(true);
     const initial=await read(h);

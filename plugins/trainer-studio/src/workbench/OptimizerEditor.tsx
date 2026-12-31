@@ -55,8 +55,9 @@ export function OptimizerEditor({form,registry,full=false}:{form:Form;registry:O
       ?`算法默认主学习率标定为 ${item.defaultLr}`:'';
   const cpuBnb=form.sheet.settings.hardware==='CPU'&&item?.dependency==='bitsandbytes';
   return <>
+    <div className={full?'min-w-0':'sx-optimizer'}>
     <Area title="优化器">
-      <Select aria-label="优化器" value={customMode?'__custom':current} disabled={form.disabled}
+      <Select aria-label="优化器" title={item?.label??current} value={customMode?'__custom':current} disabled={form.disabled}
         onChange={e=>{
           if(e.target.value==='__custom'){chooseCustom(true);return;}
           chooseCustom(false);changeOptimizer(e.target.value,true);
@@ -65,19 +66,15 @@ export function OptimizerEditor({form,registry,full=false}:{form:Form;registry:O
         {groupNames.map(group=><optgroup label={group} key={group}>
           {registry.filter(row=>row.group===group).map(row=>
             <option key={row.id} value={row.id} disabled={row.available===false}>
-              {row.label??row.id}{row.dependency?(row.available===false?' · 缺少 '+row.dependency:' · '+row.dependency):''}
+              {row.label??row.id}{row.dependency&&row.available===false?' · 缺少 '+row.dependency:''}
             </option>)}
         </optgroup>)}
         <option value="__custom">自定义类</option>
       </Select>
       {customMode&&<Input aria-label="优化器模块类名" placeholder="module.ClassName" disabled={form.disabled}
         value={item?'':current} onChange={e=>changeOptimizer(e.target.value,!!item)}/>}
-      {item?.dependency&&<p className="text-xs" style={item.available===false?red:quiet}>
-        {item.available===false?`当前环境缺少依赖包 ${item.dependency}，该优化器不可用`:`运行依赖 ${item.dependency}`}
-      </p>}
-      {cpuBnb&&<p className="text-xs" role="alert" style={red}>当前算力档位为 CPU，bitsandbytes 8 位优化器需要 CUDA</p>}
-      {lrHint&&<p className="text-xs" style={quiet}>{lrHint}</p>}
     </Area>
+    </div>
     <FieldGrid form={form} base="optimizer" fields={[
       ['lr','主学习率','num',`每次参数更新的步长（默认标定 ${defaultLrText}）`,{min:Number.MIN_VALUE,placeholder:defaultLrText}],
       ['weightDecay','权重衰减'],
@@ -88,6 +85,13 @@ export function OptimizerEditor({form,registry,full=false}:{form:Form;registry:O
       ] satisfies Field[]:[]),
     ]}/>
     {!!primary.length&&<FieldGrid form={form} fields={primary}/>}
+    {(item?.dependency||lrHint)&&<div className="sx-optimizer-note col-span-full flex flex-wrap gap-2 text-xs" style={quiet}>
+      {item?.dependency&&item.available===false?<p role="alert" style={red}>当前环境缺少依赖包 {item.dependency}，该优化器不可用</p>
+        :cpuBnb?<p role="alert" style={red}>当前算力档位为 CPU，bitsandbytes 8 位优化器需要 CUDA</p>
+        :item?.dependency==='bitsandbytes'?<p>所选会话需预装与 CUDA 匹配的 bitsandbytes，补齐运行依赖时不会安装此包。</p>
+        :item?.dependency?<p>运行依赖 {item.dependency}</p>:null}
+      {lrHint&&<p>{lrHint}</p>}
+    </div>}
     <details key={current}><summary className="cursor-pointer text-xs" style={quiet}>
       {advanced.length?'更多专属参数（'+advanced.length+'）与附加参数 JSON':'附加参数 JSON'}</summary>
       {!!advanced.length&&<div className="pt-3"><FieldGrid form={form} fields={advanced}/></div>}

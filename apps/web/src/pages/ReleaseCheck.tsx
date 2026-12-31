@@ -128,7 +128,7 @@ export function ReleaseCheck() {
     <div className="flex items-center gap-2 flex-wrap">
       <Button size="sm" disabled={busy} onClick={()=>void check()}>检查更新</Button>
       <span role="status" style={{color:mismatch?'var(--stelaxis-red)':'var(--stelaxis-text-secondary)'}}>
-        {message||'手动读取 GitHub 发布页，安装包在本机核对。'}
+        {message||'手动查询 GitHub 正式版。候选版独立安装，安装包仅在本机核对。'}
       </span>
     </div>
     {release&&<>

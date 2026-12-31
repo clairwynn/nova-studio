@@ -7,12 +7,12 @@ const release={draft:false,prerelease:false,tag_name:'v3.10.0',assets:[installer
 
 it('gets only stable release metadata without credentials and binds the exact installer',async()=>{
   const mock:typeof fetch = async (url,init)=>{
-    expect(url).toBe('https://api.github.com/repos/clairwynn/nova-studio/releases/latest');
+    expect(url).toBe('https://api.github.com/repos/clairwynn/stelaxis/releases/latest');
     expect(init).toMatchObject({method:'GET',redirect:'error',credentials:'omit'});
     return Response.json(release);
   };
   expect(await fetchPublicRelease('3.9.0',mock)).toMatchObject({newer:true,version:'3.10.0',
-    url:'https://github.com/clairwynn/nova-studio/releases/tag/v3.10.0',installer:{size:81,sha256:sha}});
+    url:'https://github.com/clairwynn/stelaxis/releases/tag/v3.10.0',installer:{size:81,sha256:sha}});
   expect(await fetchPublicRelease('3.10.0',mock)).toMatchObject({newer:false});
   expect(await fetchPublicRelease('3.11.0',async()=>new Response(null,{status:404}))).toBeNull();
 });

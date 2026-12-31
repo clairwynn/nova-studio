@@ -5,6 +5,7 @@ import {spawnSync} from 'node:child_process';
 import {describe,expect,it} from 'vitest';
 import type {PluginContext,PluginRouteDefinition} from '@stelaxis/plugin-sdk';
 import {registerCatalogRoutes} from '../src/catalogRoutes.js';
+import {readHeader} from '../src/modelHeaderProbe.js';
 import {buildStorageFavorite} from '../src/favoriteIdentity.js';
 import {validateDraft,EMPTY_FORM} from '../src/sourceDraft.js';
 import {validateHttpUrl} from '../src/urlGuard.js';
@@ -27,6 +28,25 @@ function fixture(fetcher:FetchLike){
 }
 
 describe('三源合成目录',()=>{
+  it('拒绝维度与字节数矛盾的张量及两次 Range 之间丢失的版本凭据',async()=>{
+    const header=Buffer.from(JSON.stringify({w:{dtype:'F32',shape:[1],data_offsets:[0,4]}}));
+    expect(()=>readHeader(Buffer.from(JSON.stringify({w:{dtype:'F32',shape:[2],data_offsets:[0,4]}})),4)).toThrow(/字节数/);
+    const size=header.length+12, filename='base.safetensors';
+    const prefix=Buffer.alloc(8);prefix.writeBigUInt64LE(BigInt(header.length));
+    const call=fixture(async(input,init)=>{
+      const url=new URL(input);
+      if(url.pathname.endsWith('/refs'))return json({branches:[{name:'main',targetCommit:commit}]});
+      if(url.pathname.includes('/tree/'))return json([{type:'file',path:filename,size}]);
+      if(url.pathname.includes('/resolve/')){
+        const first=new Headers(init?.headers).get('Range')==='bytes=0-7';
+        return first?new Response(prefix,{status:206,headers:{etag:'"v1"','content-range':'bytes 0-7/'+size}}):
+          new Response(header,{status:206,headers:{'content-range':'bytes 8-'+(7+header.length)+'/'+size}});
+      }
+      return json({sha:commit});
+    });
+    expect((await call('inspect',{source:'hf',repo:'Example/Unit',filename})).status).toBe(409);
+  });
+
   it('解析 HF 分页树和分支，并且只读取给定 safetensors 字节范围',async()=>{
     const header=Buffer.from(JSON.stringify({
       'layers.1.q':{dtype:'BF16',shape:[2],data_offsets:[0,4]},

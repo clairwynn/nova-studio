@@ -1,6 +1,6 @@
 import type { RunRecord, TrainingHandoff } from '@stelaxis/plugin-sdk';
 import { restoreSheet } from './restore.js';
-import { albumProblem } from './DatasetStep.js';
+import { albumOptions, albumProblem } from './DatasetStep.js';
 import { useEffect, useRef } from 'react';
 import { datasetId, engineId, failure, locked, post, rows, studio, value, type Form, type Mode, type Settings, type Sheet } from './state.js';
 
@@ -40,11 +40,7 @@ export function useEntry(entry:Entry){
         const provider=value(p.providerId)||params.get('providerId')||datasetId;
         const record=catalog.albums.find(x=>x.id===id&&x.provider===provider);
         if(!record)throw new Error('该相册已不可用');
-        const pack=catalog.packs.find(item=>item.id===form.sheet.config.modelPackId);
-        if(form.mode==='engine'&&(pack?.modality==='video'||pack?.modality==='edit')){
-          throw new Error('当前训练传输尚未支持'+(pack.modality==='video'?'视频':'配对')+'模型包的数据');
-        }
-        const issue=albumProblem(record,{mode:form.mode,modality:pack?.modality});
+        const issue=albumProblem(record,albumOptions(form));
         if(issue)throw new Error(issue);
         check(form.sheet);
         const selected=rows(form.sheet.config.datasets);

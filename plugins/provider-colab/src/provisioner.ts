@@ -1,5 +1,6 @@
 import { applyAllocationCooldown, clearSuccessfulCooldown, cooldownBlockMessage, emitProvisionProgress, notifyProvisionObserver, rejectionSwitchReason, updateProvisionTarget } from './provisionProgress.js';
 import { allowedFallbacks, capacityRetryMs } from './allocationPolicy.js';
+import { CapacityWindow } from './capacityWindow.js';
 import crypto from 'node:crypto';
 import type { ComputeSession, ProvisionEvent } from '@stelaxis/plugin-sdk';
 import type { SavedAccountMeta } from './accountStore.js';
@@ -150,7 +151,7 @@ export class ColabProvisioner {
     if (!Number.isFinite(estimatedCu) || estimatedCu < 0 || (maxSpendCu !== null && estimatedCu > maxSpendCu)) {
       throw new Error('预计用量超出本次预算');
     }
-    const effectiveMinBalanceCu = resolveEffectiveMinBalanceCu(req.minBalanceCu, defaults.minBalanceCu) + estimatedCu;
+    const effectiveMinBalanceCu = resolveEffectiveMinBalanceCu(req.minBalanceCu, defaults.minBalanceCu);
     const fallbacks = allowedFallbacks(req, req.minVramMib ?? defaults.minVramMib);
     const maxConsecutive503 = Math.max(1, this.deps.maxConsecutive503 ?? 1);
     const attempted = new Set<string>();
@@ -172,20 +173,20 @@ export class ColabProvisioner {
       if (!req.autoSwitchAccount) assertNoDup(activeId);
       const canRotate = Boolean(req.autoSwitchAccount && !isG4Tier(req.hardware));
       const cooldown = this.deps.cooldowns?.getCooldown(activeId, Date.now(), req.hardware);
-      const hardCooldown = Boolean(cooldown && cooldown.kind !== '503_exhausted');
-      if (hardCooldown && !canRotate) throw new Error(cooldownBlockMessage(cooldown!.kind));
+      if (cooldown && !canRotate) throw new Error(cooldownBlockMessage(cooldown.kind));
       const usage = await readAccountUsageWithOptionalRefresh(activeId, this.deps.getAccountUsage, this.deps.refreshUsage, taskAbort.signal);
       if (taskAbort.signal.aborted) throw new Error('开卡已取消');
       const check = evaluateAccountPreAlloc({
-        accountId: activeId, usage, effectiveMinBalanceCu, maxConcurrentSessions: defaults.maxConcurrentSessions,
+        accountId: activeId, usage, effectiveMinBalanceCu, estimatedCu, maxConcurrentSessions: defaults.maxConcurrentSessions,
         activeSessionsCount: countAccountActiveSessions(activeId, this.deps.ledger.listManaged(), this.deps.getRemoteAssignments?.(activeId) ?? [], Array.from(this.activeTasks.values())),
         cooldownActive: Boolean(canRotate && cooldown),
       });
       if (!check.ok) {
         if (!canRotate || !check.switchable) throw new Error(check.error || '当前账号暂不满足开卡条件');
         attempted.add(activeId);
-        const sw = await switchForReason(hardCooldown ? cooldownBlockMessage(cooldown!.kind) : (check.error || '当前账号不可用'), (ev) => notifyProvisionObserver(onEvent, ev));
-        if (!sw) throw new Error(hardCooldown ? cooldownBlockMessage(cooldown!.kind) : (check.error || '暂无可用健康账号'));
+        const reason = cooldown ? cooldownBlockMessage(cooldown.kind) : check.error || '暂无可用健康账号';
+        const sw = await switchForReason(reason, (ev) => notifyProvisionObserver(onEvent, ev));
+        if (!sw) throw new Error(reason);
         activeId = sw.id; activeAcc = sw;
       }
       if (taskAbort.signal.aborted) throw new Error('开卡已取消');
@@ -217,7 +218,7 @@ export class ColabProvisioner {
       const patchRes = await this.ensurePatched();
       if (taskAbort.signal.aborted) throw new Error('开卡已取消');
       emit({ stage: patchRes.ok ? 'info' : 'warning', message: patchRes.summary });
-      const deadline = Date.now() + maxWaitMs;
+      const deadline = Date.now() + maxWaitMs, capacity = new CapacityWindow(this.deps.cooldowns);
       let attempt = 1, consecutive503 = 0;
       while (attempt <= maxAttempts && (attempt === 1 || Date.now() < deadline)) {
         if (taskAbort.signal.aborted) throw new Error('开卡已取消');
@@ -225,9 +226,9 @@ export class ColabProvisioner {
         updateProvisionTarget(task, sessionName, activeAcc, req.hardware);
         emit({ stage: 'allocating', attempt, maxAttempts, message: `第 ${attempt}/${maxAttempts} 次申请 ${req.hardware}${req.highMem ? ' (High-RAM)' : ''} 云卡（${sessionName}）...` });
 
-        const allocRes = await this.runInAllocationGate(activeId, () => runAllocationAttempt(this.deps, {
-          activeId, req, sessionName, effectiveMinBalanceCu, signal: taskAbort.signal, emit, attempt, maxAttempts, recordPending,
-        }));
+        const allocRes = await this.runInAllocationGate(activeId, () => capacity.attempt(activeId, req.hardware,
+          checkCapacity => runAllocationAttempt(this.deps, { activeId, req, sessionName, effectiveMinBalanceCu, checkCapacity,
+            signal: taskAbort.signal, emit, attempt, maxAttempts, recordPending })));
         if (!allocRes.ok) {
           if (allocRes.suspendedPending) throw new Error(allocRes.error);
           if (taskAbort.signal.aborted) throw new Error('开卡已取消');
@@ -244,22 +245,16 @@ export class ColabProvisioner {
           if (allocRes.fatalNoRetry) throw new Error(allocRes.error);
           if (allocRes.is503) {
             consecutive503 += 1;
-            const mark503 = () => {
-              const cd = this.deps.cooldowns?.markCooldown(activeId, '503_exhausted', Date.now(), '503 暂无空闲算力', req.hardware);
-              if (cd) task.cooldownUntilMs = cd.untilMs;
-              return cd?.untilMs;
-            };
-            if (attempt >= maxAttempts || Date.now() >= deadline) { mark503(); throw new Error(allocRes.error); }
-            let cooldownUntilMs: number | undefined;
+            const cooldownUntilMs = task.cooldownUntilMs = capacity.untilMs;
+            if (attempt >= maxAttempts || Date.now() >= deadline) throw new Error(allocRes.error);
             if (req.autoSwitchAccount && !isG4Tier(req.hardware) && (consecutive503 >= maxConsecutive503 || fallbacks.length > 0)) {
               attempted.add(activeId);
-              cooldownUntilMs = mark503();
               if (this.deps.accounts.listSaved().length > 1) {
                 const sw = await switchForReason('当前档位暂无可用算力', emit, taskId);
                 if (sw) { assertNoDup(sw.id, taskId); activeId = sw.id; activeAcc = sw; attempt += 1; consecutive503 = 0; continue; }
               }
             }
-            const fallback = fallbacks.shift();
+            const fallback = capacity.nextFallback(activeId, fallbacks);
             if (fallback) { task.fallbackFrom ??= req.hardware; req = { ...req, hardware: fallback }; attempted.clear(); consecutive503 = 0; }
             const nextDelay = capacityRetryMs(retryDelaySec, fallback ? 1 : consecutive503);
             const nextRetryAtMs = Date.now() + nextDelay;

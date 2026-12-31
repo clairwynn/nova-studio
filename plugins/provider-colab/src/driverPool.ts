@@ -33,6 +33,7 @@ export interface PoolSummary {
 
 export interface SelectBestAccountForTierOptions {
   minBalanceCu?: number;
+  estimatedCu?: number;
   preferredAccountId?: string;
   excludeAccountIds?: readonly string[];
   stickyPreferred?: boolean;
@@ -114,6 +115,7 @@ export function selectAccountForTierFromPool(opts: {
       };
     }),
     minBalanceCu,
+    estimatedCu: opts.options?.estimatedCu,
     maxConcurrentPerAccount: opts.defaults.maxConcurrentSessions,
     preferredAccountId: opts.options?.preferredAccountId ?? opts.activeAccountId ?? undefined,
     excludeAccountIds: opts.options?.excludeAccountIds,

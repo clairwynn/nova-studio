@@ -1,7 +1,10 @@
-import { Transform } from 'node:stream';
-import type { FastifyInstance } from 'fastify';
+import { Readable } from 'node:stream';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { PluginUpload } from '@stelaxis/plugin-sdk';
+import { acceptBinaryUploads, archiveLimit, ordinaryLimit, requestLifetime, UploadError, withBinaryUpload } from './binaryUpload.js';
 import { LegacyRunReadOnlyError, type PluginManager } from '@stelaxis/core';
 import { writesLegacyRun, rejectLegacyWrite } from './runRoutes.js';
+import { handlerFailure } from './serviceLog.js';
 
 export function readActivationVersion(value: unknown): number | undefined {
   if (typeof value !== 'string' || !/^\d{1,16}$/.test(value)) return undefined;
@@ -9,35 +12,31 @@ export function readActivationVersion(value: unknown): number | undefined {
   return Number.isSafeInteger(version) ? version : undefined;
 }
 
-export function registerPluginRoutes(app: FastifyInstance, plugins: PluginManager) {
-  // --- Dynamic Plugin Route Dispatcher ---
-  app.all('/api/plugins/:pluginId/*', {
-    bodyLimit: 512 * 1024 * 1024,
-    preParsing: (request, _reply, payload, done) => {
-      const content = request.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase();
-      if (content === 'application/octet-stream' || content === 'application/zip' || content === 'application/x-zip-compressed') {
-        done(null, payload);
-        return;
-      }
-      let size = 0;
-      const bounded = Object.assign(new Transform({
-        transform(chunk: Buffer, _encoding, callback) {
-          size += chunk.length;
-          bounded.receivedEncodedLength = size;
-          if (size > 4 * 1024 * 1024) {
-            callback(Object.assign(new Error('插件请求体超过 4 MiB'), { statusCode: 413, code: 'FST_ERR_CTP_BODY_TOO_LARGE' }));
-          } else callback(null, chunk);
-        },
-      }), { receivedEncodedLength: 0 });
-      payload.on('error', error => bounded.destroy(error));
-      bounded.once('close', () => payload.unpipe(bounded));
-      done(null, payload.pipe(bounded));
-    },
-  }, async (req, reply) => {
+// Keep request streams out of JSON validation, including legacy history checks.
+// Unmodified plugins still see the same Buffer via both body and rawRequest.body.
+function takeBinaryBody(req: FastifyRequest) {
+  if (!(req.body instanceof Readable)) return;
+  const stream = req.body;
+  req.body = undefined;
+  return { stream, setLegacyBody(value: Buffer) { req.body = value; } };
+}
+
+export function registerPluginRoutes(app: FastifyInstance, plugins: PluginManager, dataDir: string) {
+  void app.register(async scope => {
+    acceptBinaryUploads(scope);
+    registerDispatcher(scope, plugins, dataDir);
+  });
+}
+
+function registerDispatcher(app: FastifyInstance, plugins: PluginManager, dataDir: string) {
+  app.all('/api/plugins/:pluginId/*', { bodyLimit: ordinaryLimit }, async (req, reply) => {
     const params = req.params as { pluginId: string; '*': string };
     const retiredResponse = { ok: false, code: 'PLUGIN_LIFECYCLE_CHANGED', message: '插件状态已变更，请重试', error: '插件状态已变更，请重试' };
     const retired = () => reply.code(409).send(retiredResponse);
-    const subPath = `/${params['*'] || ''}`;
+    // Fastify has decoded the wildcard already. The catalog's route matcher
+    // decodes named segments, so pass literal percent signs through intact.
+    const path = `/${params['*'] || ''}`;
+    const subPath = path.replaceAll('%', '%25');
     const version = readActivationVersion(req.headers['x-stelaxis-plugin-activation']);
     if (plugins.isRetiredRoute(params.pluginId, version, req.method, subPath)) return retired();
     const matched = plugins.matchRoute(params.pluginId, req.method, subPath);
@@ -46,24 +45,32 @@ export function registerPluginRoutes(app: FastifyInstance, plugins: PluginManage
       return reply.code(409).send({ ok: false, code: 'PLUGIN_VERSION_MISMATCH', message: retiredResponse.message, error: retiredResponse.error });
     }
     if (matched.signal.aborted) return retired();
+    const binary = takeBinaryBody(req);
     if (writesLegacyRun(req, matched.params)) return rejectLegacyWrite(reply);
-    const abortCtrl = new AbortController();
-    const onClose = () => {
-      if (!reply.raw.writableEnded) abortCtrl.abort();
-    };
-    reply.raw.on('close', onClose);
+    const lifetime = requestLifetime(req, reply, matched.signal);
     try {
-      const res = await matched.route.handler({
+      const dispatch = async (upload?: PluginUpload) => matched.route.handler({
         method: req.method,
-        path: `/${params['*'] || ''}`,
+        path,
         query: (req.query ?? {}) as Record<string, string | undefined>,
         params: matched.params,
         body: req.body,
+        upload,
         headers: req.headers as Record<string, string | undefined>,
         rawRequest: req,
         rawReply: reply,
-        signal: AbortSignal.any([abortCtrl.signal, matched.signal]),
+        signal: lifetime.signal,
       });
+      const staged = matched.route.binaryUpload === 'staged';
+      const limit = staged || matched.route.rawBody === true ? archiveLimit : ordinaryLimit;
+      const res = binary ? await withBinaryUpload(binary.stream, req.headers, {
+        dataDir, limit, allowEmpty: !staged, signal: lifetime.signal,
+      }, async file => {
+        if (staged) return dispatch(file.upload);
+        binary.setLegacyBody(await file.legacyBody());
+        lifetime.signal.throwIfAborted();
+        return dispatch();
+      }) : await dispatch();
       if (res.handled || reply.sent) return;
       if (matched.signal.aborted) return retired();
       if (res.headers) {
@@ -75,14 +82,19 @@ export function registerPluginRoutes(app: FastifyInstance, plugins: PluginManage
     } catch (err) {
       if (reply.sent) return;
       if (matched.signal.aborted) return retired();
+      if (lifetime.signal.aborted) return;
+      if (err instanceof UploadError) {
+        if (!req.raw.complete) reply.header('connection', 'close');
+        return reply.code(err.statusCode).send({ ok: false, error: err.message });
+      }
       if (err instanceof LegacyRunReadOnlyError) return rejectLegacyWrite(reply);
-      req.log.error({ code: 'PLUGIN_HANDLER_FAILED' });
+      req.log.error(handlerFailure('PLUGIN_HANDLER_FAILED', err));
       return reply.code(500).send({
         ok: false, code: 'PLUGIN_HANDLER_FAILED',
         message: '插件处理请求时出错，请核对插件状态', error: '插件处理请求时出错，请核对插件状态',
       });
     } finally {
-      reply.raw.off('close', onClose);
+      lifetime.dispose();
     }
   });
 }

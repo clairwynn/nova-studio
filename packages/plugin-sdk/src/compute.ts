@@ -13,6 +13,8 @@ export interface ComputeAccount {
   etaHours?: number | null;
   assignmentsCount?: number;
   cooldownUntilMs?: number;
+  /** Account-wide limits remain separate. A tier outage must not block another tier or an existing session. */
+  cooldownByTier?: Partial<Record<GpuTier, number>>;
   authInvalid?: boolean;
   usageStale?: boolean;
   /** Mirrors usageStale for v3 consumers. Stale and unreported balances are null. */
@@ -39,6 +41,8 @@ export interface ComputeSession {
   reused?: boolean;
   startedAt?: string;
   estimatedRateCuPerHour?: number | null;
+  /** A session rate can itself be based on the provider's fallback table. */
+  estimatedRateSource?: 'session' | 'reference';
   estimatedSpendCu?: number;
   autoStopAt?: number | null;
   watchdogArmed?: boolean;
@@ -201,6 +205,15 @@ export interface ComputeProvider {
   readonly id: string;
   /** This provider enforces AcquireGpuRequest.expectedAccountId at its assignment boundary. */
   readonly supportsAccountBoundAcquire?: true;
+  /** Offline capacity bounds in MiB for explicitly selected fallback tiers.
+   * If provided, absent tiers cannot be used as fallbacks. Always verify the assigned session separately. */
+  readonly fallbackVramMib?: Readonly<Partial<Record<GpuTier, number>>>;
+  /** Provider's current local minimum for new GPU sessions when the caller omits a limit. */
+  readonly defaultMinVramMib?: number;
+  /** Larger primary variants that can be requested via minVramMib. Not a fallback guarantee. */
+  readonly largerTierVramMib?: Readonly<Partial<Record<GpuTier, number>>>;
+  /** Optional offline reference price in CU/hour. Missing quotes must stay unknown. */
+  getReferenceRateCuPerHour?(hardware: GpuTier, highMem?: boolean, vramMib?: number): number | null;
   readonly displayName: string;
   listPendingAllocations?(): readonly ComputePendingAllocation[];
   getOverview(opts?: { bypassCache?: boolean }): Promise<ComputeOverview>;

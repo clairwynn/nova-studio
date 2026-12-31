@@ -1,5 +1,6 @@
 import {createHash,randomUUID} from 'node:crypto';
 import fs from 'node:fs';
+import type {FileHandle} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
@@ -119,17 +120,27 @@ async function execute<T>(io:SessionIO,args:Record<string,unknown>,schema:z.ZodT
 }
 
 export async function pushVerified(io:SessionIO,local:string,target:string,expected?:string){
-  const dest=remotePath(target),source=await hashFile(local,io.signal);
+  io.signal?.throwIfAborted();
+  const dest=remotePath(target),sourceStat=fs.lstatSync(local,{bigint:true}),source=await hashFile(local,io.signal);
+  const unchanged=async(handle?:FileHandle)=>{
+    if(!sameTransferFile(sourceStat,fs.lstatSync(local,{bigint:true}))||
+      handle&&!sameTransferFile(sourceStat,await handle.stat({bigint:true})))throw new Error('传输源已变化');
+    io.signal?.throwIfAborted();
+  };
+  await unchanged();
   if(expected&&source.sha256!==sha.parse(expected.toLowerCase()))throw new Error('本机 SHA-256 校验不通过');
   const count=Math.ceil(source.bytes/stride);
   const root='/content/.stelaxis/transfers/'+createHash('sha256').update(dest+'@'+source.sha256).digest('hex');
   const data={path:dest,...source,count,root};
   const state=await execute(io,{...data,op:'inspect'},inventory);
+  await unchanged();
   if(state.conflict)throw new Error('目标已存在，请跳过或重命名');
   if(state.ready){io.onProgress?.({transferredBytes:source.bytes,totalBytes:source.bytes});return source;}
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'sx-transfer-')),part=path.join(temp,'chunk');
-  const fd=await fs.promises.open(local,'r');
+  let fd:FileHandle|undefined;
   try{
+    fd=await fs.promises.open(local,'r');
+    await unchanged(fd);
     const buffer=Buffer.allocUnsafe(Math.min(stride,source.bytes));
     for(let i=0;i<count;i++){
       io.signal?.throwIfAborted();
@@ -140,6 +151,7 @@ export async function pushVerified(io:SessionIO,local:string,target:string,expec
         if(!n.bytesRead)throw new Error('本机文件提前结束');
         done+=n.bytesRead;
       }
+      await unchanged(fd);
       const chunk=buffer.subarray(0,size);
       if(state.parts[String(i)]!==createHash('sha256').update(chunk).digest('hex')){
         const start=Date.now();
@@ -152,13 +164,13 @@ export async function pushVerified(io:SessionIO,local:string,target:string,expec
       }
       io.onProgress?.({transferredBytes:i*stride+size,totalBytes:source.bytes,chunkIndex:i+1,totalChunks:count});
     }
+    await unchanged(fd);
     const verified=await execute(io,{...data,op:'commit'},receipt);
     if(verified.bytes!==source.bytes||verified.sha256!==source.sha256)throw new Error('两端文件校验不一致');
     return verified;
   }finally{
-    await fd.close();
-    fs.rmSync(part,{force:true});
-    fs.rmdirSync(temp);
+    try{await fd?.close();}
+    finally{fs.rmSync(part,{force:true});fs.rmdirSync(temp);}
   }
 }
 

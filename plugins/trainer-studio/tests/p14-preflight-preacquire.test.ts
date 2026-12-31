@@ -32,6 +32,7 @@ import type {
   TrainingEngine,
   WorkflowAutomationPort,
 } from '@stelaxis/plugin-sdk';
+import { compatHarness } from './compatHarness.js';
 import trainerPlugin from '../src/server.js';
 import { DEFAULT_SOURCE_CHECK_TIMEOUT_MS } from '../src/preflightAuth.js';
 import { MAX_CORRUPT_IMAGE_RATIO } from '../src/preflightDataset.js';
@@ -680,9 +681,7 @@ async function createTestWorld(opts: TestWorldOptions = {}): Promise<TestWorld> 
   const trainerManifest = JSON.parse(
     fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'stelaxis.plugin.json'), 'utf8'),
   ) as PluginManifest;
-  await trainerPlugin.activate(
-    makePluginCtx(trainerManifest, TRAINER_PLUGIN_ROOT, trainerDataDir, true),
-  );
+  await trainerPlugin.activate(compatHarness(makePluginCtx(trainerManifest, TRAINER_PLUGIN_ROOT, trainerDataDir, true)));
 
   const invokeTrainer = async <T = Record<string, unknown>>(
     method: PluginRouteDefinition['method'],

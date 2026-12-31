@@ -1,4 +1,6 @@
 import path from 'node:path';
+import { cooldownBlockMessage } from './provisionProgress.js';
+import { coversAllocation } from './allocationBudget.js';
 import type { ComputeSession, PortForwardInfo, ProvisionEvent } from '@stelaxis/plugin-sdk';
 import { selectBestAccount, type AccountCooldownTracker, type AccountRoutingResult } from './accountRouter.js';
 import type { AccountStore, SavedAccountMeta } from './accountStore.js';
@@ -56,6 +58,8 @@ export type WslAllocDispatchResult =
 export async function dispatchWslAllocScript(opts: {
   accounts: AccountStore; activeId: string; readBalance: () => AccountUsageSnapshot | null;
   effectiveMinBalanceCu: number; refreshBalance?: () => Promise<void>; expectedAccountId?: string;
+  checkCapacity?: () => void;
+  estimatedCu?: number;
   distro: string; cmd: string; signal: AbortSignal; execWsl?: typeof runWslScript;
 }): Promise<WslAllocDispatchResult> {
   return opts.accounts.slotLock.acquireRead<WslAllocDispatchResult>(async () => {
@@ -71,9 +75,12 @@ export async function dispatchWslAllocScript(opts: {
       latest = opts.readBalance();
     }
     if (!latest || latest.accountId !== opts.activeId || latest.stale !== false ||
-        latest.balanceCu === null || !Number.isFinite(latest.balanceCu) || latest.balanceCu <= opts.effectiveMinBalanceCu) {
+        latest.balanceCu === null || !coversAllocation(latest.balanceCu, opts.effectiveMinBalanceCu, opts.estimatedCu)) {
       throw new Error('派发前余额已过期、未知或触及保底下限，本次申请已中止');
     }
+    // The slot queue and the forced balance refresh can outlive the initial decision.
+    opts.checkCapacity?.();
+    if (opts.accounts.getActiveAccountId() !== opts.activeId) return { status: 'account_switched', error: '派发前账号已变更' };
     try {
       const raw = await (opts.execWsl ?? runWslScript)(opts.distro, opts.cmd, { timeoutMs: 161_000, signal: opts.signal, supervise: true });
       if (raw.exitCode === BOUND_ASSIGNMENT_REFUSED_EXIT) {
@@ -147,7 +154,7 @@ export function routeCandidateAccount(
   deps: RouteHelperDeps,
   activeTasks: readonly ProvisionTaskSummary[],
   opts: {
-    tier: ColabAcquireRequest['hardware']; minBalanceCu: number; preferredAccountId?: string;
+    tier: ColabAcquireRequest['hardware']; minBalanceCu: number; estimatedCu?: number; preferredAccountId?: string;
     excludeAccountIds?: readonly string[]; stickyPreferred?: boolean; excludeTaskId?: string;
   },
 ): AccountRoutingResult {
@@ -156,7 +163,7 @@ export function routeCandidateAccount(
     tier: opts.tier, savedAccountIds: deps.accounts.listSaved().map((a) => a.id),
     getAccountUsage: deps.getAccountUsage, getRemoteAssignments: deps.getRemoteAssignments,
     managed: deps.ledger.listManaged(), activeTasks, excludeTaskId: opts.excludeTaskId, cooldowns: deps.cooldowns,
-    minBalanceCu: opts.minBalanceCu, maxConcurrentPerAccount: deps.ledger.getDefaults().maxConcurrentSessions,
+    minBalanceCu: opts.minBalanceCu, estimatedCu: opts.estimatedCu, maxConcurrentPerAccount: deps.ledger.getDefaults().maxConcurrentSessions,
     preferredAccountId: opts.preferredAccountId, excludeAccountIds: opts.excludeAccountIds, stickyPreferred: opts.stickyPreferred,
   }));
 }
@@ -187,7 +194,7 @@ export async function tryAutoSwitchAccount(
   if (tunnels.length > 0) throw new Error(formatActiveTunnelBlockMessage(tunnels));
   if (!deps.switchAccount) throw new Error('当前未配置自动切号能力，无法切换账号');
   const routed = routeCandidateAccount(deps, activeTasks, {
-    tier: opts.req.hardware, minBalanceCu: opts.minBalanceCu,
+    tier: opts.req.hardware, minBalanceCu: opts.minBalanceCu, estimatedCu: opts.req.estimatedCu,
     preferredAccountId: opts.req.preferredAccountId ?? opts.currentId,
     excludeAccountIds: conflictingAccountIds(deps, activeTasks, opts.attempted, opts.req.sessionName, opts.excludeTaskId),
     stickyPreferred: false, excludeTaskId: opts.excludeTaskId,
@@ -258,15 +265,17 @@ export async function runValidateStartPreconditions(
     const err = checkNameConflict(activeId);
     if (err) return err;
   }
-  const minBalanceCu = resolveEffectiveMinBalanceCu(req.minBalanceCu, defaults.minBalanceCu) + (req.estimatedCu ?? 0);
+  const minBalanceCu = resolveEffectiveMinBalanceCu(req.minBalanceCu, defaults.minBalanceCu);
+  const estimatedCu = req.estimatedCu ?? 0;
+  if (!Number.isFinite(estimatedCu) || estimatedCu < 0) return { ok: false, status: 400, error: '预计用量无效' };
   const usage = await readAccountUsageWithOptionalRefresh(activeId, deps.getAccountUsage, deps.refreshUsage);
   const canRotate = Boolean(allowSwitch && !isG4Tier(req.hardware));
   const cooldown = deps.cooldowns?.getCooldown(activeId, Date.now(), req.hardware);
-  if (cooldown && cooldown.kind !== '503_exhausted' && !canRotate) {
-    return { ok: false, status: 409, error: cooldown.kind === 'auth_invalid' ? '当前账号需要重新授权' : '当前账号处于云端限制冷却期' };
+  if (cooldown && !canRotate) {
+    return { ok: false, status: 409, error: cooldownBlockMessage(cooldown.kind) };
   }
   const check = evaluateAccountPreAlloc({
-    accountId: activeId, usage, effectiveMinBalanceCu: minBalanceCu,
+    accountId: activeId, usage, effectiveMinBalanceCu: minBalanceCu, estimatedCu,
     activeSessionsCount: countAccountActiveSessions(activeId, managed, deps.getRemoteAssignments?.(activeId) ?? [], activeTasks),
     maxConcurrentSessions: defaults.maxConcurrentSessions,
     cooldownActive: Boolean(canRotate && cooldown),
@@ -277,10 +286,10 @@ export async function runValidateStartPreconditions(
     const tunnels = deps.listActiveTunnels?.() ?? [];
     if (tunnels.length > 0) return { ok: false, status: 409, error: formatActiveTunnelBlockMessage(tunnels) };
     const routed = routeCandidateAccount(deps, activeTasks, {
-      tier: req.hardware, minBalanceCu, preferredAccountId: req.preferredAccountId ?? activeId,
+      tier: req.hardware, minBalanceCu, estimatedCu, preferredAccountId: req.preferredAccountId ?? activeId,
       excludeAccountIds: conflictingAccountIds(deps, activeTasks, new Set([activeId]), requestedName), stickyPreferred: false,
     });
-    if (!routed.accountId) return { ok: false, status: check.status, error: routed.reason };
+    if (!routed.accountId) return { ok: false, status: check.status, error: cooldown ? cooldownBlockMessage(cooldown.kind) : routed.reason };
     targetAccountId = routed.accountId;
   }
   return checkNameConflict(targetAccountId) ?? { ok: true };

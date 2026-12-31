@@ -51,7 +51,7 @@ export async function moveDocuments(files:ArchiveFile[],folder:string,signal?:Ab
   for(const file of files)await relocate(file,folder,file.key,signal);
 }
 
-function sidecars(files:ArchiveFile[],media:ArchiveFile[]){
+export function albumSidecars(files:ArchiveFile[],media:ArchiveFile[]){
   const available=new Map(files.map(file=>[normalized(file.key),file]));
   const wanted=new Map<ArchiveFile,string>();
   const pairs=new Map<string,{left:number;right:number}>();
@@ -94,7 +94,7 @@ export async function prepareAlbum(files:ArchiveFile[],dest:string,title:string,
     seen.add(comparable);
   }
   const media=files.filter(isMedia),mediaSet=new Set(media);
-  const {wanted,count}=sidecars(files,media);
+  const {wanted,count}=albumSidecars(files,media);
   const documents=files.filter(file=>!mediaSet.has(file)&&!wanted.has(file));
   for(const file of media)await relocate(file,dest,file.key,signal);
   for(const [file,expected] of wanted)await relocate(file,dest,expected,signal);

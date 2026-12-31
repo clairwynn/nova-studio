@@ -44,5 +44,5 @@ export function QuitGuardEntry({ onActiveChange }: Pick<QuitGuardModalProps, 'on
     return () => { disposed = true; unlisten?.(); };
   }, [toast]);
 
-  return Guard ? <Guard onActiveChange={onActiveChange} subscribeToQuit={subscribeToQuit} /> : null;
+  return Guard ? <Guard withRunSnapshot onActiveChange={onActiveChange} subscribeToQuit={subscribeToQuit} /> : null;
 }

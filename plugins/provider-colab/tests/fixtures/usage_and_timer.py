@@ -50,12 +50,22 @@ for raw in (
 watchdog_class = runpy.run_path(str(scripts / "stelaxis_watchdog.py"))["Watchdog"]
 with tempfile.TemporaryDirectory() as root:
     config = Path(root) / "timer.json"
-    initial = {"cancelled": False, "runtime_addr": "mock.invalid", "log": str(Path(root) / "mock.log")}
+    initial = {"cancelled": False, "expected_hardware": "L4", "runtime_addr": "mock.invalid", "log": str(Path(root) / "mock.log")}
     config.write_text(json.dumps(initial))
     watchdog = watchdog_class(str(config))
     watchdog.load()
-    with patch("urllib.request.build_opener") as build:
+    with patch("urllib.request.build_opener") as build, patch("subprocess.run") as probe:
         client = build.return_value
+        for name in ("NVIDIA RTX PRO 6000 Blackwell", "NVIDIA G4", "RTX_PRO_6000", "A100", "L4\nG4", ""):
+            probe.return_value.stdout = name
+            assert not watchdog.release("deadline")
+            client.open.assert_not_called()
+        probe.side_effect = FileNotFoundError()
+        assert not watchdog.release("deadline")
+        client.open.assert_not_called()
+        probe.side_effect = None
+        probe.return_value.stdout = "NVIDIA L4"
+        assert watchdog.matches_hardware()
         config.write_text(json.dumps({**initial, "cancelled": True}))
         assert not watchdog.release("deadline")
         client.open.assert_not_called()

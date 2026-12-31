@@ -104,4 +104,22 @@ it('requires a real optimizer update, isolated outputs and a matching probe, sep
     expect(()=>verifyProbe(result(patch),opts)).toThrow();
   }
   expect(()=>verifyProbe(result(),{...opts,cpu:false})).toThrow();
+  const one = {forwardSteps:1,backwardSteps:1,startMicro:0,endMicro:1,batchesPerEpoch:1};
+  const epoch = {...opts,accumulation:4,epochs:1,expectedStartStep:0};
+  expect(verifyProbe(result(one),epoch).seconds).toBe(1.25);
+  const last = {...one,batchesPerEpoch:5,startMicro:4,endMicro:5,startStep:1,endStep:2,totalSteps:2};
+  const resume = {...epoch,expectedStartStep:1};
+  expect(verifyProbe(result(last),resume).seconds).toBe(1.25);
+  expect(verifyProbe(result({...last,cuda:true,peakVramSource:'cuda_max_memory',peakVramGb:2}),
+    {...resume,cpu:false}).peakGb).toBe(2);
+  for(const change of [{endMicro:4},{startMicro:5},{batchesPerEpoch:6},{batchesPerEpoch:undefined},
+    {optimizerSteps:2},{forwardSteps:0},{backwardSteps:2},{startMicro:3},{batchesPerEpoch:0.5}]){
+    expect(()=>verifyProbe(result({...last,...change}),resume)).toThrow();
+  }
+  expect(()=>verifyProbe(result(last),epoch)).toThrow();
+  expect(()=>verifyProbe(result(last),{...resume,expectedStartStep:2})).toThrow();
+  expect(()=>verifyProbe(result({startStep:7,endStep:8,totalSteps:8}),{...opts,expectedStartStep:6})).toThrow();
+  expect(verifyProbe(result({startStep:7,endStep:8,totalSteps:8}),{...opts,expectedStartStep:7}).seconds).toBe(1.25);
+  expect(()=>verifyProbe(result(last),{...resume,epochs:2})).toThrow();
+  expect(()=>verifyProbe(result(one),{...epoch,epochs:undefined})).toThrow();
 });

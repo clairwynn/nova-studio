@@ -11,6 +11,7 @@ import { finalizeAllocatedSession, type PostAllocContext } from '../src/provisio
 import type { ColabDriver } from '../src/driverTypes.js';
 import { createColabComputeProvider } from '../src/computeProvider.js';
 import { claimManualSession, withLockOwners } from '../src/sessionOwnership.js';
+import { SessionUsage } from '../src/sessionUsage.js';
 import { registerColabRoutes } from '../src/server.js';
 import type { PluginRouteDefinition } from '@stelaxis/plugin-sdk';
 
@@ -63,6 +64,181 @@ beforeEach(() => {
 afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
 describe('protected session behavior', () => {
+  it('blocks manual G4, RTX, unresolved, changed and name-only stops at the actual guard', async () => {
+    const h = harness();
+    const blocked = (target: Partial<ComputeSession> = {}) =>
+      expect(h.guard.stopSession({ ...session, ...target }, 'user')).rejects.toMatchObject({ code:'compute_session_changed' });
+    ledger.upsertManaged(seed);
+    await blocked({ hardware:'G4' });
+    await blocked({ gpuName:'NVIDIA RTX PRO 6000 Blackwell' });
+    await blocked({ endpoint:undefined });
+    await blocked({ startedAt:new Date(200).toISOString() });
+    await blocked({ releaseHold:'paused' });
+    await blocked({ releaseHold:'unarchived' });
+    await blocked({ lockOwner:{ ownerRunId:'other', label:'other' } });
+    ledger.upsertManaged({ ...seed, hardware:'G4' });
+    await blocked();
+    ledger.upsertManaged({ ...seed, gpuName:'RTX-PRO-6000' });
+    await blocked();
+    ledger.upsertManaged(seed);
+    ledger.upsertPendingAllocation({ id:'pending-manual', accountId, sessionName:name, endpoint:null,
+      hardware:'L4', endpointStatus:'unknown', status:'pending_verification', reason:'unknown_outcome',
+      createdAtMs:1, updatedAtMs:1, detail:'fixture' });
+    await blocked();
+    expect(h.calls).not.toHaveBeenCalled();
+    expect(h.closeTunnelsForSession).not.toHaveBeenCalled();
+    expect(ledger.getManaged(endpoint)).toBeTruthy();
+  });
+
+  it('rechecks the route lock before manual dispatch and clears only a verified ordinary endpoint', async () => {
+    ledger.upsertManaged(seed);
+    const routes = new Map<string, PluginRouteDefinition>();
+    let ownerId = '', changed = false, sent = 0;
+    const runs = {
+      getSessionLockOwner: () => ownerId ? { ownerRunId:ownerId, label:'stop' } : null,
+      getSessionReleaseHold: () => ownerId ? 'busy' : undefined,
+      acquireSessionLock: (_key:string, run:string) => {
+        if (ownerId) return null;
+        ownerId = run;
+        return { dispose: () => { ownerId = ''; } };
+      },
+    };
+    const accounts = {
+      listSaved: () => [owner], getActiveAccountId: () => accountId,
+      callHelper: async (op:string, args:string[], buffer:Buffer, _ms:number, check:{check():boolean}) => {
+        if (op === 'assignments') return {ok:true,data:{accounts:[{id:accountId,ok:true,assignments:[]}]}};
+        expect(op).toBe('unassign');
+        expect(args).toEqual([accountId, endpoint]);
+        expect(JSON.parse(buffer.toString())).toEqual(['L4',accountId,expect.stringMatching(/^\d+$/)]);
+        if (changed) ownerId = 'another-job';
+        if (!check.check()) return {ok:false,error:{kind:'compute_session_changed'}};
+        sent++;
+        return {ok:true};
+      },
+    };
+    const guard = new ColabCostGuard({ providerId, ledger, accounts, ...runs, closeTunnelsForSession:vi.fn() } as unknown as CostGuardDeps);
+    const ctx = { pluginId:providerId, runs, events:{emit:vi.fn(),on:()=>({dispose:vi.fn()})},
+      registerRoute: (def:PluginRouteDefinition) => routes.set(def.path,def) } as unknown as PluginContext;
+    registerColabRoutes(ctx, {
+      getOverview: async () => ({ providerId, connected:true, canMutate:true, activeAccountId:accountId,
+        sessionsFresh:true, sessions:[session], accounts:[], forwards:[] }),
+      stopSession:guard.stopSession.bind(guard),
+    } as unknown as ColabDriver);
+    const stop = (body:unknown) => routes.get('/stop')!.handler({
+      path:'/stop', method:'POST', params:{}, query:{}, headers:{}, signal:new AbortController().signal, body,
+    });
+    expect((await stop({ sessionName:name })).status).toBe(409);
+    changed = true;
+    expect((await stop({ sessionName:name, accountId, endpoint })).status).toBe(409);
+    expect(sent).toBe(0);
+    expect(ledger.getManaged(endpoint)).toBeTruthy();
+    changed = false;
+    expect((await stop({ sessionName:name, accountId, endpoint })).body).toEqual({ok:true});
+    expect(sent).toBe(1);
+    expect(ledger.getManaged(endpoint)).toBeNull();
+    expect(ownerId).toBe('');
+  });
+
+  it('exposes conflicting live hardware instead of masking a new G4 as the previous L4', () => {
+    ledger.upsertManaged(seed);
+    const accounts = { getActiveAccountId: () => accountId, listSaved: () => [owner] } as unknown as AccountStore;
+    const usage = new SessionUsage(accounts, ledger, providerId, () => null);
+    usage.assignmentsByAccount.set(accountId, [
+      { endpoint, variant: 'RTX PRO 6000', accelerator: 'L4', shape: 'STD', proxyHost: null },
+    ]);
+    const snapshot = usage.buildAccountsAndSessions();
+    expect(snapshot.sessions).toMatchObject([{ endpoint, accountId, hardware: 'G4', unmanaged: true, releaseHold: 'pending' }]);
+    expect(ledger.getManaged(endpoint)?.hardware).toBe('L4');
+  });
+
+  it('refuses fresh cleanup if a hold, competing owner, or unresolved name appears before dispatch', async () => {
+    const h = harness();
+    let hold: ComputeSession['releaseHold'] = 'unarchived';
+    let locked = false;
+    const guard = new ColabCostGuard({
+      providerId, ledger, getSessionReleaseHold: () => hold,
+      getSessionLockOwner: () => locked ? { ownerRunId: 'other', label: 'other' } : null,
+      accounts: { slotLock: new SlotLock(), isOAuthInProgress: () => false, getActiveAccountId: () => accountId,
+        listSaved: () => [owner], callHelper: h.calls },
+    } as unknown as CostGuardDeps);
+    await expect(guard.stopFreshAllocation(session, 'L4')).rejects.toMatchObject({ code: 'compute_session_changed' });
+    hold = undefined;
+    locked = true;
+    await expect(guard.stopFreshAllocation(session, 'L4')).rejects.toMatchObject({ code: 'compute_session_changed' });
+    locked = false;
+    ledger.upsertPendingAllocation({
+      id: 'pending-test', accountId, sessionName: name, endpoint: null, hardware: 'L4',
+      endpointStatus: 'unknown', status: 'pending_verification', reason: 'unknown_outcome',
+      createdAtMs: 1, updatedAtMs: 1, detail: 'fixture',
+    });
+    await expect(guard.stopFreshAllocation(session, 'L4')).rejects.toMatchObject({ code: 'compute_session_changed' });
+    expect(h.calls).not.toHaveBeenCalled();
+    ledger.clearPendingAllocation({ id: 'pending-test' });
+    await guard.stopFreshAllocation(session, 'L4');
+    expect(h.calls).toHaveBeenCalledOnce();
+  });
+
+  it('allows the exact manual deadline lock through the route and refuses a changed owner or a new hold', async () => {
+    ledger.upsertManaged(seed);
+    const h = harness();
+    let lock: ComputeSession['lockOwner'] = null;
+    let switched = false;
+    let holding = false;
+    const runs = {
+      acquireSessionLock: (_key: string, ownerRunId: string, label: string) => {
+        if (lock) return null;
+        lock = { ownerRunId: switched ? 'other' : ownerRunId, label };
+        return { dispose: () => { lock = null; } };
+      },
+      getSessionLockOwner: () => lock,
+      getSessionReleaseHold: () => lock ? holding ? 'paused' : 'busy' : undefined,
+    };
+    const guard = new ColabCostGuard({
+      providerId, ledger, ...runs,
+      execRunner: { updateWatchdogConfig: h.updateWatchdogConfig, deployWatchdog: h.deployWatchdog },
+    } as unknown as CostGuardDeps);
+    const routes = new Map<string, PluginRouteDefinition>();
+    const ctx = { pluginId: providerId, runs, events: { emit: vi.fn(), on: () => ({ dispose: vi.fn() }) },
+      registerRoute: (def: PluginRouteDefinition) => routes.set(def.path, def) } as unknown as PluginContext;
+    registerColabRoutes(ctx, {
+      getOverview: async () => ({ providerId, connected: true, canMutate: true, activeAccountId: accountId,
+        sessionsFresh: true, sessions: [session], accounts: [], forwards: [] }),
+      setAutoStop: guard.setAutoStop.bind(guard), extendSession: guard.extendSession.bind(guard),
+    } as unknown as ColabDriver);
+    const call = (path: string, value: Record<string, number>) => routes.get(path)!.handler({
+      path, method: 'POST', params: {}, query: {}, headers: {}, signal: new AbortController().signal,
+      body: { sessionName: name, endpoint, accountId, ...value },
+    });
+    expect((await call('/sessions/set-auto-stop', { inSec: 600 })).body).toMatchObject({ ok: true });
+    expect((await call('/extend', { bySec: 600 })).body).toMatchObject({ ok: true });
+    expect(lock).toBeNull();
+    switched = true;
+    expect((await call('/sessions/set-auto-stop', { inSec: 600 })).status).toBe(400);
+    switched = false;
+    holding = true;
+    expect((await call('/extend', { bySec: 600 })).body).toMatchObject({ ok: false });
+    expect(h.deployWatchdog).toHaveBeenCalledOnce();
+    expect(h.updateWatchdogConfig).toHaveBeenCalledOnce();
+    expect(lock).toBeNull();
+  });
+
+  it('requires remote disarm acknowledgement when the startup timer installation receipt was lost', async () => {
+    ledger.upsertManaged({ ...seed, watchdogArmed: false, idempotencyKey: 'startup',
+      policy: { ...seed.policy, idleTimeoutSec: null } });
+    const h = harness();
+    const fresh = { ...session, reused: false, autoStopAt: seed.autoStopAtMs, watchdogArmed: false };
+    h.updateWatchdogConfig.mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('receipt missing'));
+    await expect(h.guard.completeStartup(fresh, 'startup')).rejects.toThrow(/看门狗/);
+    await expect(h.guard.completeStartup(fresh, 'startup')).rejects.toThrow(/receipt missing/);
+    expect(ledger.getManaged(endpoint)?.autoStopAtMs).toBe(seed.autoStopAtMs);
+    await h.guard.completeStartup(fresh, 'startup');
+    expect(h.updateWatchdogConfig).toHaveBeenCalledTimes(3);
+    expect(h.updateWatchdogConfig).toHaveBeenCalledWith(name, accountId,
+      { deadline_epoch: null, idle_timeout_s: null, cancelled: true });
+    expect(ledger.getManaged(endpoint)?.autoStopAtMs).toBeNull();
+    expect(h.calls).not.toHaveBeenCalled();
+  });
+
   it.each([
     { hardware: 'G4' as const }, { gpuName: 'NVIDIA RTX PRO 6000 Blackwell' }, { reused: true },
   ])('keeps protected hardware or reuse out of guard, timed stop and all release paths %j', async (change) => {

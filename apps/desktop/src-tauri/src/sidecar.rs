@@ -43,9 +43,7 @@ fn resources(app: &AppHandle) -> io::Result<Runtime> {
         let root = strip_win_verbatim_prefix(resource_dir).join("runtime");
         let node = root.join(if cfg!(windows) { "node.exe" } else { "node" });
         if server_entry(&root).is_file() && node.is_file() {
-            let data = std::env::var_os("LOCALAPPDATA")
-                .map(|base| PathBuf::from(base).join("Stelaxis/data"))
-                .or_else(|| app.path().app_local_data_dir().ok().map(|dir| dir.join("data")))
+            let data = super::profile_dir(app).map(|dir| dir.join("data"))
                 .ok_or_else(|| io::Error::other("找不到应用数据目录"))?;
             return Ok(Runtime { root, data: strip_win_verbatim_prefix(data), node });
         }
@@ -108,6 +106,13 @@ impl OwnedKernel {
         let log_file = data.parent().unwrap_or(&data).join("logs/kernel.log");
         let log = KernelLog::open(log_file.clone())?;
         let mut cmd = Command::new(node);
+        // Local validation runs the real server with OS helper processes disabled.
+        // Neither the user profile nor a preload script is a source of launch flags.
+        if std::env::var_os("STELAXIS_DESKTOP_LOCAL_ONLY").is_some_and(|v| v == "1") {
+            cmd.args(["--permission", "--allow-worker", "--allow-fs-read=*", "--allow-fs-write=*"])
+                .env("STELAXIS_SKIP_TOOL_PROBE", "1")
+                .env("STELAXIS_DISABLE_OS_OPEN", "1");
+        }
         cmd.arg(server_entry(&root))
             .current_dir(&root)
             .stdin(Stdio::piped())
@@ -122,12 +127,8 @@ impl OwnedKernel {
             .env("STELAXIS_SHUTDOWN_ON_STDIN_EOF", "1");
         #[cfg(not(debug_assertions))]
         cmd.env_remove("NODE_OPTIONS").env_remove("NODE_PATH");
+        // A side-by-side build must never discover or import another profile's history.
         cmd.env_remove("STELAXIS_LEGACY_DB_PATH");
-        if let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-            if base.is_absolute() && data == base.join("Stelaxis/data") {
-                cmd.env("STELAXIS_LEGACY_DB_PATH", base.join("NovaStudio/data/nova.db"));
-            }
-        }
         #[cfg(target_os = "windows")]
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
 

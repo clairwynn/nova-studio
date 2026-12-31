@@ -101,6 +101,34 @@ class Resume(unittest.TestCase):
         self.assertEqual(sum("controlAck" in r for r in events.records), 2)
         self.assertTrue(result.state_path.is_dir())
 
+    def test_extended_epoch_does_not_discard_batches_after_a_short_update(self):
+        for accumulation in (6, 20):
+            with self.subTest(accumulation=accumulation):
+                base = self.root / str(accumulation)
+                cfg = config() | {"horizonMode": "epochs", "epochs": 1, "gradAccum": accumulation,
+                                  "scheduler": {"type": "constant"}}
+                first, _, batches, _ = execute(base / "first", cfg)
+                self.assertEqual(batches.cursor, 8)
+                second_cfg = cfg | {"epochs": 2, "resumeStatePath": str(first.state_path)}
+                second, _, batches, _ = execute(base / "second", second_cfg)
+                self.assertEqual((second.step, batches.cursor), (2 * first.step, 16))
+                third_cfg = cfg | {"epochs": 3, "resumeStatePath": str(second.state_path)}
+                third, _, batches, _ = execute(base / "third", third_cfg)
+                self.assertEqual((third.step, batches.cursor), (3 * first.step, 24))
+                self.assertEqual(decode(third.state_path)["scheduler"]["cursor"], third.step)
+                if accumulation == 6:
+                    paused, *_ = execute(base / "paused", second_cfg, {3: {"pause": {"requestId": "p"}}})
+                    self.assertEqual(paused.status, "paused")
+                    restored = second_cfg | {"resumeStatePath": str(paused.state_path)}
+                    final, _, batches, _ = execute(base / "restored", restored)
+                    self.assertEqual((final.step, batches.cursor), (second.step, 16))
+                    for key, value in load_file(str(second.weights_path)).items():
+                        self.assertTrue(torch.equal(value, load_file(str(final.weights_path))[key]))
+                with self.assertRaisesRegex(ValueError, "does not match"):
+                    execute(base / "changed", third_cfg, fingerprint="unrelated")
+                with self.assertRaisesRegex(ValueError, "already finished"):
+                    execute(base / "done", cfg | {"resumeStatePath": str(first.state_path)})
+
     def test_wrong_model_corrupt_state_and_weight_only_are_not_resume(self):
         cfg = config(5)
         pause, *_ = execute(self.root / "source", cfg, {2: {"pause": {"requestId": "a"}}})
@@ -116,6 +144,31 @@ class Resume(unittest.TestCase):
             file.write(b"not a valid state")
         with self.assertRaisesRegex(ValueError, "integrity"):
             execute(self.root / "damaged", resume)
+
+    def test_epoch_retry_before_pause_keeps_batch_and_step_cursors_aligned(self):
+        for failure in ("partial_nan", "zero_grad"):
+            with self.subTest(failure=failure):
+                cfg = config() | {"horizonMode": "epochs", "epochs": 1, "gradAccum": 2}
+                base = self.root / failure
+                calls = 0
+
+                def transient(model, batch, options):
+                    nonlocal calls
+                    calls += 1
+                    value = compute_loss(model, batch, options)
+                    if failure == "partial_nan" and calls == 2:
+                        return value * float("nan")
+                    if failure == "zero_grad" and calls <= 2:
+                        return value * 0
+                    return value
+
+                paused, _, batches, _ = execute(base / "pause", cfg, {1: {"pause": {"requestId": "one"}}},
+                                                 loss=transient)
+                self.assertEqual((paused.status, paused.step, batches.cursor, calls), ("paused", 1, 2, 4))
+                self.assertEqual(decode(paused.state_path)["micro"], 2)
+                resume = cfg | {"resumeStatePath": str(paused.state_path)}
+                result, _, batches, _ = execute(base / "finish", resume)
+                self.assertEqual((result.status, result.step, batches.cursor), ("completed", 4, 8))
 
     def test_early_failure_never_claims_completion(self):
         for kind in ("detached", "zero", "nan", "raises"):

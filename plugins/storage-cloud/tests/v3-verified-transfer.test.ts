@@ -78,6 +78,20 @@ it('rejects unapproved paths and hashes before any upload',async()=>{
   expect(sent).toEqual([]);
 });
 
+it('rejects a same-size source replacement while inventory is pending, before sending pieces',async()=>{
+  const {io,sent}=host(),file=path.join(root,'selected.pt');
+  fs.writeFileSync(file,'approved');
+  const original=io.provider.exec.bind(io.provider);
+  io.provider.exec=async(...args)=>{
+    const result=await original(...args);
+    fs.renameSync(file,file+'.old');
+    fs.writeFileSync(file,'replaced');
+    return result;
+  };
+  await expect(pushVerified(io,file,'/content/models/selected.pt')).rejects.toThrow('传输源已变化');
+  expect(sent).toEqual([]);
+});
+
 it('reuses a verified model across runs, copies independently and falls back on tampering',async()=>{
   const {io,remote,sent}=host(),file=path.join(root,'tiny.safetensors');
   fs.writeFileSync(file,'tiny model');

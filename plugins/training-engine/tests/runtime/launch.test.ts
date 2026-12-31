@@ -48,11 +48,25 @@ describe('generated launch script on isolated local Bash with a synthetic proces
     const hooks = stages.map((stage) => ({
       stage, language: 'python', everyNSteps: 1, onError: 'abort',
       script: [
-        'import json, os',
+        'import json, os, time',
         'from pathlib import Path',
         'assert "HF_TOKEN" not in os.environ',
         'event = json.loads(Path(os.environ["STELAXIS_HOOK_EVENT_FILE"]).read_text())',
-        'with Path("stages.txt").open("a", encoding="utf-8") as f: print(event["stage"], file=f)',
+        'stage = event["stage"]',
+        'if stage == "on_step":',
+        '    assert event["step"] == 1 and event["loss"] == 0.2',
+        '    deadline = time.monotonic() + 15',
+        '    while not Path("observed-on_sample").exists():',
+        '        if time.monotonic() > deadline: raise RuntimeError("blocked the worker output pipe")',
+        '        time.sleep(0.01)',
+        // Concurrent append loses lines on Windows. Exclusive files record both order and uniqueness.
+        'for slot in range(6):',
+        '    try: entry = Path("stage-" + str(slot) + ".txt").open("x", encoding="utf-8")',
+        '    except FileExistsError: continue',
+        '    with entry: print(stage, file=entry)',
+        '    break',
+        'else: raise RuntimeError("extra hook")',
+        'Path("observed-" + stage).touch(exist_ok=False)',
       ].join('\n'),
     }));
     const run = await prepare({ ...config, hooks }, program);
@@ -62,7 +76,12 @@ describe('generated launch script on isolated local Bash with a synthetic proces
     expect(lines).toContainEqual({ step: 1, loss: 0.2 });
     expect(lines.at(-1)).toMatchObject({ step: 1, checkpointPath: '/output/final.safetensors', checkpointSha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
     expect(lines.every((event) => event?.status !== 'completed')).toBe(true);
-    const observed = fs.readFileSync(path.join(job.outputRoot, 'stages.txt'), 'utf8').trim().split(/\r?\n/);
+    const observed = stages.map((stage, index) => {
+      expect(fs.existsSync(path.join(job.outputRoot, 'observed-' + stage))).toBe(true);
+      if (stage !== 'pre_install') expect(result.stdout).toContain('[hook] ' + stage + ' ' + index + ' exit=0');
+      return fs.readFileSync(path.join(job.outputRoot, 'stage-' + index + '.txt'), 'utf8').trim();
+    });
+    expect(observed.indexOf('on_step')).toBeGreaterThan(observed.indexOf('on_sample'));
     expect(observed.slice(0,2)).toEqual(['pre_install', 'pre_train']);
     expect(observed.slice(2,-1).sort()).toEqual(['on_sample','on_save','on_step']);
     expect(observed.at(-1)).toBe('post_train');
@@ -149,6 +168,22 @@ describe('generated launch script on isolated local Bash with a synthetic proces
     expect(fs.readdirSync(path.join(job.outputRoot, 'output'))).toEqual([]);
   }, 90_000);
 
+  it('binds a script stop to the published request and a verified weight after normal process exit',async()=>{
+    const run=await prepare(config, program+[
+      'signal = json.loads(Path(os.environ["STELAXIS_GRACEFUL_STOP_FILE"]).read_text())',
+      'print("__STELAXIS_TELEMETRY__ "+json.dumps({"status":"stopped","requestId":signal["requestId"]}))',
+    ].join('\n'));
+    const command={kind:'graceful_stop' as const,requestId:'stop-fixture-1'};
+    const result=await runBash(job.engine.buildControlCommandScript(job.context,command),job.outputRoot);
+    expect(result.status,result.stderr).toBe(0);
+    const exit=await run();
+    expect(exit.status,exit.stderr).toBe(0);
+    const lines=exit.stdout.split(/\r?\n/).map(parseTelemetryLine).filter(Boolean);
+    expect(lines.at(-1)).toMatchObject({status:'stopped',requestId:command.requestId,
+      checkpointPath:'/output/final.safetensors',controlAck:{...command,status:'applied'}});
+    expect(fs.existsSync(path.join(job.outputRoot,'.stelaxis_graceful_stop'))).toBe(false);
+  },90_000);
+
   it('interpolates $VAR substrings, clears graceful stop marker, validates custom/gguf artifacts and filters post_train status', async () => {
     const run = await prepare({
       ...config,
@@ -172,6 +207,8 @@ describe('generated launch script on isolated local Bash with a synthetic proces
       '(root / "custom.lora").write_bytes(len(header).to_bytes(8,"little") + header + bytes([1,0,0,0]))',
       'gguf = b"GGUF" + (3).to_bytes(4,"little") + (1).to_bytes(8,"little") + (0).to_bytes(8,"little") + (1).to_bytes(8,"little") + b"w" + (1).to_bytes(4,"little") + (2).to_bytes(8,"little") + bytes(12) + bytes(16)',
       '(root / "quant.gguf").write_bytes(gguf)',
+      '(root / "truncated.gguf").write_bytes(gguf[:-10])',
+      'print(" __STELAXIS_TELEMETRY__ "+json.dumps({"status":"stopped","requestId":"wrong-id"}))',
     ].join('\n'));
     const marker = path.join(job.outputRoot, '.stelaxis_graceful_stop');
     fs.writeFileSync(marker, JSON.stringify({ schemaVersion: 1, kind: 'graceful_stop', requestId: 'req-1' }));
@@ -183,5 +220,11 @@ describe('generated launch script on isolated local Bash with a synthetic proces
     expect(result.stdout).not.toContain('SHOULD_NOT_RUN_ON_COMPLETED');
     const paths = result.stdout.split(/\r?\n/).map(parseTelemetryLine).filter(e => e?.checkpointPath).map(e => e?.checkpointPath).sort();
     expect(paths).toEqual(['/output/custom.lora', '/output/quant.gguf']);
+    expect(result.stdout.split(/\r?\n/).map(parseTelemetryLine).some(e=>e?.status==='stopped')).toBe(false);
+    const receipts = result.stdout.split(/\r?\n/).map(parseTelemetryLine).filter(e => e?.checkpointPath);
+    for (const receipt of receipts) {
+      expect(receipt?.checkpointSha256).toMatch(/^[a-f0-9]{64}$/u);
+      expect(receipt?.checkpointBytes).toBe(fs.statSync(path.join(job.outputRoot, receipt!.checkpointPath!.slice(1))).size);
+    }
   }, 90_000);
 });

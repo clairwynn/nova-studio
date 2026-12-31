@@ -1,7 +1,7 @@
 import {freezeSelection,frozenSelection} from './rebuild.js';
 import {createHash,randomUUID} from 'node:crypto';
 import path from 'node:path';
-import {computeSessionKey,type PluginContext,type RunRecord,type ComfyInstallRequest,type ComfyWorkloadPort,
+import {computeSessionKey,pendingForSession,sameComputeSession,type PluginContext,type RunRecord,type ComfyInstallRequest,type ComfyWorkloadPort,
   type ComputeSession,type ResourceReference} from '@stelaxis/plugin-sdk';
 import {backups,type Backups} from './backup.js';
 import {createComfyRunner,type ComfyRunnerDeps} from './comfyRunner.js';
@@ -146,10 +146,16 @@ export function createFleet(ctx:PluginContext,store:ComfyPresetStore,deps:FleetD
     const io=slot.io;
     if(!io||slot.stopping||slot.busy&&!ownsBusy||ctx.runs.getRun(slot.runId)?.status!=='running')throw new Error('实例不可用或正忙');
     const result=await io.provider.getOverview({bypassCache:true});
-    const active=result.sessions.find(s=>s.status==='running'&&sameSession(io.session,s));
-    if(release&&(!result.connected||!result.sessionsFresh||!active||protectedSession(active)||protectedSession(io.session)))
+    const matches=result.sessions.filter(s=>s.endpoint===io.session.endpoint);
+    const active=matches.length===1?matches[0]:undefined;
+    if(release&&(!active||protectedSession(active)||protectedSession(io.session)||active.releaseHold==='reused'))
       throw new Error('G4 或复用会话保持连接，无法核实身份时也不会释放');
-    if(!active||slot.io!==io||slot.stopping||slot.busy&&!ownsBusy||io.signal.aborted||
+    if(!result.connected||!result.canMutate||result.sessionsFresh!==true||result.activeAccountId!==io.session.accountId||
+       !active||active.status!=='running'||!sameComputeSession(io.session,active)||active.unmanaged||
+       pendingForSession(result,active)||pendingForSession({...result,pendingAllocations:io.provider.listPendingAllocations?.()},active)||
+       (active.lockOwner&&active.lockOwner.ownerRunId!==slot.runId)||
+       (active.releaseHold&&active.releaseHold!=='busy'&&(release||active.releaseHold!=='reused'))||
+       slot.io!==io||slot.stopping||slot.busy&&!ownsBusy||io.signal.aborted||
       ctx.runs.getSessionLockOwner?.(computeSessionKey(active))?.ownerRunId!==slot.runId)throw new Error('会话或占用状态已变化');
     return io;
   }

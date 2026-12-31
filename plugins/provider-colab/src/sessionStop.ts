@@ -3,11 +3,12 @@ import type { CostGuardDeps } from './costGuard.js';
 import { evaluateSessionCostGuard } from './costEvaluation.js';
 import { recordPendingAllocation } from './pendingAllocStore.js';
 import { ComputeSessionChangedError, currentIdentity, withSessionChange } from './sessionChanges.js';
-import { protectsSession } from './sessionProtection.js';
+import { isG4Tier, protectsSession } from './sessionProtection.js';
+import { verifiedUnassign } from './verifiedUnassign.js';
 import { notifyProvisionObserver } from './provisionObserver.js';
 import { parseValidGpuTier } from './validators.js';
 
-export type StopTarget = Pick<ComputeSession, 'name' | 'endpoint' | 'accountId'> & Partial<ComputeSession>;
+export type StopTarget = Pick<ComputeSession, 'name' | 'endpoint' | 'accountId'> & Partial<ComputeSession> & { confirmationSignal?: AbortSignal };
 export type StopReason = 'user' | 'cli' | 'cost_guard' | 'automatic';
 
 async function submitConfirmed(
@@ -102,15 +103,25 @@ export async function stopManaged(deps: CostGuardDeps, target: StopTarget, reaso
 /** Only the owning provision attempt may clean up its just-allocated, not-yet-managed VM. */
 export async function stopFreshAllocation(deps: CostGuardDeps, target: StopTarget, hardware: string): Promise<void> {
   const { name, accountId, endpoint } = target;
-  if (!name || !accountId || !endpoint || protectsSession({ ...target, hardware })) throw new ComputeSessionChangedError();
+  if (!name || !accountId || !endpoint || target.releaseHold || target.lockOwner ||
+      (target.hardware && target.hardware !== hardware) || protectsSession({ ...target, hardware })) throw new ComputeSessionChangedError();
+  const session: ComputeSession = {
+    id: name, name, endpoint, accountId, hardware, status: 'running',
+    providerId: deps.providerId || 'stelaxis.provider-colab',
+  };
   return withSessionChange(deps.ledger, endpoint, () =>
     submitConfirmed(deps, accountId, endpoint, hardware, accountId, Date.now() + 30_000, () =>
-      ![...deps.ledger.listManaged(), ...deps.ledger.listPendingAllocations()].some((r) => r.endpoint === endpoint)));
+      !deps.getSessionReleaseHold?.(session) && !deps.getSessionLockOwner?.(computeSessionKey(session)) &&
+      !deps.ledger.listManaged().some(r => r.endpoint === endpoint || (r.accountId === accountId && r.name === name)) &&
+      !deps.ledger.listPendingAllocations().some(r => r.endpoint === endpoint || (r.accountId === accountId && r.sessionName === name))));
 }
 
 export async function stopManually(deps: CostGuardDeps, target: StopTarget): Promise<void> {
-  const accountId = target.accountId || deps.accounts.getActiveAccountId();
-  if (!accountId || !deps.accounts.listSaved().some(account => account.id === accountId)) {
+  const { accountId, endpoint } = target;
+  if (!accountId || !endpoint || !target.name || (target.status && target.status !== 'running') ||
+      (target.providerId && deps.providerId && target.providerId !== deps.providerId) ||
+      isG4Tier(target.hardware, target.gpuName) || (target.releaseHold && target.releaseHold !== 'reused') ||
+      !deps.accounts.listSaved().some(account => account.id === accountId)) {
     throw new ComputeSessionChangedError();
   }
   const matches = deps.ledger.listManaged().filter(row => row.accountId === accountId &&
@@ -118,17 +129,42 @@ export async function stopManually(deps: CostGuardDeps, target: StopTarget): Pro
   if (matches.length > 1) throw new ComputeSessionChangedError();
   const managed = matches[0];
   if (managed && ((target.endpoint && managed.endpoint !== target.endpoint) ||
-      (target.name !== managed.name && target.name !== managed.endpoint) ||
+      (target.name !== managed.name && target.name !== managed.endpoint) || (target.id && target.id !== managed.name) ||
       (target.startedAt && Date.parse(target.startedAt) !== managed.startedAtMs))) {
     throw new ComputeSessionChangedError();
   }
-  const endpoint = target.endpoint || managed?.endpoint || (/^m-s-/i.test(target.name) ? target.name : undefined);
-  if (!endpoint) throw new ComputeSessionChangedError();
+  const hardware = parseValidGpuTier(target.hardware ?? managed?.hardware);
+  if (!hardware || isG4Tier(hardware, managed?.gpuName) || (managed && hardware !== managed.hardware) ||
+      (!managed && (!target.unmanaged || target.status !== 'running'))) throw new ComputeSessionChangedError();
+  const session: ComputeSession = {
+    providerId: deps.providerId || target.providerId || 'stelaxis.provider-colab', accountId, endpoint,
+    id: managed?.name ?? target.id ?? target.name, name: managed?.name ?? target.name, hardware, status: 'running',
+    startedAt: target.startedAt, gpuName: target.gpuName, reused: target.reused,
+  };
+  const validate = () => {
+    if (target.confirmationSignal?.aborted || deps.ledger.listPendingAllocations().some(item =>
+      item.endpoint === endpoint || (item.accountId === accountId && item.sessionName === session.name))) return false;
+    const rows = deps.ledger.listManaged().filter(item => item.endpoint === endpoint ||
+      (item.accountId === accountId && item.name === session.name));
+    const latest = rows[0];
+    if (managed ? rows.length !== 1 || !latest || latest.accountId !== accountId || latest.endpoint !== endpoint ||
+      latest.name !== session.name || latest.hardware !== hardware || latest.gpuName !== managed.gpuName ||
+      latest.startedAtMs !== managed.startedAtMs || latest.reused !== managed.reused : rows.length !== 0) return false;
+    const owner = deps.getSessionLockOwner?.(computeSessionKey(session));
+    const lockedHere = !!owner && owner.ownerRunId.startsWith('manual-') && owner.ownerRunId === target.lockOwner?.ownerRunId;
+    if ((owner || target.lockOwner) && !lockedHere) return false;
+    const hold = deps.getSessionReleaseHold?.(session);
+    return !hold || hold === 'reused' || (hold === 'busy' && lockedHere);
+  };
 
   await withSessionChange(deps.ledger, endpoint, async () => {
     // A CLI name can be rebound while a confirmation is displayed. Submit only the chosen account and endpoint.
-    const stopped = await deps.accounts.callHelper('unassign', [accountId, endpoint], undefined, 30_000);
+    const stopped = await verifiedUnassign(deps.accounts, accountId, endpoint, hardware, validate);
     if (!stopped.ok && stopped.error?.kind !== 'session_gone') {
+      if (stopped.error?.kind === 'compute_session_changed') throw new ComputeSessionChangedError();
+      recordPendingAllocation(deps.ledger, {
+        accountId, sessionName: session.name, hardware, endpoint, reason: 'unknown_outcome', detail: '停卡请求的回执未能确认',
+      });
       throw new Error(stopped.error?.detail || '停卡结果未能核实');
     }
 
@@ -165,6 +201,9 @@ export async function stopManually(deps: CostGuardDeps, target: StopTarget): Pro
       throw new Error(detail);
     }
 
+    const latest = deps.ledger.getManaged(endpoint, accountId);
+    if (latest && (!managed || latest.startedAtMs !== managed.startedAtMs || latest.name !== managed.name ||
+      latest.hardware !== managed.hardware || latest.gpuName !== managed.gpuName)) throw new ComputeSessionChangedError();
     deps.ledger.markEnded(endpoint, 'user', accountId);
     notifyProvisionObserver(deps.onEndpointStopped, accountId, endpoint);
     const names = new Set([target.name, managed?.name].filter((name): name is string => Boolean(name)));

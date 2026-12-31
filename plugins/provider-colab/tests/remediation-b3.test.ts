@@ -18,12 +18,14 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { AccountCooldownTracker } from '../src/accountCooldown.js';
 import { selectBestAccount } from '../src/accountRouter.js';
 import { allowedFallbacks, capacityRetryMs } from '../src/allocationPolicy.js';
+import { createColabComputeProvider } from '../src/computeProvider.js';
 import { classifyAllocationError } from '../src/allocErrorClassify.js';
 import { ColabProvisioner } from '../src/provisioner.js';
 import { buildRoutingInputForAccounts } from '../src/provisionerGuards.js';
 import { SlotLock } from '../src/slotLock.js';
 import { DEFAULT_COLAB_SETTINGS } from '../src/ledgerDefaults.js';
 import { defaultsToForm, enabledLimits, validateGuardForm } from '../src/ui/guardDefaultsForm.js';
+import { runtimeMinutes, sessionVramOptions } from '../src/ui/sessionLimits.js';
 import { defaultsWrite } from '../src/writeSchemas.js';
 import { readUsageWithRetry } from '../src/usageBalances.js';
 
@@ -43,6 +45,39 @@ it('persists scoped cooldowns and scope-specific recovery', () => {
   expect(restarted.getCooldown('fixture', 1150, 'T4')).toBeNull();
   restarted.clearCooldown('fixture', 'H100');
   expect(new AccountCooldownTracker(options).getCooldown('fixture', 1150, 'H100')).toBeNull();
+});
+
+it('keeps custom memory bounds and fractional runtime minutes when opening a session', () => {
+  for (const min of [0,1,22_000,22_501,22_528,39_000,40_960,70_000,76_800]) {
+    const choices = sessionVramOptions(min);
+    expect(choices.filter(choice => +choice.value === min)).toHaveLength(1);
+    expect(choices.find(choice => choice.label === '22G')?.value).toBe('22528');
+    expect(choices.find(choice => choice.label === '40G')?.value).toBe('40960');
+    expect(choices.find(choice => choice.label === '70G')?.value).toBe('71680');
+  }
+  expect(sessionVramOptions(39_000)).toContainEqual({value:'39000',label:'39000 MiB'});
+  for (const sec of [300,301,335,3599,86399,86400]) expect(Math.round(+runtimeMinutes(sec) * 60)).toBe(sec);
+  expect(runtimeMinutes(null)).toBe('');
+});
+
+it('advertises the same offline fallback bounds enforced at allocation', () => {
+  const defaults = {...DEFAULT_COLAB_SETTINGS, minVramMib:39_000};
+  const provider = createColabComputeProvider({ pluginId: 'local-test' } as PluginContext,
+    { getDefaults: () => defaults } as unknown as ColabDriver);
+  expect(provider.defaultMinVramMib).toBe(39_000);
+  defaults.minVramMib = 40_960;
+  expect(provider.defaultMinVramMib).toBe(40_960);
+  expect(provider.largerTierVramMib).toEqual({ A100: 81_920 });
+  expect(provider.getReferenceRateCuPerHour?.('A100', false, 81_920)).toBe(13.1);
+  const limits = provider.fallbackVramMib;
+  expect(Object.isFrozen(limits)).toBe(true);
+  expect(limits).toMatchObject({ A100: 40_000, L4: 22_500, T4: 15_000 });
+  const request = { hardware: 'H100', fallbackTiers: ['A100', 'L4', 'T4'] } as const;
+  expect(allowedFallbacks(request, 0)).toEqual(['A100', 'L4', 'T4']);
+  expect(allowedFallbacks(request, 22_528)).toEqual(['A100']);
+  expect(allowedFallbacks(request, 40_960)).toEqual([]);
+  expect(allowedFallbacks(request, limits!.L4!)).toEqual(['A100', 'L4']);
+  expect(allowedFallbacks(request, limits!.A100!)).toEqual(['A100']);
 });
 
 it('validates explicit fallback order and prevents concealed expensive or low-memory upgrades', () => {
@@ -353,6 +388,7 @@ it('retries nvidia-smi probe before failing VRAM and handles deployWatchdog fals
   expect(probeCalls).toBe(3);
   if (rFalse.status === 'ready') expect(rFalse.session.watchdogArmed).toBe(false);
   expect(ledger.getManaged('ep-false')?.guardWarnings.join('')).toContain('看门狗');
+  expect(ledger.getManaged('ep-false')?.reused).toBe(false);
 
   probeCalls = 2;
   const rThrow = await finalizeAllocatedSession(makeCtx(async () => { throw new Error('ssh blip'); }, 's-throw', 'ep-throw'));

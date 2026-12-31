@@ -79,6 +79,10 @@ it('P18 searches training older than the list limit by title and exact ID withou
     ]);
     expect(await search('old-a')).toEqual([{ id: 'old-a', title: '同名历史任务', startedAt: 1 }]);
     expect(await search('%')).toEqual([]);
+    seed('match-track', main, 'Project v2', 50);
+    seed('recent-track', main, 'Other Project', 999);
+    expect((await search('proj')).map(row => row.id)).toEqual(['match-track', 'recent-track']);
+    expect((await search('track')).map(row => row.id)).toEqual(['recent-track', 'match-track']);
     expect(await search('同名历史任务', other)).toEqual([{ id: 'old-foreign', title: '同名历史任务', startedAt: 3 }]);
 
     const exact = await ctx.app.inject({ url: '/api/core/runs/old-b', headers: { host: '127.0.0.1:8675' } });

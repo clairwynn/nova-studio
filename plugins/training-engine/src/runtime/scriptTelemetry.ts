@@ -1,4 +1,4 @@
-export const SCRIPT_TELEMETRY = String.raw`def visible_line(text):
+export const SCRIPT_REDACTION = String.raw`def visible_line(text):
     for value in sorted(secret_values, key=len, reverse=True):
         if value:
             text = text.replace(value, "__REDACTED__")
@@ -9,7 +9,9 @@ export const SCRIPT_TELEMETRY = String.raw`def visible_line(text):
         key = match.group(1).split("=")[0].split(":")[0].strip().lower().strip("\"'")
         value = match.group(2).strip("\"'")
         return match.group(0) if key in ("token", "max_token", "num_token", "keep_token") and value.isascii() and value.isdecimal() else match.group(1) + "__REDACTED__"
-    return sensitive.sub(redact, text).rstrip("\r\n")
+    return sensitive.sub(redact, text).rstrip("\r\n")`;
+
+export const SCRIPT_TELEMETRY = SCRIPT_REDACTION + String.raw`
 
 def read_event(line):
     if not line.startswith(prefix):

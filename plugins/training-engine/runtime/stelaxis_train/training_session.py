@@ -105,7 +105,7 @@ class Session:
             # Extending an explicitly completed run may only increase its horizon.
             # Interrupted or paused jobs must retain their exact original schedule.
             completed = saved.get("step")
-            if type(completed) is not int or not 0 < completed < self.cfg["steps"]:
+            if type(completed) is not int or completed <= 0:
                 return None
             previous = dict(self.cfg, steps=completed)
             if self.cfg.get("horizonMode") == "epochs":
@@ -113,17 +113,38 @@ class Session:
                 if type(epochs) is not int or not 0 < epochs < self.cfg["epochs"] or not self.count:
                     return None
                 accumulation = self.cfg["gradAccum"]
-                if (epochs * self.count + accumulation - 1) // accumulation != completed:
+                # Bind to the original nominal schedule. Extending a completed
+                # partial group can require more updates than a single long run.
+                previous["steps"] = (epochs * self.count + accumulation - 1) // accumulation
+                if saved.get("micro") != epochs * self.count or completed < previous["steps"]:
                     return None
                 previous["epochs"] = epochs
+            elif completed >= self.cfg["steps"]:
+                return None
             return checkpoints.binding(previous, self.network, self.fingerprint)
 
         saved = checkpoints.read_state(path, self.binding, extend_completed=prior_binding)
         step, micro = saved["step"], saved["micro"]
-        if type(step) is not int or not 0 < step < self.cfg["steps"] or saved["scheduler"]["cursor"] != step:
+        if type(step) is not int or step <= 0 or saved["scheduler"]["cursor"] != step:
             raise ValueError("checkpoint already finished or contains an invalid step")
         if saved["batchCount"] != self.count or type(micro) is not int or micro < step:
             raise ValueError("inconsistent checkpoint batch cursor")
+        if self.cfg.get("horizonMode") == "epochs":
+            accumulation = self.cfg["gradAccum"]
+            remaining = self.cfg["epochs"] * self.count - micro
+            if remaining <= 0:
+                raise ValueError("checkpoint already finished or contains an invalid step")
+            # At most one short accumulation per completed epoch boundary.
+            whole, partial = divmod(micro, self.count)
+            maximum = whole * ((self.count + accumulation - 1) // accumulation) + partial // accumulation
+            if micro > step * accumulation or step > maximum:
+                raise ValueError("inconsistent checkpoint accumulation")
+            total = step + (remaining + accumulation - 1) // accumulation
+            if total != self.cfg["steps"]:
+                self.cfg["steps"] = total
+                self.scheduler = Schedule(self.optimizer, self.cfg)
+        elif step >= self.cfg["steps"]:
+            raise ValueError("checkpoint already finished or contains an invalid step")
         with self.group.full(write=True):
             self.network.restore(saved["network"])
         buffers = self._buffers()

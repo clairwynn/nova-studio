@@ -30,6 +30,7 @@ function variables(root: string, dataset: string, id: string, config: ScriptConf
     STELAXIS_BATCH_SIZE: String(config.batchSize),
     STELAXIS_GRAD_ACCUM: String(config.gradAccum),
     STELAXIS_SEED: config.seed === null ? '' : String(config.seed),
+    STELAXIS_DETERMINISTIC: config.deterministic ? '1' : '0',
     STELAXIS_OUTPUT_FORMAT: config.outputFormat,
     STELAXIS_LR: String(config.optimizer.lr),
     STELAXIS_RANK: String(config.network.linearDim),

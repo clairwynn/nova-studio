@@ -18,7 +18,7 @@ const roleNames:Record<string,string>={ transformer:'主干权重', unet:'主干
   text_encoder:'文本编码器',text_encoder_2:'第二文本编码器',auxiliary:'辅助组件',tokenizer:'分词器',t5_tokenizer:'T5 分词器',text_conditioner:'文本条件适配器',
   llm_adapter:'文本适配器',scheduler:'调度器' };
 const compact = (paths:Record<string,string>)=>Object.fromEntries(Object.entries(paths).filter(([,p])=>!!p.trim()));
-export function ModelBinding({form}:{form:Form}){
+export function ModelBinding({form,fixedPack=false}:{form:Form;fixedPack?:boolean}){
   const {host,catalog,disabled,sheet:{config,settings}}=form;
   const id=value(config.modelPackId);
   const entry=catalog.packs.find(p=>p.id===id);
@@ -46,7 +46,8 @@ export function ModelBinding({form}:{form:Form}){
     form.change(s=>{
       if(locked(s.config))return s;
       return {config:{...s.config,modelOverridePath:'',assets:[],...(next.id?{modelPackId:next.id,packOptions:{}}:{})},
-        settings:{...s.settings,assets:{},evidence:undefined,favorite:undefined,...(next.id?{pendingAssets:undefined}:{}),
+        // The imported names are a checklist, never a binding or trust decision.
+        settings:{...s.settings,assets:{},evidence:undefined,favorite:undefined,
           modelSourceMode:next.mode??s.settings.modelSourceMode,modelSources:undefined,modelComponents:undefined}};
     });
   };
@@ -154,7 +155,7 @@ export function ModelBinding({form}:{form:Form}){
   return <Group title="模型包与底模" action={<Button variant="ghost" size="sm" onClick={()=>host.navigate('/p/'+engineId)}>管理模型包</Button>}>
     <div className={grid}>
       <Area title="模型包">
-        <Select aria-label="模型包" value={id} disabled={disabled||busy} onChange={e=>{
+        <Select aria-label="模型包" value={id} disabled={fixedPack||disabled||busy} onChange={e=>{
           requestChange({id:e.target.value,parts:false});
         }}>
           {!entry&&<option value={id}>未安装 · {id}</option>}
@@ -172,11 +173,16 @@ export function ModelBinding({form}:{form:Form}){
     {sourceMode==='local'&&settings.favorite&&<div className="p-3 border rounded-xl flex gap-2 items-center flex-wrap" style={border}>
       <span className="flex-1 min-w-0 break-all">收藏 · {settings.favorite.name} · {settings.favorite.revision}
         {settings.favorite.filename?' / '+settings.favorite.filename:''}</span>
-      <Button size="sm" disabled={disabled||busy} onClick={()=>form.options({favorite:undefined})}>清除选择</Button>
+      <Button size="sm" disabled={fixedPack||disabled||busy} onClick={()=>form.options({favorite:undefined})}>清除选择</Button>
       <p className="w-full text-xs" style={quiet}>请核对本机底模和配套文件。收藏中的单文件仅在摘要匹配时用于传输。</p>
     </div>}
     {!!Object.keys(settings.pendingAssets??{}).length&&<div className="space-y-1 text-xs break-all" style={quiet}>
-      <strong>粘贴导入的待绑定文件</strong>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <strong>粘贴导入的待绑定文件</strong>
+        <Button size="sm" variant="ghost" disabled={fixedPack||disabled||busy}
+          onClick={()=>form.options({pendingAssets:undefined})}>清除文件提示</Button>
+      </div>
+      <p>这些文件名仅供对照。请核对模型包和来源，选择实际文件。</p>
       {Object.entries(settings.pendingAssets??{}).map(([role,name])=><p key={role}>{roleNames[role]??role} · {name}</p>)}
     </div>}
     {sourceMode==='cloud'&&entry&&<CloudModelBinding key={entry.id} form={form} pack={entry}/>}

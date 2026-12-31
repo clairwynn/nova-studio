@@ -1,11 +1,14 @@
 import { notifyProvisionObserver } from './provisionObserver.js';
-import type {
-  ComputeConfirmedRelease, ComputeOverview, ComputeSession, ExecOptions, ExecResult, GpuTier, InteractiveAuthHooks,
-  MountStorageRequest, MountStorageResult, PortForwardInfo, ProvisionEvent, TransferOptions,
+import { switchVerified, switchFailure, type AutomaticSwitch } from './verifiedSwitch.js';
+import {
+  computeSessionKey, type ComputeConfirmedRelease, type ComputeOverview, type ComputeSession, type ExecOptions,
+  type ExecResult, type GpuTier, type InteractiveAuthHooks, type MountStorageRequest, type MountStorageResult,
+  type PortForwardInfo, type ProvisionEvent, type TransferOptions,
 } from '@stelaxis/plugin-sdk';
 import type { AccountCooldownTracker, AccountCooldownEntry, AccountRoutingResult } from './accountRouter.js';
 import { AccountStore, type KeyringSlotStatus, type PendingOAuthState, type SavedAccountMeta } from './accountStore.js';
 import { ColabCostGuard } from './costGuard.js';
+import type { DeadlineClaim } from './sessionOwnership.js';
 import { assertActiveCliAccount, buildSwitchImpactPreview, runAutoSelectAccount } from './driverAccountOps.js';
 import { CliInstallController, type CliInstallState } from './driverCliInstall.js';
 import {
@@ -84,12 +87,10 @@ export class WslColabDriver implements ColabDriver {
       getAccountUsage: (id) => this.usage.getAccountUsage(id),
       refreshUsage: async () => { await this.usage.refreshAll(); },
       getRemoteAssignments: (id) => this.usage.getAssignments(id),
+      isSessionHeld: s => Boolean(opts.getSessionReleaseHold?.(s) || opts.getSessionLockOwner?.(computeSessionKey(s))),
       listActiveTunnels: () => this.tunnels.list(), cooldowns: this.cooldowns,
       selectBestAccount: (o) => this.selectBestAccountForTier(o.tier, o),
-      switchAccount: async (targetId) => {
-        if (!(await this.getOverview(true)).sessionsFresh) throw new Error('无法核实当前云端会话');
-        return this.switchAccount(targetId);
-      },
+      switchAccount: (targetId) => this.switchAccount(targetId, {}),
     });
     this.cliInstall = new CliInstallController({
       pluginRootDir: opts.pluginRootDir, getDistro: opts.getDistro, getProxyUrl: opts.getProxyUrl,
@@ -169,15 +170,14 @@ export class WslColabDriver implements ColabDriver {
     await this.accounts.cancelOAuthLogin(); this.lastSlotStatus = null; this.opts.onChanged();
   }
   previewSwitchImpact(targetId: string): SwitchImpactPreview {
-    return buildSwitchImpactPreview(
-      targetId, this.accounts.listSaved(), this.accounts.getActiveAccountId(),
-      this.usage.buildAccountsAndSessions().sessions, this.tunnels.list(),
-    );
+    return buildSwitchImpactPreview(targetId, this.accounts.listSaved(), this.accounts.getActiveAccountId(),
+      this.usage.buildAccountsAndSessions().sessions, this.tunnels.list());
   }
-  async switchAccount(targetId: string): Promise<SavedAccountMeta> {
-    const acc = await this.accounts.switchAccount(targetId, () => this.tunnels.closeAll());
-    this.lastSlotStatus = null; this.overview.clear();
-    await this.usage.refreshAll().catch(() => {}); this.opts.onChanged(); return acc;
+  async switchAccount(targetId: string, automatic?: AutomaticSwitch): Promise<SavedAccountMeta> {
+    return switchVerified({
+      driver: this, accounts: this.accounts, tunnels: this.tunnels, usage: this.usage, opts: this.opts,
+      invalidate: () => { this.lastSlotStatus = null; this.overview.clear(); },
+    }, targetId, automatic);
   }
   async removeAccount(targetId: string): Promise<void> {
     const live = await this.usage.refreshAll(true);
@@ -206,7 +206,8 @@ export class WslColabDriver implements ColabDriver {
     });
   }
   async autoSelectAccount(opts?: AutoSelectAccountOptions): Promise<AutoSelectAccountResult> {
-    if (!opts?.dryRun && !(await this.getOverview(true)).sessionsFresh) {
+    const before = opts?.dryRun ? undefined : await this.getOverview(true);
+    if (before && !before.sessionsFresh) {
       return { status: 409, ok: false, reason: '无法核实当前云端会话', accountId: null, switched: false };
     }
     return runAutoSelectAccount({
@@ -214,8 +215,8 @@ export class WslColabDriver implements ColabDriver {
       getSlotStatus: (f) => this.getSlotStatus(f), getDefaults: () => this.ledger.getDefaults(),
       listTunnels: () => this.tunnels.list(),
       selectBestAccountForTier: (tier, o) => this.selectBestAccountForTier(tier, o),
-      switchAccount: (id) => this.switchAccount(id), opts,
-    });
+      switchAccount: (id) => this.switchAccount(id, { before, allowCloseTunnels: opts?.allowCloseTunnels }), opts,
+    }).catch(switchFailure);
   }
   getActiveCooldowns(): Record<string, AccountCooldownEntry> { return this.cooldowns.listActiveCooldowns(); }
   validateStartRequest(req: ColabAcquireRequest) { return this.provisioner.validateStartPreconditions(req); }
@@ -248,14 +249,14 @@ export class WslColabDriver implements ColabDriver {
     await this.costGuard.stopSession(target, reason); this.overview.clear();
     await this.usage.refreshAll().catch(() => {}); notifyProvisionObserver(() => this.opts.onChanged());
   }
-  async extendSession(nameOrEp: string, accountId?: string, bySec?: number, mode: 'additive' | 'sliding' = 'additive') {
+  async extendSession(nameOrEp: string, accountId?: string, bySec?: number, mode: 'additive' | 'sliding' = 'additive', claim?: DeadlineClaim) {
     const rec = this.ledger.getManaged(nameOrEp, accountId); if (rec) this.assertActive(rec.accountId);
-    const res = await this.costGuard.extendSession(nameOrEp, accountId, bySec, mode);
+    const res = await this.costGuard.extendSession(nameOrEp, accountId, bySec, mode, claim);
     this.overview.clear(); this.opts.onChanged(); return res;
   }
-  async setAutoStop(nameOrEp: string, accountId: string | undefined, inSec: number) {
+  async setAutoStop(nameOrEp: string, accountId: string | undefined, inSec: number, claim?: DeadlineClaim) {
     const rec = this.ledger.getManaged(nameOrEp, accountId); if (rec) this.assertActive(rec.accountId);
-    const res = await this.costGuard.setAutoStop(nameOrEp, accountId, inSec);
+    const res = await this.costGuard.setAutoStop(nameOrEp, accountId, inSec, claim);
     this.overview.clear(); this.opts.onChanged(); return res;
   }
   async cancelAutoStop(nameOrEp: string, accountId?: string) {

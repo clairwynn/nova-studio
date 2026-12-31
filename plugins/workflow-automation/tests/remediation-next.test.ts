@@ -77,6 +77,37 @@ it('keeps a manual or unknown session intact and blocks quotes that exceed usabl
   expect(switchAccount).not.toHaveBeenCalled();
 });
 
+it('keeps the quoted spend above both balance floors and never switches to a pending account', async () => {
+  const switchAccount = vi.fn();
+  let balanceCu = 24, next = 24, pending = '';
+  const provider = {
+    id: 'fixture', supportsAccountBoundAcquire: true, switchAccount,
+    listPendingAllocations: () => pending ? [{ accountId: pending, endpoint: null, sessionName: 'waiting' }] : [],
+    getOverview: async () => ({
+      connected: true, canMutate: true, sessionsFresh: true, activeAccountId: 'old', forwards: [], sessions: [],
+      accounts: [{ id: 'old', active: true, balanceCu }, { id: 'next', active: false, balanceCu: next }],
+    }),
+  } as unknown as ComputeProvider;
+  const notifier = { redactSensitiveText: (s: string) => s } as WorkflowNotifierPort;
+  const item = { payload: {}, estimatedCu: 20, autoSwitchAccountOnLowCu: true } as WorkflowQueueItem;
+  const settings = { minBalanceCu: 5 } as WorkflowSettings;
+  const inspect = () => inspectProviderOverview(provider, notifier, item, settings);
+  expect(await inspect()).toMatchObject({ ok: false, lowBalance: true });
+  balanceCu = 25;
+  expect(await inspect()).toEqual({ ok: true, accountId: 'old' });
+  item.payload.minBalanceCu = 6;
+  expect(await inspect()).toMatchObject({ ok: false, lowBalance: true });
+  balanceCu = 2;
+  expect(await inspect()).toMatchObject({ ok: false });
+  next = 50;
+  pending = 'next';
+  expect(await inspect()).toMatchObject({ ok: false });
+  balanceCu = 30;
+  pending = 'old';
+  expect(await inspect()).toMatchObject({ ok: false, blockReason: expect.stringMatching(/待核实/) });
+  expect(switchAccount).not.toHaveBeenCalled();
+});
+
 it('drops a pending dispatch when a pause or cancellation arrives during account verification', async () => {
   const {dispatchNext}=await import('../src/dispatch.js');
   type Options=Parameters<typeof dispatchNext>[0];

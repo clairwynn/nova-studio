@@ -16,6 +16,20 @@ function videoDecoder() {
     });
 }
 
+export async function videoMetadata(filename:string) {
+  const { FilePathSource, Input, MP4, WEBM, QTFF } = await videoDecoder();
+  const input = new Input({ formats: [MP4, WEBM, QTFF], source: new FilePathSource(filename, { maxCacheSize: 2 ** 20 }) });
+  try {
+    const track = await input.getPrimaryVideoTrack();
+    if (!track) throw new Error('无视频轨道');
+    const duration = await input.getDurationFromMetadata(undefined, { skipLiveWait: true }) ??
+      await input.computeDuration(undefined, { skipLiveWait: true });
+    const [width, height] = await Promise.all([track.getDisplayWidth(), track.getDisplayHeight()]);
+    if (!Number.isFinite(duration) || duration <= 0 || !(width > 0 && height > 0)) throw new Error('视频信息无效');
+    return { width, height, duration, lowRes: Math.min(width, height) < 512 };
+  } finally { input.dispose(); }
+}
+
 export async function inspectVideoMedia(
   root: string,
   f: WalkedImageFile,
@@ -29,17 +43,8 @@ export async function inspectVideoMedia(
     format: 'unknown', components: [],
   });
   if (item.corrupted) return item;
-  const { FilePathSource, Input, MP4, WEBM, QTFF } = await videoDecoder();
-  const input = new Input({ formats: [MP4, WEBM, QTFF], source: new FilePathSource(f.fullPath, { maxCacheSize: 2 ** 20 }) });
-  try {
-    const track = await input.getPrimaryVideoTrack();
-    if (!track) throw new Error('无视频轨道');
-    const duration = await input.getDurationFromMetadata(undefined, { skipLiveWait: true }) ??
-      await input.computeDuration(undefined, { skipLiveWait: true });
-    const [width, height] = await Promise.all([track.getDisplayWidth(), track.getDisplayHeight()]);
-    if (!Number.isFinite(duration) || duration <= 0 || !(width > 0 && height > 0)) throw new Error('视频信息无效');
-    Object.assign(item, { width, height, duration, lowRes: Math.min(width, height) < 512 });
-  } catch { item.corrupted = true; } finally { input.dispose(); }
+  try { Object.assign(item,await videoMetadata(f.fullPath)); }
+  catch { item.corrupted = true; }
   if (!item.corrupted && item.duration) {
     try {
       const file = mediaFile(root, f.filename + '.clip.json');

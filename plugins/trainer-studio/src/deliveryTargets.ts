@@ -6,6 +6,7 @@ import { createFrozenArchiveCopy, pathsOverlap, rmSafe } from './deliveryFiles.j
 import { syncOutputsToDrive } from './driveSync.js';
 import { redactManifestText, type RunManifestArtifactEntry, type SecretInputList } from './manifestRedaction.js';
 import type { ActiveRunControl } from './monitor.js';
+import { scriptWeightsFor } from './v3/scriptArtifacts.js';
 
 const isRec = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const errMsg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -48,6 +49,12 @@ export async function runExternalTargets(targets: readonly DeliveryTargetId[], e
         continue;
       }
       if (!env.storageProvider) { failed.push({ target, error: '未启用 storage-cloud 插件，无法完成必需外部归档目标' }); continue; }
+      if(target==='comfy_lora'){
+        const scripts=scriptWeightsFor(env.run,env.remoteOutputDir??'');
+        if(scripts instanceof Error||scripts.size){
+          failed.push({target,error:'脚本生成的附加格式未确认为 LoRA，不自动导入 ComfyUI'});continue;
+        }
+      }
       const reqTargets: ArchiveArtifactTargets = {};
       if (target === 'storage_local' || target === 'comfy_lora') {
         const dir = target === 'storage_local' ? env.extTargets.storageLocalDir : env.extTargets.comfyLoraDir;

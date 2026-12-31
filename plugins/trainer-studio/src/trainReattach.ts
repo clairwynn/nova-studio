@@ -1,17 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { PluginContext, RunRecord } from '@stelaxis/plugin-sdk';
+import { ownsCompatSession, reconnectCompatSession } from './compatSession.js';
+import { confirmedCompatProvider } from './compatRelease.js';
+import { probeCompatLaunch } from './compatLaunch.js';
 import { resolveResumeInputFingerprint } from './artifactPolicy.js';
 import { monitorRemoteAndFinish, type ActiveRunControl } from './monitor.js';
 import { isProtectedGpu, resolveSafeLocalOutputDir, sanitizeJobName, shQuote } from './policy.js';
 import { diagnoseTerminalTrainingError, diagnosticSecrets, redactDiagnosticText } from './trainingDiagnosis.js';
 import {
-  createG4GuardedProvider, resolveMonitorSession,
+  createG4GuardedProvider,
   detectProtectedG4Hardware,
   formatG4ProtectionLog,
 } from './sessionReleaseGuard.js';
 
-const normalizeTrimmed = (raw?: unknown): string => (typeof raw === 'string' ? raw.trim() : '');
 
 export const normCasePath = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p);
 
@@ -108,9 +110,10 @@ export function createReattachHandler(
   cleanupControl: (runId: string) => void,
   getLocalOutputRoot: () => string,
 ): (run: RunRecord) => Promise<void> {
+  const attaching=new Set<string>();
   return async (run) => {
-    if (controls.has(run.id)) return;
-    if (run.status !== 'running') {
+    if (controls.has(run.id)||attaching.has(run.id)) return;
+    if (run.status !== 'running' && !(run.status==='installing'&&run.config.launchPending===true)) {
       throw new Error(`任务在启动前阶段（${run.status}）中断，无法自动续接监控`);
     }
     const provider = ctx.registry.getComputeProvider(run.providerId);
@@ -118,104 +121,114 @@ export function createReattachHandler(
     if (!provider || !engine || !run.session || !run.remoteRunDir) {
       throw new Error('缺少算力插件或训练器引擎，无法重附着');
     }
-    const ov = await provider.getOverview({ bypassCache: true });
-    if (ov.sessionsFresh === false || run.session.providerId !== run.providerId) {
-      throw new Error('当前会话信息不可用，未接管原任务');
-    }
-    const live = resolveMonitorSession(run.session, ov.sessions);
-    const expectedAcc = normalizeTrimmed(run.config?.expectedAccountId);
-    const liveAcc = normalizeTrimmed(live.accountId);
-    const activeAcc = normalizeTrimmed(ov.activeAccountId);
-    if (expectedAcc && (!liveAcc || liveAcc !== expectedAcc)) {
-      throw new Error(`云端会话 ${live.name} 账号（${liveAcc || '未知'}）与核准账号（${expectedAcc}）不一致，无法自动重附着`);
-    }
-    if (liveAcc && activeAcc && liveAcc !== activeAcc) {
-      throw new Error(`云端会话 ${live.name} 属于其他账号，当前活跃账号不匹配，无法自动重附着`);
-    }
-    const probe = await provider.exec(
-      live,
-      `test -f ${shQuote(`${run.remoteRunDir}/train.pid`)} || test -f ${shQuote(`${run.remoteRunDir}/train.exit`)}`,
-      { timeoutMs: 25_000 },
-    );
-    if (!probe.ok) throw new Error('云端未检测到 train.pid 或 train.exit，无法确认训练已启动');
-
-    const safeName = sanitizeJobName(String(run.config.jobName || ''), run.id);
-    const localOutputDir = resolveReattachLocalOutputDir(run, getLocalOutputRoot(), safeName);
-    const remoteOutputDir = `${run.remoteRunDir}/output`;
-    const driveOutputDir = typeof run.config.driveOutputDir === 'string' ? run.config.driveOutputDir : undefined;
-    const session = live;
-    const profileId =
-      typeof run.config.profileId === 'string' && run.config.profileId.trim()
-        ? run.config.profileId.trim()
-        : typeof run.config.recipeId === 'string' && run.config.recipeId.trim()
-          ? run.config.recipeId.trim()
-          : undefined;
-    const reattachedResumeFp = (await resolveResumeInputFingerprint(run)) ?? undefined;
-    const protectedLabel = detectProtectedG4Hardware({
-      session: live,
-      fallbackSession: run.session,
-      requestedHardware: run.config?.hardware,
-    });
-    const isG4 = Boolean(protectedLabel) || isProtectedGpu(live.hardware, live.gpuName);
-    const guardedProvider = protectedLabel
-      ? createG4GuardedProvider(
-          provider,
-          { session: live, fallbackSession: run.session, requestedHardware: run.config?.hardware },
-          (target, label) => {
-            ctx.runs.appendLog(run.id, 'warn', formatG4ProtectionLog(target.name, label, 'finish'));
-          },
-        )
-      : provider;
-    const ctrl: ActiveRunControl = {
-      runId: run.id,
-      abort: new AbortController(),
-      cancelled: false,
-      stopSessionRequested: false,
-      provider: guardedProvider,
-      engine,
-      session,
-      remoteRunDir: run.remoteRunDir,
-      remoteDatasetDir: `${run.remoteRunDir}/dataset`,
-      remoteOutputDir,
-      remoteSecretsPath: `${run.remoteRunDir}/secrets.env`,
-      driveOutputDir,
-      localOutputDir,
-      profileId,
-      sampleDedupeSet: new Set<string>(),
-      ...(reattachedResumeFp ? { resumeInputFingerprint: reattachedResumeFp } : {}),
-    };
-    controls.set(run.id, ctrl);
-    ctx.runs.appendLog(run.id, 'info', `[+] 服务重启后已自动重附着云端会话 ${live.name}，继续监控与 15m 自动续期`);
-    const protectedRun: RunRecord = isG4 || session.reused || session.unmanaged ? { ...run, autoStop: false } : run;
-    void monitorRemoteAndFinish({
-      ctx,
-      run: protectedRun,
-      ctrl,
-      provider: guardedProvider,
-      engine,
-      session,
-      remoteRunDir: run.remoteRunDir,
-      remoteOutputDir,
-      useDrive: Boolean(run.config.useDrive && provider.mountStorage),
-      driveOutputDir,
-      localOutputDir,
-      requireVerifiedRecovery: true,
-    })
-      .catch(async (err) => {
-        if (ctrl.pluginDisposing || ctrl.gracefulStopFailed) return;
-        const message = redactDiagnosticText(err instanceof Error ? err.message : String(err), diagnosticSecrets(ctx));
-        const latest = ctx.runs.getRun(run.id) ?? run;
-        const trainingDiagnostic = await diagnoseTerminalTrainingError({ ctx, run: latest, engine, session, message });
-        if (ctrl.pluginDisposing) return;
-        ctx.runs.updateRun(run.id, {
-          status: 'failed',
-          metrics: {
-            message, trainingDiagnostic,
-            authUrl: undefined,
-            authAccountEmail: undefined,
-          },
-        });
+    attaching.add(run.id);
+    const abort=new AbortController();
+    let claim:Awaited<ReturnType<typeof reconnectCompatSession>>|undefined;
+    try {
+      claim=await reconnectCompatSession(ctx,provider,run);
+      const {live}=claim;
+      const originalRoot=run.remoteRunDir;
+      const reattachedResumeFp = (await resolveResumeInputFingerprint(run)) ?? undefined;
+      if(run.config.launchPending===true||run.config.compatLaunchId!==undefined){
+        run=await probeCompatLaunch({ctx,run,provider,session:live},abort.signal);
+      }else{
+        // Earlier versions did not persist a claim file. Only already-running records qualify here.
+        const current=ctx.runs.getRun(run.id);
+        if(current?.status!=='running'||current.config.launchPending||!ownsCompatSession(ctx,run,live,current))
+          throw new Error('原任务已变化，无法接回');
+        const probe = await provider.exec(live,
+          'test -f '+shQuote(originalRoot+'/train.pid')+' || test -f '+shQuote(originalRoot+'/train.exit'),
+          {timeoutMs:10000,signal:abort.signal});
+        if(!probe.ok||probe.exitCode!==0)throw new Error('未检测到原任务的训练进程或退出文件');
+      }
+      const attached=ctx.runs.getRun(run.id);
+      if(!run.remoteRunDir||attached?.status!=='running'||attached.config.launchPending||
+          !ownsCompatSession(ctx,run,live,attached)||ctx.registry.getTrainingEngine(run.engineId!)!==engine||
+          ctx.registry.getComputeProvider(run.providerId)!==provider)throw new Error('会话已变化，无法接回');
+      const safeName = sanitizeJobName(String(run.config.jobName || ''), run.id);
+      const localOutputDir = resolveReattachLocalOutputDir(run, getLocalOutputRoot(), safeName);
+      const remoteOutputDir = `${run.remoteRunDir}/output`;
+      const driveOutputDir = typeof run.config.driveOutputDir === 'string' ? run.config.driveOutputDir : undefined;
+      const session = live;
+      const profileId =
+        typeof run.config.profileId === 'string' && run.config.profileId.trim()
+          ? run.config.profileId.trim()
+          : typeof run.config.recipeId === 'string' && run.config.recipeId.trim()
+            ? run.config.recipeId.trim()
+            : undefined;
+      const protectedLabel = detectProtectedG4Hardware({
+        session: live,
+        fallbackSession: run.session,
+        requestedHardware: run.config?.hardware,
+      });
+      const isG4 = Boolean(protectedLabel) || isProtectedGpu(live.hardware, live.gpuName);
+      const guardedProvider = protectedLabel
+        ? createG4GuardedProvider(
+            provider,
+            { session: live, fallbackSession: run.session, requestedHardware: run.config?.hardware },
+            (target, label) => {
+              ctx.runs.appendLog(run.id, 'warn', formatG4ProtectionLog(target.name, label, 'finish'));
+            },
+          )
+        : provider;
+      const ctrl: ActiveRunControl = {
+        runId: run.id,
+        abort,
+        cancelled: false,
+        stopSessionRequested: false,
+        provider: guardedProvider,
+        engine,
+        session,
+        remoteRunDir: run.remoteRunDir,
+        remoteDatasetDir: `${run.remoteRunDir}/dataset`,
+        remoteOutputDir,
+        remoteSecretsPath: `${run.remoteRunDir}/secrets.env`,
+        driveOutputDir,
+        localOutputDir,
+        profileId,
+        sampleDedupeSet: new Set<string>(),
+        ...(reattachedResumeFp ? { resumeInputFingerprint: reattachedResumeFp } : {}),
+      };
+      if(!protectedLabel)ctrl.provider=confirmedCompatProvider(ctx,run,ctrl,provider,session);
+      controls.set(run.id, ctrl);
+      ctx.runs.appendLog(run.id, 'info', `[+] 服务重启后已自动重附着云端会话 ${live.name}，继续监控与 15m 自动续期`);
+      const protectedRun: RunRecord = isG4 || session.reused || session.unmanaged ? { ...run, autoStop: false } : run;
+      void monitorRemoteAndFinish({
+        ctx,
+        run: protectedRun,
+        ctrl,
+        provider: ctrl.provider!,
+        engine,
+        session,
+        remoteRunDir: run.remoteRunDir,
+        remoteOutputDir,
+        useDrive: Boolean(run.config.useDrive && provider.mountStorage),
+        driveOutputDir,
+        localOutputDir,
+        requireVerifiedRecovery: true,
       })
-      .finally(() => cleanupControl(run.id));
+        .catch(async (err) => {
+          if (ctrl.pluginDisposing || ctrl.gracefulStopFailed) return;
+          const message = redactDiagnosticText(err instanceof Error ? err.message : String(err), diagnosticSecrets(ctx));
+          const latest = ctx.runs.getRun(run.id) ?? run;
+          const trainingDiagnostic = await diagnoseTerminalTrainingError({ ctx, run: latest, engine, session, message });
+          if (ctrl.pluginDisposing) return;
+          ctx.runs.updateRun(run.id, {
+            status: 'failed',
+            metrics: {
+              message, trainingDiagnostic,
+              authUrl: undefined,
+              authAccountEmail: undefined,
+            },
+          });
+        })
+        .finally(async () => {
+          try{if(!ctrl.pluginDisposing)await claim?.handle?.dispose();}finally{cleanupControl(run.id);}
+        });
+    } catch(error) {
+      if (!controls.has(run.id) && ctx.runs.getRun(run.id)?.config.launchPending!==true)
+        await claim?.handle?.dispose();
+      throw error;
+    } finally { attaching.delete(run.id); }
   };
 }

@@ -119,6 +119,7 @@ def invoke():
         return 86
     previous = artifact_scan(output, snapshot=True)
     step, confirmed, seen, metrics = 0, None, set(), last_progress
+    stopped = None
     if cancelled.is_set():
         return 130
     run_hook("pre_train")
@@ -175,7 +176,8 @@ def invoke():
             if mode == "script" and stage == "on_save":
                 if path.resolve() != path.absolute() or not path.is_file() or digest(path) != identity:
                     raise RuntimeError("published checkpoint changed")
-                emit_event({"step":step, "checkpointPath":output_label(path), "checkpointSha256":identity})
+                emit_event({"step":step, "checkpointPath":output_label(path), "checkpointSha256":identity,
+                            "checkpointBytes":path.stat().st_size})
             elif mode == "script" and stage == "on_sample":
                 emit_event({"step":step, "samplePath":output_label(path)})
 
@@ -183,14 +185,16 @@ def invoke():
         for line, clipped in worker_lines(worker.stdout):
             if hooks.failed or cancelled.is_set():
                 break
-            event = read_event(line) if not clipped else {}
+            event = read_event(line.lstrip()) if not clipped else {}
             if mode == "script":
                 source = event
+                if source.get("status") == "stopped":
+                    stopped = acknowledged_script_stop(root,source) or stopped
                 event = {k:v for k,v in source.items() if k in ("step","totalSteps","loss","lossIssue","validationLoss",
                     "lr","lrMap","speedText","vramUsedGb","gpuUtilPct","etaSec","gradNorm","layerHealth","oomDetected","epoch")}
                 if not source:
                     event = script_progress(line, expressions)
-                    log_line(visible_line(line))
+                    log_line(visible_line("[script] " + line if line.lstrip().startswith(prefix) else line))
                 if event:
                     emit_event(event)
                 event.update({key:source[key] for key in ("checkpointPath","samplePath") if key in source})
@@ -238,7 +242,7 @@ def invoke():
         for item in created:
             published({"checkpointPath": output_label(item)}, "checkpointPath", "on_save")
     before = {file:digest(file) for file in created}
-    status = confirmed["status"] if confirmed is not None else "completed"
+    status = confirmed["status"] if confirmed is not None else ("stopped" if stopped else "completed")
     post = {**metrics, "status":status, "artifacts":[{"path":output_label(file), "sha256":sha} for file, sha in before.items()]}
     if confirmed:
         post.update({k:confirmed[k] for k in ("statePath","checkpointSha256","emaPath") if k in confirmed})
@@ -246,6 +250,11 @@ def invoke():
     for file, sha in before.items():
         if file.is_symlink() or not file.is_file() or file.resolve() != file.absolute() or digest(file) != sha:
             raise RuntimeError("published checkpoint changed")
+    if mode == "script" and stopped:
+        final = created[-1]
+        emit_event({"status":"stopped","requestId":stopped,"step":step,"checkpointPath":output_label(final),
+                    "checkpointSha256":before[final],"checkpointBytes":final.stat().st_size,
+                    "controlAck":{"kind":"graceful_stop","status":"applied","requestId":stopped}})
     return rc
 
 try:

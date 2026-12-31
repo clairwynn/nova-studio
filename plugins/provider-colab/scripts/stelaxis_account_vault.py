@@ -1,5 +1,6 @@
 """Stelaxis account storage, login identity and keyring primitives."""
 
+import datetime
 import json
 import os
 import re
@@ -8,8 +9,9 @@ import threading
 
 COLAB_SERVICE = "google-colab-cli"
 COLAB_USER = "oauth_token"
-VAULT_SERVICE = "stelaxis"
+VAULT_SERVICE = "stelaxis-candidate31"
 PENDING_USER = "pending-add"
+PENDING_LOGIN = "pending-candidate-login"
 NO_TOKEN_SENTINEL = '{"stelaxis_no_token": true}'
 TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
 CCU_INFO_URL = "https://colab.research.google.com/tun/m/ccu-info"
@@ -129,7 +131,30 @@ def read_account(account_id):
 
 
 def pending_backup():
+    if kr_get("stelaxis", PENDING_USER) is not None:
+        raise Fail("add_in_progress", "其他版本正在登录，请先完成或取消登录")
     return kr_get(VAULT_SERVICE, PENDING_USER)
+
+
+def cli_session_created(name, endpoint):
+    if not SESSION_RE.fullmatch(name):
+        return None
+    path = os.path.join(os.path.expanduser(CLI_HISTORY_DIR), name + ".jsonl")
+    created = None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if '"session_created"' not in line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                    if ev.get("event_type") == "session_created" and ev.get("endpoint") == endpoint:
+                        created = datetime.datetime.fromisoformat(ev["timestamp"]).timestamp()
+                except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                    continue
+    except OSError:
+        return None
+    return created
 
 
 def parse_token(raw):

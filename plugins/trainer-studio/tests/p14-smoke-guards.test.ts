@@ -52,6 +52,7 @@ import {
 } from '../src/smokeTest.js';
 import { isVerifiedSmokePass } from './compatibility-ui/PreflightDownloadBanner.js';
 import { resolveDefaultEnableSmokeTest } from './compatibility-ui/wizardModels.js';
+import { compatHarness } from './compatHarness.js';
 import trainerPlugin, { evaluateTrainingEstimate } from '../src/server.js';
 
 const TMP_PREFIX = 'stelaxis-p14-smoke-test-';
@@ -800,7 +801,7 @@ async function createSmokeTestWorld(opts: {
   }
 
   const trainerManifest = JSON.parse(fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'stelaxis.plugin.json'), 'utf8')) as PluginManifest;
-  await trainerPlugin.activate(makePluginCtx(trainerManifest, TRAINER_PLUGIN_ROOT, trainerDataDir, true));
+  await trainerPlugin.activate(compatHarness(makePluginCtx(trainerManifest, TRAINER_PLUGIN_ROOT, trainerDataDir, true)));
 
   const invokeTrainer = async <T = Record<string, unknown>>(
     method: PluginRouteDefinition['method'],

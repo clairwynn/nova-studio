@@ -46,7 +46,7 @@ export function warnUncertainLaunch(error: LaunchOutcomeUnknown) {
   ctx.runs.appendLog(id,'warn',unresolved);
 }
 
-function assertBeforeDispatch(stage: Stage) {
+export function assertBeforeDispatch(stage: Stage) {
   stage.ctrl.abort.signal.throwIfAborted();
   const run = ownedAttempt(stage);
   if (!run || !prelaunch(run) || run.config.launchPending !== false) throw new LaunchOwnershipLost();
@@ -62,7 +62,7 @@ function commitRunning(attempt: Attempt) {
       !live || live.status !== 'running' || live.config.launchPending !== false) throw new LaunchOutcomeUnknown(attempt);
 }
 
-export async function dispatchLaunch(stage: Stage, startupKey?: string) {
+export async function dispatchLaunch(stage: Stage, revalidate: () => Promise<void>, startupKey?: string) {
   const {ctx,id,ctrl,session,remote,job} = stage;
   const provider = job.target.provider;
   const root = shQuote(remote.remoteRunDir);
@@ -78,6 +78,10 @@ export async function dispatchLaunch(stage: Stage, startupKey?: string) {
     session.autoStopAt = null;
     session.watchdogArmed = false;
   }
+  assertBeforeDispatch(stage);
+  // Upload and deadline disarming are asynchronous. A previously granted approval
+  // may no longer exist, so verify the same sealed bundle before recording intent.
+  await revalidate();
   assertBeforeDispatch(stage);
   const saved = ctx.runs.updateRun(id,{session,config:{launchPending:true},metrics:{message:'正在启动训练进程'}});
   if (!saved) {

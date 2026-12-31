@@ -121,7 +121,7 @@ function inflateRawBounded(comp: Buffer, maxBytes: number): Promise<Buffer> {
   });
 }
 
-async function inspectPytorchZip(fullPath: string): Promise<PytorchZipInspection> {
+export async function inspectPytorchZip(fullPath: string): Promise<PytorchZipInspection> {
   let fh: fs.promises.FileHandle | undefined;
   try {
     const lst = await fs.promises.lstat(fullPath);

@@ -9,7 +9,7 @@ import {selectedLocalModels} from './localModelSelection.js';
 import {environment,planId,type EnvPlan} from './environment.js';
 import {ComfyLaunchRequestSchema,type ComfyPresetStore} from './comfyPresets.js';
 import {buildRemoteLoraPath,validateGitRef} from './helpers.js';
-import {findReusableOverviewSession} from './comfyProviderInspect.js';
+import {findReusableOverviewSession,readProviderPendingAllocations} from './comfyProviderInspect.js';
 import {diskPlan,readRemote,sha,type Channel} from './remote.js';
 import {indexModels,localRoot,localRootAsync,inspectWorkflows,type Inspection,type ModelDir} from './workflowInspection.js';
 import {balance} from './deployment.js';
@@ -54,9 +54,11 @@ export async function launchPlan(ctx:PluginContext,store:ComfyPresetStore,input:
   if(launch&&overview?.sessionsFresh!==true)throw new Error('请先刷新算力会话再启动');
   let live:ComputeSession|null=null,cloud:Awaited<ReturnType<typeof readRemote>>|undefined;
   if(req.reuseSession&&overview&&provider){
-    live=findReusableOverviewSession(overview,req.reuseSession,[]);
+    live=findReusableOverviewSession(overview,req.reuseSession,await readProviderPendingAllocations(provider,overview));
     if(!live)throw new Error('找不到指定的复用会话');
     requireFree(ctx,live);
+    const hold=ctx.runs.getSessionReleaseHold?.(live);
+    if(hold&&hold!=='reused')throw new Error('复用会话正在使用、待核实或尚未归档');
     if(live.hardware!==req.hardware)throw new Error('复用会话与所选硬件不一致，请重新选择');
     cloud=await readRemote({provider,session:live,signal},true);
   }

@@ -70,6 +70,8 @@ def download_response(url,start,end,tag,tok):
         with response:yield response
 def response_info(response,filename=""):
     hd=getattr(response,"headers",{})
+    if str(header_ci(hd,"Content-Encoding") or "identity").strip().lower()!="identity":
+        raise RuntimeError("源站未返回原始文件字节")
     mime=str(header_ci(hd,"Content-Type") or "").split(";",1)[0].strip().lower()
     weight=filename.lower().endswith((".safetensors",".bin",".gguf",".ckpt",".pt",".pth",".onnx"))
     if mime in ("text/html","application/xhtml+xml") or weight and mime in ("text/plain","application/json","text/xml","application/xml"):
@@ -81,7 +83,10 @@ def response_info(response,filename=""):
     tag=str(header_ci(hd,"ETag") or "")
     if not re.fullmatch(r'"[\x21\x23-\x7e]{1,256}"',tag):tag=""
     bounds=re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)",str(header_ci(hd,"Content-Range") or ""))
-    if not bounds and getattr(response,"status",200)==206:raise RuntimeError("无效的分片响应")
+    status=getattr(response,"status",None)
+    if status is not None and (status not in (200,206) or bool(bounds)!=(status==206)):
+        raise RuntimeError("无效的分片响应")
+    if header_ci(hd,"Content-Range") and not bounds:raise RuntimeError("无效的分片范围")
     return length,tag,bounds
 def dl_url(url,out_path,tok,role,approx):
     endpoint=checked(url)
@@ -105,6 +110,7 @@ def dl_url(url,out_path,tok,role,approx):
     os.makedirs(root,mode=0o700,exist_ok=True)
     folder=os.path.join(root,key)
     part_lease(folder)
+    if t.get("forceRefresh"):clear_model_parts(folder)
     t["resumeFolder"]=folder
     identity=os.path.join(folder,"identity.json")
     chunk=12*1024**2

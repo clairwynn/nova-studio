@@ -40,10 +40,11 @@ const TOOLS = [
     name: 'stelaxis_stop',
     method: 'POST',
     path: 'stop',
-    description: 'Stop a running Colab session and end CU billing',
+    description: 'Stop a verified non-G4 Colab session using its current account and endpoint',
     inputSchema: {
       type: 'object',
       properties: { sessionName: { type: 'string' }, endpoint: { type: 'string' }, accountId: { type: 'string' } },
+      required: ['accountId', 'endpoint'],
     },
   },
   {

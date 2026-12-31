@@ -2,6 +2,7 @@ import { VALID_GPU_TIERS, type GpuTier } from '@stelaxis/plugin-sdk';
 import { hardwareRateKey } from './ledger.js';
 import { PUBLISHED_RATES_CU_PER_HOUR } from './usageTracker.js';
 import { isValidAccountId } from './validators.js';
+import { coversAllocation } from './allocationBudget.js';
 
 export {
   AccountCooldownTracker,
@@ -170,7 +171,6 @@ export function selectBestAccount(input: AccountRoutingInput): AccountRoutingRes
     typeof input.estimatedCu === 'number' && Number.isFinite(input.estimatedCu) && input.estimatedCu >= 0
       ? input.estimatedCu
       : 0;
-  const requiredBalanceCu = minBalanceCu + estimatedCu;
   const maxConcurrent =
     typeof input.maxConcurrentPerAccount === 'number' && Number.isFinite(input.maxConcurrentPerAccount)
       ? Math.floor(input.maxConcurrentPerAccount)
@@ -209,7 +209,7 @@ export function selectBestAccount(input: AccountRoutingInput): AccountRoutingRes
       rejected.push({ id: acc.id, code: 'balance_unknown' });
       continue;
     }
-    if (isKnownFiniteBalance(balance) && balance <= requiredBalanceCu) {
+    if (isKnownFiniteBalance(balance) && !coversAllocation(balance, minBalanceCu, estimatedCu)) {
       rejected.push({ id: acc.id, code: 'balance_insufficient' });
       continue;
     }

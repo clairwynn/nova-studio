@@ -65,6 +65,8 @@ class _Witness:
         self.forward: set[int] = set()
         self.backward: set[int] = set()
         self.updates = 0
+        self._remaining: set[int] | None = None
+        self._chunk: tuple[int, ...] | None = None
         self.hooks = []
 
     def _forward(self, _layer, _args, output):
@@ -74,8 +76,46 @@ class _Witness:
             if tensor.requires_grad:
                 tensor.register_hook(lambda _grad, i=index: self.backward.add(i))
 
-    def _updated(self, _optimizer, _args, _kwargs):
-        self.updates += 1
+    def prepare_step(self):
+        """Freeze the participating parameters after backward, before groups are paged."""
+        job = self.job
+        if self.updates or self._remaining is not None:
+            raise RuntimeError("unexpected optimizer step before smoke update")
+        if job.device.type != "cuda" or not job.cfg["runtime"].get("cpuOffload"):
+            return
+        active = [m.tensor for m in job.network.members.values() if m.tensor.grad is not None]
+        expected = {id(p) for p in active}
+        registered = [id(p) for group in job.optimizer.param_groups for p in group["params"]
+                      if p.grad is not None]
+        # A zero-valued LoRA gradient still participates. An absent gradient does not.
+        if (not expected or len(expected) != len(active) or any(not p.grad.numel() for p in active)
+                or len(registered) != len(expected) or set(registered) != expected):
+            raise RuntimeError("invalid offloaded optimizer parameter coverage")
+        self._remaining = expected
+        self.hooks.append(job.optimizer.register_step_pre_hook(self._before_chunk))
+
+    def _before_chunk(self, optimizer, _args, _kwargs):
+        if self._remaining is None or self._chunk is not None or len(optimizer.param_groups) != 1:
+            raise RuntimeError("invalid offloaded optimizer chunk")
+        params = optimizer.param_groups[0]["params"]
+        ids = tuple(id(p) for p in params)
+        if (not ids or len(set(ids)) != len(ids) or not self._remaining.issuperset(ids)
+                or any(p.grad is None or not p.grad.numel() for p in params)):
+            raise RuntimeError("invalid or repeated offloaded optimizer chunk")
+        self._chunk = ids
+
+    def _updated(self, optimizer, _args, _kwargs):
+        if self._remaining is None:
+            self.updates += 1
+            return
+        # Optimizers such as Automagic2 clear gradients during step. Match identities here.
+        if (self._chunk is None or len(optimizer.param_groups) != 1
+                or tuple(id(p) for p in optimizer.param_groups[0]["params"]) != self._chunk):
+            raise RuntimeError("unmatched offloaded optimizer chunk")
+        self._remaining.difference_update(self._chunk)
+        self._chunk = None
+        if not self._remaining:
+            self.updates += 1
 
     def __enter__(self):
         observed = {self.job.model, *self.job.network.adapters.values()}
@@ -86,9 +126,12 @@ class _Witness:
         self.hooks.extend(layer.register_forward_hook(self._forward) for layer in observed)
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, exc_type, *_):
         for hook in self.hooks:
             hook.remove()
+        if exc_type is None and self._remaining is not None and (
+                self._remaining or self._chunk is not None or self.updates != 1):
+            raise RuntimeError("incomplete offloaded optimizer update")
 
 
 def smoke_one_step(cfg: dict, *, model: nn.Module, target_modules: Targets, batches, compute_loss: Callable,
@@ -131,10 +174,12 @@ def smoke_one_step(cfg: dict, *, model: nn.Module, target_modules: Targets, batc
                 expected = set(range(first_micro + 1, job.micro + 1))
                 if loss is None or not expected or witness.forward != expected or witness.backward != expected:
                     raise RuntimeError("no verified forward and backward for every microbatch")
+                witness.prepare_step()
                 metrics = _step(job, observe=True)
             if (not metrics or witness.updates != 1 or job.step != start + 1
                     or job.health.last_moved != job.step or metrics[0] <= 0):
                 raise RuntimeError("smoke did not perform one verified optimizer update")
             return {"forwardSteps": len(witness.forward), "backwardSteps": len(witness.backward),
+                    "startMicro": first_micro, "endMicro": job.micro, "batchesPerEpoch": job.count,
                     "optimizerSteps": witness.updates, "startStep": start, "endStep": job.step,
                     "loss": loss, "gradNorm": metrics[0], "maxUpdateRatio": metrics[1]["maxUpdateRatio"]}

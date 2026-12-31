@@ -115,6 +115,20 @@ def hard_errors(folder):
         except RuntimeError as e:assert str(code) in str(e)
         else:raise AssertionError("HTTP error accepted")
     assert attempts==["huggingface.co","huggingface.co"]
+    for status,header in [(200,{"Content-Range":"bytes 0-4/5"}),(206,{}),(200,{"Content-Encoding":"gzip"})]:
+        def invalid(req,timeout):
+            response=io.BytesIO(b"wrong")
+            response.status=status;response.headers=header
+            return response
+        urllib.request.urlopen=invalid
+        try:dl_url(url,out,None,"transformer",0)
+        except RuntimeError:pass
+        else:raise AssertionError("invalid range or encoded body accepted")
+        assert not os.path.exists(out)
+    parts=os.path.join(folder,"parts","e"*64)
+    store_part_identity(os.path.join(parts,"identity.json"),dict(size=6,sha="aa",origin="huggingface.co",tag=""))
+    with open(os.path.join(parts,"0.part"),"wb") as old:old.write(b"cached")
+    tasks[0].update(forceRefresh=True,sha256="aa")
     def unrange(req,timeout):
         response=io.BytesIO(b"stream")
         response.headers={"Content-Length":"6","Content-Type":"application/octet-stream"}
@@ -122,6 +136,7 @@ def hard_errors(folder):
     urllib.request.urlopen=unrange
     dl_url(url,out,None,"transformer",0)
     assert "stream" in modes
+    with open(out,"rb") as stream:assert stream.read()==b"stream"
     for lock in _part_leases.values():lock.close()
     _part_leases.clear()
 with tempfile.TemporaryDirectory() as d:across_targets(d)

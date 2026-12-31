@@ -18,10 +18,18 @@ function moveDatasets(destination:Sheet,source:Sheet):Sheet {
 }
 export function useWorkbench(host:Host) {
   const [catalog, setCatalog] = useState<Catalog>();
+  const rememberMinimum = useCallback((providerId:string, minimum:number)=>{
+    setCatalog(previous=>{
+      const provider=previous?.providers.find(p=>p.id===providerId);
+      if(!previous||!provider||provider.defaultMinVramMib===minimum)return previous;
+      return {...previous,providers:previous.providers.map(p=>p.id===providerId?{...p,defaultMinVramMib:minimum}:p)};
+    });
+  },[]);
   const [initial, setInitial] = useState<Initial>();
   const [draft, edit] = useState<Draft>();
   const [error, setError] = useState('');
   const [saveIssue, setSaveIssue] = useState('');
+  const [unprotected, protectOnExit] = useState(false);
   const [conflict,setConflict]=useState(false);
   const fromServer=useRef(false);
   const [reload, restart] = useState(0);
@@ -41,10 +49,18 @@ export function useWorkbench(host:Host) {
     if (newest.current !== ticket) return;
     const [server,local] = result;
     const newer=server.status==='fulfilled'&&!!server.value&&!server.value.saved&&server.value.updatedAt>d.updatedAt;
+    // A rejected browser cache write is safe only when the app persisted this draft.
+    const persisted=server.status==='fulfilled'&&server.value?.saved===true&&server.value.updatedAt===d.updatedAt;
+    protectOnExit(!persisted&&local.status==='rejected');
     setConflict(newer);
-    if(server.status==='rejected')setSaveIssue('应用内草稿未保存 · '+failure(server.reason));
+    if(server.status==='rejected'){
+      const detail=failure(server.reason);
+      const problem=detail==='训练引擎操作未完成'?'请检查存储空间和数据目录的写入权限':detail;
+      const status=local.status==='rejected'?'草稿未保存，请先保留此页面':'应用内草稿未保存，本机留有缓存';
+      setSaveIssue(status+'。'+problem+'。修改训练配置后会再次保存。');
+    }
     else if(newer)setSaveIssue('另一个窗口保存了更新的草稿');
-    else setSaveIssue(local.status==='rejected'?(online?cipherHint:'本机草稿未保存 · '+failure(local.reason)):'');
+    else setSaveIssue(local.status==='rejected'?(persisted?cipherHint:'本机草稿未保存 · '+failure(local.reason)):'');
   },[]);
   useEffect(()=>{
     const away=()=>{void flush();};
@@ -83,7 +99,7 @@ export function useWorkbench(host:Host) {
       try{localStorage.setItem(lastScopeKey,start.scope);}catch{}
       const force=fromServer.current;
       fromServer.current=false;
-      if(force){pending.current=undefined;newest.current=undefined;setConflict(false);setSaveIssue('');}
+      if(force){pending.current=undefined;newest.current=undefined;setConflict(false);setSaveIssue('');protectOnExit(false);}
       edit(current=>{
         const recent=[start.draft,...(force?[]:[current,...offline])]
           .filter((draft):draft is Draft=>!!draft).sort((a,b)=>b.updatedAt-a.updatedAt)[0];
@@ -142,6 +158,9 @@ export function useWorkbench(host:Host) {
       delete settings.initSha256;delete settings.handoff;
     }
     let config=update(s.config,key,next);
+    if(key==='saving.ema.enabled'&&next===false&&get(s.config,'sampling.useEma')===true){
+      config=update(config,'sampling.useEma',false);
+    }
     if(key==='scheduler.type'&&next==='constant') {
       config=update(update(config,'scheduler.warmupSteps',0),'scheduler.warmupRatio',null);
     }
@@ -156,7 +175,7 @@ export function useWorkbench(host:Host) {
     options: next=>change(s=>({...s,settings:{...s.settings,...next}})),
     disabled:locked(sheet.config),
   }:undefined;
-  return {draft,form,initial,error,saveIssue,conflict,loadLatest:()=>{fromServer.current=true;restart(n=>n+1);},catalog,switchMode,mutate,flush,change,retry:()=>restart(n=>n+1),
+  return {draft,form,initial,error,saveIssue,conflict,unprotected,loadLatest:()=>{fromServer.current=true;restart(n=>n+1);},catalog,switchMode,mutate,flush,change,rememberMinimum,retry:()=>restart(n=>n+1),
     replace:(mode:Mode,s:Sheet)=>mutate(d=>({...d,mode,[mode]:s})),
     updateShelf:(presets:Initial['presets'])=>setInitial(s=>s?{...s,presets}:s)};
 }

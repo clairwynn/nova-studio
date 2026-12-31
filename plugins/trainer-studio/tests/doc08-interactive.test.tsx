@@ -175,6 +175,9 @@ describe('Doc 08 interactive creator workflow, Core tab, 30 optimizers & blockin
   it('drives 30-line paste -> preview(27+3+issues+secret-block) -> apply -> live edits -> 3s undo -> resolution/bucketing', () => {
     vi.useFakeTimers();
     const h = createHarness();
+    const originalEvidence={proofId:'receipt-before-paste',modelPackId:'moss_image',sha256:'a'.repeat(64),variant:'base',derivative:'original',source:'fixture'};
+    const prior={evidence:originalEvidence,assets:{transformer:'original.safetensors'},modelComponents:{transformer:{filename:'original.safetensors',bytes:64}}};
+    Object.assign(h.getSheet().settings,prior);
     let tree = h.flush();
     expect(findAll(tree, f => f.type === 'button' && textOf(f) === '预设')).toHaveLength(1);
     expect(findAll(tree, f => f.type === 'input' && (f.props.type === 'search' || String(f.props.placeholder ?? '').includes('搜索')))).toHaveLength(0);
@@ -191,6 +194,8 @@ describe('Doc 08 interactive creator workflow, Core tab, 30 optimizers & blockin
       expect(previewText).toContain(expected);
     }
     expect(previewText).not.toContain(syntheticSecret);
+    expect(previewText.indexOf('需要核对的行')).toBeLessThan(previewText.indexOf('将更新的参数'));
+    expect(previewText.indexOf('待绑定文件')).toBeLessThan(previewText.indexOf('将更新的参数'));
 
     fireClick(byBtn(tree, '应用已识别项')); tree = h.flush();
     const coreText = textOf(tree);
@@ -199,9 +204,13 @@ describe('Doc 08 interactive creator workflow, Core tab, 30 optimizers & blockin
     }
     expect([byAria(tree, '预热步数', 'input')?.props.disabled, byAria(tree, 'EMA 衰减率', 'input')?.props.disabled, byAria(tree, 'Min-SNR 系数', 'input')?.props.disabled]).toEqual([true, true, true]);
     expect([h.getSheet().config.assets, h.getSheet().settings.pendingAssets?.vae]).toEqual([undefined, 'flux2-vae.safetensors']);
+    expect([h.getSheet().settings.evidence,h.getSheet().settings.modelComponents]).toEqual([undefined,undefined]);
+    expect(coreText).toContain('待核对');
 
     fireClick(byBtn(tree, '撤销')); tree = h.flush();
     expect([h.getSheet().config.jobName, h.getSheet().config.steps, h.getSheet().settings.pendingAssets]).toEqual(['initial_job', 2000, undefined]);
+    expect(h.getSheet().settings).toMatchObject(prior);
+    expect(textOf(tree)).toContain('original.safetensors');
     pasteAndPreview();
     fireClick(byBtn(tree, '应用已识别项')); tree = h.flush();
     expect(byBtn(tree, '撤销')).toBeDefined();
@@ -269,6 +278,29 @@ describe('Doc 08 interactive creator workflow, Core tab, 30 optimizers & blockin
     const samplerSel = byAria(tree, '采样器', 'select')!;
     expect(samplerSel.props.disabled).toBe(true);
     expect(findAll(samplerSel, f => f.type === 'option' && ['euler', 'flowmatch', 'flowmatch_euler'].includes(String(f.props.value)))).toHaveLength(3);
+    h.unmount();
+  });
+
+  it('keeps pasted filenames as hints when choosing the target model pack, without binding any asset', () => {
+    const h = createHarness();
+    h.getForm().set('modelPackId', 'krea2');
+    let tree = h.flush();
+    fireClick(byBtn(tree, '粘贴导入')); tree = h.flush();
+    fireChange(byAria(tree, '训练参数文本', 'textarea'), sample30Lines); tree = h.flush();
+    fireClick(byBtn(tree, '预览')); tree = h.flush();
+    fireClick(byBtn(tree, '应用已识别项')); tree = h.flush();
+    fireClick(byAria(tree, '选择模型包与底模')); tree = h.flush();
+    fireChange(byAria(tree, '模型包', 'select'), 'moss_image'); tree = h.flush();
+    const {config,settings} = h.getSheet();
+    expect(config.modelPackId).toBe('moss_image');
+    expect(settings.pendingAssets).toEqual({transformer:'moss_image_base_bf16.safetensors',
+      text_encoder:'qwen3.5_9b_bf16.safetensors',vae:'flux2-vae.safetensors'});
+    expect([config.modelOverridePath,config.assets,settings.assets,settings.evidence,settings.favorite,settings.modelSources])
+      .toEqual(['',[],{},undefined,undefined,undefined]);
+    expect(textOf(tree)).toContain('待核对');
+    fireClick(byBtn(tree,'清除文件提示')); tree = h.flush();
+    expect(h.getSheet().settings.pendingAssets).toBeUndefined();
+    expect(h.getSheet().config).toBe(config);
     h.unmount();
   });
 

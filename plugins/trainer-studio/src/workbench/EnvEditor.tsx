@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Plus, X } from 'lucide-react';
 import { Button, Input } from '@stelaxis/ui';
 import { engine, failure, get, obj, post, value, type Form } from './state.js';
-import { Group, keyStyle, quiet, red } from './Controls.js';
+import { FieldGrid, Group, keyStyle, quiet, red } from './Controls.js';
 
 export function EnvPreview({form}:{form:Form}) {
   const [env,setEnv]=useState<Record<string,string>>();
@@ -40,7 +40,18 @@ export function EnvEditor({form}:{form:Form}){
     if(Object.hasOwn(vars,name)){report('变量名已存在');return;}
     form.set('scriptMode.env',{...vars,[name]:''}); type('');report('');
   };
-  return <Group title="环境变量">
+  return <>
+  <Group title="脚本权重交付">
+    <FieldGrid form={form} base="scriptMode" fields={[[ 'artifactExtensions','附加权重后缀','lines' ]]}/>
+    <p style={quiet} className="text-xs">默认核验 .safetensors、.pt、.ckpt。其他后缀每行填写一项，如 .bin、.pth、.gguf、.onnx 或 .lora。仅交付已核验的模型文件。</p>
+    <details className="text-xs" style={quiet}><summary className="cursor-pointer">脚本如何确认安全停止</summary>
+      <p>读取 $STELAXIS_GRACEFUL_STOP_FILE 中的 requestId。保存权重后，输出下列回执并以 0 退出。将示例中的编号替换为实际值。</p>
+      <code className="break-all">{'__STELAXIS_TELEMETRY__ {"status":"stopped","requestId":"请求编号"}'}</code>
+    </details>
+    {form.validation?.errors.filter(item=>item.field.startsWith('scriptMode.artifactExtensions')).map((item,i)=>
+      <p key={i} role="alert" className="text-xs" style={red}>{item.fact}</p>)}
+  </Group>
+  <Group title="环境变量">
     {Object.entries(vars).map(([name,v])=>{
       const guarded=secret.test(name.replace(/([a-z0-9])([A-Z])/g,'$1_$2'));
       return <div className="grid grid-cols-[minmax(90px,1fr)_2fr_auto_auto] gap-2 items-center" key={name}>
@@ -65,5 +76,5 @@ export function EnvEditor({form}:{form:Form}){
     <p className="text-xs" style={quiet}>敏感项只填写目标会话已有的变量引用，例如 $ACCESS_TOKEN。</p>
     <details onToggle={e=>expand(e.currentTarget.open)}><summary className="cursor-pointer">查看脱敏值</summary>
       {expanded&&<EnvPreview form={form}/>}</details>
-  </Group>;
+  </Group></>;
 }

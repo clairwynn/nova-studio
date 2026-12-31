@@ -80,6 +80,20 @@ class Smoke(unittest.TestCase):
         _, _, _, events = execute(self.root / "different", restored)
         self.assertEqual(result["loss"], events.losses[0])
 
+    def test_epoch_tail_reports_only_the_remaining_microbatches(self):
+        cfg = config() | {"horizonMode": "epochs", "epochs": 1, "gradAccum": 12, "scheduler": {"type": "constant"}}
+        first = self.check(cfg, self.root / "short")
+        self.assertEqual([first[k] for k in ("startMicro", "endMicro", "batchesPerEpoch")], [0, 8, 8])
+        self.assertEqual([first[k] for k in ("forwardSteps", "backwardSteps", "optimizerSteps")], [8, 8, 1])
+        cfg["gradAccum"] = 6
+        paused, *_ = execute(self.root / "partial", cfg, {1: {"pause": {"requestId": "p"}}})
+        resumed = cfg | {"resumeStatePath": str(paused.state_path)}
+        tail = self.check(resumed, self.root / "tail")
+        self.assertEqual([tail[k] for k in ("startMicro", "endMicro", "batchesPerEpoch")], [6, 8, 8])
+        self.assertEqual([tail[k] for k in ("forwardSteps", "backwardSteps", "optimizerSteps")], [2, 2, 1])
+        result, _, batches, events = execute(self.root / "finish", resumed)
+        self.assertEqual((result.step, batches.cursor, events.losses), (2, 8, [tail["loss"]]))
+
     def test_cannot_count_planned_steps_or_parameter_only_objective(self):
         def fake(model, *_):
             return next(p for p in model.parameters() if p.requires_grad).square().sum()

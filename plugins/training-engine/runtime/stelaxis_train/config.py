@@ -110,6 +110,7 @@ class Job:
     pack_alignment: int = 16
     modality: str = "image"
     execution: str | None = None
+    media_digests: tuple[str, ...] = ()
 
 
 def pack_digest(folder: Path):
@@ -167,12 +168,28 @@ def load_job(args):
     local(folder / "adapter.py", file=True)
     identity = pack_digest(folder)
     host_file = root / "_host_config.json"
+    host = {}
     if host_file.exists() or pack_id not in BUILTIN_PACK_IDS:
         host = read_object(host_file)
         if host.get("mode") != "engine" or host.get("runtimePackSha256") != identity:
             raise ValueError("executable pack changed since host approval")
         if args.command == "smoke" and args.run_id != host.get("runId"):
             raise ValueError("probe identity mismatch")
+    media_digests = ()
+    if modality != "image":
+        if (pack_id in BUILTIN_PACK_IDS or declared in BUILTIN_PACK_IDS or manifest.get("adapterFamily")
+                or execution != "adapter" or manifest.get("datasetAdapter") != "media-v1"):
+            raise ValueError("missing approved external media adapter")
+        from .data.media_contract import check_entry
+        check_entry((folder / "adapter.py").read_bytes(), family, modality)
+        if not inspect:
+            entries = host.get("mediaDigests")
+            if (not isinstance(entries, list) or len(entries) != len(cfg["datasets"])
+                    or not all(isinstance(d, str) and re.fullmatch("[a-f0-9]{64}", d) for d in entries)):
+                raise ValueError("missing approved album identities")
+            media_digests = tuple(entries)
+    elif "datasetAdapter" in manifest or "mediaDigests" in host:
+        raise ValueError("unexpected media interface for image pack")
     if not inspect:
         for item in cfg["datasets"]:
             location = local(item.get("localPath", ""))
@@ -186,4 +203,4 @@ def load_job(args):
                     raise ValueError("resume files must be staged for this run")
     proof = root / "provenance.json"
     decision = read_object(proof, 65536) if proof.exists() or not inspect else None
-    return Job(root, cfg, assets, family, folder, identity, decision, alignment, modality, execution)
+    return Job(root, cfg, assets, family, folder, identity, decision, alignment, modality, execution, media_digests)

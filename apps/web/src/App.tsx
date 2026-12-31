@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import type { PluginClientHandoff, PluginClientHost, PluginDescriptor } from '@stelaxis/plugin-sdk';
+import type { PluginClientHost, PluginDescriptor } from '@stelaxis/plugin-sdk';
+import { matchingVisit, prepareHandoff, type PendingHandoff } from './lib/pluginHandoff.js';
 import { AppShell } from './components/AppShell.js';
 import { apiFetch } from './lib/api.js';
 import { getApiBase, isTauriDesktop, openExternalUrl, pickDirectory, pickFile, reportDesktopFirstPaint } from './lib/desktopBridge.js';
@@ -42,14 +43,13 @@ export const App: React.FC = () => {
   const location = useLocation();
   const path = location.pathname + location.search + location.hash;
   const nextHandoffId = useRef(0);
-  const [pending, setPending] = useState<{
-    path: string; pluginId: string; version: number | null; handoff: PluginClientHandoff;
-  } | null>(null);
-  const handoff = pending?.path === path
-    && activePluginVersion(q.data?.plugins, pending.pluginId) === pending.version ? pending.handoff : undefined;
+  const [pending, setPending] = useState<PendingHandoff | null>(null);
+  const visit = matchingVisit(pending, path, location.state);
+  const handoff = visit && activePluginVersion(q.data?.plugins, visit.pluginId) === visit.version
+    ? visit.handoff : undefined;
   useEffect(() => {
-    setPending((current) => current && current.path !== path ? null : current);
-  }, [path]);
+    setPending((current) => matchingVisit(current, path, location.state));
+  }, [path, location.key, location.state]);
   const readVersion = useCallback((id: string) =>
     activePluginVersion(qc.getQueryData<PluginsApiResponse>(pluginsQuery.queryKey)?.plugins, id), [qc]);
   const { plugins = [], groups, navigation, compatibility } = q.data ?? {};
@@ -72,16 +72,16 @@ export const App: React.FC = () => {
       const id = pluginIdFromPath(destination, '/p/');
       const version = id ? readVersion(id) : undefined;
       if (id && version === undefined) return;
-      setPending(null);
+      let next: PendingHandoff | null = null;
       if (id && data && version !== undefined) {
         try {
-          const handoff = { id: ++nextHandoffId.current, kind: data.kind, payload: structuredClone(data.payload) };
-          setPending({ path: destination, pluginId: id, version, handoff });
+          next = prepareHandoff(destination, id, version, ++nextHandoffId.current, data);
         } catch {
           toast('error', '无法传递页面数据', '页面已打开，附带的数据无法复制。');
         }
       }
-      navigate(destination);
+      setPending(next);
+      navigate(destination, next ? { state: { stelaxisVisit: next.visit } } : undefined);
     },
   }), [qc, readVersion, toast, subscribe, navigate]);
   const directory = useMemo(() => ({ plugins, host, readVersion }), [plugins, host, readVersion]);

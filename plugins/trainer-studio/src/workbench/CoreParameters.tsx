@@ -5,6 +5,7 @@ import { Area, FieldGrid, quiet } from './Controls.js';
 import { Band, DailySheet, ModelSummary } from './CoreLayout.js';
 import { OptimizerEditor } from './OptimizerEditor.js';
 import { withResolution } from './parameterImport.js';
+import { cacheSummary } from './VramBudgetBar.js';
 import { get, locked, numeric, rows, type Form } from './state.js';
 
 const resolutions=[512,768,1024,1280,1536];
@@ -42,10 +43,7 @@ export function CoreParameters({form,registry}:{form:Form;registry:OptimizerDesc
   const dim=numeric(get(config,'network.linearDim'));
   const alpha=numeric(get(config,'network.linearAlpha'));
   const networkRatio=get(config,'network.type')!=='full'&&dim&&alpha?'缩放比 α/r = '+(alpha/dim).toFixed(2):undefined;
-  const teSaving=pack?.vram?.teOffloadSavingGb;
-  const cacheSub=teSaving&&teSaving>0
-    ?`预计算完成后卸载冻结的 VAE / TE，约省显存 ${teSaving.toFixed(1)} GB`
-    :'固定特征可预计算，完成后卸载冻结的 VAE / 文本编码器';
+  const cacheSub=cacheSummary(form);
   const updateResolution=(_:string,size:unknown)=>form.change(sheet=>locked(sheet.config)?sheet:{...sheet,config:withResolution(sheet.config,size)});
   return <DailySheet>
     <Band title="项目与模型" sub="展开选择组件与版本">

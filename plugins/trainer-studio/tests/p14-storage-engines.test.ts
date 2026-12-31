@@ -37,6 +37,7 @@ import {
   type TrainJobSpec,
   type WorkflowAutomationPort,
 } from '@stelaxis/plugin-sdk';
+import { compatHarness } from './compatHarness.js';
 import trainerPlugin from '../src/server.js';
 import { formatDownloadSummaryText } from '../src/assetDownloadProgress.js';
 import { parseYamlOrJson } from '../src/yamlParser.js';
@@ -716,7 +717,7 @@ async function createP14World(opts: P14TestWorldOptions = {}): Promise<P14TestWo
   const trainerManifest = JSON.parse(
     fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'stelaxis.plugin.json'), 'utf8'),
   ) as PluginManifest;
-  await trainerPlugin.activate(makeCtx(trainerManifest, TRAINER_PLUGIN_ROOT, trainerRoutes));
+  await trainerPlugin.activate(compatHarness(makeCtx(trainerManifest, TRAINER_PLUGIN_ROOT, trainerRoutes)));
 
   activeCleanups.push(() => {
     storageLoaded?.plugin.deactivate?.();

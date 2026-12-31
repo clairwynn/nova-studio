@@ -9,7 +9,7 @@ import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createStelaxisServer, type StelaxisServerContext } from '../src/app.js';
 import { listenLoopback } from '../src/listenLoopback.js';
-import { createServiceLog } from '../src/serviceLog.js';
+import { createServiceLog, handlerFailure } from '../src/serviceLog.js';
 
 interface ZipArchive {
   readAsText(entry: string): string;
@@ -97,6 +97,7 @@ describe('Doc 02 & Doc 11 §3 #2 server startup, diagnostics and route hardening
     for (let i = 0; i < 515; i += 1) {
       logger.write(JSON.stringify({
         time: 2000 + i, level: 50, code: 'SERVER_REQUEST_FAILED', msg: secretMarker, secret: secretMarker,
+        cause: i === 511 ? 'ENOSPC' : secretMarker,
       }));
     }
     logger.write(JSON.stringify({ time: 9999, level: 50, msg: secretMarker }));
@@ -122,6 +123,11 @@ describe('Doc 02 & Doc 11 §3 #2 server startup, diagnostics and route hardening
     expect(serverFacts).toHaveLength(500);
     expect(serverFacts[0]).toMatchObject({ at: 2015, code: 'SERVER_REQUEST_FAILED' });
     expect(serverFacts.at(-1)).toMatchObject({ at: 2514, code: 'SERVER_REQUEST_FAILED' });
+    expect(serverFacts.at(-4)).toMatchObject({ cause: 'ENOSPC', summary: expect.stringContaining('磁盘') });
+    const code = 'PLUGIN_HANDLER_FAILED';
+    expect(handlerFailure(code, { code: 'EACCES', message: secretMarker })).toEqual({ code, cause: 'EACCES' });
+    expect(handlerFailure(code, { code: secretMarker })).toEqual({ code });
+    expect(handlerFailure(code, { get code() { throw new Error(secretMarker); } })).toEqual({ code });
   });
 
   it('enforces 404 run logs, 4 MiB JSON limit, 409 retired routes, SHA-256 upload and controlApi guards', async () => {
@@ -133,7 +139,7 @@ describe('Doc 02 & Doc 11 §3 #2 server startup, diagnostics and route hardening
       category: 'compute-provider', entry: { server: 'server.mjs' }, contributes: { group: 'compute' }, permissions: [],
     }));
     const observedKey = Symbol.for('stelaxis.test.v31-control-observed');
-    const observed: { headers?: Record<string, string | undefined>; hasSignal?: boolean } = {};
+    const observed: { headers?: Record<string, string | undefined>; hasSignal?: boolean; rawExposed?: boolean } = {};
     (globalThis as Record<symbol, unknown>)[observedKey] = observed;
 
     fs.writeFileSync(path.join(pluginDir, 'server.mjs'), `
@@ -143,15 +149,17 @@ describe('Doc 02 & Doc 11 §3 #2 server startup, diagnostics and route hardening
           id: 'ext.guard-provider', displayName: 'Guard Provider',
           async getOverview() { return { providerId: 'ext.guard-provider', connected: true, canMutate: true, accounts: [], sessions: [], forwards: [] }; },
           async acquire() { throw new Error('unused'); }, async release() {}, async extend() { return { ok: true }; },
+          async closePortForward() { throw new Error('top-secret-leak'); },
           async exec() { return { ok: true, exitCode: 0, stdout: '', stderr: '' }; },
-          async uploadFile() {}, async downloadFile() {}, async openPortForward() { throw new Error('unused'); }, async closePortForward() {},
+          async uploadFile() {}, async downloadFile() {}, async openPortForward() { throw new Error('unused'); },
         });
         ctx.registerRoute({ method: 'POST', path: '/echo', handler: () => ({ status: 200, body: { ok: true } }) });
         ctx.registerRoute({ method: 'GET', path: '/boom', handler: () => { throw new Error(['Bear', 'er'].join('') + ' top-secret-leak'); } });
         ctx.registerRoute({ method: 'POST', path: '/stop', handler: (req) => {
           observed.headers = req.headers;
           observed.hasSignal = Boolean(req.signal && req.signal.aborted === false);
-          req.rawReply.code(202).send({ ok: true, custom: true });
+          const sent = req.rawReply.code(202).send({ ok: true, custom: true });
+          observed.rawExposed = Boolean(req.rawRequest || req.rawReply.request || req.rawReply.raw || sent);
           return { handled: true };
         }});
       }};
@@ -203,6 +211,10 @@ describe('Doc 02 & Doc 11 §3 #2 server startup, diagnostics and route hardening
       expect(stopRes.statusCode).toBe(202);
       expect(stopRes.json()).toEqual({ ok: true, custom: true });
       expect(observed.hasSignal).toBe(true);
+      expect(observed.rawExposed).toBe(false);
+      const failed = await ctx.app.inject({ method: 'POST', url: '/api/control/close-forward', headers: auth, payload: { localPort: 1234 } });
+      expect(failed.statusCode).toBe(500);
+      expect(failed.body).not.toContain('top-secret-leak');
       expect(observed.headers?.['content-type']).toBe('application/json');
       expect(observed.headers?.authorization).toBeUndefined();
 

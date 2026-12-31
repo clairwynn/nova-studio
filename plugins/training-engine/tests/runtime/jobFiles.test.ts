@@ -3,7 +3,7 @@ import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { RemoteFilePayload } from '@stelaxis/plugin-sdk';
-import { parseTrainConfig } from '../../src/config/index.js';
+import { parseTrainConfig, validateTrainConfig } from '../../src/config/index.js';
 import { executionReview } from '../../src/hooks/hookRunner.js';
 import { buildJobFiles } from '../../src/runtime/jobFiles.js';
 import { trustedJob } from './approvedFixture.js';
@@ -139,6 +139,26 @@ describe('V3 remote training job compiler', () => {
       gunzipSync(Buffer.from(readFile(third.files, 'runtime.pack'), 'base64')).toString(),
     );
     expect(entries.map((entry) => entry.path)).toContain('stelaxis_train/extra_module.py');
+  });
+
+  it.each(['diffusers-entrypoint', 'kohya-entrypoint'])('checks only actual template variables before allocation and compilation for %s', templateId => {
+    const script = (launchCommand: string, env: Record<string, string> = {}) => ({
+      mode: 'script', datasets: [{ id: 'fixture' }], scriptMode: { templateId, launchCommand, env },
+    });
+    for (const cfg of [
+      script('python custom.py'), script('python "$TRAIN_ENTRYPOINT"', { TRAIN_ENTRYPOINT: 'custom.py' }),
+      script('python custom.py --model "$' + '{BASE_MODEL}"', { BASE_MODEL: 'model' }),
+      script('python custom.py --model "$BASE_MODEL_PATH"', { BASE_MODEL_PATH: 'model' }),
+    ]) {
+      expect(validateTrainConfig(cfg).ok).toBe(true);
+      const spec = job.approve(cfg);
+      expect(job.engine.prepareTraining!(cfg).mode).toBe('script');
+      expect(readFile(job.engine.buildJobFiles(spec, job.context), '_host_config.json')).toContain('launchCommand');
+    }
+    const missing = script('python "$TRAIN_ENTRYPOINT" --model "$' + '{BASE_MODEL}"', { BASE_MODEL: ' ' });
+    expect(validateTrainConfig(missing).errors.map(e => e.field)).toEqual(['scriptMode.env.TRAIN_ENTRYPOINT', 'scriptMode.env.BASE_MODEL']);
+    expect(() => job.engine.prepareTraining!(missing)).toThrow('TRAIN_ENTRYPOINT');
+    expect(() => job.engine.buildJobFiles(job.approve(missing), job.context)).toThrow('训练参数');
   });
 
   it('preserves script config filename, writes up to 5 auxiliary files and falls back to template default regexes', () => {

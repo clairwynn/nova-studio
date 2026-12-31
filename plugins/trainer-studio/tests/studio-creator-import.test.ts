@@ -87,6 +87,19 @@ describe('creator parameter paste',()=>{
       vae:'flux2-vae.safetensors',
     });
   });
+  it('does not label imported filenames as verified by a previous model receipt',()=>{
+    const evidence={modelPackId:'moss_image',source:'fixture',sha256:'a'.repeat(64),proofId:'old',variant:'base',derivative:'original'};
+    const prior:Sheet={...sheet,config:{...sheet.config,sampling:{enabled:false,useEma:true}},
+      settings:{...sheet.settings,evidence,assets:{transformer:'original.safetensors'},modelComponents:{}}};
+    const next=applyImport(prior,previewImport('模型: new.safetensors | EMA: 关闭',optimizerIds));
+    expect(next.settings.evidence).toBeUndefined();
+    expect(next.settings.modelComponents).toBeUndefined();
+    expect(next.settings.pendingAssets).toEqual({transformer:'new.safetensors'});
+    expect(next.settings.assets).toEqual({transformer:'original.safetensors'});
+    expect(next.config.sampling).toEqual({enabled:false,useEma:false});
+    expect(prior.settings.evidence).toEqual(evidence);
+    expect(applyImport(prior,previewImport('学习率: 0.001',optimizerIds)).settings.evidence).toEqual(evidence);
+  });
   it('leaves locked or script sheets intact',()=>{
     const preview=previewImport(fixture,optimizerIds);
     const locked:Sheet={...sheet,config:{...sheet.config,rawOverride:{locked:true}}};

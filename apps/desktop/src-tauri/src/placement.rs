@@ -62,9 +62,7 @@ impl Bounds {
 }
 
 fn file(app: &AppHandle) -> Option<PathBuf> {
-    let home = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute())
-        .map(|p| p.join("Stelaxis")).or_else(|| app.path().app_local_data_dir().ok())?;
-    Some(home.join("data/window-state.json"))
+    Some(super::profile_dir(app)?.join("data/window-state.json"))
 }
 
 fn read(app: &AppHandle) -> Option<Saved> {

@@ -7,6 +7,7 @@ import { walkDatasetFilesAsync } from './captionIoAsync.js';
 import { checksum, mediaFile, token } from './albumPaths.js';
 import { runImageTask } from './imageWorker.js';
 import { inspectVideoMedia } from './albumVideo.js';
+import { AlbumListing } from './albumListing.js';
 
 export const stem = (f:string) => f.slice(0,-path.extname(f).length);
 export interface PairPart { key:string; side:'left'|'right'; caption:string; alternate?:string; }
@@ -29,6 +30,7 @@ export interface AlbumMedia extends DatasetMedia, CaptionInspection {
   components: ImageHeaderResult[];
   mediaRevision?:string;
   captionReadFile:string;
+  captionBytes?:number;
   legacyCaptionFile?:string;
   rangeError?:string;
 }
@@ -72,7 +74,7 @@ function captionRevision(root:string,item:AlbumMedia,mediaRevision:string,captio
 export function committedCaption(root:string,item:AlbumMedia&{mediaRevision:string},bytes:Buffer):AlbumMedia{
   const text=new TextDecoder('utf-8').decode(bytes);
   const info=inspectCaptionReadResult({exists:true,content:text,rawBytes:bytes,capPath:item.captionFile,unsafeSymlink:false});
-  return {...item,...info,captionReadFile:item.captionFile,
+  return {...item,...info,captionReadFile:item.captionFile,captionBytes:bytes.length,
     revision:captionRevision(root,item,item.mediaRevision,item.captionFile,bytes)};
 }
 
@@ -84,7 +86,7 @@ export function refreshCaption(root:string,item:AlbumMedia,rootVerified=false){
   ])));
   const revision=captionRevision(root,item,mediaRevision,captionReadFile,prior.rawBytes);
   const {captionError:oldError,captionErrorCode:oldCode,...base}=item;
-  return {...base,...inspectCaptionReadResult(prior),captionReadFile,mediaRevision,revision};
+  return {...base,...inspectCaptionReadResult(prior),captionReadFile,captionBytes:prior.rawBytes?.length,mediaRevision,revision};
 }
 
 async function inspect(file:string){
@@ -140,7 +142,7 @@ export async function indexCollected(root:string,key:string){
 
 const video = (root: string, f: WalkedImageFile) => inspectVideoMedia(root, f, stem(f.filename) + '.txt', blocked);
 
-type IndexedAlbum={signature:string;items?:AlbumMedia[];byFile:Map<string,AlbumMedia>;
+type IndexedAlbum={signature:string;items?:AlbumMedia[];listing?:AlbumListing;byFile:Map<string,AlbumMedia>;
   descriptors:Map<string,string>;truncatedByDepth:boolean;hasReadErrors:boolean};
 const limit=64;
 
@@ -171,7 +173,7 @@ export function createAlbumReader(){
   }
   async function build(dir:string,old:IndexedAlbum|undefined){
     const contents=await walkDatasetFilesAsync(dir);
-    if(old?.signature===contents.signature&&!old.hasReadErrors)return old;
+    if(old?.signature===contents.signature&&!old.hasReadErrors){old.listing?.touch(dir);return old;}
     const grouped=new Map<string,{left:WalkedImageFile[];right:WalkedImageFile[]}>();
     for(const f of contents.images){
       const info=pairInfo(f.filename);
@@ -221,17 +223,26 @@ export function createAlbumReader(){
         .map(key=>descriptorToken(path.join(dir,key))));
       remember(reuse(f.filename,key)??await video(dir,f),key);
     }
-    return {signature:contents.signature,byFile,descriptors,truncatedByDepth:contents.truncatedByDepth,hasReadErrors};
+    const album:IndexedAlbum={signature:contents.signature,byFile,descriptors,truncatedByDepth:contents.truncatedByDepth,hasReadErrors};
+    album.listing=new AlbumListing(dir,contents,sorted(album));
+    return album;
   }
   async function scan(dir:string):Promise<IndexedAlbum>{
     const cached=flights.get(dir);
     if(cached)return cached;
-    const pending=build(dir,albums.get(dir));
+    const pending:Promise<IndexedAlbum>=build(dir,albums.get(dir)).then(result=>{
+      // A write may supersede this walk while the worker is reading headers.
+      if(flights.get(dir)!==pending){
+        const latest=albums.get(dir);
+        if(!latest)throw new Error('素材发生变化，请刷新相册');
+        return latest;
+      }
+      put(dir,result);
+      return result;
+    });
     flights.set(dir,pending);
     try{
-      const result=await pending;
-      if(flights.get(dir)===pending)put(dir,result);
-      return result;
+      return await pending;
     }finally{
       if(flights.get(dir)===pending)flights.delete(dir);
     }
@@ -259,10 +270,26 @@ export function createAlbumReader(){
     if(!album)return;
     album.byFile.set(item.filename,item);
     if(item.peer)album.byFile.set(item.peer,item);
+    album.listing=undefined;
     album.items=undefined;
     album.signature='';
   }
-  return {list,invalidate,preview,snapshot,update};
+  function publishCaption(dir:string,previous:AlbumMedia,item:AlbumMedia,bytes:Buffer){
+    const album=albums.get(dir);
+    if(!album?.listing){update(dir,item,true);return [];}
+    flights.delete(dir);
+    album.items=undefined;
+    album.signature='';
+    return album.listing.save(dir,album.byFile,previous,item,row=>committedCaption(dir,row,bytes));
+  }
+  function page(dir:string,offset:number,limit:number,cursor?:string){
+    const album=albums.get(dir);
+    if(!album?.listing||album.truncatedByDepth)throw new Error('素材发生变化，请刷新相册');
+    put(dir,album);
+    return album.listing.page(album.byFile,offset,limit,cursor);
+  }
+  const overview=(dir:string,version:string)=>albums.get(dir)?.listing?.overview(version);
+  return {list,invalidate,preview,snapshot,update,publishCaption,page,overview};
 }
 
 export const albumReader = createAlbumReader();

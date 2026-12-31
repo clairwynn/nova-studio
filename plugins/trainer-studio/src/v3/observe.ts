@@ -9,6 +9,7 @@ import { downloadAndRegisterSample } from '../monitorSamples.js';
 import { appendPartialLine, buildPollScript, sleepAbortableOrWake } from '../monitorPolling.js';
 import { retireOld } from './retention.js';
 import { syncCheckpoint } from './checkpoints.js';
+import { rememberScriptWeight } from './scriptArtifacts.js';
 import { record, text } from './compute.js';
 
 export interface Watch {
@@ -54,7 +55,14 @@ function validateExit(run: RunRecord, script: boolean, rc: number) {
   if (!last?.checkpointPath || !last.checkpointSha256 || last.status === 'failed') throw new Error('缺少终步权重回执');
   if (script) {
     if (rc !== 0) throw new Error('训练脚本未正常结束');
-    return run.config.studioScriptStopRequested===true&&last.status==='stopped'?'stopped':'completed';
+    if(last.status==='stopped'){
+      const ack=last.controlAck;
+      if(run.config.autoStopOnFinish!==false||!run.config.studioScriptStopId||
+          ack?.kind!=='graceful_stop'||ack.status!=='applied'||ack.requestId!==run.config.studioScriptStopId||
+          last.requestId!==ack.requestId)throw new Error('脚本停止回执与当前请求不一致，已保留原会话');
+      return 'stopped';
+    }
+    return 'completed';
   }
   if (!handoff?.step || !sync || sync.runId !== run.id || sync.remotePath !== last.checkpointPath ||
       sync.sha256 !== last.checkpointSha256 || handoff.step !== last.step || handoff.step !== run.metrics.step ||
@@ -126,6 +134,14 @@ export async function onEvent(w: Watch, event: TrainTelemetryEventV3) {
   }
   const merged = { ...metrics.telemetry, ...event };
   if (event.checkpointPath) {
+    if(w.script){
+      try{
+        const receipts=rememberScriptWeight(current,event);
+        if(receipts)Object.assign(patch,{scriptWeightReceipts:receipts});
+      }catch{
+        Object.assign(patch,{scriptWeightReceiptError:true});
+      }
+    }
     merged.adapterManifestSha256 = event.adapterManifestSha256;
     merged.statePath = event.statePath;
     merged.stateManifestSha256 = event.stateManifestSha256;

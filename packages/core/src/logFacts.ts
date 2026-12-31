@@ -8,6 +8,11 @@ const summaries = {
   SHUTDOWN_FAILED: '本机后端退出时清理失败',
   EADDRINUSE: '环回端口已占用',
   EACCES: '本机文件或端口权限不足',
+  EPERM: '本机系统拒绝此操作',
+  ECONNREFUSED: '连接被目标服务拒绝',
+  ECONNRESET: '服务连接已中断',
+  ETIMEDOUT: '等待服务响应超时',
+  EBUSY: '文件或设备正被使用',
   ERR_MODULE_NOT_FOUND: '本机后端缺少依赖模块',
   SQLITE_BUSY: '本机数据库正在使用',
   SQLITE_CORRUPT: '本机数据库完整性检查失败',
@@ -27,11 +32,17 @@ const summaries = {
 export type LogFactCode = keyof typeof summaries;
 export type LogLevel = 'info' | 'warn' | 'error';
 
-export function logFact(at: unknown, level: unknown, code: unknown) {
+// Never persist or export the exception, stack, path, arbitrary reason or request.
+export function logFact(at: unknown, level: unknown, code: unknown, cause?: unknown) {
   if (typeof at !== 'number' || !Number.isSafeInteger(at) || at < 0) return null;
   if (level !== 'info' && level !== 'warn' && level !== 'error') return null;
   if (typeof code !== 'string' || !Object.hasOwn(summaries, code)) return null;
-  return { at, level, code, summary: summaries[code as LogFactCode] };
+  const summary = summaries[code as LogFactCode];
+  if (typeof cause === 'string' && Object.hasOwn(summaries, cause) && cause !== code &&
+      /^(?:E[A-Z_]+|SQLITE_[A-Z_]+)$/.test(cause)) {
+    return { at, level, code, cause, summary: summary + '（' + summaries[cause as LogFactCode] + '）' };
+  }
+  return { at, level, code, summary };
 }
 
 const modules = new Set(['shell', 'kernel', 'plugins', 'runtime', 'server', 'storage']);
@@ -40,8 +51,8 @@ export function logFactFromLine(line: string) {
   try {
     const parsed: unknown = JSON.parse(line);
     if (!parsed || typeof parsed !== 'object') return null;
-    const { at, level, code, module } = parsed as Record<string, unknown>;
-    const fact = logFact(at, level, code);
+    const { at, level, code, module, cause } = parsed as Record<string, unknown>;
+    const fact = logFact(at, level, code, cause);
     return fact && typeof module === 'string' && modules.has(module) ? { ...fact, module } : fact;
   } catch { return null; }
 }

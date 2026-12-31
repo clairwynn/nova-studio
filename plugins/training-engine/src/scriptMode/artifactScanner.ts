@@ -136,21 +136,50 @@ def valid_gguf_header(file, size):
         tensors, kvs = num(8), num(8)
         if not 0 < tensors <= 250000 or kvs > 250000:
             return False
+        alignment = 32
         for _ in range(kvs):
-            take(num(8), True)
-            skip_val(num(4))
+            length = num(8)
+            if not 0 < length <= 4096:
+                return False
+            key, kind = take(length), num(4)
+            if key == b"general.alignment":
+                if kind != 4:
+                    return False
+                alignment = num(4)
+                if not 0 < alignment <= 65536 or alignment & (alignment - 1):
+                    return False
+            else:
+                skip_val(kind)
+        # Without GGUFReader accept only layouts whose tensor spans we can verify.
+        layouts = {0:(1,4), 1:(1,2), 2:(32,18), 3:(32,20), 6:(32,22), 7:(32,24), 8:(32,34),
+                   10:(256,84), 11:(256,110), 12:(256,144), 13:(256,176), 14:(256,210),
+                   24:(1,1), 25:(1,2), 26:(1,4), 27:(1,8), 28:(1,8), 30:(1,2)}
+        names, spans = set(), []
         for _ in range(tensors):
             name_len = num(8)
             if not 0 < name_len <= 4096:
                 return False
-            take(name_len, True)
+            name = take(name_len)
+            if name in names or b"\x00" in name:
+                return False
+            names.add(name)
             rank = num(4)
             if not 0 < rank <= 8:
                 return False
-            if any(num(8) <= 0 for _ in range(rank)):
+            dimensions = [num(8) for _ in range(rank)]
+            kind, offset = num(4), num(8)
+            if min(dimensions) <= 0 or kind not in layouts or offset % alignment:
                 return False
-            take(12, True)
-        return f.tell() < size
+            block, width = layouts[kind]
+            if dimensions[0] % block:
+                return False
+            spans.append((offset, offset + math.prod(dimensions) // block * width))
+        available, end = size - ((f.tell() + alignment - 1) // alignment * alignment), 0
+        for start, stop in sorted(spans):
+            if start < end or stop > available:
+                return False
+            end = stop
+        return True
 
 def valid_special(file, suffix, size):
     if suffix == ".gguf":

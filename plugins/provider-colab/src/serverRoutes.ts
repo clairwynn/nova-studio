@@ -5,6 +5,7 @@ import type { ColabDriver } from './driver.js';
 import { buildPoolSummary } from './driverPool.js';
 import { withLockOwners } from './sessionOwnership.js';
 import { parseAutoSelectPayload } from './routeValidators.js';
+import { switchFailure } from './verifiedSwitch.js';
 import { accountAlias, accountWrite, emptyWrite, installWrite, invalidWrite, oauthCode, oauthOptions } from './writeSchemas.js';
 
 const autoSelectWrite = z
@@ -192,8 +193,13 @@ export function registerCoreAndAccountRoutes(ctx: PluginContext, driver: ColabDr
     handler: async (req) => {
       const input = accountWrite.safeParse(req.body);
       if (!input.success) return invalidWrite('账号标识无效');
-      const account = await driver.switchAccount(input.data.accountId);
-      return { body: { ok: true, account, message: `已切换至 ${account.email}` } };
+      try {
+        const account = await driver.switchAccount(input.data.accountId);
+        return { body: { ok: true, account, message: `已切换至 ${account.email}` } };
+      } catch (error) {
+        const { status, ...payload } = switchFailure(error);
+        return { status, body: { ...payload, message: payload.reason } };
+      }
     },
   });
   ctx.registerRoute({

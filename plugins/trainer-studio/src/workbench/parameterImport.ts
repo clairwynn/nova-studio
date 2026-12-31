@@ -196,6 +196,15 @@ export function applyImport(sheet:Sheet,preview:ImportPreview):Sheet {
     cfg=update(cfg,'optimizer.args',{});
     for (const {path,value} of imported)cfg=update(cfg,path,value);
   }
+  if(preview.changes.some(c=>c.path==='saving.ema.enabled'&&c.value===false)&&get(cfg,'sampling.useEma')===true){
+    cfg=update(cfg,'sampling.useEma',false);
+  }
   const pendingAssets={...sheet.settings.pendingAssets,...Object.fromEntries(preview.pending.map(c=>[c.path,String(c.value)]))};
-  return {...sheet,config:cfg,settings:{...sheet.settings,pendingAssets}};
+  const settings={...sheet.settings,pendingAssets};
+  if(preview.pending.length){
+    // Pasted names are not proof of file contents. Keep the picker choices but require a fresh confirmation.
+    delete settings.evidence;
+    delete settings.modelComponents;
+  }
+  return {...sheet,config:cfg,settings};
 }

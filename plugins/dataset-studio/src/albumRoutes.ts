@@ -1,5 +1,9 @@
 import { jpegThumbnailSource } from './jpegThumbnailSource.js';
 import { thumbnails } from './thumbnails.js';
+import { thumbnailProbe } from './thumbnailProbe.js';
+import { previewRemoval } from './datasetDeletion.js';
+import { AlbumIdentityError, ambiguousAlbumId } from './albumIdentity.js';
+import { AlbumFolderConflict, appendAlbumFolder } from './appendAlbumFolder.js';
 import { analyzeDatasetDuplicates } from './dedupe.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,7 +21,14 @@ import {whiten} from './whiteBackground.js';
 import {CaptionBatchPayloadSchema, type CaptionUndoStore} from './captionBatch.js';
 import {undoLastCaptionBatchAsync} from './captionBatchAsync.js';
 
-const name=z.string().trim().min(1).max(512);
+// Never trim an existing media key: two names may differ by a leading space.
+const name=z.string().min(1).max(512).refine(s=>!!s.trim());
+const existingId=z.string().min(1).max(512);
+function albumId(value:unknown){
+  const id=existingId.parse(value);
+  if(ambiguousAlbumId(id))throw new AlbumIdentityError();
+  return id;
+}
 const picks=z.array(name).min(1).max(10000);
 const selection=z.object({files:picks}).strict();
 const allSelection=z.object({files:z.array(name).min(1)}).strict();
@@ -29,10 +40,12 @@ const decodeKey=(s:string)=>{
   if('~'+keyFor(decoded)!==s)throw new Error('素材标识无效');
   return decoded;
 };
-const batchSchema=z.object({preview:z.string().length(64).optional(),files:picks.optional(),action:name,triggerWord:z.string().optional(),
+const batchSchema=z.object({preview:z.string().length(64).optional(),files:picks.optional(),action:z.string().trim().min(1).max(512),triggerWord:z.string().optional(),
   find:z.string().optional(),replaceWith:z.string().optional(),dryRun:z.boolean().optional()}).strict();
 
 function fail(e:unknown):PluginHttpResponse{
+  if(e instanceof AlbumIdentityError)return {status:400,body:{ok:false,code:'INVALID_ALBUM_ID',error:e.message}};
+  if(e instanceof AlbumFolderConflict)return {status:409,body:{error:e.message}};
   if(e instanceof z.ZodError)return {status:400,body:{error:'请求参数无效',fields:e.issues.map(x=>x.path.join('.'))}};
   const code=(e as NodeJS.ErrnoException|undefined)?.code;
   if(code==='ENOENT'||e instanceof Error&&/源路径已失效|数据集不可用|所选素材不存在|所选图片不存在/.test(e.message))
@@ -55,7 +68,10 @@ export function guardDatasetRoutes(ctx:PluginContext){
           const batch=CaptionBatchPayloadSchema.safeParse(req.body);
           if(batch.success)readOnlyPreview=batch.data.dryRun===true;
         }
-        if(protectedWrite&&!readOnlyPreview)await writable(ctx,name.parse(req.params.name));
+        if(route.path.startsWith('/:name')){
+          const id=albumId(req.params.name);
+          if(protectedWrite&&!readOnlyPreview)await writable(ctx,id);
+        }
         if(route.path==='/import-folder')z.object({sourcePath:name,datasetName:z.string().optional(),
           mode:z.enum(['link','copy']).optional()}).strict().parse(req.body);
         if(route.path==='/:name/caption'){
@@ -76,13 +92,14 @@ export function guardDatasetRoutes(ctx:PluginContext){
 
 export function registerAlbum(ctx:PluginContext,store:DatasetStoreHelpers,undo:CaptionUndoStore){
   const service=createAlbumService(ctx,store,undo);
+  const probe=thumbnailProbe();
   const thumb=thumbnails(path.join(ctx.dataDir??ctx.appDataRoot,'thumbs-v1'),
     ()=>ctx.settings.get<string>('thumbnailFfmpeg','')||undefined);
   const route=(method:PluginRouteDefinition['method'],url:string,
     fn:(req:PluginHttpRequest,id:string,root:string)=>Promise<PluginHttpResponse>)=>{
     ctx.registerRoute({method,path:url,async handler(req){
       try{
-        const id=url==='/datasets'?'':name.parse(req.params.id);
+        const id=url==='/datasets'?'':albumId(req.params.id);
         const root=id?service.dir(id):'';
         req.signal?.throwIfAborted();
         return await fn(req,id,root);
@@ -109,20 +126,29 @@ export function registerAlbum(ctx:PluginContext,store:DatasetStoreHelpers,undo:C
   });
   ctx.registerRoute({method:'GET',path:'/datasets/:id/references',async handler(req){
     try{
-      const id=name.parse(req.params.id);
+      const id=albumId(req.params.id);
       if(!ctx.registry.listResourceRefs)throw new Error('无法确认资源引用');
+      const removalKey=z.string().regex(/^[a-f0-9]{64}$/).optional().parse(req.query?.removalKey);
+      const removal=removalKey?await previewRemoval(store.getRoot(),id,removalKey,req.signal):undefined;
       const refs=await ctx.registry.listResourceRefs('dataset',id);
-      return {body:{references:[...new Set(refs.map(ref=>ref.refLabel))]}};
+      return {body:{references:[...new Set(refs.map(ref=>ref.refLabel))],...(removal?{removal}:{})}};
     }catch(error){return fail(error);}
   }});
-  route('GET','/datasets/:id',async(_,id,root)=>({body:{
-    dataset:await store.readDatasetRecord(store.getRoot(),id,true,true),summary:summarize(await service.list(id)),
-    references:ctx.registry.listResourceRefs?[...new Set((await ctx.registry.listResourceRefs('dataset',id)).map(r=>r.refLabel))]:[],
-    undoAvailable:undo.hasUndo(root),removed:await removed(root),
-  }}));
-  route('GET','/datasets/:id/items',async(req,id)=>{
-    const {offset,limit}=z.object({offset:z.coerce.number().int().nonnegative().default(0),
-      limit:z.coerce.number().int().min(1).max(500).default(100)}).parse(req.query);
+  const pageLimit=z.coerce.number().int().min(1).max(500);
+  route('GET','/datasets/:id',async(req,id,root)=>{
+    const {limit}=z.object({limit:pageLimit.optional()}).parse(req.query??{});
+    const rows=await service.list(id);
+    const page=limit?service.cache.page(root,0,limit):undefined;
+    return {body:{
+      dataset:await store.readDatasetRecord(store.getRoot(),id,true,true),summary:summarize(rows),page,
+      references:ctx.registry.listResourceRefs?[...new Set((await ctx.registry.listResourceRefs('dataset',id)).map(r=>r.refLabel))]:[],
+      undoAvailable:undo.hasUndo(root),removed:await removed(root),
+    }};
+  });
+  route('GET','/datasets/:id/items',async(req,id,root)=>{
+    const {offset,limit,cursor}=z.object({offset:z.coerce.number().int().nonnegative().default(0),
+      limit:pageLimit.default(100),cursor:z.string().regex(/^[a-f0-9]{64}$/).optional()}).parse(req.query);
+    if(cursor)return {body:service.cache.page(root,offset,limit,cursor)};
     const rows=await service.list(id);
     return {body:{total:rows.length,items:rows.slice(offset,offset+limit)}};
   });
@@ -131,8 +157,18 @@ export function registerAlbum(ctx:PluginContext,store:DatasetStoreHelpers,undo:C
   }}));
   route('PUT','/datasets/:id/items/:file/caption',async(req,id)=>{
     const b=z.object({caption:z.string(),revision:z.string().length(64)}).strict().parse(req.body);
-    await service.saveCaption(id,decodeKey(name.parse(req.params.file)),b.caption,b.revision,req.signal);
-    return {body:{ok:true}};
+    const saved=await service.updateCaption(id,decodeKey(name.parse(req.params.file)),b.caption,b.revision,req.signal);
+    return {body:{ok:true,...saved}};
+  });
+  route('POST','/datasets/:id/add-folder',async(req,id,root)=>{
+    const input=z.object({
+      sourcePath:z.string().trim().min(1).max(32767),folder:z.string().trim().max(80).optional(),
+      identity:z.string().regex(/^[a-f0-9]{64}$/),
+    }).strict().parse(req.body);
+    const result=await appendAlbumFolder({...input,root,id,getRoot:store.getRoot,
+      guard:()=>service.guard(id,root),signal:req.signal});
+    service.changed(root);
+    return {status:201,body:result};
   });
   route('POST','/datasets/:id/batch-caption',async(req,id)=>{
     const {files,preview,...raw}=batchSchema.parse(req.body);
@@ -145,7 +181,7 @@ export function registerAlbum(ctx:PluginContext,store:DatasetStoreHelpers,undo:C
   route('POST','/datasets/:id/batch-caption/undo',async(req,id,root)=>{
     empty.parse(req.body??{});
     await service.guard(id,root);
-    const result=await undoLastCaptionBatchAsync(root,undo);
+    const result=await undoLastCaptionBatchAsync(root,undo,{signal:req.signal,guard:()=>service.guard(id,root)});
     if(result)service.changed(root);
     return result?{body:result}:{status:404,body:{error:'没有可撤销的修改'}};
   });
@@ -189,15 +225,15 @@ export function registerAlbum(ctx:PluginContext,store:DatasetStoreHelpers,undo:C
   });
   route('GET','/datasets/:id/thumb',async(req,_,root)=>{
     const {key,size}=z.object({key:name,size:z.coerce.number().int().min(64).max(512).default(256)}).parse(req.query);
-    const item=await service.cache.preview(root,key);
-    if(!item||item.corrupted)return {status:404,body:{error:'素材不可读'}};
-    return thumb(root,key,size,req.headers?.['if-none-match']);
+    const version=await probe(root,key,req.signal);
+    if(!version)return {status:404,body:{error:'素材不可读'}};
+    return thumb(root,key,size,req.headers?.['if-none-match'],version);
   });
   route('GET','/datasets/:id/thumb-source',async(req,_,root)=>{
     const key=name.parse(req.query.key);
-    const item=await service.cache.preview(root,key);
-    if(!item||item.corrupted)return {status:404,body:{error:'素材不可读'}};
-    return jpegThumbnailSource(root,key,req.signal);
+    const version=await probe(root,key,req.signal);
+    if(!version)return {status:404,body:{error:'素材不可读'}};
+    return jpegThumbnailSource(root,key,req.signal,version);
   });
   route('POST','/datasets/:id/dedupe',async(req,id,root)=>{
     const {includeNear}=z.object({includeNear:z.boolean().optional()}).strict().parse(req.body??{});

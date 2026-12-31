@@ -47,6 +47,7 @@ import {
   type TrainerPreflightReport,
 } from '../src/preflightTypes.js';
 import { scanRunLocalArtifacts, type RunHistoryItem } from '../src/runHistory.js';
+import { compatHarness } from './compatHarness.js';
 import trainerPlugin from '../src/server.js';
 import { parseAndVerifySmokeCompletion } from '../src/smokeRecordParser.js';
 import { executeCloudSmokeTest } from '../src/smokeTest.js';
@@ -1687,7 +1688,7 @@ async function createIsolationWorld(opts: IsolationWorldOptions): Promise<Isolat
   await headless.plugin.activate(makePluginCtx(headless.manifest, headless.rootDir, headlessDataDir, false));
 
   const trainerManifest = JSON.parse(fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'stelaxis.plugin.json'), 'utf8')) as PluginManifest;
-  await trainerPlugin.activate(makePluginCtx(trainerManifest, TRAINER_PLUGIN_ROOT, trainerDataDir, true));
+  await trainerPlugin.activate(compatHarness(makePluginCtx(trainerManifest, TRAINER_PLUGIN_ROOT, trainerDataDir, true)));
 
   const invokeTrainer = async <T = Record<string, unknown>>(
     method: PluginRouteDefinition['method'],

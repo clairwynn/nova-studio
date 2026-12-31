@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { RunEventRecord, RunRecord } from '@stelaxis/plugin-sdk';
+import { VerifiedHandoffSchema, type RunEventRecord, type RunRecord } from '@stelaxis/plugin-sdk';
 import { failure, studioId, type Host } from './state.js';
 
 export const statuses:Record<string,string>={
@@ -14,6 +14,13 @@ export function mergeLogs(first:RunEventRecord[],next:RunEventRecord[],id:string
   for(const row of [...first,...next])if(row.runId===id&&row.seq>0)bySeq.set(row.seq,row);
   return [...bySeq.values()].sort((a,b)=>a.seq-b.seq).slice(-limit);
 }
+// Older or interrupted records can contain a partial checkpoint. Preserve
+// the run and its logs without advertising an unusable recovery source.
+export function displayRun(row:RunRecord):RunRecord{
+  const {verifiedHandoff,...other}=row.metrics;
+  if(verifiedHandoff===undefined||VerifiedHandoffSchema.safeParse(verifiedHandoff).success)return row;
+  return {...row,metrics:other};
+}
 export function useRecords(host:Host){
   const [history,list]=useState<RunRecord[]>([]);
   const [selected,choose]=useState('');
@@ -26,7 +33,7 @@ export function useRecords(host:Host){
   const update=useCallback((run:RunRecord)=>list(prev=>{
     const existing=prev.find(r=>r.id===run.id);
     if(existing&&existing.updatedAt>run.updatedAt)return prev;
-    return [run,...prev.filter(r=>r.id!==run.id)].sort((a,b)=>b.startedAt-a.startedAt);
+    return [displayRun(run),...prev.filter(r=>r.id!==run.id)].sort((a,b)=>b.startedAt-a.startedAt);
   }),[]);
   useEffect(()=>{
     const task=new AbortController();
@@ -56,7 +63,7 @@ export function useRecords(host:Host){
       report(failed?.status==='rejected'?failure(failed.reason):'');
       list(prev=>{
         const byId=new Map(prev.map(r=>[r.id,r]));
-        for(const row of runs)if((byId.get(row.id)?.updatedAt??-1)<=row.updatedAt)byId.set(row.id,row);
+        for(const row of runs)if((byId.get(row.id)?.updatedAt??-1)<=row.updatedAt)byId.set(row.id,displayRun(row));
         return [...byId.values()].sort((a,b)=>b.startedAt-a.startedAt);
       });
       ready(true);

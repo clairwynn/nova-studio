@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import secrets
 import time
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, TextIO
@@ -191,8 +192,15 @@ def _loop(job: Session, compute_loss, sample, stop_requested, validate_model) ->
         if not job.network.assign_step(job.step):
             raise RuntimeError("all parameters frozen before requested updates")
         previous = job.micro
+        # Epoch mode budgets real batches. If a partial attempt is skipped,
+        # retry the data without undoing loss-scaler adjustments or dropout RNG.
+        epoch_mode = job.cfg.get("horizonMode") == "epochs"
+        cursor = deepcopy(job.batches.state_dict()) if epoch_mode else None
         loss = _loss(job, compute_loss)
         if loss is None:
+            if epoch_mode:
+                job.batches.load_state_dict(cursor)
+                job.micro = previous
             failures += 1
             if failures >= 3:
                 job.telemetry.emit(step=job.step, alert="NAN_LOSS")
@@ -209,6 +217,9 @@ def _loop(job: Session, compute_loss, sample, stop_requested, validate_model) ->
                    or _due(epoch, save["saveEveryEpochs"]) or any(job.inbox.root.glob("*.json")))
         metrics = _step(job, parallel.bit(observe, job.device))
         if metrics is None:
+            if epoch_mode:
+                job.batches.load_state_dict(cursor)
+                job.micro = previous
             failures += 1
             if failures >= 8:
                 if job.scaler is None:

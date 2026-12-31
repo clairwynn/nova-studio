@@ -1,4 +1,6 @@
-import type { ComputeProvider, ComputeSession, PluginContext } from '@stelaxis/plugin-sdk';
+import { VALID_GPU_TIERS, type ComputeProvider, type ComputeSession, type PluginContext } from '@stelaxis/plugin-sdk';
+import { getFallbackRateCuPerHour } from './usageMath.js';
+import { conservativeVramMib } from './allocationPolicy.js';
 import type { ColabDriver } from './driverTypes.js';
 import { ColabLedgerStore } from './ledger.js';
 import { protectsSession } from './sessionProtection.js';
@@ -16,7 +18,7 @@ export class G4ReleaseProtectedError extends Error {
   readonly accountId?: string;
   constructor(session: Pick<ComputeSession, 'name' | 'endpoint' | 'accountId' | 'hardware' | 'gpuName'>) {
     const label = session.endpoint ? `${session.name}（${session.endpoint}）` : session.name;
-    super(`已触发 G4 提供方自动释放保护：拒绝通过自动 release() 停卡或释放 G4 会话 ${label}；如需停卡请通过人工手动停卡路由 POST /stop 确认执行`);
+    super(`已拦截 G4 会话 ${label} 的停卡请求，会话将保持连接`);
     this.name = 'G4ReleaseProtectedError';
     this.sessionName = session.name;
     this.endpoint = session.endpoint;
@@ -71,6 +73,11 @@ export function createColabComputeProvider(
     id: ctx.pluginId,
     displayName: 'Google Colab（Stelaxis原生引擎）',
     supportsAccountBoundAcquire: true,
+    fallbackVramMib: conservativeVramMib,
+    get defaultMinVramMib() { return driver.getDefaults?.()?.minVramMib; },
+    largerTierVramMib: Object.freeze({ A100: 80 * 1024 }),
+    getReferenceRateCuPerHour: (hardware, highMem = false, vramMib) =>
+      VALID_GPU_TIERS.includes(hardware) ? getFallbackRateCuPerHour(hardware, highMem, vramMib, () => null) : null,
     listPendingAllocations: driver.listPendingAllocations?.bind(driver),
     getOverview: async (o) => {
       const knownEmpty = driver.getKnownEmptySessionsOverview?.();
@@ -108,7 +115,9 @@ export function createColabComputeProvider(
         ctx.events.emit({ type: 'notification', level: 'warning', title: `已拦截待核清会话自动释放：${session.name}`, body: msg });
         throw new Error(msg);
       }
-      if (protectsSession(session) || persisted.blocked || session.status !== 'running') {
+      const hostHold = ctx.runs?.getSessionReleaseHold?.(session);
+      if (protectsSession(session) || persisted.blocked || session.status !== 'running' ||
+          session.releaseHold || (hostHold && hostHold !== 'busy')) {
         throw new ComputeSessionChangedError();
       }
       return driver.stopSession(session, 'automatic');

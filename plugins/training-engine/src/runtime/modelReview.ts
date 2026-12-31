@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { z } from 'zod';
 import { configTree, localPath } from '../config/fields.js';
 import { PackError, PackIdSchema } from '../packs/packSecurity.js';
-import type { ModelPackStore } from '../packs/packStore.js';
+import type { ModelPackStore, TrainingPackSnapshot } from '../packs/packStore.js';
 import { CloudModelProofs } from '../cloudProof/receipts.js';
 import type { CloudProofPorts } from '../cloudProof/ports.js';
 import { proofLookup } from '../cloudProof/schema.js';
@@ -28,6 +28,7 @@ const transfer=z.object({roots:z.record(component),files:z.array(z.object({
   localPath:localAsset,relative:component,sha256:sha,bytes:z.number().positive().int().safe(),
 })).min(1).max(4096)});
 const inspectResult = z.object({
+  mediaVerified:z.literal(true).optional(),
   transfer:transfer.optional(),
   schema_version: z.literal(1), family: text, variant: text, artifact_kind: text,
   completeness: text, train_gate: text, compatibility_tier: text,
@@ -54,15 +55,35 @@ type Confirmation = z.infer<typeof modelConfirmInput> & { family: string; schema
 type Result = z.infer<typeof inspectResult>;
 type Inspector = (root: string, data: object, signal: AbortSignal) => Promise<Result>;
 
+function mediaCheck(pack:TrainingPackSnapshot) {
+  const {meta,contents}=pack;
+  if(!('datasetAdapter' in meta)||meta.datasetAdapter!=='media-v1')return undefined;
+  const source=contents.get('adapter.py');
+  if(meta.isBuiltin!==false||meta.execution!=='adapter'||!pack.approved||!source?.length||source.length>256*1024)
+    throw new PackError('MEDIA_ENTRY','请批准兼容 media-v1 的外装适配器，入口需在 256 KiB 内',422);
+  return source.toString('base64');
+}
+
 const program = String.raw`import json,sys
 from pathlib import Path
 root = Path(sys.argv[1])
 sys.path.insert(0,str(root))
 from stelaxis_train.model_packs.sources import resolve_source,inspect,transfer_plan
-job=json.loads(sys.stdin.buffer.read(65537))
+raw=sys.stdin.buffer.read(524289)
+job=json.loads(raw)
+if len(raw)>(524288 if job.get("mediaEntry") else 65536): raise ValueError("inspection size")
 source=resolve_source(job["family"],job["assets"],modality=job.get("modality","image"),execution=job.get("execution"))
+if job.get("mediaEntry"):
+    import base64
+    from stelaxis_train.data.media_contract import check_entry,check_weights
+    try:
+        check_entry(base64.b64decode(job["mediaEntry"],validate=True),source.family,job["modality"])
+        check_weights(source)
+    except Exception:
+        raise SystemExit(46)
 output=(transfer_plan(source,job["assets"],job["decision"]) if job.get("includeFiles")
         else inspect(source,job.get("decision")))
+if job.get("mediaEntry"): output["mediaVerified"]=True
 print(json.dumps(output,allow_nan=False,ensure_ascii=True))`;
 
 function run(root: string, data: object, signal: AbortSignal, interpreter: string): Promise<Result> {
@@ -89,6 +110,7 @@ function run(root: string, data: object, signal: AbortSignal, interpreter: strin
       signal.removeEventListener('abort', stop);
       clearTimeout(deadline);
       if (stopped) return reject(new PackError('CANCELLED','检查已取消或超时',409));
+      if (code===46) return reject(new PackError('MEDIA_ENTRY','适配器接口或 SafeTensors 权重未通过 media-v1 兼容性检查',422));
       if (code === 0) {
         try { return resolve(inspectResult.parse(JSON.parse(payload))); } catch { /* invalid response */ }
       }
@@ -208,13 +230,14 @@ export class ModelReviews {
     }
     const combined = AbortSignal.any([signal,this.controller.signal]);
     const decision: Confirmation = { ...value, schemaVersion:1, family:item.family };
+    const mediaEntry=mediaCheck(snapshot);
     const report = await this.inspector(this.root,{
-      assets:item.assets, family:item.family, decision,
+      assets:item.assets, family:item.family, decision, ...(mediaEntry?{mediaEntry}:{}),
       ...(item.modality ? { modality: item.modality } : {}),
       ...(item.execution ? { execution: item.execution } : {}),
     },combined);
     combined.throwIfAborted();
-    if (report.family !== item.family || report.variant !== value.variant || !report.confirmed ||
+    if (mediaEntry&&!report.mediaVerified || report.family !== item.family || report.variant !== value.variant || !report.confirmed ||
         report.artifactSha256 !== item.artifactSha256 || report.completeness !== 'complete' ||
         !['allow_auto','allow_with_warning'].includes(report.train_gate) ||
         this.packs.resolveForTrainingSync(item.modelPackId).sha256 !== item.packSha256 ||
@@ -237,13 +260,14 @@ export class ModelReviews {
     if(!entry)throw new PackError('MODEL_REVIEW_REQUIRED','请重新核对权重来源',409);
     const pack=this.packs.resolveForTrainingSync(modelPackId);
     const decision=this.proof(id,modelPackId,pack.sha256);
+    const mediaEntry=mediaCheck(pack);
     const report=await this.inspector(this.root,{
-      assets:entry.item.assets,family:decision.family,decision,includeFiles:true,
+      assets:entry.item.assets,family:decision.family,decision,includeFiles:true,...(mediaEntry?{mediaEntry}:{}),
       ...(entry.item.modality ? { modality: entry.item.modality } : {}),
       ...(entry.item.execution ? { execution: entry.item.execution } : {}),
     },combined);
     combined.throwIfAborted();
-    if(!report.transfer||report.artifactSha256!==decision.artifactSha256||report.family!==decision.family||
+    if(mediaEntry&&!report.mediaVerified||!report.transfer||report.artifactSha256!==decision.artifactSha256||report.family!==decision.family||
       !report.confirmed||report.variant!==decision.variant||!['allow_auto','allow_with_warning'].includes(report.train_gate)||
       this.packs.resolveForTrainingSync(modelPackId).sha256!==pack.sha256)
       throw new PackError('MODEL_CHANGED','底模、配套文件或模型包已变化',409);

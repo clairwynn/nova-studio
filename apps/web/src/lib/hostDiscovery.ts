@@ -1,7 +1,10 @@
 import type {
-  PluginCategory, PluginDescriptor, PluginGroup,
-  PluginGroupSummary, PluginManifest, RunStatus, SidebarNavItem,
+  PluginDescriptor, PluginGroup,
+  PluginGroupSummary, RunStatus, SidebarNavItem,
 } from '@stelaxis/plugin-sdk';
+
+import { LABELS, ORDER, S_LABELS, isActive, navOf, groupOf, getVisibleNavs } from './shellNavigation.js';
+export { resolveSidebarGroups, type SidebarNavGroup } from './shellNavigation.js';
 
 export interface PluginCompatibility {
   api: 'native-v3' | 'native-v2' | 'compat-v1';
@@ -26,7 +29,6 @@ export interface CoreCapabilitiesSummary {
   hasWorkflowPort?: boolean;
 }
 
-export interface SidebarNavGroup { id: PluginGroup; label: string; items: SidebarNavItem[]; }
 export type MainTrackId = 'training' | 'comfyui';
 export type MainTrackStatus = 'active' | 'hidden' | 'no-nav' | 'disabled' | 'error' | 'missing';
 
@@ -44,25 +46,11 @@ export interface MainTrackEntry {
 
 export interface SummarizedDescription { short: string; truncated: boolean; full: string; }
 
-const LABELS: Record<PluginGroup, string> = {
-  training: '训练', comfyui: 'ComfyUI', storage: '存储',
-  compute: '算力', automation: '自动化', system: '系统',
-};
-const S_LABELS: Record<PluginGroup, string> = { ...LABELS, storage: '模型与存储' };
-const ORDER = Object.keys(LABELS) as PluginGroup[];
 const DEPS: Partial<Record<PluginGroup, readonly PluginGroup[]>> = {
   training: ['compute', 'storage', 'automation'],
   comfyui: ['compute', 'storage'],
   automation: ['compute', 'training'],
 };
-const CAT: Partial<Record<PluginCategory, PluginGroup>> = {
-  'compute-provider': 'compute', dataset: 'training', 'training-engine': 'training',
-};
-
-const isActive = (p: PluginDescriptor) => p.status === 'active' && p.enabled !== false;
-const navOf = (p: PluginDescriptor) => p.manifest.contributes?.navItems ?? [];
-const groupOf = (m: PluginManifest): PluginGroup =>
-  [m.contributes?.group, CAT[m.category], m.category].find((g): g is PluginGroup => ORDER.includes(g as PluginGroup)) ?? 'system';
 const sumDesc = (text: string | undefined = '', maxChars = 18): SummarizedDescription => {
   const full = text.replace(/\s+/g, ' ').trim();
   const limit = maxChars * 0 === 0 ? (maxChars > 1 ? maxChars - (maxChars % 1) : 1) : 18;
@@ -72,17 +60,6 @@ const sumDesc = (text: string | undefined = '', maxChars = 18): SummarizedDescri
   const raw = chars.slice(0, limit - 1).join('');
   return { short: truncated ? `${raw.replace(/[\s，,、。；;·:：-]+$/, '') || raw}…` : cleaned, truncated, full };
 };
-const getVisibleNavs = (plugins: readonly PluginDescriptor[], navigation?: readonly SidebarNavItem[]): SidebarNavItem[] => {
-  const active = plugins.filter(isActive);
-  return (navigation ?? active.flatMap((p) =>
-    navOf(p).map((n) => ({ ...n, pluginId: p.manifest.id, group: groupOf(p.manifest), category: p.manifest.category })),
-  ))
-    .filter((nav) => !nav.hiddenInSidebar && active.some((p) => p.manifest.id === nav.pluginId
-      && !navOf(p).some((n) => n.hiddenInSidebar && (n.id === nav.id || n.path === nav.path))))
-    .map((n) => ({ ...n, group: ORDER.includes(n.group) ? n.group : 'system' }))
-    .sort((a, b) => a.order - b.order || a.pluginId.localeCompare(b.pluginId) || a.id.localeCompare(b.id));
-};
-
 export const PLUGIN_GROUP_LABELS = LABELS;
 export const SIDEBAR_GROUP_LABELS = S_LABELS;
 export const SIDEBAR_GROUP_ORDER: readonly PluginGroup[] = ORDER;
@@ -114,13 +91,6 @@ export const resolvePluginGroupsWithFallback = (
       }),
     };
   }).sort((a, b) => a.order - b.order);
-};
-
-export const resolveSidebarGroups = (
-  plugins: readonly PluginDescriptor[], navigation?: readonly SidebarNavItem[],
-): SidebarNavGroup[] => {
-  const navs = getVisibleNavs(plugins, navigation);
-  return ORDER.map((id) => ({ id, label: S_LABELS[id], items: navs.filter((n) => n.group === id) })).filter((g) => g.items.length);
 };
 
 export const resolveMainTracks = (

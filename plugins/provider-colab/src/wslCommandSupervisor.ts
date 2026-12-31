@@ -20,7 +20,9 @@ while True:
     if remaining <= 0 or select.select([sys.stdin], [], [], min(0.1, remaining))[0]:
         try:
             os.killpg(child.pid, signal.SIGTERM)
-            time.sleep(1)
+            # Keep the group leader unreaped throughout the ten-second grace
+            # period so this process group ID cannot be reassigned.
+            time.sleep(10)
             os.killpg(child.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass

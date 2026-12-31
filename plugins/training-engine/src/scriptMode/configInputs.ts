@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ScriptArtifactExtensionsSchema } from '@stelaxis/plugin-sdk';
 import { configTree, filename } from '../config/fields.js';
 import type { ScriptConfig } from '../config/schema.js';
 
@@ -9,8 +10,7 @@ export const auxiliaryConfigFiles = z.array(z.object({
   filename: scriptInputFilename,
   content: z.string().max(262_144),
 }).strict()).max(5).default([]);
-export const artifactExtensions = z.array(z.string().regex(/^\.[a-z][a-z0-9]{0,11}$/)).max(12)
-  .transform(values => [...new Set(values)]).default([]);
+export const artifactExtensions = ScriptArtifactExtensionsSchema.default([]);
 export const scriptModeExtras = {
   auxiliaryConfigFiles: auxiliaryConfigFiles.optional(),
   artifactExtensions: artifactExtensions.optional(),

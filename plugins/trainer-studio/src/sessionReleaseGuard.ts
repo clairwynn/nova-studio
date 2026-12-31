@@ -115,10 +115,10 @@ export function formatG4ProtectionLog(
   kind: G4ProtectionReasonKind,
 ): string {
   if (kind === 'finish') {
-    return `[保护] 检测到受保护 G4 会话 ${sessionName}（${hardwareLabel}），训练完成后已按 G4 保护策略保留会话、未自动释放（如需停卡请前往云端算力页手动停止）`;
+    return `[保护] 检测到受保护 G4 会话 ${sessionName}（${hardwareLabel}），训练完成后已按 G4 保护策略保留会话、未自动释放`;
   }
   if (kind === 'cancel') {
-    return `[保护] 检测到受保护 G4 会话 ${sessionName}（${hardwareLabel}），取消训练仅停止训练进程并保留会话、未自动释放（如需停卡请前往云端算力页手动停止）`;
+    return `[保护] 检测到受保护 G4 会话 ${sessionName}（${hardwareLabel}），取消训练仅停止训练进程并保留会话、未自动释放`;
   }
   return `[保护] 检测到受保护 G4 会话 ${sessionName}（${hardwareLabel}），任务失败后已按 G4 保护策略保留会话、未自动释放（即使已开启自动停卡）`;
 }

@@ -1,8 +1,9 @@
 import type { CloudReceipt } from './modelSources.js';
-import type { GpuTier, RunRecord, TrainingHandoff } from '@stelaxis/plugin-sdk';
+import type { RunRecord, TrainingHandoff } from '@stelaxis/plugin-sdk';
 import { datasetId, engine, isProtected, obj, post, readOnly, startSettings, studio, value,
   type Catalog, type Data, type Evidence, type Host, type Mode, type Sheet } from './state.js';
-import { tierVram } from './VramBudgetBar.js';
+import { fallbackChoices } from './fallbackChoices.js';
+import { requiresNativeBf16 } from '../fallbackLimits.js';
 
 export type Restore='replay'|'initWeightsPath'|'resumeStatePath';
 export async function restoreSheet(host:Host,catalog:Catalog,run:RunRecord,method:Restore,paused?:Data){
@@ -32,11 +33,10 @@ export async function restoreSheet(host:Host,catalog:Catalog,run:RunRecord,metho
   const minimum=Number(run.config.minVramMib??0);
   settings.minVramMib=Number.isSafeInteger(minimum)&&[0,22528,40960,76800].includes(minimum)?minimum:0;
   if(method==='replay'&&!paused&&hardware&&!isProtected(hardware)&&Array.isArray(run.config.fallbackTiers)){
-    const cap=tierVram[hardware]??0, minGb=settings.minVramMib/1024;
-    const restored=[...new Set(run.config.fallbackTiers.filter((item):item is GpuTier=>
-      typeof item==='string'&&(provider?.tiers??[]).includes(item as GpuTier)&&!isProtected(item)&&item!==hardware&&
-      (tierVram[item as GpuTier]??0)>0&&(tierVram[item as GpuTier]??0)<cap&&(tierVram[item as GpuTier]??0)>=minGb))]
-      .sort((a,b)=>(tierVram[b]??0)-(tierVram[a]??0));
+    const saved=new Set(run.config.fallbackTiers);
+    const restored=fallbackChoices(provider,hardware,settings.minVramMib)
+      .filter(t=>saved.has(t)&&(t!=='T4'||!requiresNativeBf16(mode,cfg)));
+    if(restored.length<saved.size)host.toast('warning','原降档备选中有不可用的档位，已排除。请核对算力设置。');
     if(restored.length)settings.fallbackTiers=restored;
   }
   if(mode==='engine'&&extra.stelaxisProofId){

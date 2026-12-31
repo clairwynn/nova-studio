@@ -7,7 +7,8 @@ import { engine, failure, isProtected, numeric, obj, post, readOnly, studio, val
 import { executionText } from './ScriptReview.js';
 import type { Validation } from './request.js';
 
-type Panel='sample'|'patch'|'more'|'force'|'authorize'|'stop'|'release';
+type Panel='sample'|'patch'|'more'|'force'|'authorize'|'stop'|'release'|'risk';
+type LiveReview={confirmation:string;step:number;hardware:string;facts:string[]};
 const labels:Record<string,string>={
   applied:'已生效', duplicate:'已收到相同请求', unavailable:'当前不可用', superseded:'已被覆盖',
   too_late:'本轮已结束', rejected:'已拒绝', unconfirmed:'未确认',
@@ -32,9 +33,12 @@ export function RunControls({run,host,move}:Props){
   const [busy,wait]=useState(false);
   const [pending,track]=useState<{id:string;title:string}>();
   const [permit,review]=useState<Validation>();
+  const [liveReview,reviewLive]=useState<LiveReview>();
   const storageKey='stelaxis-control-pending:'+run.id+':'+String(run.config.launchAttempt??0);
   useEffect(()=>{
     track(undefined);
+    reviewLive(undefined);
+    show(previous=>previous==='risk'?undefined:previous);
     try{
       const saved=obj(JSON.parse(sessionStorage.getItem(storageKey)??'null'));
       if(typeof saved.id==='string'&&typeof saved.title==='string')track({id:saved.id,title:saved.title});
@@ -90,7 +94,10 @@ export function RunControls({run,host,move}:Props){
       }
       await host.fetchJson(engine+'/execution-confirm',post({config:result.config,sha256:result.executionReview.sha256,accepted:true}));
     }
-    const r=await host.fetchJson<{accepted:boolean;selectHardware?:boolean;error?:string}>(url+'/resume',post());
+    const r=await host.fetchJson<{accepted:boolean;selectHardware?:boolean;error?:string;liveReview?:LiveReview}>(url+'/resume',post());
+    if(!r.accepted&&r.liveReview){
+      reviewLive(r.liveReview);show('risk');return;
+    }
     if(r.selectHardware){show(undefined);move(result.config);return;}
     if(!r.accepted)throw new Error(r.error||'原会话暂不可用');
     track(undefined);show(undefined);host.toast('success','恢复请求已受理');
@@ -153,6 +160,12 @@ export function RunControls({run,host,move}:Props){
   };
   const current=panel==='sample'?'立即出图':'在线调参';
   const close=()=>{if(!busy){show(undefined);report('');}};
+  const confirmLive=async()=>{
+    if(!paused||!liveReview)throw new Error('暂停状态已变化，请重新核对');
+    const result=await host.fetchJson<{accepted:boolean;error?:string}>(url+'/resume',post({confirmLiveRisk:liveReview.confirmation}));
+    if(!result.accepted)throw new Error(result.error||'原会话暂不可用');
+    reviewLive(undefined);track(undefined);show(undefined);host.toast('success','原会话恢复请求已受理');
+  };
   const danger=panel==='force'||panel==='stop'||panel==='authorize'||panel==='release';
   const lastReason=typeof obj(last).reason==='string'&&String(obj(last).reason).trim()?String(obj(last).reason).trim():last?defaultReasons[last.status]:undefined;
   const rawPrompts=Array.isArray(patched.samplePrompts)?patched.samplePrompts:obj(config.sampling).prompts;
@@ -167,6 +180,10 @@ export function RunControls({run,host,move}:Props){
       {!script&&active&&<Button disabled={busy||awaiting} onClick={sample}><Image size={15}/>立即出图</Button>}
       {!script&&(active||paused)&&<Button variant="primary" disabled={busy||awaiting} onClick={()=>void wrap(()=>paused?resume():send('pause','暂停'))}>
         {paused?<Play size={15}/>:<Pause size={15}/>}{paused?'恢复':'暂停'}</Button>}
+      {!script&&paused&&<Button disabled={busy} onClick={()=>void wrap(async()=>{
+        const input=await host.fetchJson<{config:Data}>(url+'/resume-input',post());
+        move(input.config);
+      })}>核对续训配置</Button>}
       {active&&<Button disabled={busy||awaiting||!!(script&&run.config.studioScriptStopRequested===true)}
         onClick={()=>void wrap(()=>script?action('/stop'):send('graceful_stop','保存后停止'))}>
         <Save size={15}/>安全保存停止</Button>}
@@ -208,6 +225,17 @@ export function RunControls({run,host,move}:Props){
         <Button disabled={busy||awaiting||!active} variant="primary" onClick={()=>void wrap(dispatch)}>{panel==='sample'?'确认出图':'应用修改'}</Button>
       </div>
     </InspectorDrawer>
+    <Modal dangerous open={panel==='risk'&&!!liveReview} title="重新确认续训风险" onClose={close} closeDisabled={busy}>
+      <div className="space-y-4 text-sm">
+        <p>从第 {liveReview?.step} 步继续，只使用原 {liveReview?.hardware} 会话。本次确认不会申请新的显卡。</p>
+        <ul className="list-disc pl-5 space-y-2">{liveReview?.facts.map((fact,i)=><li key={i}>{fact}</li>)}</ul>
+        {error&&<p style={red} role="alert">{error}</p>}
+        <div className="flex justify-end gap-2">
+          <Button disabled={busy} data-stelaxis-cancel onClick={close}>取消</Button>
+          <Button disabled={busy||!paused} variant="primary" onClick={()=>void wrap(confirmLive)}>确认原会话续训</Button>
+        </div>
+      </div>
+    </Modal>
     <Modal dangerous open={danger} title={panel==='force'?'紧急强停训练？':panel==='authorize'?'核对恢复内容':panel==='release'?'释放暂停任务的 GPU？':'结束当前任务？'}
       onClose={close} closeDisabled={busy}>
       <div className="space-y-4 text-sm">

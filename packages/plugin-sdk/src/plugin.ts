@@ -8,6 +8,8 @@ import type { CloudDownloadProgress, StorageCloudProvider } from './storage.js';
 import type { SampleImageEvent, TrainingEngine } from './training.js';
 import type { TrainingDiagnostic, TrainingLossState } from './trainingDiagnostics.js';
 import type { TrainingWorkloadPort, WorkflowAutomationPort, VerifiedHandoff } from './workflow.js';
+import type { PluginRouteDefinition } from './pluginHttp.js';
+export type { PluginHttpRequest, PluginHttpResponse, PluginRouteDefinition, PluginUpload } from './pluginHttp.js';
 
 export type { StelaxisEvent, StelaxisEventV1, StelaxisEventV2Additions } from './events.js';
 
@@ -212,32 +214,6 @@ export interface RunOrchestratorPort {
   listLogs(runId: string, opts?: { sinceSeq?: number; limit?: number; tail?: boolean }): RunEventRecord[];
   acquireGlobalGrabLock(ownerId: string): Disposable | null;
   registerReattachHandler(pluginId: string, handler: (run: RunRecord) => Promise<void>): Disposable;
-}
-
-export interface PluginHttpRequest {
-  method: string;
-  path: string;
-  query: Record<string, string | undefined>;
-  params: Record<string, string>;
-  body: unknown;
-  headers: Record<string, string | undefined>;
-  rawRequest?: unknown;
-  rawReply?: unknown;
-  signal: AbortSignal;
-}
-
-export interface PluginHttpResponse {
-  status?: number;
-  headers?: Record<string, string>;
-  body?: unknown;
-  handled?: boolean;
-}
-
-export interface PluginRouteDefinition {
-  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
-  path: string;
-  rawBody?: boolean;
-  handler: (req: PluginHttpRequest) => Promise<PluginHttpResponse> | PluginHttpResponse;
 }
 
 export interface PluginContext {

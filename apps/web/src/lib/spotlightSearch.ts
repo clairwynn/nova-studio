@@ -1,15 +1,8 @@
 import { useEffect, useState } from 'react';
-import type { ComputeOverview, DatasetRecord, PluginClientHandoff, PluginClientHost, PluginDescriptor, SidebarNavItem } from '@stelaxis/plugin-sdk';
-import { resolveSidebarGroups, type CoreCapabilitiesSummary } from './hostDiscovery.js';
-
-type Module = 'training' | 'dataset' | 'comfyui' | 'storage' | 'compute';
-const SHORTCUT_MODULES: readonly Module[] = ['training', 'dataset', 'comfyui', 'storage', 'compute'];
-
-export interface SpotlightDestination {
-  plugin: PluginDescriptor;
-  nav: SidebarNavItem;
-  module: Module;
-}
+import type { ComputeOverview, DatasetRecord, PluginClientHandoff, PluginClientHost, PluginDescriptor } from '@stelaxis/plugin-sdk';
+import type { CoreCapabilitiesSummary } from './hostDiscovery.js';
+import type { SpotlightDestination } from './shellNavigation.js';
+export { shortcutDestination, spotlightDestinations, type SpotlightDestination } from './shellNavigation.js';
 
 export interface SpotlightMatch {
   id: string;
@@ -25,36 +18,6 @@ interface TrainerCatalog {
   datasets: Array<Pick<DatasetRecord, 'id' | 'name'> & { providerId: string }>;
   profiles: Array<{ id: string; name: string; family?: string; engineId: string }>;
   engines: Array<{ id: string; displayName: string; recipes?: Array<{ id: string; name: string }> }>;
-}
-
-function moduleFor(nav: SidebarNavItem): Module | undefined {
-  if (nav.category === 'workload' && (nav.group === 'training' || nav.group === 'comfyui')) return nav.group;
-  if (nav.category === 'dataset') return 'dataset';
-  if (nav.category === 'storage') return 'storage';
-  if (nav.category === 'compute-provider' || nav.category === 'automation') return 'compute';
-  return undefined;
-}
-
-export function spotlightDestinations(plugins: readonly PluginDescriptor[], navigation?: readonly SidebarNavItem[]): SpotlightDestination[] {
-  const descriptors = new Map(plugins.map((plugin) => [plugin.manifest.id, plugin]));
-  const destinations = new Map<string, SpotlightDestination>();
-  const navs = resolveSidebarGroups(plugins, navigation).flatMap((group) => group.items);
-  for (const nav of navs) {
-    const plugin = descriptors.get(nav.pluginId);
-    const module = moduleFor(nav);
-    if (module && plugin?.manifest.entry?.client && !destinations.has(nav.pluginId)) {
-      destinations.set(nav.pluginId, { plugin, nav, module });
-    }
-  }
-  return [...destinations.values()].sort((a, b) => a.nav.order - b.nav.order || a.nav.pluginId.localeCompare(b.nav.pluginId));
-}
-
-export function shortcutDestination(destinations: readonly SpotlightDestination[], key: string): SpotlightDestination | undefined {
-  const module = SHORTCUT_MODULES[Number(key) - 2];
-  if (!module) return undefined;
-  const matches = destinations.filter(item => item.module === module);
-  return matches.find(item => item.plugin.sourceType === 'builtin' && item.nav.category !== 'automation')
-    ?? matches.find(item => item.plugin.sourceType === 'builtin') ?? matches[0];
 }
 
 export function matchesSpotlight(query: string, ...parts: string[]): boolean {
@@ -96,8 +59,9 @@ function declaredSources(host: PluginClientHost, destinations: readonly Spotligh
       const route = declared.datasetList;
       reads.push(async (signal) => {
         if (!(await capabilities(signal)).datasetProviders?.some((provider) => provider.id === pluginId)) return [];
-        const result = await host.fetchJson<{ datasets: Array<Pick<DatasetRecord, 'id' | 'name'>> }>(apiPath(target, route), { signal });
-        return result.datasets.map((row) => datasetHit(row, pluginId, target));
+        type Entry = Pick<DatasetRecord, 'id' | 'name'> & { broken?: boolean; unreadable?: boolean };
+        const result = await host.fetchJson<{ datasets: Entry[] }>(apiPath(target, route), { signal });
+        return result.datasets.filter(row => !row.broken && !row.unreadable).map(row => datasetHit(row, pluginId, target));
       });
     }
     if (target.module === 'training' && declared?.trainingCatalog) {

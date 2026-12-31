@@ -11,6 +11,7 @@ import { allocate, finishSession, sameSession, text } from './compute.js';
 import { approved, type Job, type Body, nativeId, prepare, getEngine } from './prepare.js';
 import { observe, ConnectionLost, type Watch } from './observe.js';
 import { remoteContext } from './stageFiles.js';
+import { initialWeightName } from './checkpoints.js';
 import { launch } from './launch.js';
 import { LaunchOutcomeUnknown, LaunchOwnershipLost, ownedAttempt, recoverLaunch, warnUncertainLaunch } from './launchHandshake.js';
 import { checkedRun } from './commands.js';
@@ -177,7 +178,7 @@ export async function execute(ctx: PluginContext, ctrl: ActiveRunControl, payloa
     ctrl.remoteRunDir = remote.remoteRunDir;
     ctrl.remoteOutputDir = remote.remoteOutputDir;
     const input = job.resume?.mode === 'initWeightsPath' && job.resume.files[0];
-    if (input) ctrl.resumeInputFingerprint = { size: input.size, sha256: input.sha256, baseName: 'init.safetensors' };
+    if (input) ctrl.resumeInputFingerprint = { size: input.size, sha256: input.sha256, baseName: initialWeightName(input.path) };
     await launch(stage, original ? undefined : key);
   } catch (error) {
     const run = ctx.runs.getRun(id);

@@ -79,7 +79,12 @@ export function registerStorageRoutes(
         query: req.query.q?.trim() || undefined,
       });
       const storage=readStorageSettings(ctx),endpoint=storage.hfEndpoint;
-      const inventory=new Map((await cache.inventory()).filter(item=>item.valid).map(item=>[item.sourceKey??item.key,item]));
+      // Local marker reads and the bounded provider status are independent.
+      // Keep remote scans serial with provider polling to avoid competing requests.
+      const details=cache.inventory(storage);
+      const provider=()=>buildSourceProviderStatus(ctx,storage);
+      const [entries,status]=await Promise.all([details,storage.localCacheVolumeDir?provider():details.then(provider)]);
+      const inventory=new Map(entries.filter(item=>item.valid).map(item=>[item.sourceKey??item.key,item]));
       const listed = sources.map((entry) => {
         const favorite = buildStorageFavorite(entry, toModelAssetSource(entry), endpoint);
         const cached=favorite&&inventory.get(computeModelCacheKey(favorite.asset));
@@ -87,7 +92,7 @@ export function registerStorageRoutes(
         const place=!present?'仅云端链接':storage.localCacheVolumeDir?'本机缓存':storage.cacheMode==='remote_drive'?'云盘缓存':'会话临时盘';
         return favorite ? { ...entry, revision:favorite.asset.revision,filename:favorite.asset.filename,identity: favorite.identity,place } : { ...entry, repoOrUrl: '请重新核对模型源地址',place };
       });
-      return { status: 200, body: { ok: true, sources: listed, status: await buildSourceProviderStatus(ctx) } };
+      return { status: 200, body: { ok: true, sources: listed, status } };
     },
   });
 

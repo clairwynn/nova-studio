@@ -1,19 +1,39 @@
-import React,{useEffect,useRef,useState} from 'react';
-import {Badge,Button,Input,InspectorDrawer,isTopOverlay,Modal,SegmentedControl,Textarea} from '@stelaxis/ui';
+import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
+import {Badge,Button,Input,InspectorDrawer,Modal,SegmentedControl,Textarea} from '@stelaxis/ui';
 import type {DictionaryEntry} from '@stelaxis/plugin-sdk';
-import {type AlbumPort,type MediaRow,errorText,itemKey} from './albumTypes.js';
+import {type AlbumPort,type MediaRow,errorText} from './albumTypes.js';
 import {VideoPreview} from './VideoPreview.js';
 import {Rewrite} from './Rewrite.js';
+import {bindCaptionKeys} from './captionKeys.js';
 
 export function splitCaption(text:string,natural:boolean){
   return text.split(natural?/(?<=[。！？!?])\s*|(?<=\.)\s+|\r?\n/u:/[,，\n]/)
     .map(w=>w.trim()).filter(Boolean);
 }
 
-function AddTag({port,add}:{port:AlbumPort;add:(word:string)=>void}){
+// Apply dictionary results to the latest text, including edits made while the
+// request was pending. Do not rewrite existing punctuation or repeated tags.
+export function appendCaptionTag(tag:string){
+  return (current:string)=>{
+    if(splitCaption(current,false).includes(tag))return current;
+    const separator=!current.trim()||/[,，\n]\s*$/.test(current)?'':', ';
+    return current+separator+tag;
+  };
+}
+
+function AddTag({port,add,disabled,adding,setAdding}:{
+  port:AlbumPort;add:(word:string)=>void;disabled:boolean;adding:boolean;setAdding:(value:boolean)=>void;
+}){
   const [word,setWord]=useState(''),[options,setOptions]=useState<DictionaryEntry[]>([]);
   const collector=port.tools.collector;
-  const resolving=useRef(false);
+  const resolving=useRef<AbortController|null>(null);
+  useLayoutEffect(()=>()=>{
+    if(resolving.current){
+      resolving.current.abort();
+      resolving.current=null;
+      setAdding(false);
+    }
+  },[collector,port.host,setAdding]);
   useEffect(()=>{
     setOptions([]);
     if(!collector||!word.trim())return;
@@ -28,27 +48,32 @@ function AddTag({port,add}:{port:AlbumPort;add:(word:string)=>void}){
   const insert=async(raw:string)=>{
     const normalize=(input:string)=>input.trim().normalize('NFKC').toLowerCase().replace(/\s+/g,'_');
     const key=normalize(raw);
-    if(!key||resolving.current)return;
+    if(!key||disabled||resolving.current)return;
     const exact=(entries:DictionaryEntry[])=>entries.find(o=>[o.zh,o.tag,...o.aliases].some(label=>normalize(label)===key));
     let result=exact(options);
     if(collector&&!result){
-      resolving.current=true;
+      const ac=new AbortController();
+      resolving.current=ac;setAdding(true);
       try{
         const url='/api/plugins/'+collector+'/dictionary?limit=8&q='+encodeURIComponent(key);
-        result=exact((await port.host.fetchJson<{entries:DictionaryEntry[]}>(url)).entries);
+        const signal=AbortSignal.any([ac.signal,AbortSignal.timeout(5000)]);
+        result=exact((await port.host.fetchJson<{entries:DictionaryEntry[]}>(url,{signal})).entries);
       }catch{/* An unavailable dictionary still allows adding the literal tag. */}
-      finally{resolving.current=false;}
+      finally{
+        if(resolving.current===ac){resolving.current=null;setAdding(false);}
+      }
+      if(ac.signal.aborted)return;
     }
     add(result?.tag??raw.trim());setWord(value=>value===raw?'':value);
   };
   return <div className="space-y-2">
     <div className="flex items-center gap-2">
-      <Input value={word} placeholder={collector?'搜中文、英文或别名':'输入新标签'} onChange={e=>setWord(e.target.value)}
-        onKeyDown={e=>{if(e.key==='Enter'&&!e.nativeEvent.isComposing){e.preventDefault();void insert(word);}}}/>
-      <Button disabled={!word.trim()} onClick={()=>void insert(word)}>添加</Button>
+      <Input value={word} disabled={disabled&&!adding} aria-label="查找或添加标签" placeholder={collector?'搜中文、英文或别名':'输入新标签'} onChange={e=>setWord(e.target.value)}
+        onKeyDown={e=>{if(e.key==='Enter'&&!e.repeat&&!e.nativeEvent.isComposing&&e.nativeEvent.keyCode!==229){e.preventDefault();void insert(word);}}}/>
+      <Button disabled={disabled||!word.trim()} onClick={()=>void insert(word)}>{adding?'添加中…':'添加'}</Button>
     </div>
     {collector&&!!options.length&&<div className="flex gap-1 flex-wrap">{options.map(o=>
-      <Button key={o.tag} size="sm" onClick={()=>{add(o.tag);setWord('');}}>{o.zh} · {o.tag}</Button>)}</div>}
+      <Button key={o.tag} size="sm" disabled={disabled} onClick={()=>{add(o.tag);setWord('');}}>{o.zh} · {o.tag}</Button>)}</div>}
   </div>;
 }
 
@@ -58,7 +83,9 @@ export function CaptionEditor({item,port,close,move,first,last}:{
   const [text,setText]=useState(item.caption),[natural,setNatural]=useState(/[。！？]|\.\s/.test(item.caption));
   const [selected,setSelected]=useState(-1),[edit,setEdit]=useState(''),[busy,setBusy]=useState(false);
   const [prompt,setPrompt]=useState<number|null>(null),[error,setError]=useState('');
-  const drag=useRef(-1),content=useRef<HTMLDivElement>(null);
+  const drag=useRef(-1),content=useRef<HTMLDivElement>(null),saving=useRef(false);
+  const [adding,setAdding]=useState(false);
+  const pending=busy||adding;
   const parts=splitCaption(text,natural);
   const locked=Boolean(port.references.length);
   const dirty=text!==item.caption||selected>=0&&edit!==parts[selected];
@@ -67,32 +94,28 @@ export function CaptionEditor({item,port,close,move,first,last}:{
   const update=(rows:string[])=>{setText(join(rows));reset();};
   const change=(i:number,v:string)=>{const all=[...parts];all[i]=v.trim();update(all.filter(Boolean));};
   const leave=(n=0)=>{if(n)move(n);else close();};
-  const go=(step=0)=>{if(!busy){if(dirty)setPrompt(step);else leave(step);}};
+  const go=(step=0)=>{if(!pending){if(dirty)setPrompt(step);else leave(step);}};
   const save=async()=>{
-    if(!item.captionEditable||locked||busy||!dirty)return;
+    if(!item.captionEditable||locked||pending||saving.current||!dirty)return;
     const caption=selected>=0?join(parts.map((v,i)=>i===selected?edit.trim():v).filter(Boolean)):text;
-    setBusy(true);setError('');
+    saving.current=true;setBusy(true);setError('');
     try{
-      await port.save('/items/'+itemKey(item.filename)+'/caption',{caption,revision:item.revision},'PUT');
-      close();await port.refresh();
+      await port.saveCaption(item,caption);
+      close();
       port.host.toast('success','标注已保存',item.filename);
-    }catch(e){setError(errorText(e));}finally{setBusy(false);}
+    }catch(e){setError(errorText(e));}finally{saving.current=false;setBusy(false);}
   };
   useEffect(()=>{
-    const key=(e:KeyboardEvent)=>{
-      if(e.repeat||e.isComposing||e.defaultPrevented||!isTopOverlay(content.current?.closest<HTMLElement>('[role="dialog"]')??null))return;
-      if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'){e.preventDefault();void save();}
-      else if(e.altKey&&e.key==='ArrowRight'&&!last){e.preventDefault();go(1);}
-      else if(e.altKey&&e.key==='ArrowLeft'&&!first){e.preventDefault();go(-1);}
-    };
-    window.addEventListener('keydown',key);return ()=>window.removeEventListener('keydown',key);
+    if(prompt!==null)return;
+    return bindCaptionKeys(window,{content:content.current,save:()=>void save(),
+      previous:first?undefined:()=>go(-1),next:last?undefined:()=>go(1)});
   });
   return <InspectorDrawer open wide={item.kind==='pair'} title="标注编辑" subtitle={item.kind==='pair'?'左为原图，右为目标图':undefined} onClose={()=>go()}>
-    <div ref={content} className="space-y-4 text-sm">
+    <div ref={content} data-stelaxis-unsaved={dirty||pending} className="space-y-4 text-sm">
       <div className="flex items-center gap-1">
-        <Button size="sm" onClick={()=>go(-1)} disabled={first||busy}>上一项</Button>
+        <Button size="sm" onClick={()=>go(-1)} disabled={first||pending}>上一项</Button>
         <span className="flex-1 text-center truncate" title={item.filename}>{item.filename}</span>
-        <Button size="sm" onClick={()=>go(1)} disabled={last||busy}>下一项</Button>
+        <Button size="sm" onClick={()=>go(1)} disabled={last||pending}>下一项</Button>
       </div>
       {item.corrupted?<Badge tone="danger">素材无法读取</Badge>:item.kind==='video'?<VideoPreview item={item} port={port}/>:
         <div className="flex gap-1 rounded-xl overflow-hidden" style={{background:'var(--stelaxis-surface)'}}>
@@ -103,19 +126,19 @@ export function CaptionEditor({item,port,close,move,first,last}:{
       {item.rangeError&&<p role="status">{item.rangeError}</p>}
       {!item.captionEditable?<p role="alert">{item.captionError??'标注无法读取，已锁定只读。'}
         {item.captionErrorCode&&<code className="ml-2">{item.captionErrorCode}</code>}</p>:<>
-        <SegmentedControl value={natural?'natural':'tags'} options={[{value:'tags',label:'标签'},{value:'natural',label:'自然语言'}]}
-          onChange={v=>{if(selected>=0)change(selected,edit);setNatural(v==='natural');}}/>
+        <fieldset disabled={pending}><SegmentedControl value={natural?'natural':'tags'} options={[{value:'tags',label:'标签'},{value:'natural',label:'自然语言'}]}
+          onChange={v=>{if(selected>=0)change(selected,edit);setNatural(v==='natural');}}/></fieldset>
         <Textarea aria-label="标注全文" value={text} rows={4} disabled={busy||selected>=0} onChange={e=>setText(e.target.value)}/>
         <div className={natural?'space-y-2':'flex flex-wrap gap-1.5'}>
           {parts.map((v,i)=><div className={'flex items-center gap-1 max-w-full '+(natural?'rounded-xl p-2':'rounded-full px-2 py-1')}
             style={{background:'var(--stelaxis-accent-soft)',color:'var(--stelaxis-accent)'}} key={i}
-            draggable={selected<0&&!busy} onDragStart={e=>{drag.current=i;e.dataTransfer.setData('text/plain',v);}}
+            draggable={selected<0&&!pending} onDragStart={e=>{drag.current=i;e.dataTransfer.setData('text/plain',v);}}
             onDragEnd={()=>{drag.current=-1;}} onDragOver={e=>e.preventDefault()} onDrop={e=>{
               e.preventDefault();
-              if(drag.current<0||busy)return;
+              if(drag.current<0||pending)return;
               const all=[...parts];all.splice(i,0,...all.splice(drag.current,1));drag.current=-1;update(all);
             }}>
-            <button className="min-w-0 break-words text-left text-xs" disabled={busy||selected>=0}
+            <button className="min-w-0 break-words text-left text-xs" disabled={pending||selected>=0}
               onKeyDown={e=>{
                 if(!e.altKey||!['ArrowUp','ArrowDown'].includes(e.key))return;
                 const target=i+(e.key==='ArrowUp'?-1:1);
@@ -124,19 +147,19 @@ export function CaptionEditor({item,port,close,move,first,last}:{
                 const all=[...parts];all.splice(target,0,...all.splice(i,1));update(all);
               }}
               onClick={()=>{setSelected(i);setEdit(v);}}>{v}</button>
-            <button className="ml-auto text-xs" disabled={busy||selected>=0} aria-label={'删除 '+v}
+            <button className="ml-auto text-xs" disabled={pending||selected>=0} aria-label={'删除 '+v}
               onClick={()=>update(parts.filter((_,k)=>i!==k))}>×</button>
           </div>)}
         </div>
         {selected>=0?<div className="space-y-2">
-          <Textarea aria-label="修改片段" value={edit} onChange={e=>setEdit(e.target.value)}/>
-          <Button disabled={busy} onClick={()=>change(selected,edit)}>应用</Button> <Button onClick={reset}>取消编辑</Button>
+          <Textarea aria-label="修改片段" value={edit} disabled={busy} onChange={e=>setEdit(e.target.value)}/>
+          <Button disabled={busy} onClick={()=>change(selected,edit)}>应用</Button> <Button onClick={reset} disabled={busy}>取消编辑</Button>
         </div>:natural?port.tools.tagger&&<Rewrite id={port.tools.tagger} host={port.host} text={text} apply={setText}/>:
-          <AddTag port={port} add={v=>update([...new Set([...parts,v])])}/>}
+          <AddTag port={port} disabled={pending} adding={adding} setAdding={setAdding} add={v=>setText(appendCaptionTag(v))}/>}
         {error&&<p role="alert">{error}</p>}
         <div className="flex justify-end gap-2">
-          <Button onClick={()=>go()} disabled={busy}>关闭</Button>
-          <Button variant="primary" disabled={busy||locked||!dirty} onClick={()=>void save()}>保存标注</Button>
+          <Button onClick={()=>go()} disabled={pending}>关闭</Button>
+          <Button variant="primary" disabled={pending||locked||!dirty} onClick={()=>void save()}>保存标注</Button>
         </div>
       </>}
     </div>

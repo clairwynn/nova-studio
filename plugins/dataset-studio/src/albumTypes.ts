@@ -19,6 +19,7 @@ export interface AlbumPort {
   thumb:(file:string,version?:string)=>string;
   references:string[];
   save:<T>(route:string,data:unknown,method?:'PUT'|'POST')=>Promise<T>;
+  saveCaption:(row:MediaRow,caption:string)=>Promise<void>;
   refresh:()=>Promise<void>;
 }
 export const labels={image:'图片',video:'视频',pair:'配对'};

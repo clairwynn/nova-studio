@@ -5,19 +5,23 @@ import type { Profile } from './settings.js';
 
 export type SafeProfile=Omit<Profile,'apiKey'>&{hasApiKey:boolean};
 export type Options={host:PluginClientHost;api:string};
-export function ProfileEditor({host,api,disabled,profile,onChange,backends,backend,select,changed}:Options&{
+export function ProfileEditor({host,api,disabled,profile,onChange,backends,backend,select,changed,busy,setBusy}:Options&{
   disabled:boolean;profile?:SafeProfile;onChange:(config:SafeProfile)=>void;backends:TaggerBackend[];
+  busy:boolean;setBusy:(value:boolean)=>void;
   backend:string;select:(id:string)=>void;changed:()=>void;
 }){
   const [draft,setDraft]=useState<SafeProfile>(),[key,setKey]=useState<string>();
-  const [exclude,setExclude]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState('');
+  const [exclude,setExclude]=useState(''),[error,setError]=useState('');
   useEffect(()=>{
     setDraft(profile);setKey(undefined);setExclude(profile?.exclude.join(', ')??'');setError('');
   },[profile]);
   const choose=async(field:'python'|'onnx'|'csv')=>{
     const windows=typeof navigator!=='undefined'&&/Windows/i.test(navigator.userAgent);
-    const file=await host.pickFile({title:'选择本机文件',extensions:field==='python'?(windows?['exe']:undefined):[field]});
-    if(file){changed();setDraft(prev=>prev&&({...prev,[field]:file}));}
+    setBusy(true);setError('');
+    try{
+      const file=await host.pickFile({title:'选择本机文件',extensions:field==='python'?(windows?['exe']:undefined):[field]});
+      if(file){changed();setDraft(prev=>prev&&({...prev,[field]:file}));}
+    }catch(e){setError(e instanceof Error?e.message:'无法选择文件');}finally{setBusy(false);}
   };
   const save=async()=>{
     if(!draft||busy)return;

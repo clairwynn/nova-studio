@@ -53,8 +53,12 @@ export function LaunchStep({form,gate,device,paused,jump}:{form:Form;gate:Prefli
     <div className="grid gap-3 grid-cols-1 sm:grid-cols-3">
       <Stat title="预计显存" text={vram}/>
       <Stat title="预计耗时" text={time(estimate?.estimatedSeconds)}/>
-      <Stat title="预计花费" text={cost==null||device.info?.balance==null?'未知':cost.toFixed(2)+' CU'}/>
+      <Stat title={facts?.rateSource==='reference'?'预计花费（参考价）':'预计花费'}
+        text={cost==null||device.info?.balance==null?'未知':(cost>0&&cost<0.01?'<0.01':cost.toFixed(2))+' CU'}/>
     </div>
+    {facts?.rateCuPerHour!=null&&<p className="text-xs" style={quiet}>
+      {facts.rateSource==='session'?'会话估算单价':'参考单价'} {facts.rateCuPerHour.toFixed(2)} CU/h，实际消耗以算力账单为准。
+    </p>}
     <div className="grid gap-3 grid-cols-1 sm:grid-cols-2">
       <Stat title="待转移资源估算" text={bytes(facts?.transferBytes)}/>
       <Stat title="远端临时盘需求下限" text={bytes(facts?.remoteDiskBytes)}/>
@@ -75,11 +79,14 @@ export function LaunchStep({form,gate,device,paused,jump}:{form:Form;gate:Prefli
         const hint=clues[id];
         const severity=check?.severity??(hint?'error':'idle');
         const tone=severity==='ok'?'active':severity;
-        return <div key={id} className="flex items-start gap-4 text-[13px]">
+        const target=id==='dataset'?0:id==='vram'?2:1;
+        return <div key={id} className="flex items-center gap-4 text-[13px]">
           <div className="flex shrink-0 gap-2 items-center w-28"><StatusDot tone={tone}/>{label}</div>
-          <p style={severity==='error'?red:quiet} className="min-w-0 break-words">
+          <p style={severity==='error'?red:quiet} className="min-w-0 flex-1 break-words">
             {check?.detail||hint||(state?'待核对':'正在核对…')}
           </p>
+          {severity==='error'&&id!=='disk'&&(hint||check?.detail)&&!paused&&<Button size="sm" disabled={gate.busy}
+            onClick={()=>jump(target)}>{id==='token'?'核对模型':jumpLabel(target)}</Button>}
         </div>;
       })}
       {form.mode==='engine'&&!paused&&<div className="flex justify-between items-center gap-3 border-t pt-4" style={border}>

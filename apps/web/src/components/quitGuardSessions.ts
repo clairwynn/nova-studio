@@ -1,9 +1,10 @@
 import type { ComputeSession } from '@stelaxis/plugin-sdk';
-import type { AggregatedSessionsResponse, QuitGuardDeps, QuitGuardState } from './quitGuardCheck.js';
+import type { AggregatedSessionsResponse, CoreHealthResponse, QuitGuardDeps, QuitGuardState } from './quitGuardCheck.js';
 
 export type Settled<T> = { ok: true; value: T } | { ok: false; reason: unknown };
 
 export const SESSIONS_PATH = '/api/core/compute/sessions?fresh=1';
+export const HEALTH_PATH = '/api/core/health';
 const CHECK_TIMEOUT_MS = 8_000;
 const runningComputeSessionStatus: ComputeSession['status'] = 'running';
 const computeSessionStatuses = new Set([runningComputeSessionStatus, 'starting', 'stopping', 'stopped']);
@@ -34,6 +35,23 @@ export const settleFetch = async <T>(fetchJson: QuitGuardDeps['fetchJson'], path
 
 const exactString = (value: unknown): value is string =>
   typeof value === 'string' && value.length > 0 && value.trim() === value;
+
+export async function readParallelQuitChecks(deps: QuitGuardDeps):
+  Promise<[Settled<AggregatedSessionsResponse>, Settled<CoreHealthResponse>]> {
+  const [sessions, status] = await Promise.all([
+    settleFetch<AggregatedSessionsResponse>(deps.fetchJson, SESSIONS_PATH + '&includeRuns=1'),
+    settleFetch<CoreHealthResponse>(deps.fetchJson, HEALTH_PATH),
+  ]);
+  if (!sessions.ok || !isValidSessionsResponse(sessions.value) || !status.ok) return [sessions, status];
+  const late = sessions.value.runsActive;
+  if (typeof late !== 'number' || !Number.isSafeInteger(late) || late < 0) {
+    return [sessions, { ok: false, reason: '会话刷新后的任务数未知' }];
+  }
+  const early = status.value?.runsActive;
+  if (!Number.isSafeInteger(early) || early < 0) return [sessions, status];
+  // Never silently quit if either snapshot observed an active job.
+  return [sessions, { ok: true, value: { ...status.value, runsActive: Math.max(early, late) } }];
+}
 
 export function getQuitSessionProtection(session: ComputeSession): string | null {
   const hardware = `${session.hardware ?? ''} ${session.gpuName ?? ''}`;

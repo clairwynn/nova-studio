@@ -26,6 +26,25 @@ import type {
 } from '@stelaxis/plugin-sdk';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import trainerPlugin from '../../trainer-studio/src/server.js';
+
+function confirmedTrainingSessionFixture(provider:ComputeProvider) {
+  const sessions=new Map<string,Awaited<ReturnType<ComputeProvider['acquire']>>>();
+  const acquire=provider.acquire.bind(provider);
+  const overview=provider.getOverview.bind(provider);
+  provider.acquire=async(...args)=>{
+    const session=await acquire(...args);
+    sessions.set(session.id,session);
+    return session;
+  };
+  provider.getOverview=async options=>({...await overview(options),sessions:[...sessions.values()]});
+  provider.releaseConfirmedSession=async request=>{
+    const live=sessions.get(request.session.id);
+    if(!live||live.endpoint!==request.session.endpoint||live.startedAt!==request.session.startedAt||
+        live.accountId!==request.expectedActiveAccountId)throw new Error('fixture identity changed');
+    await provider.release(live);
+    sessions.delete(live.id);
+  };
+}
 import headlessPlugin from '../../training-engine/tests/compatibility/headless/src/server.js';
 import { expandGridSweep, GridValidationError, validateGridSweepRequest } from '../src/gridExpander.js';
 import { makeTrainingPayload, readTrainerDraft } from '../src/trainerDraft.js';
@@ -206,6 +225,7 @@ function createFakeHarness(dataDir: string, initialSettings: Partial<WorkflowSet
     return d;
   };
 
+  const owners=new Map<string,{ownerRunId:string;label:string}>();
   const ctx: PluginContext = {
     pluginId: WORKFLOW_PLUGIN_ID,
     manifest,
@@ -274,7 +294,8 @@ function createFakeHarness(dataDir: string, initialSettings: Partial<WorkflowSet
         const cur = runs.get(id);
         if (!cur) return null;
         const ts = nowFn();
-        const next: RunRecord = { ...cur, ...patch, metrics: patch.metrics ? { ...cur.metrics, ...patch.metrics } : cur.metrics, updatedAt: ts };
+        const next: RunRecord = { ...cur, ...patch, config: patch.config ? { ...cur.config, ...patch.config } : cur.config,
+          metrics: patch.metrics ? { ...cur.metrics, ...patch.metrics } : cur.metrics, updatedAt: ts };
         if (patch.status && ['completed', 'stopped', 'failed'].includes(patch.status) && next.finishedAt === null) next.finishedAt = ts;
         runs.set(id, next);
         return structuredClone(next);
@@ -284,6 +305,14 @@ function createFakeHarness(dataDir: string, initialSettings: Partial<WorkflowSet
         return { id: seq, runId, seq, level, message, step: metric?.step ?? null, loss: metric?.loss ?? null, createdAt: nowFn() };
       },
       listLogs: () => [],
+      acquireSessionLock(key,ownerRunId,label) {
+        if(owners.has(key))return null;
+        const token={ownerRunId,label};
+        owners.set(key,token);
+        return {dispose(){if(owners.get(key)===token)owners.delete(key);}};
+      },
+      getSessionLockOwner:key=>owners.get(key)??null,
+      getSessionReleaseHold:session=>session.releaseHold,
       acquireGlobalGrabLock: (runId) => {
         if (locks.size > 0) return null;
         locks.add(runId);
@@ -1226,6 +1255,7 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
         sessionSeq += 1;
         return {
           id: `s-${sessionSeq}`,
+          endpoint:'mock-ep-'+sessionSeq,startedAt:'mock-time-'+sessionSeq,
           name: `gpu-${sessionSeq}`,
           providerId: 'stelaxis.compute-mock',
           accountId: 'acct-a',
@@ -1240,6 +1270,8 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
       downloadAndExtractDir: async () => ({ downloadedBytes: 0, fileCount: 0 }),
       exec: async (session, cmd, execOpts) => {
         execCalls.push({ session: session.name, cmd, ignoreCancel: Boolean(execOpts?.ignoreCancel) });
+        const receipt=cmd.match(/STELAXIS_COMPAT_STARTED:[0-9a-f-]{36}/)?.[0];
+        if(receipt)return {ok:true,exitCode:0,stdout:receipt,stderr:''};
         if (cmd.includes('STELAXIS_POLL:')) {
           await new Promise<void>((resolve) => {
             const timer = setTimeout(resolve, 200);
@@ -1264,6 +1296,7 @@ describe('P13 0021 repair: real trainer-studio integration, cancel-wait-terminal
       listDatasets: async () => [datasetRecord],
       getDataset: async (id) => (id === 'ds-1' ? datasetRecord : null),
     };
+    confirmedTrainingSessionFixture(computeProvider);
     harness.setComputeProviders([computeProvider]);
     harness.setDatasetProviders([datasetProvider]);
 
@@ -1579,6 +1612,7 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
         sessionSeq += 1;
         const session = {
           id: `s-${sessionSeq}`,
+          endpoint:'mock-ep-'+sessionSeq,startedAt:'mock-time-'+sessionSeq,
           name: `gpu-${sessionSeq}`,
           providerId: 'stelaxis.compute-mock',
           ...(opts.omitAccountId ? {} : { accountId: opts.sessionAccountId ?? 'acct-a' }),
@@ -1595,6 +1629,8 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
       downloadAndExtractDir: async () => ({ downloadedBytes: 0, fileCount: 0 }),
       exec: async (session, cmd, execOpts) => {
         execCalls.push({ session: session.name, cmd, ignoreCancel: Boolean(execOpts?.ignoreCancel) });
+        const receipt=cmd.match(/STELAXIS_COMPAT_STARTED:[0-9a-f-]{36}/)?.[0];
+        if(receipt)return {ok:true,exitCode:0,stdout:receipt,stderr:''};
         if (cmd.includes('STELAXIS_POLL:')) {
           await new Promise<void>((resolve) => {
             const timer = setTimeout(resolve, 150);
@@ -1614,6 +1650,7 @@ describe('P13 0022 repair: datasetId gate, account binding & unconfirmed cancel 
       createdAt: 1_000,
     }));
     harness.setEngines([makeEngine('other-engine'), engine]);
+    confirmedTrainingSessionFixture(computeProvider);
     harness.setComputeProviders([computeProvider]);
     harness.setDatasetProviders(
       records.length > 0
@@ -1975,6 +2012,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
         sessionSeq += 1;
         const session = {
           id: `s-${sessionSeq}`,
+          endpoint:'mock-ep-'+sessionSeq,startedAt:'mock-time-'+sessionSeq,
           name: `gpu-${sessionSeq}`,
           providerId: 'stelaxis.compute-mock',
           ...(opts.omitAccountId ? {} : { accountId: active ?? opts.sessionAccountId ?? 'acct-a' }),
@@ -1993,14 +2031,17 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
       downloadAndExtractDir: opts.downloadAndExtractDir ?? (async () => ({ downloadedBytes: 0, fileCount: 0 })),
       exec: async (session, cmd, execOpts) => {
         execCalls.push({ session: session.name, cmd, ignoreCancel: Boolean(execOpts?.ignoreCancel) });
+        const receipt=cmd.match(/STELAXIS_COMPAT_STARTED:[0-9a-f-]{36}/)?.[0];
         const override = opts.execOverride?.(session.name, cmd);
         if (override) return override;
         if (cmd.includes('STELAXIS_INSTALL_STEP') && opts.installResult) {
           return opts.installResult;
         }
         if (cmd.includes('setsid bash') && opts.launchResult) {
-          return opts.launchResult;
+          const denied=cmd.match(/STELAXIS_COMPAT_REJECTED:[0-9a-f-]{36}/)?.[0];
+          return opts.launchResult.exitCode===73 && denied?{...opts.launchResult,stdout:denied}:opts.launchResult;
         }
+        if(receipt)return {ok:true,exitCode:0,stdout:receipt,stderr:''};
         if (cmd.includes('STELAXIS_POLL:')) {
           if (opts.pollResponder) {
             const state = await opts.pollResponder(session.name, execOpts);
@@ -2034,6 +2075,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
       createdAt: 1_000,
     }));
     harness.setEngines([engine]);
+    confirmedTrainingSessionFixture(computeProvider);
     harness.setComputeProviders([computeProvider]);
     harness.setDatasetProviders(
       records.length > 0
@@ -2386,7 +2428,7 @@ describe('P13 0023 repair: missing-run restart safety, G4 zero-release & control
           ? { installResult: { ok: false, exitCode: 1, stdout: '', stderr: 'simulated install failure', error: 'simulated install failure' } }
           : {}),
         ...(tc.failAt === 'launch'
-          ? { launchResult: { ok: false, exitCode: 1, stdout: '', stderr: 'simulated launch failure', error: 'simulated launch failure' } }
+          ? { launchResult: { ok: false, exitCode: 73, stdout: '', stderr: 'simulated launch failure', error: 'simulated launch failure' } }
           : {}),
       });
       await rig.activate();

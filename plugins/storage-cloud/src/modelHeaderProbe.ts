@@ -76,7 +76,7 @@ export function parseHeader(data:Buffer,bodySize:number,verifyLayout=false):{rep
 }
 
 export function readHeader(data:Buffer,bodySize:number):HeaderReport{
-  return parseHeader(data,bodySize).report;
+  return parseHeader(data,bodySize,true).report;
 }
 
 function fileUrl(tree:CatalogFiles,file:CatalogFile){
@@ -115,6 +115,8 @@ export async function inspectFile(net:Transport,tree:CatalogFiles,filename:strin
   if(!/\.(safetensors|gguf)$/i.test(filename))throw new CatalogError(422,'该格式没有受支持的头文件检查');
   const first=await net.range(source,0,7,token,signal);
   if(first.buffer.length!==8)throw new CatalogError(422,'源站文件过短');
+  if(tree.source!=='civitai'&&file.bytes!==undefined&&file.bytes!==first.total)
+    throw new CatalogError(409,'源站文件长度与所选目录不一致');
   if(filename.toLowerCase().endsWith('.gguf')){
     if(first.buffer.subarray(0,4).toString('ascii')!=='GGUF')throw new CatalogError(422,'GGUF 文件头无效');
     return {architecture:'gguf'};
@@ -125,6 +127,12 @@ export async function inspectFile(net:Transport,tree:CatalogFiles,filename:strin
   const end=7+Number(length);
   const next=await net.range(source,8,end,token,signal);
   const a=strongETag(first.headers.get('etag')),b=strongETag(next.headers.get('etag'));
-  if(next.total!==first.total||(a&&b&&a!==b))throw new CatalogError(409,'两次范围请求之间文件已变化');
+  if(next.total!==first.total||a!==b)throw new CatalogError(409,'两次范围请求之间文件已变化');
+  for(const headers of [...first.sourceHeaders,...next.sourceHeaders]){
+    const commit=headers.get('x-repo-commit'),digest=headers.get('x-linked-etag')?.replace(/^"|"$/g,'');
+    if(commit&&tree.commit&&commit.toLowerCase()!==tree.commit.toLowerCase()||
+       file.sha256&&digest&&/^[a-f0-9]{64}$/i.test(digest)&&digest.toLowerCase()!==file.sha256.toLowerCase())
+      throw new CatalogError(409,'文件头与所选源站版本不一致');
+  }
   return readHeader(next.buffer,next.total-8-Number(length));
 }

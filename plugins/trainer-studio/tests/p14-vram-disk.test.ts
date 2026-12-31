@@ -29,6 +29,7 @@ import type {
   TrainingEngine,
   WorkflowAutomationPort,
 } from '@stelaxis/plugin-sdk';
+import { compatHarness } from './compatHarness.js';
 import trainerPlugin from '../src/server.js';
 import type { TrainerPreflightReport } from '../src/preflightTypes.js';
 import {
@@ -903,7 +904,7 @@ async function createTest17World(
     registerDiagnostic: () => ({ dispose: () => undefined }),
   };
 
-  await trainerPlugin.activate(ctx);
+  await trainerPlugin.activate(compatHarness(ctx));
 
   const invokeTrainer = async <T = Record<string, unknown>>(
     method: PluginRouteDefinition['method'],

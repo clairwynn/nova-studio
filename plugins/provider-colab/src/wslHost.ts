@@ -100,7 +100,8 @@ export async function probeWslEnvironment(opts: {
   proxyBridge?: WslProxyBridge;
   forceNetworkProbe?: boolean;
 }): Promise<EnvironmentReport> {
-  const distros = await listWslDistros();
+  const localOnly = process.env.STELAXIS_DESKTOP_LOCAL_ONLY === '1';
+  const distros = localOnly ? [] : await listWslDistros();
   const wslOk = distros.length > 0 && distros.includes(opts.distro);
   if (!wslOk) {
     return {
@@ -108,7 +109,7 @@ export async function probeWslEnvironment(opts: {
       wslDistro: opts.distro,
       distros,
       shellToolsOk: false,
-      shellToolsDetail:
+      shellToolsDetail: localOnly ? '本地模式未启动 WSL 或检查云端账号' :
         distros.length === 0
           ? '未检测到可用的 WSL2 发行版'
           : `未找到发行版 ${opts.distro}（检测到：${distros.join(', ')}）`,

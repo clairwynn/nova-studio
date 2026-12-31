@@ -43,9 +43,22 @@ export function controlsFor(ctx: PluginContext, active: Map<string, ActiveRunCon
   async function submit(run: RunRecord, ctrl: ActiveRunControl, input: unknown): Promise<Delivery> {
     const cmd = TrainControlCommandSchema.parse(input);
     const { remote, provider, session, engine } = await liveIdentity(ctx, run, ctrl);
-    if (run.config.mode !== 'engine' || !engine.buildControlCommandScript) throw new Error('自定义脚本不支持此操作');
+    const scriptStop=run.config.mode==='script'&&cmd.kind==='graceful_stop';
+    if ((run.config.mode !== 'engine' && !scriptStop) || !engine.buildControlCommandScript) throw new Error('自定义脚本不支持此操作');
     const critical = cmd.kind === 'pause' || cmd.kind === 'graceful_stop';
     const script = engine.buildControlCommandScript(remote, cmd);
+    if(scriptStop){
+      const latest=checkedRun(ctx,run.id);
+      if (latest.status!=='running'||latest.config.launchPending!==false||latest.remoteRunDir!==remote.remoteRunDir||
+          latest.config.launchAttempt!==run.config.launchAttempt||!latest.session||!sameSession(latest.session,session)||
+          ctrl.pluginDisposing||ctrl.abort.signal.aborted||active.get(run.id)!==ctrl)throw new Error('脚本会话已变化，未发送停止请求');
+      if(latest.config.studioScriptStopId && latest.config.studioScriptStopId!==cmd.requestId)throw new Error('脚本已有停止请求');
+      // Persist the hold before dispatch. A missing delivery receipt must never arm automatic release.
+      const held=ctx.runs.updateRun(run.id,{config:{autoStopOnFinish:false,studioScriptStopId:cmd.requestId}});
+      if(held?.status!=='running'||held.remoteRunDir!==remote.remoteRunDir||held.config.launchPending!==false||
+          held.config.autoStopOnFinish!==false||held.config.studioScriptStopId!==cmd.requestId||
+          !held.session||!sameSession(held.session,session))throw new Error('无法确认脚本停止请求的会话归属');
+    }
     const r = await provider.exec(session, script, { timeoutMs: 20000, ignoreCancel: critical,
       signal: critical ? undefined : ctrl.abort.signal });
     const marker = '__STELAXIS_CONTROL__ ';
@@ -59,8 +72,10 @@ export function controlsFor(ctx: PluginContext, active: Map<string, ActiveRunCon
       ctrl.gracefulStopStep = run.metrics.step;
       ctrl.preGracefulCheckpoints = new Set(run.metrics.lastSyncedCheckpoint ? [run.metrics.lastSyncedCheckpoint.fileName] : []);
     }
-    if (critical && ctx.runs.getRun(run.id)?.status === 'running') {
-      ctx.runs.updateRun(run.id, { metrics: { message: cmd.kind === 'pause' ? '等待保存完整状态并暂停' : '等待安全保存后停止' } });
+    const latest=ctx.runs.getRun(run.id);
+    if (critical && latest?.status === 'running' && latest.remoteRunDir===remote.remoteRunDir && latest.session && sameSession(latest.session,session)) {
+      ctx.runs.updateRun(run.id, { ...(scriptStop?{config:{studioScriptStopRequested:true}}:{}),
+        metrics: { message: cmd.kind === 'pause' ? '等待保存完整状态并暂停' : scriptStop?'已写入停止标记，等待脚本保存并退出':'等待安全保存后停止' } });
     }
     ctrl.wakePoll?.();
     return { accepted: true, requestId: cmd.requestId, delivery: ack.delivery === 'queued' ? 'queued' : 'duplicate' };

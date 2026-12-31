@@ -13,6 +13,7 @@ interface ReadResult {
   activeAccountId?: string;
   canMutate?: boolean;
   error?: string;
+  pendingOutsideList?: boolean;
 }
 
 async function readProvider(provider: ComputeProvider, bypassCache: boolean): Promise<ReadResult> {
@@ -37,10 +38,15 @@ async function readProvider(provider: ComputeProvider, bypassCache: boolean): Pr
       }));
       const knownEmpty = result.connected === false && result.canMutate === false &&
         Array.isArray(result.accounts) && result.accounts.length === 0 && sessions.length === 0;
+      // An unconfirmed allocation can precede its first listing. It must keep
+      // quit checks open without invalidating an unrelated, verified release.
+      const pendingOutsideList = mergedPending.some(item => !sessions.some(session =>
+        session.providerId === provider.id && Boolean(item.accountId) && session.accountId === item.accountId &&
+        (item.endpoint ? item.endpoint === session.endpoint : item.sessionName === session.name)));
       const complete = bypassCache && (result.connected === true || knownEmpty) && result.sessionsFresh === true && !result.error &&
         result.sessions.every((session) => session.providerId === provider.id);
       return {
-        sessions, complete, activeAccountId: result.activeAccountId, canMutate: result.canMutate,
+        sessions, complete, pendingOutsideList, activeAccountId: result.activeAccountId, canMutate: result.canMutate,
         error: result.error ? unavailable : bypassCache && !complete ? incomplete : undefined,
       };
     } catch {
@@ -57,8 +63,12 @@ async function readProvider(provider: ComputeProvider, bypassCache: boolean): Pr
 export async function readComputeSessions(providers: ComputeProvider[], bypassCache: boolean) {
   const results = await Promise.all(providers.map((provider) => readProvider(provider, bypassCache)));
   const sessions = results.flatMap((result) => result.sessions);
-  const errors = results.flatMap(({ error }, index) => error ? [{ providerId: providers[index]!.id, error }] : []);
-  return { providersCount: providers.length, sessions, errors, complete: bypassCache && results.every((result) => result.complete) };
+  const errors = results.flatMap(({ error, pendingOutsideList }, index) => {
+    const message = error ?? (pendingOutsideList ? '还有分配回执待核对，暂时无法确认全部会话' : undefined);
+    return message ? [{ providerId: providers[index]!.id, error: message }] : [];
+  });
+  return { providersCount: providers.length, sessions, errors,
+    complete: bypassCache && results.every((result) => result.complete && !result.pendingOutsideList) };
 }
 
 function nonEmpty(value: unknown): value is string {
@@ -94,8 +104,8 @@ export async function confirmReleaseTarget(
   const result = await readProvider(provider, true);
   if (!result.complete || result.canMutate !== true) return null;
   const candidates = result.sessions.filter((session) =>
-    session.providerId === provider.id && (session.id === expected.id ||
-      (session.accountId === expected.accountId && session.endpoint === expected.endpoint)));
+    session.providerId === provider.id && (session.id === expected.id || session.name === expected.name ||
+      session.endpoint === expected.endpoint));
   if (candidates.length !== 1) return null;
   const actual = parseReleaseIdentity(candidates[0], provider.id, ignoreLockOwnerId);
   if (!actual || Object.keys(expected).some((key) => actual[key as keyof typeof actual] !== expected[key as keyof typeof expected])) return null;

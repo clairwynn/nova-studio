@@ -5,6 +5,7 @@ native checkpoints keep unfused factors for exact continuation.
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ from safetensors.torch import save_file
 
 from ..tensor_paths import native
 from ..networks import LoRA
-from .codec import digest_file, flush, write_json
+from .codec import _unique, digest_file, flush, write_json
 
 _COMPONENTS = ("transformer", "text_encoder", "text_encoder_2")
 _A, _B = ".lora_A.weight", ".lora_B.weight"
@@ -76,7 +77,8 @@ def export_lora(path: Path, network, dtype, step: int, metadata=None):
             "use_rslora":False, "use_dora":False,
         })
         _checked(folder/"adapter_model.safetensors", state, metadata)
-    _checked(stage/"pytorch_lora_weights.safetensors", merged, metadata)
+    _checked(stage/"pytorch_lora_weights.safetensors", merged,
+             {**(metadata or {}), "stelaxis_export_format": "diffusers_lora"})
     files = {p.relative_to(stage).as_posix():{"size":p.stat().st_size, "sha256":digest_file(p)}
              for p in sorted(stage.rglob("*")) if p.is_file()}
     write_json(stage/"adapter_manifest.json",{"step":step, "components":sorted(groups), "files":files})
@@ -103,6 +105,31 @@ def restore_lora(path: Path, network):
                 state[layer + suffix] = val.float() / mod.scale if suffix == _B else val
         if names:
             raise ValueError("unexpected LoRA layer")
+    network.restore(state)
+
+
+def restore_native(tensors, network, encoded_scales):
+    """Preserve the effective update of an unfused native adapter under a new alpha."""
+    if encoded_scales is None:
+        return network.restore(tensors)
+    if len(encoded_scales.encode("utf8")) > 1 << 20:
+        raise ValueError("oversize native scales")
+    factors = json.loads(encoded_scales, object_pairs_hook=_unique, parse_int=float)
+    if not isinstance(factors, dict) or factors.keys() != network.adapters.keys():
+        raise ValueError("native scales do not match adapter targets")
+    state = dict(tensors)
+    for layer, mod in network.adapters.items():
+        old, new = factors[layer], mod.scale
+        if (type(old) is not float or not old or not math.isfinite(old)
+                or not new or not math.isfinite(new)):
+            raise ValueError("invalid native adapter scale")
+        if old == new:
+            continue
+        key = layer + _B
+        if not isinstance(mod, LoRA) or key not in state or not state[key].is_floating_point():
+            raise ValueError("cannot adjust this native adapter scale")
+        value = state[key].float() * (old / new)
+        state[key] = value.to(dtype=mod.lora_B.weight.dtype)
     network.restore(state)
 
 

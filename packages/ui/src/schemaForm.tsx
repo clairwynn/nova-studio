@@ -8,6 +8,8 @@ export interface SchemaFormProps {
   values: Record<string, unknown>;
   savedValues?: Record<string, unknown>;
   onChange: (key: string, value: unknown) => void;
+  /** A validating form can retain incomplete numbers across blur and reject submission. */
+  onInvalidNumber?: (key: string, text: string) => void;
   onPickFolder?: (title?: string) => Promise<string | null>;
   onPickFile?: (title?: string) => Promise<string | null>;
   errors?: Record<string, string>;
@@ -29,6 +31,7 @@ export const SchemaForm: FC<SchemaFormProps> = ({
   values,
   savedValues,
   onChange,
+  onInvalidNumber,
   onPickFolder,
   onPickFile,
   errors,
@@ -118,8 +121,8 @@ export const SchemaForm: FC<SchemaFormProps> = ({
                 ...current,
                 [k]: { text: v, previous: strVal, committed: value === undefined ? undefined : String(value ?? '') },
               }));
-              // Settings can save by keyboard without blurring this input.
-              if (value !== undefined && (value === null ? raw !== null : value !== raw)) set(value);
+              if (value === undefined) { onInvalidNumber?.(k, v); return; }
+              if (value === null ? raw !== null : value !== raw) set(value);
             }}
           />
         );

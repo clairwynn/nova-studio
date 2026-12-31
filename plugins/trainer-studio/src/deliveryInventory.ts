@@ -3,6 +3,7 @@ import { adapterMetadata } from './v3/adapterDelivery.js';
 import { buildBashArtifactFilterSnippet, classifyArtifactPath, isUnchangedResumeInput, type WeightFingerprint } from './artifactPolicy.js';
 import { isAllowedSampleRelPath, isSmokeArtifactPath, sanitizeDeliveryRelPath, SMOKE_ERE } from './deliveryArtifactPaths.js';
 import { shQuote } from './policy.js';
+import { matchesScriptWeight, scriptWeightPattern, type ScriptWeights } from './v3/scriptArtifacts.js';
 import type { CollectRemoteDeliveryInventoryOptions, DeliveryFileKind, RemoteDeliveryFileEntry, RemoteDeliveryInventoryResult } from './deliveryChunked.js';
 
 const INVENTORY_PREFIX = 'STELAXIS_DELIVERY_INVENTORY:';
@@ -10,7 +11,8 @@ const SHA256_RE = /^[0-9a-f]{64}$/i;
 const normCmp = (p: string) => process.platform === 'win32' ? p.toLowerCase() : p;
 const errMsg = (e: unknown) => e instanceof Error ? e.message : String(e);
 
-export function buildRemoteDeliveryInventoryScript(opts: { remoteOutputDir: string; remoteRunDir?: string; resumeInputSha256?: string }): string {
+export function buildRemoteDeliveryInventoryScript(opts: { remoteOutputDir: string; remoteRunDir?: string; resumeInputSha256?: string; scriptWeights?:ScriptWeights }): string {
+  const extra=scriptWeightPattern(opts.scriptWeights);
   const cleanResume = typeof opts.resumeInputSha256 === 'string' && SHA256_RE.test(opts.resumeInputSha256.trim()) ? opts.resumeInputSha256.trim().toLowerCase() : '';
   return [
     `set -euo pipefail\nS=${shQuote(opts.remoteOutputDir)};R=${shQuote(opts.remoteRunDir ?? '')};RF=${shQuote(cleanResume)}\n[ "$S" = / ]||S="\${S%/}";[ -z "$R" ]||[ "$R" = / ]||R="\${R%/}";echo '${INVENTORY_PREFIX}BEGIN'`,
@@ -23,12 +25,13 @@ export function buildRemoteDeliveryInventoryScript(opts: { remoteOutputDir: stri
     `L=$(mktemp)\ntrap 'rm -f -- "$L"' EXIT\n(cd "$S"&&find . -type f -print0|sort -z) >"$L"||inventory_error 'cannot enumerate remote artifacts'`,
     `while IFS= read -r -d '' rr;do rel="\${rr#./}";[ -n "$rel" ]||continue;f="$S/$rel";[ ! -L "$f" ]&&[ -f "$f" ]||inventory_error "artifact changed during inventory: $rel"\nif stelaxis_is_smoke_rel "$rel";then echo "${INVENTORY_PREFIX}SKIPPED:smoke:$rel";continue;fi;lc="\${rel,,}";case "$lc" in`,
     `exports/*/adapter_manifest.json|exports/*/adapter_config.json) inventory_fingerprint "$f";echo "${INVENTORY_PREFIX}FILE:adapter:$sz:$sh:$rel";;`,
+    ...(extra ? [extra + ') stelaxis_is_model_rel "${rel%.*}.pt" || continue;inventory_fingerprint "$f";echo "' + INVENTORY_PREFIX + 'FILE:weight:$sz:$sh:$rel";;'] : []),
     `*.safetensors|*.ckpt|*.pt) stelaxis_is_model_rel "$rel"||{ echo "${INVENTORY_PREFIX}SKIPPED:non_model:$rel";continue;};inventory_fingerprint "$f";if [ -n "$RF" ]&&[ "$sh" = "$RF" ];then echo "${INVENTORY_PREFIX}SKIPPED:resume:$rel";continue;fi;echo "${INVENTORY_PREFIX}FILE:weight:$sz:$sh:$rel";;`,
     `*.png|*.jpg|*.jpeg|*.webp) case "/$lc/" in */.*|*/tmp/*|*/temp/*|*/cache/*|*/__pycache__/*|*/optimizer_state/*|*/optimizer_states/*|*/resume_inputs/*) echo "${INVENTORY_PREFIX}SKIPPED:sample:$rel";continue;;esac;inventory_fingerprint "$f";echo "${INVENTORY_PREFIX}FILE:sample:$sz:$sh:$rel";;`,
     `esac;done < "$L"\nF="\${R:-$S}/train.log"\nif [ ! -L "$F" ]&&[ -f "$F" ];then inventory_fingerprint "$F";echo "${INVENTORY_PREFIX}LOG:$sz:$sh:$F";fi\necho '${INVENTORY_PREFIX}END'`,
   ].join('\n');
 }
-function parseInventoryStdout(stdout: string, remoteOutputDir: string, resumeFp: WeightFingerprint | null, remoteRunDir?: string): RemoteDeliveryInventoryResult {
+function parseInventoryStdout(stdout: string, remoteOutputDir: string, resumeFp: WeightFingerprint | null, remoteRunDir?: string, scriptWeights?:ScriptWeights): RemoteDeliveryInventoryResult {
   const baseOut = remoteOutputDir.replace(/\/+$/, ''), byRel = new Map<string, RemoteDeliveryFileEntry>();
   let [hasBegin, hasEnd, malformed, skippedCount] = [false, false, false, 0];
   const push = (kind: DeliveryFileKind, rawRel: string, remotePath: string, bytes: number, shaRaw: string): void => {
@@ -38,7 +41,8 @@ function parseInventoryStdout(stdout: string, remoteOutputDir: string, resumeFp:
       || (kind !== 'log' && path.posix.normalize(remotePath) !== path.posix.join(baseOut, relPath))) { malformed = true; return; }
     if (isSmokeArtifactPath(relPath)
       || (kind === 'adapter' && (!adapterMetadata(relPath) || bytes > 4 * 1024 ** 2))
-      || (kind === 'weight' && (!classifyArtifactPath(relPath).ok || (resumeFp && isUnchangedResumeInput({ size: bytes, sha256 }, resumeFp))))
+      || (kind === 'weight' && ((!classifyArtifactPath(relPath).ok && !matchesScriptWeight(scriptWeights,relPath,bytes,sha256))
+          || (resumeFp && isUnchangedResumeInput({ size: bytes, sha256 }, resumeFp))))
       || (kind === 'sample' && !isAllowedSampleRelPath(relPath))) { skippedCount += 1; return; }
     const key = normCmp(relPath);
     if (byRel.has(key)) { malformed = true; return; }
@@ -78,10 +82,10 @@ export async function collectRemoteDeliveryInventory(opts: CollectRemoteDelivery
   if (opts.signal?.aborted) return empty('inventory', '产物清单采集已取消');
   if (typeof opts.provider.exec !== 'function') return empty('legacy_fallback');
   try {
-    const res = await opts.provider.exec(opts.session, buildRemoteDeliveryInventoryScript({ remoteOutputDir: opts.remoteOutputDir, remoteRunDir: opts.remoteRunDir, resumeInputSha256: opts.resumeInputFingerprint?.sha256 }), { timeoutMs: opts.timeoutMs ?? 120_000, signal: opts.signal });
+    const res = await opts.provider.exec(opts.session, buildRemoteDeliveryInventoryScript({ remoteOutputDir: opts.remoteOutputDir, remoteRunDir: opts.remoteRunDir, resumeInputSha256: opts.resumeInputFingerprint?.sha256, scriptWeights:opts.scriptWeights }), { timeoutMs: opts.timeoutMs ?? 120_000, signal: opts.signal });
     if (opts.signal?.aborted) return empty('inventory', '产物清单采集已取消');
     if (!res.ok || (res.exitCode !== null && res.exitCode !== undefined && res.exitCode !== 0)) return empty('inventory', res.error || res.stderr || '远端交付清单采集失败');
     if (!(res.stdout ?? '').includes(INVENTORY_PREFIX)) return empty('legacy_fallback');
-    return parseInventoryStdout(res.stdout ?? '', opts.remoteOutputDir, opts.resumeInputFingerprint ?? null, opts.remoteRunDir);
+    return parseInventoryStdout(res.stdout ?? '', opts.remoteOutputDir, opts.resumeInputFingerprint ?? null, opts.remoteRunDir, opts.scriptWeights);
   } catch (err) { return empty('inventory', errMsg(err)); }
 }

@@ -20,7 +20,7 @@ const GRACEFUL_EXITED_MSG = '已发送优雅早停指令且远端进程已退出
 const SampleNowBodySchema = z.object({
   prompt: z.string().refine((v) => !CONTROL_CHAR_RE.test(v), '采样提示词包含非法控制字符').refine((v) => v.length <= MAX_SAMPLE_PROMPT_LEN, `采样提示词过长（上限 ${MAX_SAMPLE_PROMPT_LEN} 字符）`).nullish(),
 }).passthrough().nullish();
-const CancelBodySchema = z.object({ runId: z.unknown().optional(), stopSession: z.unknown().optional() }).passthrough().nullish();
+const CancelBodySchema = z.object({ runId: z.string().trim().min(1).optional(), stopSession: z.boolean().optional() }).passthrough().nullish();
 const isTerminalStatus = (s: string): boolean => s === 'completed' || s === 'stopped' || s === 'failed';
 const fail = (status: number, error: string): PluginHttpResponse => ({ status, body: { ok: false, error } });
 
@@ -58,12 +58,15 @@ export function createCancelTrainingInternal(
     if (!runId) return { ok: false, status: 400, error: '缺少 runId' };
     const ctrl = controls.get(runId);
     const run = ctx.runs.getRun(runId);
+    if (run?.pluginId===ctx.pluginId && run.config.launchPending===true)
+      return {ok:false,status:409,error:'正式启动结果待核对，请先接回原会话'};
     if (!ctrl) return { ok: false, status: 404, error: '未找到活跃中的该训练任务' };
     if (ctrl.gracefulStopInFlight) return { ok: false, status: 409, error: '正在执行优雅早停指令，请稍候完成后再操作' };
     if (ctrl.cancelled || run?.status === 'cancelling') return { ok: false, status: 409, error: '任务已在强制中止中，请勿重复操作' };
     if (run && isTerminalStatus(run.status)) return { ok: false, status: 409, error: '任务已结束，无需中止' };
 
-    const requestedStop = Boolean(opts?.stopSession);
+    if (opts?.stopSession !== undefined && typeof opts.stopSession !== 'boolean') return {ok:false,status:400,error:'停卡选项无效'};
+    const requestedStop = opts?.stopSession === true;
     const sess = ctrl.session ?? run?.session ?? null;
     const hw = sess?.hardware ?? (typeof run?.config?.hardware === 'string' ? run.config.hardware : undefined);
     const protectedGpu = isProtectedGpu(hw, sess?.gpuName);
@@ -277,10 +280,11 @@ export function registerInterventionRoutes(
 
   const handleCancel = (req: PluginHttpRequest): PluginHttpResponse => {
     const parsedBody = CancelBodySchema.safeParse(req.body);
-    if (!parsedBody.success) return fail(400, '请求体必须为 JSON 对象');
+    if (!parsedBody.success) return fail(400, '取消请求无效，停卡选项必须为布尔值');
     const body = parsedBody.data ?? {};
-    const runId = (req.params.id ?? (typeof body.runId === 'string' ? body.runId : '')).trim();
-    const res = cancelFn(runId, { stopSession: Boolean(body.stopSession) });
+    const runId = (req.params.id ?? body.runId ?? '').trim();
+    if (body.runId && runId !== body.runId) return fail(400, '任务标识不一致');
+    const res = cancelFn(runId, { stopSession: body.stopSession === true });
     if (!res.ok) return fail(res.status, res.error);
     return {
       body: {

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Stelaxis",
+  "productName": "Stelaxis 3.1 Candidate",
   "version": "3.1.0",
-  "identifier": "app.stelaxis.desktop",
+  "identifier": "app.stelaxis.desktop.candidate31",
   "build": {
     "beforeDevCommand": "pnpm --filter @stelaxis/web dev",
     "devUrl": "http://localhost:5173",
@@ -13,7 +13,7 @@
       {
         "label": "main",
         "create": false,
-        "title": "Stelaxis",
+        "title": "Stelaxis 3.1 Candidate",
         "width": 1320,
         "height": 840,
         "minWidth": 1024,
@@ -25,12 +25,19 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' http://127.0.0.1:8675; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://127.0.0.1:8675; media-src 'self' blob: http://127.0.0.1:8675; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost http://127.0.0.1:8675 ws://127.0.0.1:8675; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+      "csp": "default-src 'self'; script-src 'self' http://127.0.0.1:8675; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://127.0.0.1:8675; media-src 'self' blob: http://127.0.0.1:8675; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost http://127.0.0.1:8675 ws://127.0.0.1:8675; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
     }
   },
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "windows": {
+      "allowDowngrades": false,
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "candidate.nsh"
+      }
+    },
     "resources": {
       "resources/runtime/": "runtime/"
     },

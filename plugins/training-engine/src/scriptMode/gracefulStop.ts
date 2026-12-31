@@ -29,7 +29,24 @@ export const SCRIPT_GRACEFUL_MARKER = String.raw`def publish_script_graceful_mar
     finally:
         staged.unlink(missing_ok=True)`;
 
-export const SCRIPT_GRACEFUL_CLEANUP = String.raw`def clear_script_graceful_marker(root):
+export const SCRIPT_GRACEFUL_CLEANUP = String.raw`def acknowledged_script_stop(root, event):
+    rid = event.get("requestId")
+    if event.get("status") != "stopped" or not isinstance(rid, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", rid):
+        return None
+    try:
+        for file, expected in (
+                (root / ".stelaxis_graceful_stop", {"schemaVersion":1,"kind":"graceful_stop","requestId":rid}),
+                (root / "control" / "graceful_stop.json", {"requestId":rid})):
+            if file.is_symlink() or file.resolve() != file.absolute() or not file.is_file():
+                return None
+            info = file.stat()
+            if info.st_nlink != 1 or info.st_size > 65536 or json.loads(file.read_bytes()) != expected:
+                return None
+        return rid
+    except (OSError, ValueError, RecursionError):
+        return None
+
+def clear_script_graceful_marker(root):
     marker = root / ".stelaxis_graceful_stop"
     try:
         if not marker.is_file() or marker.is_symlink() or marker.resolve() != marker.absolute():

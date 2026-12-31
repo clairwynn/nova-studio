@@ -45,19 +45,16 @@ export function JobFields({form}:{form:Form}){
   return <Group title="项目与输出">
     <FieldGrid form={form} fields={[
       ['jobName','任务名称','text'],['triggerWord','触发词','text'],
-      ...(form.mode==='engine'?[['outputFormat','输出格式',{safetensors:'Safetensors',diffusers:'Diffusers',kohya:'Kohya / ComfyUI'}] as
-        [string,string,Record<string,string>]]:[]),
+      ['outputFormat','输出格式',{safetensors:'Safetensors',diffusers:'Diffusers',kohya:'Kohya / ComfyUI'}],
     ]}/>
     {form.mode==='engine'&&<WeightInput form={form}/>}
-    {form.mode==='script'&&<FieldGrid form={form} fields={[
-      ['horizonMode','训练长度',{steps:'按步数',epochs:'按轮数'}],cfg.horizonMode==='epochs'?['epochs','总轮数']:['steps','总步数'],
-      ['network.linearDim','Rank'],['optimizer.lr','学习率'],
-    ]}/>}
-    {form.mode==='engine'&&<FieldGrid form={form} fields={[
+    {form.mode==='script'&&<p style={quiet} className="text-xs">下列参数通过环境变量传入，实际效果取决于启动命令或脚本是否读取。</p>}
+    <FieldGrid form={form} fields={[
       ['horizonMode','训练长度',{steps:'按步数',epochs:'按轮数'}],cfg.horizonMode==='epochs'?['epochs','总轮数']:['steps','总步数'],
       ['batchSize','每批图片数'],['gradAccum','梯度累积','num','每次参数更新前的微批次数'],['seed','随机种子','nullable'],
       ['deterministic','确定性计算','bool'],
-    ]}/>}
+    ]}/>
+    {form.mode==='script'&&<FieldGrid form={form} fields={[[ 'network.linearDim','Rank' ],['optimizer.lr','学习率']]}/>}
   </Group>;
 }
 function schemaFields(schema?:Record<string,unknown>):{fields:Field[];extra:boolean}{

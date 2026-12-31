@@ -28,6 +28,7 @@ import type {
   StorageCloudProvider,
   TrainingEngine,
 } from '@stelaxis/plugin-sdk';
+import { compatHarness } from './compatHarness.js';
 import trainerPlugin from '../src/server.js';
 import type { DownloadBannerState, TrainerPreflightRunMetrics } from '../src/preflightTypes.js';
 import {
@@ -868,7 +869,7 @@ async function createRealServerHarness(opts: {
     registerDiagnostic: () => ({ dispose: () => undefined }),
   };
 
-  await trainerPlugin.activate(trainerCtx);
+  await trainerPlugin.activate(compatHarness(trainerCtx));
   await server.app.listen({ host: '127.0.0.1', port: 0 });
   const addr = server.app.server.address();
   const port = typeof addr === 'object' && addr ? addr.port : 0;

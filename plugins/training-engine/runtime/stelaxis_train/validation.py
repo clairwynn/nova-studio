@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 import json
+import warnings
 import torch
 
 from .data.index import _tags
@@ -27,16 +28,29 @@ def split_albums(cfg, alignment):
     return training, evaluation
 
 
-def tag_frequency(items):
+def tag_frequency(items, *, for_export=False):
+    from .checkpoints import safe_export_tag
     seen, tags = set(), {}
+    skipped = 0
     for item in items:
         # An image at several resolutions and repeated exposures count once per album.
         key = (item.group, item.path)
         if key not in seen:
             seen.add(key)
             bucket = tags.setdefault("dataset_" + str(item.group + 1), Counter())
-            bucket.update(_tags(item.caption))
-    return json.dumps(tags, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            values = _tags(item.caption)
+            if for_export:
+                filtered = {value for value in values if safe_export_tag(value)}
+                skipped += len(values) - len(filtered)
+                values = filtered
+            bucket.update(values)
+    if skipped:
+        warnings.warn(f"标签频率已排除 {skipped} 条可能含凭据的标注，训练输入未改变。", RuntimeWarning)
+    serialized = json.dumps(tags, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    if for_export and not safe_export_tag(serialized):
+        warnings.warn("合并后的标签频率未通过检查，本次权重未写入该统计。", RuntimeWarning)
+        return "{}"
+    return serialized
 
 
 def validation_callback(pack, components, batches):

@@ -10,7 +10,8 @@ import { Templates } from './Templates.js';
 import { RegexPreview } from './RegexPreview.js';
 
 const variables=['DATASET_DIR','OUTPUT_DIR','MODELS_DIR','CONFIG_FILE','STEPS','EPOCHS','LR','RANK','RESOLUTION','RUN_ID',
-  'JOB_NAME','RUN_DIR','TRIGGER_WORD','RESUME_PATH','CONTROL_DIR','GRACEFUL_STOP_FILE'];
+  'JOB_NAME','RUN_DIR','TRIGGER_WORD','RESUME_PATH','CONTROL_DIR','GRACEFUL_STOP_FILE','BATCH_SIZE','GRAD_ACCUM',
+  'SEED','DETERMINISTIC','OUTPUT_FORMAT','RESOLUTIONS','HORIZON_MODE','LIMIT_FLAG','LIMIT_VALUE'];
 export function ScriptPanel({form,code}:{form:Form;code:()=>void}){
   const script=obj(form.sheet.config.scriptMode);
   const file=obj(script.configFile);

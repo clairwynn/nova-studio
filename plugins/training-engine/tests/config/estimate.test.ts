@@ -76,6 +76,18 @@ describe('per-device VRAM and duration estimates', () => {
     });
   });
 
+  it('only budgets text encoder offload for cacheable training captions', () => {
+    const caching = {cacheTextEmbeddings:true, cacheTextEmbeddingsToDisk:false, ramCacheMb:0};
+    expect(estimateVram(config({caching}),pack).parts?.teOffloadSavingGb).toBe(0);
+    const toDisk = {...caching,cacheTextEmbeddingsToDisk:true};
+    expect(estimateVram(config({caching:toDisk}),pack).parts?.teOffloadSavingGb).toBe(2);
+    for (const augmentation of [{shuffleTokens:true},{tokenDropout:0.1},{captionDropout:0.1}]) {
+      const datasets = [{id:'fixed'},{id:'dynamic',...augmentation}];
+      expect(estimateVram(config({caching:toDisk,datasets}),pack).parts?.teOffloadSavingGb).toBe(0);
+      expect(estimateVram(config({caching:toDisk,datasets,validationDataset:'dynamic'}),pack).parts?.teOffloadSavingGb).toBe(2);
+    }
+  });
+
   it('does not infer epochs, unavailable pack statistics or an arbitrary script workload', () => {
     const cfg = config({ horizonMode: 'epochs', epochs: 3, gradAccum: 4 });
     expect(estimateVram(cfg, pack, { hardware: 'L4' }).estimatedSeconds).toBeNull();

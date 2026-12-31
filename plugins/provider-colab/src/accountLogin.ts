@@ -54,7 +54,6 @@ export class AccountLogin {
       this.expectedEmail = opts?.expectedEmail;
       this.oauthInProgress = true;
       try {
-        await onCloseTunnels();
         const status = await this.host.syncSlotStatus();
         if (!status.ok) {
           throw new Error(status.error || '无法读取 WSL Keyring 状态');
@@ -62,24 +61,11 @@ export class AccountLogin {
         if (!status.keyringAvailable) {
           throw new Error('WSL 系统密钥环不可用，请先在环境引导中修复密钥环后端（keyrings.alt）');
         }
-        let allowForceReplace = Boolean(opts?.forceReplaceUnadopted);
-        if (status.unadoptedEmail) {
-          // Try adopting valid unadopted CLI credential first so we never clobber an active login
-          const tempId = `a${crypto.randomBytes(5).toString('hex')}`;
-          const ad = await this.host.callHelper<{ email?: string }>('adopt', [tempId]);
-          if (ad.ok && ad.data?.email) {
-            await this.remember(tempId, ad.data.email, 'backup');
-          } else if (ad.error?.kind === 'auth_expired' || ad.error?.kind === 'login_verification_failed') {
-            // Existing unadopted CLI token is expired/revoked — back it up via pending-add and allow fresh login
-            allowForceReplace = true;
-          } else if (ad.error?.kind === 'network_error' && !allowForceReplace) {
-            throw new Error(
-              ad.error.detail ||
-                '检测到 WSL 中已有未认领凭据，但当前无法连接 Google 校验。请先确保代理畅通，或点击「跳过旧凭据并重新登录」。',
-            );
-          }
+        const allowForceReplace = Boolean(opts?.forceReplaceUnadopted);
+        if (status.unadoptedEmail && !allowForceReplace) {
+          throw new Error('本机命令行已有登录。请先认领该账号，或明确选择切换到新账号。');
         }
-
+        await onCloseTunnels();
         const beginArgs = allowForceReplace
           ? ['--force', ...this.host.listSaved().map((a) => a.id)]
           : this.host.listSaved().map((a) => a.id);

@@ -24,6 +24,7 @@ import {
 import { normalizeHardwareName, type RemoteAssignment } from './usageTracker.js';
 import { buildAccountStatePathExpr } from './wslHost.js';
 import { runWslScript, shellQuote, stripAnsi } from './wslTransport.js';
+import { verifiedUnassign } from './verifiedUnassign.js';
 
 export async function fetchAccountAssignments(accounts: AccountStore, accountId: string): Promise<{ ok: boolean; list: RemoteAssignment[] }> {
   const res = await accounts.callHelper<{
@@ -107,6 +108,7 @@ export async function reapProvenOrphanOnAllocFailure(opts: {
   managedEndpoints: ReadonlySet<string>; stdout: string; graceMs: number; signal: AbortSignal;
   emit: (ev: ProvisionEvent) => void; attempt: number; maxAttempts: number;
   execWsl?: typeof runWslScript; isDefinitelyRejected?: boolean;
+  canReap?: (endpoint: string) => boolean;
 }): Promise<AllocFailureReconcileResult> {
   const lookupTimeoutMs = 10_000;
   const readStateEp = async (allowWslLookup = true): Promise<string | null> =>
@@ -162,7 +164,11 @@ export async function reapProvenOrphanOnAllocFailure(opts: {
     return { unverifiedNewFound: true, verificationFailed: false, knownEndpoint: proven.endpoint, reasonDetail: '硬件型号未核实，已阻止自动停卡' };
   }
   if (proven) {
-    const u = await opts.accounts.callHelper('unassign', [opts.accountId, proven.endpoint]).catch(() => ({ ok: false as const, error: { kind: 'other', detail: 'unassign failed' } }));
+    const u = await verifiedUnassign(opts.accounts, opts.accountId, proven.endpoint, opts.hardware,
+      () => opts.accounts.getActiveAccountId() === opts.accountId &&
+        normalizeHardwareName(proven.accelerator, proven.variant) === opts.hardware &&
+        (opts.canReap?.(proven.endpoint) ?? true))
+      .catch(() => ({ ok: false as const, error: { kind: 'other', detail: 'unassign failed' } }));
     if (u.ok || u.error?.kind === 'session_gone') provenNonG4Reaped = true;
     else {
       opts.emit({ stage: 'warning', attempt: opts.attempt, maxAttempts: opts.maxAttempts, message: '释放已核实非 G4 孤儿实例失败，已挂起并停止重试以防重复开卡；请点击「刷新」核对' });
@@ -181,6 +187,7 @@ export async function classifyAndReconcileAllocFailure(opts: {
   signal: AbortSignal; emit: (ev: ProvisionEvent) => void; attempt: number; maxAttempts: number;
   execWsl?: typeof runWslScript;
   onRecordPending: (endpoint: string | null, reason: 'unknown_outcome' | 'unverified_ownership', detail: string) => void;
+  canReap?: (endpoint: string) => boolean;
 }): Promise<AllocAttemptFailureResult> {
   const combined = stripAnsi(`${opts.stdout}\n${opts.stderr}`);
   const baseErr = combined.slice(-300) || (opts.signal.aborted ? '开卡已取消' : 'colab new 执行失败');
@@ -203,7 +210,7 @@ export async function classifyAndReconcileAllocFailure(opts: {
     ? { unverifiedNewFound: false, verificationFailed: false, knownEndpoint: null, provenNonG4Reaped: false }
     : await reapProvenOrphanOnAllocFailure({
         accounts: opts.accounts, distro: opts.distro, accountId: opts.accountId, sessionName: opts.sessionName,
-        hardware: opts.hardware, before: opts.before, managedEndpoints: opts.managedEndpoints,
+        hardware: opts.hardware, before: opts.before, managedEndpoints: opts.managedEndpoints, canReap: opts.canReap,
         stdout: opts.stdout, graceMs: opts.graceMs, signal: opts.signal, emit: opts.emit,
         attempt: opts.attempt, maxAttempts: opts.maxAttempts, execWsl: opts.execWsl, isDefinitelyRejected: definitelyRejected,
       });

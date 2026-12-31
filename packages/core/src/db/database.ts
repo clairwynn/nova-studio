@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { bindSettingsCipher, reveal } from './settingCipher.js';
+import { bindSettingsCipher, prepareSettingsKey, reveal } from './settingCipher.js';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync as NodeDatabaseSync } from 'node:sqlite';
@@ -75,31 +75,53 @@ export interface RunEventRow {
   created_at: number;
 }
 
+const deferSchema = Symbol('await file handle before binding settings');
+type DatabaseOptions = { legacyDbPath?: string };
+
 export class StelaxisDatabase {
   readonly db: NodeDatabaseSync;
   readonly dbPath: string;
 
-  constructor(dbPath: string, options: { legacyDbPath?: string } = {}) {
+  constructor(dbPath: string, options: DatabaseOptions & { [deferSchema]?: true } = {}) {
     this.dbPath = dbPath;
     if (dbPath !== ':memory:') {
       assertSeparateDatabase(dbPath, options.legacyDbPath);
+      assertSeparateDatabase(dbPath + '.key', options.legacyDbPath);
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
     try {
       this.db.exec(CONNECTION_SQL);
+      if (options[deferSchema]) return;
       writeTransaction(this.db, () => {
         this.db.exec(SCHEMA_SQL);
-        bindSettingsCipher(this.db,dbPath);
+        bindSettingsCipher(this.db, dbPath);
       });
-    } catch (error) {
-      try {
-        this.db.close();
-      } catch (closeError) {
-        throw new AggregateError([error, closeError], 'SQLite initialization and connection close both failed');
-      }
-      throw error;
+    } catch (error) { this.failOpen(error); }
+  }
+
+  static async open(dbPath: string, options: DatabaseOptions = {}): Promise<StelaxisDatabase> {
+    if (!process.permission || dbPath === ':memory:') return new StelaxisDatabase(dbPath, options);
+    // Do not expose this connection or start plug-ins until the first encrypted write is safe.
+    const store = new StelaxisDatabase(dbPath, { ...options, [deferSchema]: true });
+    try {
+      store.db.exec('BEGIN IMMEDIATE');
+      store.db.exec(SCHEMA_SQL);
+      await prepareSettingsKey(store.db, dbPath);
+      bindSettingsCipher(store.db, dbPath);
+      store.db.exec('COMMIT');
+      return store;
+    } catch (error) { return store.failOpen(error); }
+  }
+
+  private failOpen(error: unknown): never {
+    try {
+      // SQLite rolls back any uncommitted schema / migration transaction on close.
+      this.db.close();
+    } catch (closeError) {
+      throw new AggregateError([error, closeError], 'SQLite initialization and connection close both failed');
     }
+    throw error;
   }
 
   close(): void {

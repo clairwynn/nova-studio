@@ -34,7 +34,7 @@ function createRig() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'p16-diagnosis-'));
   tempDirs.push(dir);
   const session: ComputeSession = {
-    id: 'mock-id', name: 'mock-l4', providerId: 'test-provider', accountId: 'same-account', hardware: 'L4', vramMib: 23040, status: 'running',
+    id: 'mock-id', name: 'mock-l4', endpoint:'ep-1',startedAt:'stamp-1',providerId: 'test-provider', accountId: 'same-account', hardware: 'L4', vramMib: 23040, status: 'running',
   };
   const metricsWrites: RunRecord['metrics'][] = [];
   const logs: string[] = [];
@@ -52,6 +52,7 @@ function createRig() {
   };
   let reattachProvider: ComputeProvider | undefined;
   const subscriptions: Disposable[] = [];
+  let owner:string|undefined;
   const context = {
     pluginId: run.pluginId,
     dataDir: dir,
@@ -81,6 +82,12 @@ function createRig() {
       },
       appendLog: (_id: string, _level: string, message: string) => { logs.push(message); },
       listLogs: () => logs.map((message) => ({ message })),
+      acquireSessionLock:(_key:string,id:string)=>{
+        if(owner)return null;
+        owner=id;
+        return {dispose(){owner=undefined;}};
+      },
+      getSessionLockOwner:()=>owner?{ownerRunId:owner,label:'diagnostic'}:null,
       registerReattachHandler: () => ({ dispose: () => {} }),
     },
     events: { emit: () => {}, on: () => ({ dispose: () => {} }) },
@@ -119,7 +126,9 @@ function createRig() {
     let finish!: () => void;
     const done = new Promise<void>((resolve) => { finish = resolve; });
     reattachProvider = {
-      getOverview: async () => ({ sessions: [session], activeAccountId: session.accountId }),
+      id:session.providerId,
+      getOverview: async () => ({providerId:session.providerId,sessions:[session],sessionsFresh:true,
+        connected:true,canMutate:true,activeAccountId:session.accountId,accounts:[{id:session.accountId,active:true}]}),
       extend: async () => ({ ok: true }),
       release: async () => { releaseCount++; },
       exec: async (_session: ComputeSession, command: string) => {

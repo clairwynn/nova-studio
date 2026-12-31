@@ -31,6 +31,7 @@ import type {
   TrainingWorkloadPort,
   WorkflowAutomationPort,
 } from '@stelaxis/plugin-sdk';
+import { compatHarness } from './compatHarness.js';
 import trainerPlugin from '../src/server.js';
 
 const TMP_PREFIX = 'stelaxis-p15-deg-test-';
@@ -644,7 +645,7 @@ async function createRealP15World(opts: RealP15WorldOptions = {}): Promise<RealP
   }
 
   const trainerManifest = JSON.parse(fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'stelaxis.plugin.json'), 'utf8')) as PluginManifest;
-  await trainerPlugin.activate(makePluginCtx(trainerManifest, TRAINER_PLUGIN_ROOT));
+  await trainerPlugin.activate(compatHarness(makePluginCtx(trainerManifest, TRAINER_PLUGIN_ROOT)));
   activeDescriptors.push(makeActiveDescriptor(trainerManifest, TRAINER_PLUGIN_ROOT));
 
   if (enableWorkflowAutomation) {

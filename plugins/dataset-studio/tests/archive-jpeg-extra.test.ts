@@ -8,6 +8,7 @@ import type { PluginContext,PluginRouteDefinition } from '@stelaxis/plugin-sdk';
 import plugin from '../src/server.js';
 import { loadJpegThumbnail,thumbnailDimensions } from '../src/jpegThumbnail.js';
 import { extractZip } from '../src/zipExtract.js';
+import { execute } from '../src/imageWorkerTasks.js';
 
 const jpeg=Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wgARCAARACkDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAP/xAAWAQEBAQAAAAAAAAAAAAAAAAAABAX/2gAMAwEAAhADEAAAAYjVjAAAAA//xAAUEAEAAAAAAAAAAAAAAAAAAABA/9oACAEBAAEFAhf/xAAUEQEAAAAAAAAAAAAAAAAAAAAg/9oACAEDAQE/AV//xAAUEQEAAAAAAAAAAAAAAAAAAAAg/9oACAECAQE/AV//xAAUEAEAAAAAAAAAAAAAAAAAAABA/9oACAEBAAY/Ahf/xAAUEAEAAAAAAAAAAAAAAAAAAABA/9oACAEBAAE/IRf/2gAMAwEAAgADAAAAEPPPPPPP/8QAFBEBAAAAAAAAAAAAAAAAAAAAIP/aAAgBAwEBPxBf/8QAFBEBAAAAAAAAAAAAAAAAAAAAIP/aAAgBAgEBPxBf/8QAFBABAAAAAAAAAAAAAAAAAAAAQP/aAAgBAQABPxAX/9k=','base64');
 const pixels=new PNG({width:2,height:2});
@@ -149,6 +150,12 @@ it('accounts nested ZIP entries and bytes in the same expansion budget',async()=
   await extractZip(zip({'a.txt':'sized'}),root,8,3,{budget});
   await expect(extractZip(zip({'b.txt':'again'}),root,8,3,{budget})).rejects.toThrow('体积');
   expect(fs.readdirSync(root)).toEqual(['a.txt']);
+});
+
+it('rejects relative, remote and unrelated thumbnail programs before spawning',async()=>{
+  for(const ffmpeg of ['ffmpeg','//fixture.invalid/share/ffmpeg.exe',process.execPath]){
+    await expect(execute({kind:'thumb',file:'preview.mp4',size:256,ffmpeg})).rejects.toThrow('本机 FFmpeg');
+  }
 });
 
 it('supplies a bounded progressive JPEG to the thumbnail client when no decoder is available',async()=>{

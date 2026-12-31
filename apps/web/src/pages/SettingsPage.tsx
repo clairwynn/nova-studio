@@ -25,13 +25,24 @@ const API = '/api/core/';
 const RED = 'var(--stelaxis-red)';
 const SEC = 'var(--stelaxis-text-secondary)';
 const isSec = (s: SettingsScope, k: string) => s.fields.some((f) => f.key === k && (f.secret || f.type === 'password'));
+const matchesSaved = (s: SettingsScope, key: string, value: unknown, saved: Dict) => {
+  const field = s.fields.find((f) => f.key === key);
+  if (!field || field.secret || field.type === 'password') return false;
+  const base = saved[key] === undefined ? field.defaultValue : saved[key];
+  if (field.type === 'boolean') return value === Boolean(base);
+  if (field.type === 'number') return typeof value !== 'string' && value === (base ?? null);
+  return value === String(base ?? '');
+};
 const errOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-const collectErrors = (fields: SettingsField[], vals: Dict): Record<string, string> => {
+const collectErrors = (fields: SettingsField[], vals: Dict, dirty?: Dict): Record<string, string> => {
   const out: Record<string, string> = {};
   for (const f of fields) {
     const v = vals[f.key], t = typeof v;
     if (f.type === 'number' && !f.secret && v != null && (t !== 'string' || (v as string).trim())) {
+      // Only incomplete or malformed numeric edits arrive as text. A valid edit
+      // is a number (or null for a cleared field), even for scientific notation.
+      if (typeof dirty?.[f.key] === 'string') { out[f.key] = '请输入完整的数字'; continue; }
       const n = t === 'number' || t === 'string' ? +(v as number | string) : NaN;
       if (!isFinite(n)) out[f.key] = '无效数字';
       else if (Math.abs(n) > 9007199254740991) out[f.key] = '数值超限';
@@ -59,7 +70,8 @@ export const SettingsPage: React.FC<{ children?:React.ReactNode }> = ({ children
   const [scopeErrors, setScopeErrors] = useState<Record<string, string>>({});
   const [checks, setChecks] = useState<PluginDiagnosticItem[] | null>(null);
   const [checking, setChecking] = useState(false);
-  const savingRef = useRef(new Set<string>());
+  // Only hold ordinary edits made during a save, to compare them with its returned snapshot.
+  const savingRef = useRef(new Map<string, Map<string, unknown>>());
   const seqRef = useRef<Record<string, NumMap>>({});
   const verRef = useRef(0);
 
@@ -71,16 +83,19 @@ export const SettingsPage: React.FC<{ children?:React.ReactNode }> = ({ children
       return patchRec(p, id, Object.keys(d).length ? d : undefined);
     });
   const setSave = (id: string, busy: boolean) => {
-    if (busy) savingRef.current.add(id);
+    if (busy) savingRef.current.set(id, new Map());
     else savingRef.current.delete(id);
-    setSavingScopes(new Set(savingRef.current));
+    setSavingScopes(new Set(savingRef.current.keys()));
   };
 
   const onField = (s: SettingsScope, k: string, v: unknown) => {
-    const id = s.scope, sv = s.values[k], saving = savingRef.current.has(id), sec = isSec(s, k), sameR = sv === REDACTED && v === REDACTED;
+    const id = s.scope, sv = s.values[k], saving = savingRef.current.get(id), sec = isSec(s, k), sameR = sv === REDACTED && v === REDACTED;
     const dm = (seqRef.current[id] ??= {});
     if (sec && saving && sameR && dirtyKeys[id]?.[k] === '') return;
-    const rev = sec && (sameR || (sv !== REDACTED && v === ''));
+    if (!sec) saving?.set(k, v);
+    const rev = sec
+      ? sameR || (sv !== REDACTED && v === '')
+      : !saving && matchesSaved(s, k, v, s.values);
     if (rev) delete dm[k];
     else dm[k] = ++verRef.current;
     setDirty(id, (d) => { if (rev) delete d[k]; else d[k] = v; });
@@ -95,16 +110,19 @@ export const SettingsPage: React.FC<{ children?:React.ReactNode }> = ({ children
     setSave(id, true);
     setErr(id);
     try {
-      const dm = seqRef.current[id], payload: Dict = {}, sent: NumMap = {};
+      const dm = (seqRef.current[id] ??= {}), payload: Dict = {}, sent: NumMap = {};
       for (const k in dm) if (!isSec(s, k) || draft[k] !== REDACTED) { payload[k] = draft[k]; sent[k] = dm[k]!; }
       const { values: sv } = await apiFetch<{ values?: Dict }>(`${API}settings/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) });
       const t = payload.theme;
       if (id === 'core' && (t === 'light' || t === 'dark' || t === 'system')) setMode(t, false);
       if (sv) await qc.cancelQueries?.({ queryKey: KEY });
-      if (dm) {
-        for (const k in sent) if (dm[k] === sent[k]) delete dm[k];
-        setDirty(id, (d) => { for (const k in sent) if (!dm[k]) delete d[k]; });
+      for (const k in sent) if (dm[k] === sent[k]) delete dm[k];
+      if (sv) {
+        for (const [k, value] of savingRef.current.get(id) ?? []) {
+          if (matchesSaved(s, k, value, sv)) delete dm[k];
+        }
       }
+      setDirty(id, (d) => { for (const k in d) if (!dm[k]) delete d[k]; });
       if (sv) qc.setQueryData<{ scopes: SettingsScope[] }>(KEY, (o) =>
         o && { ...o, scopes: o.scopes.map((x) => (x.scope === id ? { ...x, values: sv } : x)) },
       );
@@ -124,7 +142,7 @@ export const SettingsPage: React.FC<{ children?:React.ReactNode }> = ({ children
     const selected = dirty.find(s => s.scope === focusedScope.current) ?? dirty[0];
     if (!selected) return;
     const draft = { ...selected.values, ...dirtyKeys[selected.scope] };
-    void onSave(selected, draft, collectErrors(selected.fields, draft));
+    void onSave(selected, draft, collectErrors(selected.fields, draft, dirtyKeys[selected.scope]));
   };
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -191,7 +209,8 @@ export const SettingsPage: React.FC<{ children?:React.ReactNode }> = ({ children
         </Card>
       )}
       {(q.data?.scopes ?? []).map((s) => {
-        const id = s.scope, ps = s.pluginStatus, dirty = dirtyKeys[id], vals = dirty ? { ...s.values, ...dirty } : s.values, errs = collectErrors(s.fields, vals), busy = savingScopes.has(id);
+        const id = s.scope, ps = s.pluginStatus, dirty = dirtyKeys[id], vals = dirty ? { ...s.values, ...dirty } : s.values, errs = collectErrors(s.fields, vals, dirty), busy = savingScopes.has(id);
+        const editField = (key: string, value: unknown) => onField(s, key, value);
         return (
           <Card key={id} elevated onFocusCapture={() => { focusedScope.current = id; }}>
             <CardHeader>
@@ -207,7 +226,8 @@ export const SettingsPage: React.FC<{ children?:React.ReactNode }> = ({ children
             </CardHeader>
             <CardContent>
               {scopeErrors[id] && <Card role="alert" style={{ borderColor: RED, color: RED }} className="mb-4 p-3 text-xs break-words">{scopeErrors[id]}</Card>}
-              <SchemaForm fields={s.fields} values={vals} savedValues={s.values} errors={errs} onChange={(k, v) => onField(s, k, v)} onPickFolder={pickDirectory} onPickFile={(title) => pickFile({ title })} />
+              <SchemaForm fields={s.fields} values={vals} savedValues={s.values} errors={errs} onChange={editField}
+                onInvalidNumber={editField} onPickFolder={pickDirectory} onPickFile={(title) => pickFile({ title })} />
             </CardContent>
           </Card>
         );

@@ -1,5 +1,5 @@
 import type { ColabLedgerStore } from './ledger.js';
-import type { ComputeOverview } from '@stelaxis/plugin-sdk';
+import { VALID_GPU_TIERS, type ComputeOverview, type GpuTier } from '@stelaxis/plugin-sdk';
 import { AccountCooldownTracker } from './accountCooldown.js';
 import { buildFreshComputeOverview } from './driverAccountOps.js';
 import { formatHealthChecks } from './driverPool.js';
@@ -32,8 +32,14 @@ export class DriverOverview {
     const epoch = this.epoch;
     const task = buildFreshComputeOverview({ ...this.deps, forceRefresh }).then((data) => {
       data.accounts = data.accounts.map((account) => {
-        const lock = this.cooldowns.getCooldown(account.id);
-        return { ...account, cooldownUntilMs: lock?.untilMs, authInvalid: lock?.kind === 'auth_invalid' };
+        const now = Date.now();
+        const lock = this.cooldowns.getCooldown(account.id, now);
+        const cooldownByTier: Partial<Record<GpuTier, number>> = {};
+        for (const tier of VALID_GPU_TIERS) {
+          const scoped = this.cooldowns.getCooldown(account.id, now, tier);
+          if (scoped?.tier === tier) cooldownByTier[tier] = scoped.untilMs;
+        }
+        return { ...account, cooldownUntilMs: lock?.untilMs, cooldownByTier, authInvalid: lock?.kind === 'auth_invalid' };
       });
       if (this.inflight === task && epoch === this.epoch) this.cache = { ts: Date.now(), data };
       return data;

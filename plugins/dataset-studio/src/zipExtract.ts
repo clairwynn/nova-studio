@@ -1,22 +1,22 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { Readable, Transform } from 'node:stream';
+import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createInflateRaw, crc32 } from 'node:zlib';
 import { decodeZipEntryName, validateArchiveEntryPath } from './pathSafety.js';
 import { readZipEntries } from './zipReader.js';
+import type { ArchiveSource } from './archiveSource.js';
 
 interface ZipOptions { budget?:{bytes:number;entries:number};signal?:AbortSignal; }
-export async function extractZip(buffer:Buffer,dst:string,maxBytes:number,maxFiles:number,options:ZipOptions={}){
+export async function extractZip(archive:ArchiveSource,dst:string,maxBytes:number,maxFiles:number,options:ZipOptions={}){
   const budget=options.budget??{bytes:0,entries:0};
   options.signal?.throwIfAborted();
-  const entries=await readZipEntries(buffer,maxFiles-budget.entries,options.signal);
-  if(entries.length>maxFiles-budget.entries)throw new Error('压缩包条目数超出上限');
-  budget.entries+=entries.length;
+  const entries=readZipEntries(archive,maxFiles-budget.entries,options.signal);
   let files=0;
   const paths=new Map<string,{name:string;directory:boolean}>();
-  for(const entry of entries){
+  for await(const entry of entries){
     options.signal?.throwIfAborted();
+    if(++budget.entries>maxFiles)throw new Error('压缩包条目数超出上限');
     const mode=(entry.header.attr>>>16)&0o170000;
     if(mode!==0&&mode!==0o100000&&mode!==0o040000)throw new Error('ZIP 包含链接或特殊文件');
     const name=decodeZipEntryName(entry.rawEntryName,(entry.header.flags&0x800)!==0);
@@ -39,11 +39,9 @@ export async function extractZip(buffer:Buffer,dst:string,maxBytes:number,maxFil
       continue;
     }
     if(!target)throw new Error('ZIP 文件路径为空');
-    const {size,compressedSize,method,flags,crc}=entry.header;
+    const {size,method,flags,crc}=entry.header;
     if(!Number.isSafeInteger(size)||size<0||size>maxBytes-budget.bytes)throw new Error('压缩包解压体积超出上限');
     if((flags&1)!==0||(method!==0&&method!==8))throw new Error('ZIP 加密或压缩方法不支持');
-    const compressed=entry.getCompressedData();
-    if(compressed.length!==compressedSize)throw new Error('ZIP 压缩数据不完整');
     let actual=0,checksum=0;
     const verify=new Transform({transform(bytes:Buffer,_encoding,callback){
       actual+=bytes.length;
@@ -53,9 +51,7 @@ export async function extractZip(buffer:Buffer,dst:string,maxBytes:number,maxFil
       callback(null,bytes);
     }});
     await fs.promises.mkdir(path.dirname(target),{recursive:true});
-    const source=Readable.from((function*(){
-      for(let i=0;i<compressed.length;i+=64*1024)yield compressed.subarray(i,i+64*1024);
-    })());
+    const source=await entry.compressedStream();
     const dest=fs.createWriteStream(target,{flags:'wx',mode:0o600});
     if(method===8)await pipeline(source,createInflateRaw(),verify,dest,{signal:options.signal});
     else await pipeline(source,verify,dest,{signal:options.signal});

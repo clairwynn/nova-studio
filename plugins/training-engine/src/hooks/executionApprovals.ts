@@ -32,6 +32,8 @@ export function executionReview(config: StelaxisTrainConfig): ExecutionReview {
       installScript: config.scriptMode.installScript, launchCommand: config.scriptMode.launchCommand,
       env: Object.entries(config.scriptMode.env).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
       configFile: config.scriptMode.configFile, extraArgs: config.extraArgs,
+      artifactExtensions: config.scriptMode.artifactExtensions?.length
+        ? [...config.scriptMode.artifactExtensions].sort() : undefined,
     }
     : {
       postExportCommand: config.saving.postExportCommand,

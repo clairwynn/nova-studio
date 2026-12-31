@@ -5,6 +5,16 @@ import { logFact } from '@stelaxis/core';
 const limit = 10 * 1024 * 1024;
 const keep = 5;
 
+export function handlerFailure(code: 'PLUGIN_HANDLER_FAILED' | 'CONTROL_HANDLER_FAILED', error: unknown) {
+  try {
+    const reason: unknown = error && typeof error === 'object'
+      ? Object.getOwnPropertyDescriptor(error, 'code')?.value : undefined;
+    const cause = logFact(0, 'error', code, reason)?.cause;
+    if (cause) return { code, cause };
+  } catch { /* Ignore uninspectable extension errors. */ }
+  return { code };
+}
+
 export function createServiceLog(filename: string) {
   let stream: FileHandle | undefined;
   let size = 0;
@@ -40,9 +50,9 @@ export function createServiceLog(filename: string) {
       try {
         const parsed: unknown = JSON.parse(message);
         if (!parsed || typeof parsed !== 'object') return;
-        const { time, level, code } = parsed as Record<string, unknown>;
+        const { time, level, code, cause } = parsed as Record<string, unknown>;
         const severity = typeof level === 'number' && level >= 50 ? 'error' : level === 40 ? 'warn' : 'info';
-        const event = logFact(time, severity, code);
+        const event = logFact(time, severity, code, cause);
         if (!event) return;
         const line = Buffer.from(JSON.stringify({ ...event, module: 'server' }) + '\n');
         if (pendingSize + line.length > 1024 * 1024) return;

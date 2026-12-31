@@ -247,6 +247,7 @@ export class ColabExecRunner {
     accountId: string,
     pluginRootDir: string,
     config: {
+      hardware: string;
       deadlineEpoch: number | null;
       idleTimeoutSec: number | null;
       graceSec: number;

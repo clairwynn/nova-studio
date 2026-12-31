@@ -2,6 +2,7 @@ import './imageWorkerEntry.js';
 import { stopImageWorker } from './imageWorker.js';
 import { registerAlbum, guardDatasetRoutes } from './albumRoutes.js';
 import fs from 'node:fs';
+import {captureImage,commitLegacyCaption} from './captionCommit.js';
 import path from 'node:path';
 import { z } from 'zod';
 import { pairInfo } from './albumIndex.js';
@@ -12,9 +13,7 @@ import {
   type PluginContext,
 } from '@stelaxis/plugin-sdk';
 import {
-  getDatasetHealthCached,
-  getDatasetItemsFresh,
-  invalidateDatasetHealthCache,
+  getDatasetHealthCached, getDatasetItemsFresh, invalidateDatasetHealthCache,
   type DatasetHealthReport,
 } from './analyzer.js';
 import {
@@ -29,13 +28,9 @@ import { readCaptionFileAtPathAsync } from './captionIoAsync.js';
 import { createDatasetStoreHelpers, registerBaseDatasetRoutes } from './datasetRoutes.js';
 import { analyzeDatasetDuplicates } from './dedupe.js';
 import {
-  IMAGE_EXTS,
-  isPathContainedReal,
-  resolveSafeChildPath,
-  resolveSingleSegmentChild,
+  IMAGE_EXTS, isPathContainedReal, resolveSafeChildPath, resolveSingleSegmentChild,
   UNSAFE_SYMLINK_ERROR_CODE,
   UnsafeCaptionPathError,
-  writeCaptionAtomically,
 } from './utils.js';
 
 const captionUpdateBodySchema = z.object({ filename: z.string().refine((s) => s.trim().length > 0), caption: z.string() }).strict();
@@ -134,31 +129,36 @@ export default defineServerPlugin({
             return {body:{ok:true,hasCaptionFile:true,hasCaption,captionStatus:hasCaption?'ok':'empty',captionEditable:true}};
           }
         }
-        const imgPath = resolveSafeChildPath(resolved.dir, body.filename);
+        const root=album.dir(resolved.name);
+        const imgPath = resolveSafeChildPath(root, body.filename);
         if (!imgPath) return { status: 400, body: { ok: false, error: '非法文件名' } };
         if (!IMAGE_EXTS.has(path.extname(imgPath).toLowerCase())) {
           return { status: 400, body: { ok: false, error: '仅允许为支持的图片文件编辑标注' } };
         }
         let imgIsFile = false;
         try { imgIsFile = fs.statSync(imgPath).isFile(); } catch { imgIsFile = false; }
-        if (!imgIsFile || !isPathContainedReal(resolved.dir, imgPath)) {
+        if (!imgIsFile || !isPathContainedReal(root, imgPath)) {
           return { status: 404, body: { ok: false, error: '目标图片不存在或越出数据集目录' } };
         }
         const capFileName = `${path.basename(imgPath, path.extname(imgPath))}.txt`;
         const capPath = resolveSingleSegmentChild(path.dirname(imgPath), capFileName);
         if (!capPath) return { status: 400, body: { ok: false, error: '非法标注文件名' } };
-        const existingCap = await readCaptionFileAtPathAsync(resolved.dir, capPath);
+        const checkImage=captureImage(root,imgPath);
+        const existingCap = await readCaptionFileAtPathAsync(root, capPath);
         if (existingCap.unsafeSymlink || !existingCap.capPath) {
-          invalidateDatasetHealthCache(resolved.dir);
+          invalidateDatasetHealthCache(root);
           return { status: 400, body: { ok: false, code: UNSAFE_SYMLINK_ERROR_CODE, error: '检测到符号链接或越界标注文件，已拒绝保存以保护原件' } };
         }
         if (existingCap.readError) {
-          invalidateDatasetHealthCache(resolved.dir);
+          invalidateDatasetHealthCache(root);
           const status = existingCap.readError.code === INVALID_UTF8_ERROR_CODE ? 422 : 500;
           return { status, body: { ok: false, code: existingCap.readError.code, error: existingCap.readError.message } };
         }
         try {
-          writeCaptionAtomically(resolved.dir, existingCap.capPath, body.caption);
+          await commitLegacyCaption(root,existingCap.capPath,existingCap.rawBytes,body.caption,{
+            guard:()=>album.guard(resolved.name,root), checkImage, signal:req.signal,
+            publish:()=>invalidateDatasetHealthCache(root),
+          });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const code = err instanceof UnsafeCaptionPathError
@@ -166,7 +166,6 @@ export default defineServerPlugin({
             : (err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '');
           return { status: err instanceof UnsafeCaptionPathError ? 400 : 500, body: { ok: false, ...(code ? { code } : {}), error: msg } };
         }
-        invalidateDatasetHealthCache(resolved.dir);
         const hasCaption = body.caption.trim().length > 0;
         return {
           status: 200,
@@ -192,7 +191,8 @@ export default defineServerPlugin({
               affectedCount:result.affectedCount,skippedCount:rows.length-result.affectedCount,skippedUnsafeFiles:[],
               previews:result.previews.slice(0,5),undoAvailable:undoStore.hasUndo(resolved.dir)}};
           }
-          const result = await runCaptionBatchAsync(resolved.dir, parsed.data, undoStore);
+          const root=album.dir(resolved.name);
+          const result=await runCaptionBatchAsync(root,parsed.data,undoStore,{signal:req.signal,guard:()=>album.guard(resolved.name,root)});
           if (!result.dryRun && result.affectedCount > 0) ctx.events.emit({ type: 'dataset.changed' });
           return { body: result };
         } catch (err) {
@@ -218,7 +218,8 @@ export default defineServerPlugin({
         const resolved = store.resolveExistingDir(req.params.name);
         if (!('dir' in resolved)) return resolved;
         try {
-          const result = await undoLastCaptionBatchAsync(resolved.dir, undoStore);
+          const root=album.dir(resolved.name);
+          const result=await undoLastCaptionBatchAsync(root,undoStore,{signal:req.signal,guard:()=>album.guard(resolved.name,root)});
           if (!result) return { status: 404, body: { ok: false, error: '没有可撤销的批量标注操作' } };
           ctx.events.emit({ type: 'dataset.changed' });
           return { body: result };

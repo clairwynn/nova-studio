@@ -2,7 +2,7 @@ import type { ComputeAccount, ComputeSession } from '@stelaxis/plugin-sdk';
 import type { AccountStore } from './accountStore.js';
 import { hardwareRateKey, type ColabLedgerStore, type ManagedSessionRecord } from './ledger.js';
 import {
-  advanceManagedSpend, attributeSessionRates, extractRegionFromProxyHost,
+  advanceManagedSpend, attributeSessionRates, extractRegionFromProxyHost, normalizeHardwareName,
   type RemoteAssignment, type CliSessionEntry, type AccountUsageSnapshot,
 } from './usageMath.js';
 
@@ -162,24 +162,28 @@ export class SessionUsage {
       for (const item of rawList) {
         const rate = rateMap.get(item.id) ?? null;
         const spendCu = item.managed ? Math.round(item.managed.estimatedSpendCu * 100) / 100 : undefined;
+        const liveTier = normalizeHardwareName(item.assignment.accelerator, item.assignment.variant);
+        const changed = !!item.managed && liveTier !== item.managed.hardware;
         sessions.push({
           id: item.id,
           name: item.managed ? item.managed.name : item.cli ? item.cli.name : item.assignment.endpoint,
           providerId: this.providerId,
           accountId: acc.id,
           accountEmail: acc.email,
-          hardware: item.hardware,
-          gpuName: item.managed?.gpuName ?? item.hardware,
-          vramMib: item.vramMib,
+          hardware: changed ? liveTier : item.hardware,
+          gpuName: changed ? liveTier : item.managed?.gpuName ?? item.hardware,
+          vramMib: changed ? undefined : item.vramMib,
+          ...(changed ? { releaseHold: 'pending' as const } : {}),
           region: item.managed?.region ?? extractRegionFromProxyHost(item.assignment.proxyHost),
           highMem: item.highMem,
-          unmanaged: item.unmanaged,
+          unmanaged: changed || item.unmanaged,
           reused: item.managed?.reused,
           driveMounted: item.managed?.driveMounted ?? false,
           status: 'running',
           endpoint: item.assignment.endpoint,
           startedAt: item.managed ? new Date(item.managed.startedAtMs).toISOString() : item.cli?.createdAt,
-          estimatedRateCuPerHour: rate,
+          estimatedRateCuPerHour: changed ? null : rate,
+          estimatedRateSource: snap && !snap.stale && (snap.burnRateCuPerHour ?? 0) > 0 ? 'session' : 'reference',
           estimatedSpendCu: spendCu,
           autoStopAt: item.managed?.autoStopAtMs ?? null,
           watchdogArmed: item.managed?.watchdogArmed ?? false,

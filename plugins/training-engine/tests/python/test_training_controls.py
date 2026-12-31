@@ -21,6 +21,44 @@ class Controls(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.run = Path(work.name)
 
+    def test_automatic_tag_statistics_cannot_block_a_checkpoint_or_publish_sensitive_text(self):
+        from types import SimpleNamespace
+        from safetensors import safe_open
+        from stelaxis_train.validation import tag_frequency
+        caption = "sky, a chocolate cookie, token=private-fixture, " + "hf_" + "q" * 20
+        rows = [SimpleNamespace(group=0, path="fixture", caption=caption)]
+        self.assertEqual(len(json.loads(tag_frequency(rows))["dataset_1"]), 4)
+        with self.assertWarnsRegex(RuntimeWarning, "3") as warning:
+            safe = tag_frequency(rows, for_export=True)
+        self.assertNotIn("private-fixture", str(warning.warning))
+        self.assertEqual(json.loads(safe), {"dataset_1": {"sky": 1}})
+        self.assertEqual(rows[0].caption, caption)
+        mixed = [SimpleNamespace(group=0, path="example", caption="https://example.com, user@example.com")]
+        with self.assertWarnsRegex(RuntimeWarning, "合并"):
+            self.assertEqual(tag_frequency(mixed, for_export=True), "{}")
+        cfg = config(4)
+        cfg["saving"].update(embedTagFrequency=True, metadata={"ss_tag_frequency": safe, "artist": "fixture"})
+        result, *_ = execute(self.run / "pause", cfg, {1: {"pause": {"requestId": "save"}}})
+        self.assertEqual(result.status, "paused")
+        self.assertTrue((result.state_path / "state_manifest.json").is_file())
+        with safe_open(str(result.weights_path), framework="pt") as archive:
+            self.assertEqual(archive.metadata()["ss_tag_frequency"], safe)
+            self.assertEqual(archive.metadata()["artist"], "fixture")
+        cfg["saving"]["metadata"]["description"] = "token=private-fixture"
+        with self.assertRaisesRegex(ValueError, "sensitive"):
+            execute(self.run / "blocked", cfg)
+
+    def test_oversize_generated_statistics_leave_the_rest_of_the_export_intact(self):
+        from safetensors import safe_open
+        cfg = config(3)
+        stats = json.dumps({"dataset_1": {"x" * (1 << 20): 1}})
+        cfg["saving"].update(embedTagFrequency=True, metadata={"ss_tag_frequency": stats, "artist": "fixture"})
+        with self.assertWarnsRegex(RuntimeWarning, "标签频率"):
+            result, *_ = execute(self.run / "large", cfg)
+        with safe_open(str(result.weights_path), framework="pt") as archive:
+            self.assertNotIn("ss_tag_frequency", archive.metadata())
+            self.assertEqual(archive.metadata()["artist"], "fixture")
+
     def test_ignore_temporary_files_drop_invalid_payload_and_deduplicate(self):
         events = Events(self.run)
         path = self.run / "control"

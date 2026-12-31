@@ -1,5 +1,5 @@
 import type { PendingSwitch, PendingSwitchJournal } from './pendingSwitch.js';
-import type { ComputeAccount, ComputeOverview, ComputeProvider } from '@stelaxis/plugin-sdk';
+import { VALID_GPU_TIERS, type ComputeAccount, type ComputeOverview, type ComputeProvider } from '@stelaxis/plugin-sdk';
 import type { WorkflowNotifierPort, WorkflowQueueItem, WorkflowSettings } from './types.js';
 
 export interface ComputeGateResult { ok: boolean; accountId?: string; blockReason?: string; lowBalance?:boolean }
@@ -23,7 +23,10 @@ function inspectOverview(overview: ComputeOverview, notifier: WorkflowNotifierPo
   const declared = accountId(overview.activeAccountId);
   const active = declared ? accounts.find((account) => accountId(account.id) === declared)
     : accounts.length === 1 && accounts[0]?.active === true && accountId(accounts[0].id) ? accounts[0] : undefined;
-  if (!active) return { blockReason: declared ? '当前活跃算力账号状态不明，禁止盲目发车' : '算力池当前活跃账号身份不明，禁止盲目发车' };
+  if (!active || active.active === false || accounts.filter(a => accountId(a.id) === accountId(active.id)).length !== 1 ||
+      accounts.some(other => other !== active && other.active === true)) {
+    return { blockReason: declared ? '当前活跃算力账号状态不明，禁止盲目发车' : '算力池当前活跃账号身份不明，禁止盲目发车' };
+  }
 
   if(active.stale===true||active.usageStale===true)return {blockReason:'余额已过期，请刷新算力账号'};
   const total = overview.totalBalanceCu;
@@ -52,6 +55,14 @@ export async function inspectProviderOverview(
   if (provider.supportsAccountBoundAcquire !== true) return deny('当前算力插件无法绑定核准账号，禁止发车');
 
   const current = accountId(available.active.id);
+  const unresolved = (overview: ComputeOverview, ...owners: string[]) => {
+    try {
+      return [...(overview.pendingAllocations ?? []), ...(provider.listPendingAllocations?.() ?? [])].some(
+        entry => !entry.accountId || owners.includes(entry.accountId));
+    } catch { return true; }
+  };
+  if (available.overview.sessionsFresh === false) return deny('会话状态未核实，暂缓派发');
+  if (unresolved(available.overview, current)) return deny('当前账号有待核实的算力分配，暂停派发');
   const remember=(value?:PendingSwitch)=>{
     if(journal)journal.set(provider.id,value);
     else if(value)pendingSwitch.set(provider,value);
@@ -69,11 +80,19 @@ export async function inspectProviderOverview(
     if(current===pending.from)return deny('已核实上次切换未生效，账户状态将重新检查');
   }
   if(available.active.authInvalid)return deny('当前算力账号需要重新授权');
-  if((available.active.cooldownUntilMs??0)>Date.now())return deny('当前算力账号处于冷却期');
+  const tier = VALID_GPU_TIERS.find(t => t === item.payload.hardware);
+  const cooling = (account: ComputeAccount) => (account.cooldownUntilMs ?? 0) > Date.now() ||
+    Boolean(tier && !accountId(item.payload.reuseSession) && (account.cooldownByTier?.[tier] ?? 0) > Date.now());
+  if (cooling(available.active)) return deny('当前算力账号或所选档位处于冷却期，稍后重试');
   const estimate = item.estimatedCu ?? 0;
   if (!Number.isFinite(estimate) || estimate < 0) return deny('任务预计 CU 无法核实');
-  if (available.active.balanceCu > 0 && available.active.balanceCu > settings.minBalanceCu) {
-    return available.active.balanceCu >= estimate ? { ok: true, accountId: current } : low('当前账号余额低于任务预计消耗');
+  const requestedFloor = item.payload.minBalanceCu ?? 0;
+  if (typeof requestedFloor !== 'number' || !Number.isFinite(requestedFloor) || requestedFloor < 0 ||
+      !Number.isFinite(settings.minBalanceCu) || settings.minBalanceCu < 0) return deny('任务余额下限无效，暂缓派发');
+  const floor = Math.max(settings.minBalanceCu, requestedFloor);
+  const enough = (balance: number) => balance > floor && balance >= floor + estimate;
+  if (available.active.balanceCu > floor) {
+    return enough(available.active.balanceCu) ? { ok: true, accountId: current } : low('扣除保留额度后，当前账号余额低于任务预计消耗');
   }
   if (expected || !item.autoSwitchAccountOnLowCu || typeof provider.switchAccount !== 'function') {
     return low(available.active.balanceCu===0?'当前账号余额为零':'当前账号余额低于设置的下限');
@@ -91,10 +110,15 @@ export async function inspectProviderOverview(
   if(sessions.some(s=>s.status!=='stopped'&&s.lockOwner))return low('余额低于下限，会话被其他任务占用，禁止自动切号');
   if(sessions.some(s=>s.status!=='stopped'&&s.reused))return low('当前账号余额过低，复用会话仍在运行');
   if(sessions.some(s=>s.status!=='stopped'))return low('现有会话仍在运行或状态未明，禁止自动切号');
+  let capacityBlocked = false;
   const target = available.accounts.filter((account) => {
     const id = accountId(account.id);
-    return id && id !== current && !account.authInvalid && (account.cooldownUntilMs??0)<=Date.now() && usableBalance(account) && account.balanceCu>0 && account.balanceCu > settings.minBalanceCu && account.balanceCu >= estimate;
+    if (!id || id === current || account.authInvalid || !usableBalance(account) ||
+        !enough(account.balanceCu) || unresolved(available.overview,id)) return false;
+    if (cooling(account)) { capacityBlocked = true; return false; }
+    return true;
   }).sort((a, b) => (a.assignmentsCount??0)-(b.assignmentsCount??0)||(b.balanceCu??0)-(a.balanceCu??0))[0];
+  if (!target && capacityBlocked) return deny('可用账号的所选档位仍在冷却期，稍后重试');
   if (!target) return low('算力池可用账号余额均低于安全阈值，禁止发车');
   const targetId = accountId(target.id);
   try {
@@ -106,7 +130,9 @@ export async function inspectProviderOverview(
     }
     const confirmed = await fetchOverview();
     if (signal?.aborted) return stopped();
-    if ('blockReason' in confirmed || accountId(confirmed.active.id) !== targetId || confirmed.active.balanceCu<=0||confirmed.active.balanceCu <= settings.minBalanceCu || confirmed.active.balanceCu < estimate || confirmed.overview.sessionsFresh!==true) {
+    if ('blockReason' in confirmed || accountId(confirmed.active.id) !== targetId || confirmed.active.authInvalid ||
+        cooling(confirmed.active) || !enough(confirmed.active.balanceCu) ||
+        confirmed.overview.sessionsFresh !== true || unresolved(confirmed.overview, current, targetId)) {
       return deny('自动切号结果未核实，已暂停派发');
     }
     remember();

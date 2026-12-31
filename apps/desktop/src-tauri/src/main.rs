@@ -7,11 +7,12 @@ mod placement;
 mod quit_authorization;
 mod sidecar;
 mod splash;
+mod startup_watch;
 mod tray;
 
 use quit_authorization::QuitAuthorization;
 use sidecar::{OwnedKernel, StartupPhase};
-use desktop_window::FirstPaint;
+use startup_watch::FirstPaint;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -24,7 +25,13 @@ struct MicrokernelProcess(Mutex<Option<OwnedKernel>>);
 struct CloseToTray(AtomicBool);
 
 const TRAY_ID: &str = "stelaxis-main";
-const STARTING: &str = "Stelaxis 正在启动本机后端";
+const STARTING: &str = "Stelaxis 3.1 候选版正在启动本机后端";
+
+fn profile_dir(app: &AppHandle) -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|path| path.is_absolute())
+        .map(|base| base.join(&app.config().identifier))
+        .or_else(|| app.path().app_local_data_dir().ok())
+}
 
 impl MicrokernelProcess {
     fn take(&self) -> Option<OwnedKernel> {
@@ -37,7 +44,7 @@ impl MicrokernelProcess {
 }
 
 fn focus_main_window(app: &AppHandle) {
-    if !interactive() || !app.state::<FirstPaint>().0.load(Ordering::Acquire) { return; }
+    if !interactive() || !app.state::<FirstPaint>().visible() { return; }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         let _ = win.unminimize();
@@ -55,7 +62,7 @@ fn destroy_main_window(app: &AppHandle) -> Option<std::sync::mpsc::Receiver<()>>
 }
 
 fn request_app_quit(app: &AppHandle) {
-    if !app.state::<FirstPaint>().0.load(Ordering::Acquire) || !app.state::<MicrokernelProcess>().is_running() {
+    if !app.state::<FirstPaint>().visible() || !app.state::<MicrokernelProcess>().is_running() {
         return;
     }
     let auth = app.state::<QuitAuthorization>();
@@ -73,15 +80,15 @@ fn interactive() -> bool {
 }
 
 fn show_or_check_startup(app: &AppHandle) {
-    if app.state::<FirstPaint>().0.load(Ordering::Acquire) {
+    if app.state::<FirstPaint>().visible() {
         focus_main_window(app);
     } else if interactive() {
         splash::focus(app);
     }
 }
 
-
 fn report_failure(app: &AppHandle, reason: &'static str) {
+    if !app.state::<FirstPaint>().claim_report() { return; }
     eprintln!("{reason}");
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -92,11 +99,10 @@ fn report_failure(app: &AppHandle, reason: &'static str) {
             return;
         }
         let on_close = handle.clone();
-        handle.dialog().message(reason).title("Stelaxis").kind(MessageDialogKind::Error)
+        handle.dialog().message(reason).title("Stelaxis 3.1 Candidate").kind(MessageDialogKind::Error)
             .show(move |_| on_close.exit(1));
     });
-    let log_dir = std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("Stelaxis/logs"))
-        .or_else(|| app.path().app_local_data_dir().ok().map(|dir| dir.join("logs")));
+    let log_dir = profile_dir(app).map(|dir| dir.join("logs"));
     if let Some(dir) = log_dir {
         tauri::async_runtime::spawn_blocking(move || {
             if let Ok(log) = kernel_log::KernelLog::open(dir.join("shell-error.log")) {
@@ -131,22 +137,21 @@ fn supervise_kernel(app: AppHandle) {
         return;
     }
 
+    let requested = Instant::now();
     let handle = app.clone();
     if app.run_on_main_thread(move || {
         if !handle.state::<MicrokernelProcess>().is_running() {
             return; // The supervisor will report the child exit.
         }
-        if desktop_window::open(&handle, port).is_err() {
-            let owned = handle.state::<MicrokernelProcess>().take();
-            tauri::async_runtime::spawn_blocking(move || drop(owned));
-            report_failure(&handle, "桌面窗口启动失败。请核对应用文件和 WebView2 Runtime，再重新打开 Stelaxis。");
+        if desktop_window::open(&handle, port).is_err() && handle.state::<FirstPaint>().fail_open() {
+            desktop_window::fail(&handle, "桌面窗口启动失败。请核对应用文件和 WebView2 Runtime，再重新打开 Stelaxis。");
         }
     }).is_err() {
         drop(state.take());
         return;
     }
 
-    let render_deadline = Instant::now() + Duration::from_secs(30);
+    let paint = app.state::<FirstPaint>();
     loop {
         thread::sleep(Duration::from_millis(125));
         let mut child = match state.0.lock() {
@@ -156,11 +161,11 @@ fn supervise_kernel(app: AppHandle) {
         match child.as_mut() {
             Some(owned) => {
                 if owned.is_running() {
-                    if !interactive() || app.state::<FirstPaint>().0.load(Ordering::Acquire)
-                        || Instant::now() < render_deadline { continue; }
+                    if !interactive() { continue; }
+                    let Some(reason) = paint.timeout(requested, Instant::now()) else { continue; };
                     let stopped = child.take();
                     drop(child);
-                    report_failure(&app, "工作台首屏加载超时。请核对 WebView2 Runtime，再重新打开 Stelaxis。");
+                    report_failure(&app, reason);
                     drop(stopped);
                     return;
                 }

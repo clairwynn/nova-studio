@@ -76,6 +76,10 @@ function assembleJobFiles(
   add('_stelaxis_host.py', HOST_RUNNER);
   if (cfg.mode === 'engine') {
     const snapshot = engineBundle?.snapshot ?? services.packs.resolveForTrainingSync(cfg.modelPackId);
+    const media=snapshot.meta.modality==='image'?undefined:z.array(z.string().regex(/^[0-9a-f]{64}$/))
+      .length(cfg.datasets.length).parse(spec.extraConfig.__stelaxisMediaDigests);
+    if(media&&(spec.extraConfig.__stelaxisSmokeRequested!==true||typeof spec.extraConfig.stelaxisProofId!=='string'))
+      throw new Error('外装数据接口需要权重证明和受控单步试跑');
     const assets = resolved.parse(spec.extraConfig.stelaxisAssets);
     const bundle = engineBundle?.bundle ?? bundleRuntime(services.pluginRoot, { id: snapshot.meta.id, contents: snapshot.contents });
     if (cfg.saving.postExportCommand) {
@@ -92,13 +96,11 @@ function assembleJobFiles(
       add('provenance.json', JSON.stringify(decision));
     }
     add('_host_config.json', JSON.stringify({ ...base,
+      ...(media?{mediaDigests:media}:{}),
       ...(cfg.optimizer.type.includes('.') ? { approvedOptimizer: cfg.optimizer.type } : {}),
       packDigest: snapshot.sha256, runtimePackSha256: bundle.runtimePackSha256 }));
   } else {
-    const { templateId, installScript, launchCommand, env, stepRegex, lossRegex } = cfg.scriptMode;
-    if (['diffusers-entrypoint', 'kohya-entrypoint'].includes(templateId ?? '')) {
-      if (!env.TRAIN_ENTRYPOINT?.trim() || !env.BASE_MODEL?.trim()) throw new Error('脚本缺少训练入口或底模路径');
-    }
+    const { templateId, installScript, launchCommand, stepRegex, lossRegex } = cfg.scriptMode;
     const simulation = templateId === DEBUG_TEMPLATE;
     const inputs = scriptInputs(cfg);
     for (const file of inputs.files) add(file.filename, file.content);

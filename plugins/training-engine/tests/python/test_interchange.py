@@ -25,6 +25,34 @@ class Source:
         pass
 
 class AdapterFormat(unittest.TestCase):
+    def test_native_weight_initialization_preserves_alpha_and_block_scaling(self):
+        from stelaxis_train.checkpoints import _export, load_initial
+        from stelaxis_train.checkpoints.interchange import restore_native
+        cfg = prepare(dict(network=dict(type="locon", linearDim=2, linearAlpha=6, convDim=2, convAlpha=4,
+                                        blockWeights={"conv": 0.25})), Source())
+        model = nn.Module()
+        model.linear = nn.Linear(4, 3)
+        model.conv = nn.Conv2d(2, 3, 3, padding=1)
+        target = deepcopy(model)
+        net = inject(model, ["linear", "conv"], cfg["network"])
+        fresh = inject(target, ["linear", "conv"], {**cfg["network"], "linearAlpha": 2,
+                                                   "convAlpha": 2, "blockWeights": {}})
+        with torch.no_grad():
+            for mod in net.adapters.values():
+                mod.lora_B.weight.normal_()
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp).resolve() / "init.safetensors"
+            _export(file, net, cfg, 1)
+            load_initial(file, fresh)
+        for name, x in [("linear", torch.randn(2, 4)), ("conv", torch.randn(2, 2, 4, 4))]:
+            torch.testing.assert_close(net.adapters[name](x), fresh.adapters[name](x))
+        before = {k: v.clone() for k, v in fresh.state().items()}
+        for raw in ('{}', '{"conv":0,"linear":1}', '{"conv":1,"linear":1,"linear":2}',
+                    '{"conv":true,"linear":1}', '{"conv":1,"linear":1e999}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                restore_native(net.state(), fresh, raw)
+            self.assertTrue(all(torch.equal(before[k], v) for k, v in fresh.state().items()))
+
     def test_kohya_roundtrip_with_convolution_and_block_weight(self):
         from safetensors import safe_open
         from stelaxis_train.checkpoints import _export, load_initial
@@ -107,12 +135,18 @@ class AdapterFormat(unittest.TestCase):
             fresh = inject(restored,targets,cfg["network"])
             restore_lora(output/"pytorch_lora_weights.safetensors",fresh)
             restored.eval()
+            from stelaxis_train.checkpoints import load_initial
+            staged = Path(root) / "init.safetensors"
+            staged.write_bytes((output/"pytorch_lora_weights.safetensors").read_bytes())
+            renamed = TrainModules(deepcopy(base), nn.Identity())
+            load_initial(staged, inject(renamed, targets, cfg["network"]))
+            renamed.eval()
             with torch.no_grad():
                 for key,adapter in network.adapters.items():
                     name = key.split(".",1)[1]
                     values = torch.randn(4,adapter.base.in_features)
                     expected = adapter(values)
                     self.assertFalse(torch.equal(expected, adapter.base(values)))
-                    for check in (peft.get_base_model(), library, restored.transformer):
+                    for check in (peft.get_base_model(), library, restored.transformer, renamed.transformer):
                         actual = check.get_submodule(name)(values)
                         torch.testing.assert_close(actual,expected,atol=2e-6,rtol=2e-5)

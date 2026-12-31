@@ -31,4 +31,45 @@ it('rolls back a confirmed fresh session only and never falls back to release by
   expect(await attempt({}, false, true)).toBe(false);
   expect(await attempt({}, false, false, false)).toBe(false);
   expect(await attempt({}, false, false, true, true)).toBe(false);
+  for (const releaseHold of ['paused', 'unarchived', 'reused', 'pending', 'busy'] as const) {
+    expect(await attempt({ releaseHold })).toBe(false);
+  }
+});
+
+it('honors a host hold even if the overview omits it, and deduplicates concurrent cleanup by endpoint', async () => {
+  let hold: ComputeSession['releaseHold'];
+  let owner: ComputeSession['lockOwner'] = null;
+  const releaseConfirmedSession = vi.fn(async () => {});
+  const getOverview = vi.fn(async () => ({
+    connected: true, canMutate: true, sessionsFresh: true, activeAccountId: 'owner',
+    sessions: [{ ...session, lockOwner: owner, releaseHold: 'busy' }],
+  }));
+  const provider = { id: 'local', getOverview, releaseConfirmedSession } as unknown as ComputeProvider;
+  const ctx = {
+    events: { emit: vi.fn() },
+    runs: {
+      getSessionReleaseHold: () => hold, appendLog: vi.fn(), getSessionLockOwner: () => owner,
+      acquireSessionLock: (_key: string, ownerRunId: string, label: string) => {
+        if (owner) return null;
+        owner = { ownerRunId, label };
+        return { dispose: () => { owner = null; } };
+      },
+    },
+  } as unknown as PluginContext;
+  const rollback = (source = session) => rollbackStartup(ctx, {
+    provider, session: source, runId: 'r', accountId: 'owner', hardware: 'L4', requestedReuse: false,
+  });
+  expect(await rollback({ ...session, releaseHold: 'paused' })).toBe(false);
+  hold = 'unarchived';
+  expect(await rollback()).toBe(false);
+  hold = undefined;
+  const interrupted = rollback();
+  hold = 'pending';
+  expect(await interrupted).toBe(false);
+  expect(owner).toBeNull();
+  expect(releaseConfirmedSession).not.toHaveBeenCalled();
+  hold = undefined;
+  expect(await Promise.all([rollback(), rollback()])).toEqual([true, false]);
+  expect(releaseConfirmedSession).toHaveBeenCalledOnce();
+  expect(owner).toBeNull();
 });

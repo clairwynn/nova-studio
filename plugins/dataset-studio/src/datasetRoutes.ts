@@ -3,14 +3,15 @@ import { includesNestedZip,prepareZip } from './zipPreview.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { albumOverview, albumOverviewAsync } from './albumOverview.js';
-import { walkDatasetFilesAsync } from './captionIoAsync.js';
-import { mediaFile } from './albumPaths.js';
-import type { DatasetRecord, PluginContext, PluginHttpResponse } from '@stelaxis/plugin-sdk';
+import { readDatasetRecord, type DatasetRecordWithImages } from './datasetRecord.js';
+import { albumIdentityMessage, ambiguousAlbumId } from './albumIdentity.js';
+import { mediaFile, writable } from './albumPaths.js';
+import type { PluginContext, PluginHttpResponse } from '@stelaxis/plugin-sdk';
 import { invalidateDatasetHealthCache } from './analyzer.js';
 import { extractTarArchiveSafely, extractZipArchiveSafely } from './archiveImport.js';
+import { archiveSourceSchema } from './archiveSource.js';
 import type { CaptionUndoStore } from './captionUndo.js';
-import { DatasetDeleteConflict, datasetDeleteTag, removeConfirmedDataset } from './datasetDeletion.js';
+import { DatasetDeleteConflict, removeConfirmedDataset } from './datasetDeletion.js';
 import {
   getImageMime,
   IMAGE_EXTS,
@@ -20,7 +21,7 @@ import {
   sanitizeDatasetName,
 } from './utils.js';
 
-export type DatasetRecordWithImages = DatasetRecord & { imageCount: number; broken?: boolean; deleteTag?: string } & Partial<ReturnType<typeof albumOverview>>;
+export type { DatasetRecordWithImages } from './datasetRecord.js';
 
 export interface DatasetStoreHelpers {
   getRoot(): string;
@@ -40,55 +41,9 @@ export function createDatasetStoreHelpers(ctx: PluginContext): DatasetStoreHelpe
     return dir;
   };
 
-  const readDatasetRecord = async (root: string, name: string, includeDeleteTag = false, quick = false): Promise<DatasetRecordWithImages | null> => {
-    const full = resolveSingleSegmentChild(root, name);
-    if (!full) return null;
-    let lst: fs.Stats;
-    try {
-      lst = await fs.promises.lstat(full);
-    } catch {
-      return null;
-    }
-    const isLink = lst.isSymbolicLink();
-    let targetPath: string | null = null;
-    let broken = false;
-    if (isLink) {
-      try {
-        targetPath = await fs.promises.realpath(full);
-      } catch {
-        targetPath = null;
-        broken = true;
-      }
-    } else if (!lst.isDirectory()) {
-      return null;
-    }
-    const importMode = isLink ? 'junction' : 'folder';
-    const deleteTag = includeDeleteTag ? datasetDeleteTag(root, name, importMode) : undefined;
-    const emptyStats={fileCount:0,imageCount:0,totalBytes:0};
-    let stats:Partial<ReturnType<typeof albumOverview>> = emptyStats;
-    if(!broken){
-      try{
-        if(quick)stats=await albumOverviewAsync(full);
-        else{const w=await walkDatasetFilesAsync(full);stats={fileCount:w.totalFiles,imageCount:w.images.length,totalBytes:w.totalBytes};}
-      }catch{stats=emptyStats;}
-    }
-    const currentTag = deleteTag && datasetDeleteTag(root, name, importMode) === deleteTag ? deleteTag : undefined;
-    return {
-      id: name,
-      name,
-      localPath: full,
-      importMode,
-      sourcePath: targetPath,
-      ...emptyStats,
-      ...stats,
-      createdAt: Math.floor(lst.birthtimeMs || lst.mtimeMs),
-      ...(broken ? { broken: true } : {}),
-      ...(currentTag ? { deleteTag: currentTag } : {}),
-    };
-  };
-
   const resolveExistingDir = (rawName: string | undefined): { dir: string; name: string } | PluginHttpResponse => {
     const name = rawName || '';
+    if (ambiguousAlbumId(name)) return { status: 400, body: { ok: false, code: 'INVALID_ALBUM_ID', error: albumIdentityMessage } };
     const dir = resolveSingleSegmentChild(rootPath(), name);
     if (!dir) return { status: 404, body: { ok: false, error: '数据集不存在' } };
     const lst = fs.lstatSync(dir, { throwIfNoEntry: false });
@@ -103,13 +58,29 @@ export function createDatasetStoreHelpers(ctx: PluginContext): DatasetStoreHelpe
     const out: DatasetRecordWithImages[] = [];
     for (const ent of await fs.promises.readdir(root, { withFileTypes: true })) {
       if (ent.name.startsWith('.') || ent.name.startsWith('_')) continue;
+      if (ambiguousAlbumId(ent.name)) {
+        // Keep a disabled card in the album manager, never a selectable dataset
+        // in search or training. Do not follow the entry or read its contents.
+        if (includeDeleteTag && quick && (ent.isDirectory() || ent.isSymbolicLink())) {
+          out.push({
+            id: ent.name, name: ent.name, localPath: path.join(root, ent.name),
+            importMode: ent.isSymbolicLink() ? 'junction' : 'folder', unreadable: true,
+            createdAt: 0, fileCount: 0, imageCount: 0, totalBytes: 0,
+          });
+        }
+        continue;
+      }
       const rec = await readDatasetRecord(root, ent.name, includeDeleteTag,quick);
       if (rec) out.push(rec);
     }
     return out.sort((a, b) => b.createdAt - a.createdAt);
   };
 
-  return { getRoot, readDatasetRecord, resolveExistingDir, listAll };
+  return {
+    getRoot, resolveExistingDir, listAll,
+    readDatasetRecord: (root, id, includeTag, quick) =>
+      ambiguousAlbumId(id) ? Promise.resolve(null) : readDatasetRecord(root, id, includeTag, quick),
+  };
 }
 
 export function registerBaseDatasetRoutes(
@@ -131,9 +102,6 @@ export function registerBaseDatasetRoutes(
     datasetName: z.string().optional(),
     mode: z.enum(['link', 'copy']).optional(),
   }).strict();
-  const archiveBufferSchema = z.instanceof(Buffer).refine((buf) => buf.length > 0, {
-    message: '请上传有效的 .zip / .tar / .tar.gz 压缩包',
-  });
 
   ctx.registerRoute({
     method: 'POST',
@@ -194,12 +162,13 @@ export function registerBaseDatasetRoutes(
   ctx.registerRoute({
     method: 'POST',
     path: '/import-zip',
+    binaryUpload: 'staged',
     handler: async (req) => {
-      const parsedBody = archiveBufferSchema.safeParse(req.body);
+      const parsedBody = archiveSourceSchema.safeParse(req.body ?? req.upload);
       if (!parsedBody.success) {
         return { status: 400, body: { ok: false, error: '请上传有效的 .zip / .tar / .tar.gz 压缩包' } };
       }
-      const archiveBuffer = parsedBody.data;
+      const archive = parsedBody.data;
       const filename = req.query.filename || 'dataset.zip';
       const rawName = req.query.datasetName || filename.replace(/\.(zip|tar\.gz|tgz|tar)$/i, '');
       const name = sanitizeDatasetName(rawName);
@@ -209,9 +178,9 @@ export function registerBaseDatasetRoutes(
       if (pathExistsOrSymlink(dst)) return { status: 409, body: { ok: false, error: `数据集「${name}」已存在` } };
       if(/\.zip$/i.test(filename)){
         try{
-          if(await includesNestedZip(archiveBuffer,req.signal)){
+          if(await includesNestedZip(archive,req.signal)){
             const root=fs.realpathSync.native(store.getRoot());
-            const staged=await prepareZip(root,'legacy',archiveBuffer,filename,name,req.signal);
+            const staged=await prepareZip(root,'legacy',archive,filename,name,req.signal);
             try{
               const result=await commitZip(ctx,staged,{mode:'single',name},root,req.signal);
               return {body:{ok:true,name,extractedFiles:result.extractedFiles}};
@@ -224,8 +193,8 @@ export function registerBaseDatasetRoutes(
       const stage=await fs.promises.mkdtemp(path.join(path.dirname(dst),'.incoming-'));
       try {
         const extracted = /\.(tar\.gz|tgz|tar)$/i.test(filename)
-          ? await extractTarArchiveSafely(archiveBuffer, filename, stage)
-          : await extractZipArchiveSafely(archiveBuffer, stage);
+          ? await extractTarArchiveSafely(archive, filename, stage, req.signal)
+          : await extractZipArchiveSafely(archive, stage, req.signal);
         req.signal?.throwIfAborted();
         if(pathExistsOrSymlink(dst))return {status:409,body:{ok:false,error:'同名数据集已存在'}};
         fs.renameSync(stage,dst);
@@ -255,7 +224,10 @@ export function registerBaseDatasetRoutes(
       const dst = resolveSingleSegmentChild(root, name);
       if (!dst || (!tag && !pathExistsOrSymlink(dst))) return { status: 404, body: { ok: false, error: '数据集不存在' } };
       try {
-        const { action } = removeConfirmedDataset(root, name, tag);
+        const {action}=await removeConfirmedDataset(root,name,tag,async()=>{
+          await writable(ctx,name);
+          if(store.getRoot()!==root)throw new DatasetDeleteConflict();
+        },req.signal);
         invalidateDatasetHealthCache(dst);
         undoStore.clear(dst);
         ctx.events.emit({ type: 'dataset.changed' });

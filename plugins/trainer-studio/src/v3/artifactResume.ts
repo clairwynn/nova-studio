@@ -56,7 +56,7 @@ export async function verifyArtifactHandoff(ctx:PluginContext,input:RegistryInpu
   const run=ctx.runs.getRun(proof.runId);
   if(!run||run.pluginId!==ctx.pluginId)throw new Error('找不到成品的来源任务');
   const h=bindArtifactHandoff(run,proof,input);
-  const weight=await verifyLocal(h.weights.path,signal,h.weights.sha256,h.weights.size);
+  await verifyLocal(h.weights.path,signal,h.weights.sha256,h.weights.size);
   const {files}=await verifiedState(h,signal);
   const latest=ctx.runs.getRun(run.id);
   if(ctx.registry.getStorageProvider(storage.id)!==storage||
@@ -64,7 +64,8 @@ export async function verifyArtifactHandoff(ctx:PluginContext,input:RegistryInpu
      JSON.stringify(bindArtifactHandoff(latest,proof,input))!==JSON.stringify(h)){
     throw new Error('模型存储或断点在校验期间发生变化');
   }
-  return {h,files:[weight,...files]};
+  // The export authenticates the handoff but is not part of the three-file resume directory.
+  return {h,files};
 }
 
 export function registerArtifactResume(ctx:PluginContext){

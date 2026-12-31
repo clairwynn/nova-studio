@@ -12,7 +12,7 @@
   },
   "contributes": {
     "group": "training",
-    "spotlight": { "datasetList": "/list" },
+    "spotlight": { "datasetList": "/datasets" },
     "navItems": [
       {
         "id": "datasets",
@@ -32,6 +32,13 @@
         "description": "留空则使用默认 data/datasets",
         "type": "folder",
         "placeholder": "默认 data/datasets"
+      },
+      {
+        "key": "thumbnailFfmpeg",
+        "type": "path",
+        "label": "缩略图用的 FFmpeg",
+        "description": "视频和部分图片需要解码。请选择可信的本机 FFmpeg 程序，留空时自动查找。",
+        "placeholder": "选择 ffmpeg.exe"
       }
     ]
   },

@@ -4,6 +4,12 @@ import { readNonFiniteTrainingLoss } from './trainingDiagnostics.js';
 export const STELAXIS_TELEMETRY_PREFIX = '__STELAXIS_TELEMETRY__';
 export const MAX_TRAIN_TELEMETRY_BYTES = 65_536;
 
+// Extra script outputs are data files. Never stage launchers, shell shortcuts, documents, logs or previews as weights.
+const unsafeOutput = /^\.(?:exe|com|scr|dll|sys|pif|bat|cmd|msi|msp|msc|msix|appx|lnk|url|reg|cpl|hta|inf|jar|js|jse|mjs|cjs|ts|vbs?|vbe|ws[cfh]|ps1|psm1|psd1|pyw?|sh|bash|zsh|rb|pl|php|html?|xhtml|svg|xml|pdf|zip|rar|7z|tar|gz|json|ya?ml|toml|txt|ini|cfg|log|png|jpe?g|webp|tmp|bak|part|partial)$/iu;
+export const ScriptArtifactExtensionsSchema = z.array(z.string().regex(/^\.[a-z][a-z0-9]{0,11}$/u)
+  .refine(ext=>!unsafeOutput.test(ext),'附加权重后缀不能是可执行文件、配置、日志或预览图')).max(12)
+  .transform(values=>[...new Set(values)]);
+
 const count = z.number().int().safe().nonnegative();
 const nonNegative = z.number().finite().nonnegative();
 const rate = z.number().finite().positive();

@@ -1,5 +1,5 @@
 import {
-  VALID_GPU_TIERS, type AutoRelayCheckpoint, type ComputeProvider, type ComputeSession, type DatasetRecord, type Disposable,
+  rollbackStartup, VALID_GPU_TIERS, type AutoRelayCheckpoint, type ComputeProvider, type ComputeSession, type DatasetRecord, type Disposable,
   type GpuTier, type ModelProfile, type PluginContext, type RemoteFilePayload,
   type RemoteTrainContext, type RunRecord, type TrainingEngine, type TrainJobSpec,
 } from '@stelaxis/plugin-sdk';
@@ -16,10 +16,13 @@ import {
 } from './sessionReleaseGuard.js';
 import { executeCloudSmokeTest, smokeResultToCheckItem } from './smokeTest.js';
 import {
-  buildDetachedLaunchScript, buildRemoteTrainSpec, checkCancel, mergeFullReport,
+  buildRemoteTrainSpec, checkCancel, mergeFullReport,
   mountDriveIfNeeded, PipelineBlockError, resolveSessionVramGb, uploadRemoteFile, uploadResumeIfNeeded,
 } from './trainLaunchHelpers.js';
 import type { StartTrainPayload } from './validator.js';
+import { claimCompatSession, refreshCompatReuse, ownsCompatSession } from './compatSession.js';
+import { confirmedCompatProvider } from './compatRelease.js';
+import { deferCompatLaunch, dispatchCompatLaunch } from './compatLaunch.js';
 import { CHANGED_TRAINING_FAVORITE, isTrainingModelSourceStillBound, type TrainingModelSource } from './trainingModelSource.js';
 
 export interface TrainPipelineArgs {
@@ -32,7 +35,7 @@ export interface TrainPipelineArgs {
   remoteOutputDir: string; remoteSecretsPath: string;
   effectiveUseDrive: boolean; driveSubdir: string; driveOutputDir?: string;
   localOutputDir: string; resumePath: string; protectedG4: boolean; relayCheckpoint?: AutoRelayCheckpoint;
-  expectedAccountId?: string; preReport?: TrainerPreflightReport; enableSmokeTest?: boolean;
+  expectedAccountId: string; selectedSession?: ComputeSession; preReport?: TrainerPreflightReport; enableSmokeTest?: boolean;
 }
 
 export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<void> {
@@ -48,6 +51,7 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
   const secrets = [hfToken, civitaiToken];
   let session: ComputeSession | null = null;
   let trainingLaunched = false;
+  let binding:Disposable|undefined;
   let secretsUploaded = false;
   let foreignOrUnverifiedSession = false;
   let smokeSecretsPath = '';
@@ -62,14 +66,17 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
     if (modelSource?.favorite && !await isTrainingModelSourceStillBound(ctx, modelSource)) throw new Error(CHANGED_TRAINING_FAVORITE);
     checkCancel(ctrl);
     const expectedAcc = typeof expectedAccountId === 'string' ? expectedAccountId.trim() : '';
-    if (expectedAcc && provider.supportsAccountBoundAcquire !== true) throw new Error('当前算力插件无法在开卡时核对核准账号，已拒绝启动');
+    if (!expectedAcc || provider.supportsAccountBoundAcquire !== true) throw new Error('当前算力插件无法在开卡时核对核准账号，已拒绝启动');
+    if(Boolean(body.reuseSession)!==Boolean(args.selectedSession))throw new Error('缺少已核对的复用会话');
+    if(args.selectedSession)await refreshCompatReuse(ctx,provider,args.selectedSession);
+    checkCancel(ctrl);
     ctx.runs.updateRun(runId, { status: 'grabbing', metrics: { message: '正在抢占/连接云端 GPU...' } });
     session = await provider.acquire(
       {
         hardware: body.hardware, highMem: body.highMem, minVramMib: body.minVramMib ?? 0,
         idempotencyKey: body._idempotencyKey?.trim() || runId,
         ...(body.fallbackTiers?.length ? { fallbackTiers: body.fallbackTiers } : {}),
-        ...(expectedAcc ? { expectedAccountId: expectedAcc } : {}),
+        expectedAccountId: expectedAcc,
         reuseSession: body.reuseSession, autoRetry: body.autoRetry !== false,
         ...(body.retryIntervalSec !== undefined ? { retryIntervalSec: body.retryIntervalSec } : {}),
         ...(body.maxAttempts !== undefined ? { maxAttempts: body.maxAttempts } : {}),
@@ -82,19 +89,17 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
       },
       ctrl.abort.signal,
     );
-    grabLock.dispose();
+    foreignOrUnverifiedSession=true;
+    binding=claimCompatSession(ctx,provider,session,run,expectedAcc,body.hardware,args.selectedSession,body.fallbackTiers);
     ctrl.session = session;
-
-    const liveAcc = typeof session.accountId === 'string' ? session.accountId.trim() : '';
-    if (expectedAcc && (!liveAcc || liveAcc !== expectedAcc)) {
-      foreignOrUnverifiedSession = true;
-      throw new Error(`分配会话账号（${liveAcc || '未知'}）与核准账号（${expectedAcc}）不一致，已拒绝启动并保留原会话`);
-    }
-
-    checkCancel(ctrl);
+    grabLock.dispose();
     let effectiveVramGb = resolveSessionVramGb(session, body);
     const acqMetrics: TrainerPreflightRunMetrics = { ...(effectiveVramGb > 0 ? { gpuVramGb: effectiveVramGb } : {}) };
-    ctx.runs.updateRun(runId, { session, metrics: acqMetrics });
+    const saved=ctx.runs.updateRun(runId,{session,metrics:acqMetrics});
+    if(!ownsCompatSession(ctx,run,session,saved)||!ownsCompatSession(ctx,run,session))
+      throw new Error('无法确认分配结果及端点锁，会话已保留');
+    foreignOrUnverifiedSession=false;
+    checkCancel(ctrl);
 
     await mountDriveIfNeeded(args, session, secrets);
 
@@ -205,9 +210,7 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
     ctx.runs.updateRun(runId, { metrics: smokeOkMetrics });
 
     checkCancel(ctrl);
-    ctx.runs.updateRun(runId, { status: 'running', metrics: { message: '训练已脱钩启动，正在采集实时进度...' } });
-    const launchRes = await provider.exec(session, buildDetachedLaunchScript(remoteRunDir, smokeSecretsPath), { timeoutMs: 30_000, signal: ctrl.abort.signal });
-    if (!launchRes.ok) throw new Error(launchRes.error || '启动远端训练进程失败');
+    await dispatchCompatLaunch({ctx,run,provider,session},ctrl,smokeSecretsPath);
     trainingLaunched = true;
 
     const latestRun = ctx.runs.getRun(runId) ?? run;
@@ -223,7 +226,7 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
       ? createG4GuardedProvider(provider, g4Ctx, (target, label) => {
           ctx.runs.appendLog(runId, 'warn', formatG4ProtectionLog(target.name, label, 'finish'));
         })
-      : provider;
+      : confirmedCompatProvider(ctx,latestRun,ctrl,provider,session);
     const monitorSession = isReusedSession && !session.reused ? { ...session, reused: true } : session;
     const monitorRun: RunRecord = (isG4Session || isReusedSession) ? { ...latestRun, autoStop: false } : latestRun;
     await monitorRemoteAndFinish({
@@ -233,8 +236,13 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
   } catch (err) {
     grabLock.dispose();
     if (ctrl.pluginDisposing || ctrl.gracefulStopFailed) return;
+    if(session && ctrl.launchDispatched && !trainingLaunched){
+      deferCompatLaunch(ctx,run,session);
+      return;
+    }
     const baseMsg = redactDiagnosticText(err instanceof Error ? err.message : String(err), diagnosticSecrets(ctx)) || '任务执行异常';
     ctx.runs.appendLog(runId, 'error', `[!] 任务中止：${baseMsg}`);
+    if(session && !ownsCompatSession(ctx,run,session))foreignOrUnverifiedSession=true;
     if (session && (secretsUploaded || smokeSecretsPath) && !trainingLaunched && !foreignOrUnverifiedSession) {
       const rmTargets = [secretsUploaded ? shQuote(remoteSecretsPath) : '', smokeSecretsPath ? shQuote(smokeSecretsPath) : ''].filter(Boolean).join(' ');
       if (rmTargets) await provider.exec(session, `rm -f ${rmTargets}`, { timeoutMs: 15_000, ignoreCancel: true }).catch(() => {});
@@ -256,12 +264,10 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
     if (session && releaseDecision.blockedByG4Guard && releaseDecision.protectedHardwareLabel) {
       ctx.runs.appendLog(runId, 'warn', formatG4ProtectionLog(session.name, releaseDecision.protectedHardwareLabel, ctrl.cancelled ? 'cancel' : 'failure'));
       finalMsg = formatG4RetainedRunMessage(baseMsg, session.name);
-    } else if (session && releaseDecision.shouldRelease && !isG4Fail && !isReusedFail) {
-      ctx.runs.appendLog(runId, 'warn', `[*] 正在回收云卡 ${session.name} 避免空转计费...`);
-      try { await provider.release(session); releasedOk = true; }
-      catch (relErr) {
-        ctx.runs.appendLog(runId, 'warn', `[!] 回收云卡失败，请前往云端算力页手动确认：${redactSecretText(relErr instanceof Error ? relErr.message : String(relErr), secrets)}`);
-      }
+    } else if (session && releaseDecision.shouldRelease && !isG4Fail && !isReusedFail &&
+        !trainingLaunched && !ctrl.launchDispatched && !ctx.runs.getRun(runId)?.config.compatLaunchId) {
+      releasedOk=await rollbackStartup(ctx,{provider,session,runId,accountId:expectedAccountId,
+        hardware:session.hardware,requestedReuse:!!body.reuseSession});
     } else if (session && releaseDecision.shouldRelease && isReusedFail) {
       ctx.runs.appendLog(runId, 'warn', `[!] 检测到复用会话（${session.name}），已拦截停卡释放并保留云卡`);
     }
@@ -283,6 +289,8 @@ export async function executeTrainPipeline(args: TrainPipelineArgs): Promise<voi
     ctx.runs.updateRun(runId, { status: ctrl.cancelled ? 'stopped' : 'failed', metrics: failMetrics });
   } finally {
     grabLock.dispose();
-    cleanupControl(runId);
+    const remaining=ctx.runs.getRun(runId);
+    try{if(!remaining||['failed','stopped','completed'].includes(remaining.status))await binding?.dispose();}
+    finally{cleanupControl(runId);}
   }
 }

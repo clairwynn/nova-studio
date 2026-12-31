@@ -83,8 +83,14 @@ export function registerColabRoutes(ctx: PluginContext, driver: ColabDriver): vo
       const input = targetWrite.safeParse(req.body);
       if (!input.success) return invalidWrite('缺少有效的会话标识');
       return withManualSession(ctx, driver, input.data, '手动停卡', 'manual_stop', async (target) => {
-        await driver.stopSession(target, 'user');
+        const confirmed = { ...target, confirmationSignal: req.signal };
+        await driver.stopSession(confirmed, 'user');
         return { ok: true };
+      }).catch((error: unknown) => {
+        if (error instanceof Error && 'code' in error && error.code === 'compute_session_changed') {
+          return { status: 409, body: { ok: false, code: error.code, error: '会话状态无法确认，未执行停卡' } };
+        }
+        throw error;
       });
     },
   });
@@ -95,7 +101,7 @@ export function registerColabRoutes(ctx: PluginContext, driver: ColabDriver): vo
       if (!input.success) return invalidWrite('会话标识或续期时长无效');
       try {
         return await withManualSession(ctx, driver, input.data, '会话续期', 'deadline',
-          (target) => driver.extendSession(target.endpoint || target.name, target.accountId, input.data.bySec, 'additive'));
+          (target, _session, claim) => driver.extendSession(target.endpoint || target.name, target.accountId, input.data.bySec, 'additive', claim));
       } catch (err) {
         return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
       }
@@ -108,7 +114,7 @@ export function registerColabRoutes(ctx: PluginContext, driver: ColabDriver): vo
       if (!input.success) return invalidWrite('会话标识或自动停卡时长无效');
       try {
         return await withManualSession(ctx, driver, input.data, '设置自动停卡', 'deadline',
-          (target) => driver.setAutoStop(target.endpoint || target.name, target.accountId, input.data.inSec));
+          (target, _session, claim) => driver.setAutoStop(target.endpoint || target.name, target.accountId, input.data.inSec, claim));
       } catch (err) {
         return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };
       }
@@ -120,7 +126,7 @@ export function registerColabRoutes(ctx: PluginContext, driver: ColabDriver): vo
       const input = targetWrite.safeParse(req.body);
       if (!input.success) return invalidWrite('缺少有效的会话标识');
       try {
-        return await withManualSession(ctx, driver, input.data, '取消自动停卡', 'lock_only',
+        return await withManualSession(ctx, driver, input.data, '取消自动停卡', 'disarm',
           (target) => driver.cancelAutoStop(target.endpoint || target.name, target.accountId));
       } catch (err) {
         return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : String(err) } };

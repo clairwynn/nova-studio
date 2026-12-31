@@ -1,6 +1,6 @@
 import type { ProvisionEvent } from '@stelaxis/plugin-sdk';
 import { classifyAndReconcileAllocFailure, type AllocAttemptFailureResult } from './pendingReconcile.js';
-import { isPendingManagedSentinel, type PendingAllocationReason } from './pendingAllocStore.js';
+import { isPendingManagedSentinel, listPendingAllocations, type PendingAllocationReason } from './pendingAllocStore.js';
 import { extractStateEndpoint, verifyAllocatedAssignment, type ColabAcquireRequest, type ProvisionerDeps } from './provisionerGuards.js';
 import { buildWslAllocationScript, dispatchWslAllocScript, fetchAccountAssignments, lookupEndpointInAccountStateFile } from './provisionerOps.js';
 import type { RemoteAssignment } from './usageTracker.js';
@@ -10,6 +10,7 @@ export async function runAllocationAttempt(deps: ProvisionerDeps, opts: {
   req: ColabAcquireRequest;
   sessionName: string;
   effectiveMinBalanceCu: number;
+  checkCapacity?: () => void;
   signal: AbortSignal;
   emit: (event: ProvisionEvent) => void;
   attempt: number;
@@ -26,7 +27,7 @@ export async function runAllocationAttempt(deps: ProvisionerDeps, opts: {
   });
   const res = await dispatchWslAllocScript({
     accounts: deps.accounts, activeId, expectedAccountId: req.expectedAccountId,
-    refreshBalance: deps.refreshUsage,
+    refreshBalance: deps.refreshUsage, checkCapacity: opts.checkCapacity, estimatedCu: req.estimatedCu,
     readBalance: () => deps.getAccountUsage?.(activeId) ?? null, effectiveMinBalanceCu,
     distro: deps.getDistro(), cmd, signal, execWsl: deps.runWslScript,
   });
@@ -40,6 +41,12 @@ export async function runAllocationAttempt(deps: ProvisionerDeps, opts: {
       accounts: deps.accounts, distro: deps.getDistro(), accountId: activeId, sessionName, hardware: req.hardware,
       before, managedEndpoints: managedSet, stdout: res.stdout, stderr: res.stderr, exitCode: res.exitCode, graceMs: deps.orphanReapGraceMs ?? 10_000,
       signal, emit, attempt, maxAttempts, execWsl: deps.runWslScript,
+      canReap: endpoint => !deps.ledger.listManaged().some(row => row.endpoint === endpoint ||
+        (row.accountId === activeId && row.name === sessionName)) &&
+        !listPendingAllocations(deps.ledger).some(row => row.endpoint === endpoint ||
+          (row.accountId === activeId && row.sessionName === sessionName)) &&
+        !deps.isSessionHeld?.({ id: sessionName, name: sessionName, endpoint, accountId: activeId,
+          hardware: req.hardware, providerId: deps.providerId, status: 'running' }),
       onRecordPending: (ep, reason, detail) => { recordPending(sessionName, ep, reason, detail); },
     });
   }

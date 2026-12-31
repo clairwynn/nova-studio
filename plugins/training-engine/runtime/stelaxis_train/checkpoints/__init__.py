@@ -5,6 +5,7 @@ import hashlib
 import os
 import re
 import uuid
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from ..tensor_paths import native
@@ -19,7 +20,8 @@ from .codec import canonical, decode, digest_file, encode, flush, read_json, wri
 
 _STATE_FILES = ("state.json", "training.safetensors")
 _MANIFEST = "state_manifest.json"
-_SECRET = re.compile(r"token|password|passwd|authorization|cookie|api[_-]?key|secret|bearer\s+|hf_[A-Za-z0-9]{12}", re.I)
+_SECRET = re.compile(r"token|password|passwd|authorization|cookie|api[_-]?key|secret|bearer\s+|"
+                     r"(?:hf_|ghp_|sk-)[A-Za-z0-9_-]{12}|-----BEGIN [A-Z ]*PRIVATE KEY-----|https?://[^\s/]*@", re.I)
 _PRECISIONS = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn}
 
 
@@ -118,14 +120,22 @@ def load_initial(source: Path, network: Network) -> None:
     _known_file(source)
     if source.suffix != ".safetensors" or source.name == "training.safetensors":
         raise ValueError("initial weights must be a safetensors export, not a resume state")
-    if source.name == "pytorch_lora_weights.safetensors":
+    with safe_open(native(source), framework="pt", device="cpu") as reader:
+        tags = reader.metadata() or {}
+        kind = tags.get("stelaxis_export_format")
+    if kind == "diffusers_lora" or (not kind and source.name == "pytorch_lora_weights.safetensors"):
         from .interchange import restore_lora
         return restore_lora(source, network)
     tensors = load_file(native(source), device="cpu")
     if any(key.startswith(("lora_unet_", "lora_te_", "lora_te1_", "lora_te2_")) for key in tensors):
         from .interchange import restore_kohya
         return restore_kohya(tensors, network)
-    network.restore(tensors)
+    from .interchange import restore_native
+    restore_native(tensors, network, tags.get("stelaxis_lora_scales"))
+
+
+def safe_export_tag(value: str) -> bool:
+    return not _SECRET.search(value)
 
 
 def _metadata(cfg: dict, step: int, network: Network, ema: bool) -> dict[str, str]:
@@ -135,12 +145,16 @@ def _metadata(cfg: dict, step: int, network: Network, ema: bool) -> dict[str, st
     if any(k.startswith("stelaxis_") or _SECRET.search(k) or _SECRET.search(v) for k, v in raw.items()):
         raise ValueError("reserved or sensitive metadata")
     meta = {**raw, "stelaxis_step": str(step), "stelaxis_network": cfg["network"]["type"],
+            "stelaxis_export_format": "kohya" if cfg.get("outputFormat") == "kohya" else "native",
             "stelaxis_is_ema": str(ema).lower(), "stelaxis_model_pack": cfg.get("modelPackId", "")}
     if cfg.get("triggerWord"):
         meta["stelaxis_trigger_word"] = cfg["triggerWord"]
     if network.adapters:
         factors = {k: v.scale for k, v in network.adapters.items()}
         meta["stelaxis_lora_scales"] = canonical(factors).decode()
+    if cfg["saving"].get("embedTagFrequency") and "ss_tag_frequency" in meta and len(canonical(meta)) > 1 << 20:
+        del meta["ss_tag_frequency"]
+        warnings.warn("标签频率超出导出容量，本次权重未写入该统计。", RuntimeWarning)
     if any(not isinstance(v, str) or _SECRET.search(v) for v in meta.values()) or len(canonical(meta)) > 1 << 20:
         raise ValueError("oversize or sensitive export metadata")
     return meta

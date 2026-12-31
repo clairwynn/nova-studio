@@ -6,6 +6,7 @@ import {
 } from './artifactPolicy.js';
 import type { ExcludedWeightFingerprint } from './deliveryChunked.js';
 import type { ActiveRunControl, TrainerRunMetrics } from './monitor.js';
+import type { ScriptWeights } from './v3/scriptArtifacts.js';
 
 export interface GracefulWeightPolicy {
   step: number;
@@ -109,12 +110,13 @@ function isGracefulWeightPolicy(value: unknown): value is GracefulWeightPolicy {
     && typeof data.expectedCheckpoint === 'string' && typeof data.gracefulExitConfirmed === 'boolean';
 }
 
-export function selectDeliveryWeights(candidates: readonly string[], requirements: DeliveryRequirements): string[] {
-  const weights = candidates.filter((rel) => classifyArtifactPath(rel).ok);
+export function selectDeliveryWeights(candidates: readonly string[], requirements: DeliveryRequirements, scriptWeights?:ScriptWeights): string[] {
+  const weights = candidates.filter((rel) => classifyArtifactPath(rel).ok||scriptWeights?.has(rel));
+  const weightStep=(file:string)=>parseWeightStep(scriptWeights?.has(file)?file.slice(0,-path.posix.extname(file).length)+'.pt':file);
   const graceful = requirements.gracefulWeightPolicy;
   if (!graceful) {
     if (!requirements.requireCompleteDelivery) return weights;
-    return weights.filter((rel) => (parseWeightStep(rel) ?? requirements.completedStep) >= requirements.completedStep
+    return weights.filter((rel) => (weightStep(rel) ?? requirements.completedStep) >= requirements.completedStep
       || Boolean(requirements.resumeInputFingerprint && isResumeInputSameBaseName(rel, requirements.resumeInputFingerprint)));
   }
   const knownBeforeStop = new Set(graceful.knownBeforeStop);
@@ -126,7 +128,7 @@ export function selectDeliveryWeights(candidates: readonly string[], requirement
   const hasExpected = expectCheckpoint && weights.some((rel) => basename(rel) === expected);
   return weights.filter((rel) => {
     if (knownBeforeStop.has(basename(rel))) return false;
-    const step = parseWeightStep(rel);
+    const step = weightStep(rel);
     return step === undefined
       ? graceful.gracefulExitConfirmed && (!expectCheckpoint || hasExpected)
       : step >= requiredStep;

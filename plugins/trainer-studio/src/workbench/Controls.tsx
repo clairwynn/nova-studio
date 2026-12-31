@@ -170,7 +170,7 @@ function InputField({title,kind,v,change,disabled,options,issue}:{title:string;k
     <Input {...props} autoComplete="off" aria-invalid={!!message}
       placeholder={options.placeholder??(kind==='nullable'?'未指定':kind==='optional'?'沿用默认值':undefined)}/>
     {message&&<p className="text-xs" role="alert" style={red}>{message}</p>}
-    {hints.length>0&&<p data-limit={displayed?'converted':'range'} className="text-xs" style={quiet}>{hints.join(' · ')}</p>}
+    {hints.length>0&&<p data-limit={displayed?'converted':message?'invalid':'range'} className="text-xs" style={quiet}>{hints.join(' · ')}</p>}
   </>;
 }
 export function FieldGrid({form,fields,base='',data,set}:{form:Form;fields:Field[];base?:string;data?:Data;set?:(k:string,v:unknown)=>void}) {

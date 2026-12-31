@@ -226,7 +226,16 @@ function prepareConfig(input: unknown, ctx: z.RefinementCtx) {
 }
 
 export const StelaxisTrainConfigSchema = configTree.pipe(z.preprocess(prepareConfig,
-  z.discriminatedUnion('mode', [EngineFields, ScriptFields])));
+  z.discriminatedUnion('mode', [EngineFields, ScriptFields]))).superRefine((cfg, ctx) => {
+  if (cfg.mode !== 'engine') return;
+  if (cfg.caching.cacheLatents && cfg.packOptions.vaeLatentMode === 'sample') {
+    ctx.addIssue({code:'custom',path:['caching','cacheLatents'],message:'VAE 随机采样与固定潜变量缓存不能同时开启'});
+  }
+  // On-demand samples still use these weights when scheduled sampling is disabled.
+  if (!cfg.sampling.enabled && cfg.sampling.useEma && !cfg.saving.ema.enabled) {
+    ctx.addIssue({code:'custom',path:['sampling','useEma'],message:'即时采样选用了 EMA 权重，但尚未开启 EMA'});
+  }
+});
 export type StelaxisTrainConfig = z.infer<typeof StelaxisTrainConfigSchema>;
 export type EngineConfig = z.infer<typeof EngineFields>;
 export type ScriptConfig = z.infer<typeof ScriptFields>;

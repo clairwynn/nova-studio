@@ -1,4 +1,5 @@
 import { adapterMetadata } from './v3/adapterDelivery.js';
+import { matchesScriptWeight, scriptWeightPattern, scriptWeightsFor, type ScriptWeights } from './v3/scriptArtifacts.js';
 import type { ComputeProvider, ComputeSession, PluginContext, RunRecord } from '@stelaxis/plugin-sdk';
 import {
   buildBashArtifactFilterSnippet, buildBashSafetensorsCheckSnippet, classifyArtifactPath,
@@ -8,7 +9,6 @@ import {
 import { readTrainingSecrets, redactManifestText, type RunManifestArtifactEntry, type SecretInputList } from './manifestRedaction.js';
 import type { ActiveRunControl } from './monitor.js';
 import { shQuote } from './policy.js';
-
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const VERIFIED_LINE_RE = /^STELAXIS_DRIVE_VERIFIED:([0-9a-fA-F]{64}):([0-9]+):(.+)$/;
 const [PFX_FLUSH_FAIL, PFX_CORRUPT, PFX_RESUME, PFX_NON_MODEL, PFX_COPY_FAIL, PFX_MISMATCH, PFX_WEIGHTS] = [
@@ -24,12 +24,12 @@ const OPTIM_PKL_ERE =
 
 export interface BuildDriveSyncScriptOptions {
   remoteOutputDir: string; driveOutputDir: string; reusedSession: boolean; resumeInputSha256?: string; expectedWeights?: readonly RunManifestArtifactEntry[];
+  scriptWeights?:ScriptWeights;
 }
 export interface DriveSyncOptions {
-  secrets?: SecretInputList;
+  secrets?: SecretInputList; resumeInputFingerprint?: WeightFingerprint | null;
   ctx: PluginContext; run: RunRecord; ctrl: ActiveRunControl; provider: ComputeProvider; session: ComputeSession;
   remoteOutputDir: string; useDrive: boolean; driveOutputDir?: string;
-  resumeInputFingerprint?: WeightFingerprint | null;
   expectedWeights?: readonly RunManifestArtifactEntry[];
   filterVerifiedWeights?: (candidates: readonly string[]) => string[];
 }
@@ -37,7 +37,6 @@ export interface DriveSyncResult {
   syncedDrive: boolean; driveWeights: string[]; failureReason?: string;
   readbackVerified?: boolean; flushFailed?: boolean; skippedCorruptCount?: number;
 }
-
 interface ParsedDriveStdout {
   hasSyncedMarker: boolean; hasEmptyMarker: boolean; hasVerifyFailedMarker: boolean; hasVerifiedLines: boolean;
   hasFlushFailedMarker: boolean; hasFlushAbortedMarker: boolean; hasFlushSkippedReused: boolean;
@@ -50,7 +49,7 @@ export function buildDriveSyncScript(opts: BuildDriveSyncScriptOptions): string 
   const cleanResumeSha =
     typeof opts.resumeInputSha256 === 'string' && SHA256_HEX_RE.test(opts.resumeInputSha256.trim())
       ? opts.resumeInputSha256.trim().toLowerCase() : '';
-  const expectedWeights = opts.expectedWeights;
+  const expectedWeights = opts.expectedWeights, extra=expectedWeights?scriptWeightPattern(opts.scriptWeights):'';
   const adapters = expectedWeights?.some(f => adapterMetadata(f.file));
   const expectedCheck = expectedWeights
     ? [
@@ -104,7 +103,8 @@ export function buildDriveSyncScript(opts: BuildDriveSyncScriptOptions): string 
     'while IFS= read -r -d \'\' rr;do',
     'rel="${rr#./}";[ -n "$rel" ]||continue;s="$S/$rel";d="$D/$rel";[ ! -L "$s" ]&&[ -f "$s" ]||continue',
     ...(expectedWeights ? ['[[ -n "${expected_sha[$rel]:-}" ]]||continue'] : []),
-    adapters ? '[[ "$rel" == exports/*/adapter_config.json || "$rel" == exports/*/adapter_manifest.json ]] || stelaxis_is_model_rel "$rel" || continue'
+    extra ? 'case "${rel,,}" in '+extra+') stelaxis_is_model_rel "${rel%.*}.pt" || continue;; *) stelaxis_is_model_rel "$rel" || continue;; esac'
+      : adapters ? '[[ "$rel" == exports/*/adapter_config.json || "$rel" == exports/*/adapter_manifest.json ]] || stelaxis_is_model_rel "$rel" || continue'
       : 'stelaxis_is_model_rel "$rel"||{ m "SKIPPED_NON_MODEL:$rel";continue;}',
     'case "${rel,,}" in',
     ...(adapters ? ['*.json)[ -s "$s" ]||continue;;'] : []),
@@ -121,7 +121,8 @@ export function buildDriveSyncScript(opts: BuildDriveSyncScriptOptions): string 
     'tp="$d.stelaxis.tmp.$$";q rm -f -- "$tp"||true',
     'if [ -e "$tp" ]||[ -L "$tp" ]||! q cp -f -- "$s" "$tp"||[ -L "$tp" ]||! q mv -f -- "$tp" "$d";then q rm -f -- "$tp"||true;xf;continue;fi',
     'CR+=("$rel");CS+=("$sh")',
-    adapters ? 'done < <(cd "$S"&&q find . -type f ! -type l \\( -iname \'*.safetensors\' -o -iname \'*.ckpt\' -o -iname \'*.pt\' -o -name \'adapter_config.json\' -o -name \'adapter_manifest.json\' \\) -print0|sort -z||true)'
+    extra ? 'done < <(cd "$S"&&q find . -type f ! -type l \\( -iname \'*.safetensors\' -o -iname \'*.ckpt\' -o -iname \'*.pt\' -o '+extra.split('|').map(glob=>'-iname '+shQuote(glob)).join(' -o ')+' \\) -print0|sort -z||true)'
+      : adapters ? 'done < <(cd "$S"&&q find . -type f ! -type l \\( -iname \'*.safetensors\' -o -iname \'*.ckpt\' -o -iname \'*.pt\' -o -name \'adapter_config.json\' -o -name \'adapter_manifest.json\' \\) -print0|sort -z||true)'
       : 'done < <(cd "$S"&&q find . -type f ! -type l \\( -iname \'*.safetensors\' -o -iname \'*.ckpt\' -o -iname \'*.pt\' \\) -print0|sort -z||true)',
     '(( ${#CR[@]} == 0 ))&&{ (( fc > 0 ))&&m TARGET_EMPTY||m EMPTY;exit 0;}',
     'sync',
@@ -138,7 +139,6 @@ export function buildDriveSyncScript(opts: BuildDriveSyncScriptOptions): string 
     flushSnippet,
   ].join('\n');
 }
-
 function isSafeRelativeDrivePath(raw: string): boolean {
   if (!raw || raw.includes('\0')) return false;
   const norm = normalizeArtifactRelPath(raw);
@@ -155,7 +155,7 @@ function parseLegacyWeightPayload(payload: string): string[] {
   return trimmed.split(/[,|;]/);
 }
 
-function parseDriveStdout(stdout: string, resumeFp: WeightFingerprint | null): ParsedDriveStdout {
+function parseDriveStdout(stdout: string, resumeFp: WeightFingerprint | null, scriptWeights?:ScriptWeights): ParsedDriveStdout {
   const [verifiedSet, legacySet] = [new Set<string>(), new Set<string>()];
   const verifiedDetails = new Map<string, RunManifestArtifactEntry>();
   const [flushFailedReasons, skippedCorrupt, skippedResume, skippedNonModel, copyFailed, contentMismatch] =
@@ -193,7 +193,7 @@ function parseDriveStdout(stdout: string, resumeFp: WeightFingerprint | null): P
         verifiedDetails.set(rawRel, { file: rawRel, sha256, bytes: size });
         continue;
       }
-      if (!classifyArtifactPath(rawRel).ok) { nonModelFilteredCount += 1; continue; }
+      if (!classifyArtifactPath(rawRel).ok && !matchesScriptWeight(scriptWeights,rawRel,size,sha256)) { nonModelFilteredCount += 1; continue; }
       if (isUnchangedResumeInput({ sha256 }, resumeFp)) { resumeFilteredCount += 1; continue; }
       const file = normalizeArtifactRelPath(rawRel);
       verifiedSet.add(file);
@@ -259,12 +259,14 @@ export async function syncOutputsToDrive(opts: DriveSyncOptions): Promise<DriveS
   const ctrlWithFp = ctrl as ActiveRunControl & { resumeInputFingerprint?: WeightFingerprint };
   const resumeFp = opts.resumeInputFingerprint !== undefined
     ? opts.resumeInputFingerprint : await resolveResumeInputFingerprint(run, ctrlWithFp.resumeInputFingerprint);
+  const scriptWeights=scriptWeightsFor(run,remoteOutputDir);
+  if(scriptWeights instanceof Error)return {syncedDrive:false,driveWeights:[],failureReason:scriptWeights.message};
   const script = buildDriveSyncScript({
-    remoteOutputDir, driveOutputDir, reusedSession: Boolean(session.reused), resumeInputSha256: resumeFp?.sha256, expectedWeights: opts.expectedWeights,
+    remoteOutputDir, driveOutputDir, reusedSession: Boolean(session.reused), resumeInputSha256: resumeFp?.sha256, expectedWeights: opts.expectedWeights,scriptWeights,
   });
   try {
     const syncRes = await provider.exec(session, script, { timeoutMs: 300_000, signal: ctrl.abort.signal });
-    const parsed = parseDriveStdout(syncRes.stdout ?? '', resumeFp);
+    const parsed = parseDriveStdout(syncRes.stdout ?? '', resumeFp,scriptWeights);
     const filtered = opts.filterVerifiedWeights ? opts.filterVerifiedWeights(parsed.verifiedWeights) : parsed.verifiedWeights;
     const receiptMatches = !opts.expectedWeights || opts.expectedWeights.every((expected) => {
       const actual = parsed.verifiedDetails.get(expected.file);

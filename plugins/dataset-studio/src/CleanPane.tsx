@@ -4,9 +4,9 @@ import { VirtualTiles } from './VirtualTiles.js';
 import { errorText,type AlbumPort,type Details,type Duplicate,type MediaRow } from './albumTypes.js';
 
 type Props={port:AlbumPort;details:Details;rows:MediaRow[];groups:Duplicate[]|null;
+  busy:boolean;setBusy:(value:boolean)=>void;white:boolean;setWhite:(value:boolean)=>void;
   selected:Set<string>;toggle:(key:string)=>void;remove:()=>void;edit:(row:MediaRow)=>void};
-export function CleanPane({port,details,rows,groups,selected,toggle,remove,edit}:Props){
-  const [busy,setBusy]=useState(false),[white,setWhite]=useState(false);
+export function CleanPane({port,details,rows,groups,selected,toggle,remove,edit,busy,setBusy,white,setWhite}:Props){
   const transparent=rows.filter(i=>i.transparent).map(i=>i.filename);
   const summary=details.summary,locked=Boolean(port.references.length);
   const [conflicts,setConflicts]=useState<{id:string;reason:string}[]>([]);

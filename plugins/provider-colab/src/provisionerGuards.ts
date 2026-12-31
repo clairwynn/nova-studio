@@ -6,6 +6,7 @@ import type { ColabLedgerStore, ManagedSessionRecord } from './ledger.js';
 import { isPendingManagedSentinel } from './pendingAllocStore.js';
 import type { AccountUsageSnapshot, RemoteAssignment } from './usageTracker.js';
 import { isValidSessionName } from './validators.js';
+import { coversAllocation } from './allocationBudget.js';
 import type { runPatchScript, WslHostKeepalive } from './wslHost.js';
 import type { runWslScript } from './wslTransport.js';
 
@@ -25,6 +26,7 @@ export interface ProvisionerDeps {
   getAccountUsage?: (accountId: string) => AccountUsageSnapshot | null;
   refreshUsage?: () => Promise<void>;
   getRemoteAssignments?: (accountId: string) => RemoteAssignment[];
+  isSessionHeld?: (session: ComputeSession) => boolean;
   listActiveTunnels?: () => PortForwardInfo[];
   cooldowns?: AccountCooldownTracker;
   selectBestAccount?: ProvisionRouteSelector;
@@ -186,6 +188,7 @@ export function evaluateAccountPreAlloc(opts: {
   accountId: string;
   usage: AccountUsageSnapshot | null;
   effectiveMinBalanceCu: number;
+  estimatedCu?: number;
   activeSessionsCount: number;
   maxConcurrentSessions: number;
   cooldownActive: boolean;
@@ -194,7 +197,7 @@ export function evaluateAccountPreAlloc(opts: {
       !Number.isFinite(opts.usage.balanceCu) || opts.usage.balanceCu < 0 || opts.usage.stale !== false) {
     return { ok: false, status: 400, error: '当前账号 CU 余额未知或已过期，已拦截开卡（请先刷新额度后再试）', switchable: true };
   }
-  if (opts.usage.balanceCu <= opts.effectiveMinBalanceCu) {
+  if (!coversAllocation(opts.usage.balanceCu, opts.effectiveMinBalanceCu, opts.estimatedCu)) {
     return { ok: false, status: 400, error: `当前账号余额（${opts.usage.balanceCu.toFixed(1)} CU）不足或触及保底下限（${opts.effectiveMinBalanceCu} CU），已拦截开卡`, switchable: true };
   }
   if (opts.activeSessionsCount >= opts.maxConcurrentSessions) {
@@ -216,6 +219,7 @@ export function buildRoutingInputForAccounts(opts: {
   excludeTaskId?: string;
   cooldowns?: AccountCooldownTracker;
   minBalanceCu: number;
+  estimatedCu?: number;
   maxConcurrentPerAccount: number;
   preferredAccountId?: string;
   excludeAccountIds?: readonly string[];
@@ -241,6 +245,7 @@ export function buildRoutingInputForAccounts(opts: {
       };
     }),
     minBalanceCu: opts.minBalanceCu,
+    estimatedCu: opts.estimatedCu,
     maxConcurrentPerAccount: opts.maxConcurrentPerAccount,
     preferredAccountId: opts.preferredAccountId,
     excludeAccountIds: opts.excludeAccountIds,
@@ -270,6 +275,7 @@ export function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
 export type ProvisionRouteSelector = (opts: {
   tier: GpuTier;
   minBalanceCu: number;
+  estimatedCu?: number;
   preferredAccountId?: string;
   excludeAccountIds?: readonly string[];
   stickyPreferred?: boolean;

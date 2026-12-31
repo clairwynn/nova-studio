@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Button, Card, ErrorState, Input, ProgressBar, Select, Skeleton } from '@stelaxis/ui';
+import { Button, Card, ErrorState, Input, ProgressBar, Select, Skeleton, useDraftGuard } from '@stelaxis/ui';
 import type { PluginClientHost, TaggerBackend } from '@stelaxis/plugin-sdk';
 import type { TagProgress } from './job.js';
 import { ProfileEditor, type SafeProfile } from './ProfileEditor.js';
@@ -23,6 +23,19 @@ function Tagging({host,api,datasetId,files}:{host:PluginClientHost;api:string;da
   const [overwrite,setOverwrite]=useState('skip'),[prefix,setPrefix]=useState('');
   const [job,setJob]=useState<TagProgress|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false);
   const [reload,setReload]=useState(0),[dirty,setDirty]=useState(false);
+  const [saving,setSaving]=useState(false);
+  const [usedPrefix,setUsedPrefix]=useState('');
+  const requestedBackend=useRef<string|undefined>(undefined);
+  const guard=useDraftGuard(true,[dirty],()=>{
+    const next=requestedBackend.current;
+    setDirty(false);setConfirmed(false);setError('');
+    if(next&&next!==backend)setBackend(next);
+    else setReload(n=>n+1);
+  },busy||saving);
+  const switchBackend=(next?:string)=>{
+    requestedBackend.current=next;
+    guard.requestClose();
+  };
   const version=useRef(0);
   const report=(e:unknown)=>setError(e instanceof Error?e.message:'无法读取后端配置');
   const refresh=useCallback(async()=>{
@@ -58,7 +71,7 @@ function Tagging({host,api,datasetId,files}:{host:PluginClientHost;api:string;da
   const ready=!!options.find(o=>o.id===backend)?.ready&&profile?.backendId===backend&&(!remote||confirmed)&&!dirty;
   const failed=job?.failures.map(f=>f.file).filter(Boolean)??[];
   const act=async(action:'start'|'cancel'|'retry')=>{
-    if(busy)return;
+    if(busy||saving)return;
     setBusy(true);setError('');
     try{
       const retry=action==='retry';
@@ -67,20 +80,26 @@ function Tagging({host,api,datasetId,files}:{host:PluginClientHost;api:string;da
         confirmedEndpoint:remote&&confirmed?profile?.baseUrl:undefined};
       await host.fetchJson(api+'/jobs'+(action==='cancel'?'/'+job?.jobId+'/cancel':''),
         {method:'POST',body:JSON.stringify(body)});
+      if(action!=='cancel')setUsedPrefix(prefix);
       setConfirmed(false);await refresh();
     }catch(e){report(e);}finally{setBusy(false);}
   };
-  return <div className="space-y-4 text-sm">
-    {error&&<ErrorState description={error} onRetry={()=>{setError('');setReload(n=>n+1);}}/>}
+  return <div className="space-y-4 text-sm" data-stelaxis-busy={busy||saving} data-stelaxis-unsaved={prefix!==usedPrefix}>
+    {guard.prompt}
+    {error&&<ErrorState description={error} onRetry={()=>switchBackend()}/>}
     {!options.length?<Skeleton/>:<div className="grid gap-4" style={{gridTemplateColumns:'repeat(auto-fit,minmax(min(285px,100%),1fr))'}}>
       <Card className="p-4">
-        <ProfileEditor host={host} api={api} backends={options} backend={backend} select={setBackend}
+        <ProfileEditor host={host} api={api} backends={options} backend={backend} select={switchBackend}
+          busy={saving} setBusy={setSaving}
           profile={profile} disabled={busy||running} changed={()=>{setDirty(true);setConfirmed(false);}}
           onChange={p=>{setProfile(p);setConfirmed(false);setDirty(false);void load().catch(report);}}/>
-        {dirty&&<p role="status" className="mt-2 text-xs">保存配置后再打标。</p>}
+        {dirty&&<div className="mt-2 flex items-center gap-2">
+          <p role="status" className="text-xs">保存配置后再打标。</p>
+          <Button size="sm" disabled={busy||saving} onClick={()=>switchBackend()}>放弃配置修改</Button>
+        </div>}
       </Card>
       <Card className="p-4">
-        <fieldset className="space-y-3" disabled={busy||running}>
+        <fieldset className="space-y-3" disabled={busy||running||saving}>
           <label className="block">模式<Select value={mode} onChange={e=>setMode(e.target.value)}>
             <option value="tags">标签</option>
             {backend!=='wd14'&&<><option value="natural">自然语言</option><option value="hybrid">标签与描述</option>
@@ -95,6 +114,7 @@ function Tagging({host,api,datasetId,files}:{host:PluginClientHost;api:string;da
           <label className="block">已有标注<Select value={overwrite} onChange={e=>setOverwrite(e.target.value)}>
             <option value="skip">跳过已有</option><option value="append">追加</option><option value="overwrite">覆盖</option></Select></label>
           <label className="block">触发词前缀<Input value={prefix} maxLength={250} onChange={e=>setPrefix(e.target.value)}/></label>
+          {prefix!==usedPrefix&&<Button size="sm" onClick={()=>setPrefix(usedPrefix)}>还原前缀</Button>}
           {remote&&profile?.baseUrl&&<label className="block break-all text-xs">
             <input type="checkbox" checked={confirmed} disabled={dirty} onChange={e=>setConfirmed(e.target.checked)}/>
             同意向 {profile.baseUrl} 发送本次选定的图像或视频帧。对方可能收费。</label>}
@@ -112,9 +132,9 @@ function Tagging({host,api,datasetId,files}:{host:PluginClientHost;api:string;da
       </div>}
       <p className="text-xs">同时运行一个打标任务。</p>
       <div className="flex gap-2">
-        {running?<Button onClick={()=>void act('cancel')} disabled={busy}>取消打标</Button>:
-          <Button variant="primary" disabled={!ready||busy||scope==='selected'&&!files.length} onClick={()=>void act('start')}>开始打标</Button>}
-        {!running&&!!failed.length&&<Button disabled={!ready||busy} onClick={()=>void act('retry')}>重试失败项</Button>}
+        {running?<Button onClick={()=>void act('cancel')} disabled={busy||saving}>取消打标</Button>:
+          <Button variant="primary" disabled={!ready||busy||saving||scope==='selected'&&!files.length} onClick={()=>void act('start')}>开始打标</Button>}
+        {!running&&!!failed.length&&<Button disabled={!ready||busy||saving} onClick={()=>void act('retry')}>重试失败项</Button>}
       </div>
     </Card>
   </div>;

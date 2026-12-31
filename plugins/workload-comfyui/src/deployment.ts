@@ -31,8 +31,18 @@ export function claim(ctx:PluginContext,session:ComputeSession,id:string,require
   if(!ctx.runs.acquireSessionLock&&!required)return;
   const key=computeSessionKey(session),owner=ctx.runs.getSessionLockOwner?.(key);
   if(owner?.ownerRunId===id)return;
-  if(owner||!ctx.runs.acquireSessionLock?.(key,id,'ComfyUI · '+session.name))
-    throw new Error('会话正在使用 · '+(owner?.label??'无法取得独占锁'));
+  const lock=owner?null:ctx.runs.acquireSessionLock?.(key,id,'ComfyUI · '+session.name);
+  if(!lock)throw new Error('会话正在使用 · '+(owner?.label??'无法取得独占锁'));
+  return lock;
+}
+
+type RestartLease={runId:string;lock?:ReturnType<typeof claim>};
+
+export async function finishRestartLease(ctx:PluginContext,current:RestartLease,successor:RestartLease|null) {
+  if(!current.lock||ctx.runs.getRun(current.runId)?.status==='running')return;
+  // A newer restart of the same record can already be borrowing this lease.
+  if(successor?.runId===current.runId&&!successor.lock)successor.lock=current.lock;
+  else await current.lock.dispose();
 }
 
 export async function prepareEnvironment(ctx:PluginContext,io:Channel,runId:string,ctrl:ComfyControl,
@@ -103,6 +113,8 @@ export async function acquireForDeploy(ctx:PluginContext,provider:ComputeProvide
   if (isDeployStale() || session.status !== 'running' || session.unmanaged || !hardwareAllowed ||
       (req.minVramMib&&(!session.vramMib||session.vramMib<req.minVramMib)) ||
       session.providerId !== provider.id || (account && session.accountId !== account) ||
+      (session.releaseHold && session.releaseHold !== 'reused') ||
+      (!req.reuseSession && (session.reused === true || session.releaseHold === 'reused')) ||
       (selected && (!sameComputeSession(selected, session) || session.watchdogArmed || session.autoStopAt)) ||
       (req.reuseSession && session.reused !== true)) {
     await rollbackStartup(ctx, { provider, session, runId, accountId: account ?? '',

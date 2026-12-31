@@ -1,10 +1,11 @@
 import { allowedFallbacks } from '../allocationPolicy.js';
 import { SESSION_NAME_RE } from '../validators.js';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Play } from 'lucide-react';
 import type { GpuTier, PluginClientHost } from '@stelaxis/plugin-sdk';
 import { Button, InfoTooltip, Input, Modal, SegmentedControl, Select, Switch } from '@stelaxis/ui';
 import { HARDWARE_CHOICES, type ColabDefaultsView } from './types.js';
+import { runtimeMinutes, sessionVramOptions } from './sessionLimits.js';
 
 interface NewSessionModalProps {
   open: boolean;
@@ -30,8 +31,8 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const [inlineError, setInlineError] = useState('');
   const [highMem, setHighMem] = useState(defaults.highMem);
   const [autoSwitchAccount, setAutoSwitchAccount] = useState(false);
-  const [minVramGb, setMinVramGb] = useState(Math.round(defaults.minVramMib / 1024));
-  const [maxRuntimeMin, setMaxRuntimeMin] = useState(defaults.maxRuntimeSec ? String(Math.round(defaults.maxRuntimeSec / 60)) : '');
+  const [minVramMib, setMinVramMib] = useState(defaults.minVramMib);
+  const [maxRuntimeMin, setMaxRuntimeMin] = useState(runtimeMinutes(defaults.maxRuntimeSec));
   const [maxSpendCu, setMaxSpendCu] = useState(defaults.maxSpendCu !== null ? String(defaults.maxSpendCu) : '');
   const [maxAttempts, setMaxAttempts] = useState(String(defaults.maxAttempts));
   const [retryDelaySec, setRetryDelaySec] = useState(String(defaults.retryDelaySec));
@@ -49,32 +50,17 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
     setHardware(defaults.accelerator);
     setHighMem(defaults.highMem);
     setAutoSwitchAccount(false);
-    setMinVramGb(Math.round(defaults.minVramMib / 1024));
-    setMaxRuntimeMin(defaults.maxRuntimeSec ? String(Math.round(defaults.maxRuntimeSec / 60)) : '');
+    setMinVramMib(defaults.minVramMib);
+    setMaxRuntimeMin(runtimeMinutes(defaults.maxRuntimeSec));
     setMaxSpendCu(defaults.maxSpendCu !== null ? String(defaults.maxSpendCu) : '');
     setMaxAttempts(String(defaults.maxAttempts));
     setRetryDelaySec(String(defaults.retryDelaySec));
   }, [open, defaults]);
 
-  const vramOptions = useMemo(() => {
-    const base = [0, 22, 40, 70];
-    if (!base.includes(minVramGb) && minVramGb > 0) {
-      base.push(minVramGb);
-      base.sort((a, b) => a - b);
-    }
-    return base.map((gb) => ({ value: String(gb), label: gb === 0 ? '不限' : `${gb}G` }));
-  }, [minVramGb]);
+  const vramOptions = sessionVramOptions(defaults.minVramMib, minVramMib);
 
   const hwMeta = HARDWARE_CHOICES.find((h) => h.value === hardware) ?? HARDWARE_CHOICES[0]!;
   const isGpuTier = hardware !== 'CPU' && hardware !== 'V5E1' && hardware !== 'V6E1';
-
-  const presetToMib = (gb: number): number => {
-    if (gb <= 0) return 0;
-    if (gb === 22) return 22_000;
-    if (gb === 40) return 39_000;
-    if (gb === 70) return 70_000;
-    return gb * 1024;
-  };
 
   const runtimeTrim = hardware === 'G4' ? '' : maxRuntimeMin.trim();
   const runtimeVal = runtimeTrim ? Number(runtimeTrim) : null;
@@ -94,9 +80,9 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
   const idleErr = idleVal !== null && (!Number.isFinite(idleVal) || idleVal < 5 || idleVal > 720) ? '需在 5–720 分钟之间' : null;
   const nameErr = sessionName.trim() && !SESSION_NAME_RE.test(sessionName.trim()) ? '名称需以字母或数字开头，仅可用字母、数字、点、下划线和连字符' : null;
   const eligibleFallbacks = HARDWARE_CHOICES.filter(({ value }) => allowedFallbacks(
-    { hardware, fallbackTiers: [value], highMem: hwMeta.supportsHighMem && highMem }, presetToMib(minVramGb),
+    { hardware, fallbackTiers: [value], highMem: hwMeta.supportsHighMem && highMem }, minVramMib,
   ).length > 0);
-  const selectedFallbacks = allowedFallbacks({ hardware, fallbackTiers, highMem: hwMeta.supportsHighMem && highMem }, presetToMib(minVramGb));
+  const selectedFallbacks = allowedFallbacks({ hardware, fallbackTiers, highMem: hwMeta.supportsHighMem && highMem }, minVramMib);
   const formInvalid = Boolean(runtimeErr || spendErr || attemptsErr || delayErr || nameErr || (hardware !== 'G4' && idleErr));
 
   const handleSubmit = async () => {
@@ -110,7 +96,7 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
           sessionName: sessionName.trim() || undefined,
           hardware,
           highMem: hwMeta.supportsHighMem ? highMem : false,
-          minVramMib: isGpuTier ? presetToMib(minVramGb) : 0,
+          minVramMib: isGpuTier ? minVramMib : 0,
           maxRuntimeSec: runtimeVal !== null ? Math.round(runtimeVal * 60) : null,
           maxSpendCu: hardware === 'G4' ? defaults.maxSpendCu : spendVal,
           idleTimeoutSec: hardware !== 'G4' && idleVal !== null ? Math.round(idleVal * 60) : null,
@@ -175,18 +161,22 @@ export const NewSessionModal: React.FC<NewSessionModalProps> = ({
                 <span>最小显存</span>
                 <InfoTooltip content="猎卡模式：如 A100 选 70G 专挑 80G 显卡" />
               </div>
-              <SegmentedControl value={String(minVramGb)} onChange={(v) => { setMinVramGb(Number(v)); setFallbackTiers([]); }} options={vramOptions} />
+              <SegmentedControl value={String(minVramMib)} onChange={(v) => { setMinVramMib(Number(v)); setFallbackTiers([]); }} options={vramOptions} />
             </div>
           ) : null}
 
           {eligibleFallbacks.length > 0 && attemptsVal > 1 && (
             <fieldset className="space-y-2 sm:col-span-2">
               <legend className="text-xs font-medium">容量不足时的备选档位</legend>
-              <p className="text-xs">按勾选顺序尝试，每次只降档。{selectedFallbacks.length > 0 && [hardware, ...selectedFallbacks].join(' → ')}</p>
+              <p className="text-xs">按勾选顺序尝试，每次只降档。要调整顺序，先取消较低档位。{selectedFallbacks.length > 0 && [hardware, ...selectedFallbacks].join(' → ')}</p>
               <div className="flex flex-wrap gap-3">
                 {eligibleFallbacks.map(({ value }) => (
                   <label key={value} className="flex items-center gap-1 text-xs">
                     <input type="checkbox" checked={selectedFallbacks.includes(value)}
+                      disabled={!selectedFallbacks.includes(value) && !allowedFallbacks({
+                        hardware: selectedFallbacks.at(-1) ?? hardware, fallbackTiers: [value],
+                        highMem: hwMeta.supportsHighMem && highMem,
+                      }, minVramMib).length}
                       onChange={(event) => setFallbackTiers(event.target.checked ? [...selectedFallbacks, value] : selectedFallbacks.filter((tier) => tier !== value))} />
                     {value}
                   </label>

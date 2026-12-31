@@ -146,11 +146,13 @@ export async function readSafeCaptionFileAsync(datasetDir: string, imgFullPath: 
   return readCaptionFileAtPathAsync(datasetDir, capPath);
 }
 
-export async function walkDatasetFilesAsync(dirPath: string, maxDepth = MAX_SCAN_DEPTH): Promise<WalkDatasetResult> {
+export async function walkDatasetFilesAsync(dirPath: string, maxDepth = MAX_SCAN_DEPTH,
+  onFile?: (relative: string, bytes: number) => void, strict=false): Promise<WalkDatasetResult> {
   let realRoot: string;
   try {
     realRoot = await fs.promises.realpath(dirPath);
-  } catch {
+  } catch (error) {
+    if(strict)throw error;
     return { images: [], videos: [], totalFiles: 0, totalBytes: 0, truncatedByDepth: false, maxDepthReached: 0, signature: '' };
   }
   const rootPrefix = withTrailingSep(normalizePathForCmp(realRoot));
@@ -170,7 +172,8 @@ export async function walkDatasetFilesAsync(dirPath: string, maxDepth = MAX_SCAN
     try {
       dirStat = await fs.promises.stat(cur, { bigint: true });
       entries = await fs.promises.readdir(cur, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      if(strict)throw error;
       return;
     }
     sigParts.push(`D:${relPrefix}:${dirStat.mtimeNs.toString()}`);
@@ -182,18 +185,19 @@ export async function walkDatasetFilesAsync(dirPath: string, maxDepth = MAX_SCAN
       if (ent.isDirectory()) {
         if (depth >= maxDepth) { truncatedByDepth = true; continue; }
         let realSub: string;
-        try { realSub = await fs.promises.realpath(full); } catch { continue; }
+        try { realSub = await fs.promises.realpath(full); } catch (error) { if(strict)throw error;continue; }
         const subCmp = normalizePathForCmp(realSub);
         if (!subCmp.startsWith(rootPrefix) || visitedDirs.has(subCmp)) continue;
         visitedDirs.add(subCmp);
         await walk(full, rel, depth + 1);
       } else if (ent.isFile()) {
         let st: fs.BigIntStats;
-        try { st = await fs.promises.lstat(full, { bigint: true }); } catch { continue; }
+        try { st = await fs.promises.lstat(full, { bigint: true }); } catch (error) { if(strict)throw error;continue; }
         if (st.isSymbolicLink() || !st.isFile()) continue;
         const sizeNum = Number(st.size);
         totalFiles++;
         totalBytes += sizeNum;
+        onFile?.(rel, sizeNum);
         const ext = path.extname(ent.name).toLowerCase();
         const video = ['.mp4', '.webm', '.mov'].includes(ext);
         if (video) videos.push({ filename: rel, fullPath: full, dirPath: cur, ext, size: sizeNum, mtimeMs: Number(st.mtimeMs) });

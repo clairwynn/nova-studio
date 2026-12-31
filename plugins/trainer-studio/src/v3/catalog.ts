@@ -1,11 +1,14 @@
 import { computeSessionKey, VALID_GPU_TIERS, type DatasetProvider, type DatasetRecord, type GpuTier, type PluginContext } from '@stelaxis/plugin-sdk';
 import { nativeId } from './prepare.js';
 import { text } from './compute.js';
+import { hourlyQuote, type RateSource } from './pricing.js';
+import { providerMinimum, publicTierLimits } from '../fallbackLimits.js';
+import { resolveGpuVramGb } from '../requestSchemas.js';
 
 async function album(provider: DatasetProvider, row: DatasetRecord) {
   const summary = {
     id:row.id, name:row.name, provider:provider.id, images:0, videos:0, paired:false, broken:false, review:false,
-    missing:0, corrupted:0, unpaired:0, small:0, transparent:0,
+    missing:0, corrupted:0, unpaired:0, pairs:0, clips:0, small:0, transparent:0,
   };
   if ('broken' in row && row.broken) return { ...summary, broken:true };
   if (!provider.listMedia) return { ...summary, images:row.fileCount, review:true };
@@ -15,6 +18,8 @@ async function album(provider: DatasetProvider, row: DatasetRecord) {
     let cover:string|undefined;
     for (const item of media) {
       if (item.kind === 'pair'||item.unpaired)summary.paired=true;
+      if (item.kind === 'pair') summary.pairs++;
+      if (item.kind === 'video' && (item.range || 'rangeError' in item && item.rangeError)) summary.clips++;
       if (item.unpaired) summary.unpaired++;
       if (item.corrupted) summary.corrupted++;
       if (item.lowRes) summary.small++;
@@ -53,9 +58,12 @@ export async function workbenchCatalog(ctx:PluginContext, signal:AbortSignal) {
   }
   const trainer = registry.getTrainingEngine(nativeId);
   const store = registry.getStorageProvider();
+  const tiers = VALID_GPU_TIERS.filter(t=>t!=='V5E1' && t!=='V6E1');
   const providers = registry.listComputeProviders().map(p => ({
     id:p.id, name:p.displayName, mount:!!p.mountStorage,
-    tiers: VALID_GPU_TIERS.filter(t=>t!=='V5E1' && t!=='V6E1'),
+    tiers, fallbackVramMib: publicTierLimits(tiers, p.fallbackVramMib),
+    largerTierVramMib: publicTierLimits(tiers, p.largerTierVramMib),
+    defaultMinVramMib: providerMinimum(p.defaultMinVramMib),
   }));
   return { albums, providers, albumError, packs:await trainer?.listModelPacks?.()??[], engine:!!trainer,
     storage:!!store, drive:store?.getCacheMode?.()==='remote_drive',
@@ -72,17 +80,30 @@ export async function hardwareStatus(ctx:PluginContext, input:Record<string,unkn
   const balance = !stale && typeof account?.balanceCu==='number' && Number.isFinite(account.balanceCu) ? account.balanceCu : null;
   const usable = snapshot.connected && snapshot.canMutate && snapshot.sessionsFresh===true && !!account;
   const rates:Partial<Record<GpuTier,number>> = {};
+  const rateSources:Partial<Record<GpuTier,RateSource>> = {};
+  const largerRates:Partial<Record<GpuTier,ReturnType<typeof hourlyQuote>>> = {};
+  for (const tier of VALID_GPU_TIERS) {
+    if (tier === 'V5E1' || tier === 'V6E1') continue;
+    const quote = hourlyQuote(provider, snapshot, tier);
+    const larger = provider.largerTierVramMib?.[tier];
+    const ordinary = resolveGpuVramGb(tier) * 1024;
+    if (larger && Number.isSafeInteger(larger) && larger > ordinary) {
+      largerRates[tier] = hourlyQuote(provider, snapshot, tier, undefined, { minimum: ordinary + 1, reference: larger });
+    }
+    if (quote.rate !== null) { rates[tier] = quote.rate; rateSources[tier] = quote.rateSource; }
+  }
   const sessions = snapshot.sessions.filter(s=>account && s.accountId===account.id &&
     s.providerId===provider.id && s.status==='running').map(s=>{
     const lock = ctx.runs.getSessionLockOwner?.(computeSessionKey(s)) ?? s.lockOwner;
-    const rate = s.estimatedRateCuPerHour;
     const tier = VALID_GPU_TIERS.find(t=>t===s.hardware);
-    if (tier && typeof rate==='number' && Number.isFinite(rate) && rate>=0) rates[tier] = rate;
+    const quote = tier && hourlyQuote(provider, snapshot, tier, s);
     const blockedReason = lock ? '被任务 ' + lock.label + ' 占用' : s.unmanaged ? '会话未纳管'
+      : !tier || tier==='V5E1' || tier==='V6E1' ? '训练器不支持此硬件档位'
       : !s.endpoint ? '会话缺少端点' : !s.startedAt ? '会话身份未确认' : !usable ? '会话状态尚未刷新' : '';
     return { id:s.id, hardware:s.hardware, name:s.name, gpuName:s.gpuName, vram:s.vramMib,
-      lock:lock?.label, blocked:!!blockedReason, blockedReason:blockedReason || undefined };
+      rate:quote?.rate, rateSource:quote?.rateSource, lock:lock?.label, blocked:!!blockedReason, blockedReason:blockedReason || undefined };
   });
-  return { usable, accountId:account?.id, accountName:account?.label, accountEmail:account?.email, balance, stale, rates, sessions,
+  return { usable, accountId:account?.id, accountName:account?.label, accountEmail:account?.email, balance, stale, rates, rateSources, sessions,
+    defaultMinVramMib: providerMinimum(provider.defaultMinVramMib), largerRates,
     message:usable?undefined:!snapshot.connected?'尚未连接算力':'账号或会话状态待刷新' };
 }

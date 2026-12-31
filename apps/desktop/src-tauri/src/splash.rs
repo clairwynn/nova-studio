@@ -63,6 +63,30 @@ mod native {
 
     fn color(r: u32, g: u32, b: u32) -> u32 { r | (g << 8) | (b << 16) }
 
+    fn contrast_enabled(read_ok: bool, flags: u32) -> bool {
+        read_ok && flags & HCF_HIGHCONTRASTON != 0
+    }
+
+    fn palette(contrast: bool, dark: bool, system: (u32, u32)) -> (u32, u32, u32, u32) {
+        if contrast {
+            (system.0, system.1, system.1, system.1)
+        } else if dark {
+            (color(22, 26, 38), color(245, 247, 252), color(182, 193, 215), color(141, 163, 248))
+        } else {
+            (color(247, 249, 255), color(23, 31, 53), color(73, 86, 117), color(68, 91, 189))
+        }
+    }
+
+    #[test]
+    fn high_contrast_uses_the_system_pair_in_both_themes() {
+        let system = (0x080808, 0x00ffff);
+        for dark in [true, false] {
+            assert_eq!(palette(true, dark, system), (system.0, system.1, system.1, system.1));
+        }
+        assert_eq!(palette(false, false, system).0, color(247, 249, 255));
+        assert_eq!(palette(false, true, system).0, color(22, 26, 38));
+    }
+
     unsafe fn paint(hwnd: HWND) {
         let mut ps: PAINTSTRUCT = mem::zeroed();
         let hdc = BeginPaint(hwnd, &mut ps);
@@ -71,21 +95,23 @@ mod native {
         let high_contrast = {
             let mut contrast: HIGHCONTRASTW = mem::zeroed();
             contrast.cbSize = mem::size_of::<HIGHCONTRASTW>() as u32;
-            SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize,
-                (&mut contrast as *mut HIGHCONTRASTW).cast(), 0) != 0
-                && contrast.dwFlags & HCF_HIGHCONTRASTON != 0
+            let ok = SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize,
+                (&mut contrast as *mut HIGHCONTRASTW).cast(), 0) != 0;
+            contrast_enabled(ok, contrast.dwFlags)
         };
         let dark = crate::tray::system_dark().unwrap_or(false);
-        let (background, title, detail, accent) = if high_contrast {
-            let text = GetSysColor(COLOR_WINDOWTEXT);
-            (GetSysColor(COLOR_WINDOW), text, text, text)
-        } else if dark {
-            (color(22, 26, 38), color(245, 247, 252), color(182, 193, 215), color(141, 163, 248))
-        } else {
-            (color(247, 249, 255), color(23, 31, 53), color(73, 86, 117), color(68, 91, 189))
-        };
+        let colors = palette(high_contrast, dark,
+            (GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_WINDOWTEXT)));
+        let mut status = [0u16; 128];
+        let length = GetWindowTextW(hwnd, status.as_mut_ptr(), status.len() as i32);
+        draw(hdc, &rect, colors, &status[..length as usize]);
+        EndPaint(hwnd, &ps);
+    }
+
+    unsafe fn draw(hdc: HDC, rect: &RECT, colors: (u32, u32, u32, u32), status: &[u16]) {
+        let (background, title, detail, accent) = colors;
         let brush = CreateSolidBrush(background);
-        FillRect(hdc, &rect, brush);
+        FillRect(hdc, rect, brush);
         DeleteObject(brush);
         let marker = RECT { left: WIDTH / 2 - 14, right: WIDTH / 2 + 14, top: 63, bottom: 66 };
         let brush = CreateSolidBrush(accent);
@@ -93,12 +119,10 @@ mod native {
         DeleteObject(brush);
         SetBkMode(hdc, TRANSPARENT as i32);
         let face = wide("Segoe UI");
-        let heading = wide("Stelaxis");
-        let mut status = [0u16; 128];
-        let length = GetWindowTextW(hwnd, status.as_mut_ptr(), status.len() as i32);
+        let heading = wide("Stelaxis 3.1");
         for (text, len, y, height, weight, fg) in [
-            (&heading[..], 8, 83, 44, FW_SEMIBOLD, title),
-            (&status[..], length, 150, 22, FW_NORMAL, detail),
+            (&heading[..], (heading.len() - 1) as i32, 83, 44, FW_SEMIBOLD, title),
+            (status, status.len() as i32, 150, 22, FW_NORMAL, detail),
         ] {
             let font = CreateFontW(-height, 0, 0, 0, weight as i32, 0, 0, 0,
                 DEFAULT_CHARSET.into(), 0, 0, CLEARTYPE_QUALITY.into(), 0, face.as_ptr());
@@ -109,7 +133,49 @@ mod native {
             SelectObject(hdc, prior);
             DeleteObject(font);
         }
-        EndPaint(hwnd, &ps);
+    }
+
+    #[test]
+    fn paints_title_status_and_marker_on_a_private_bitmap() {
+        // Exercise GDI without opening a window or changing the system theme.
+        assert!(!contrast_enabled(false, HCF_HIGHCONTRASTON));
+        assert!(!contrast_enabled(true, 0));
+        assert!(contrast_enabled(true, HCF_HIGHCONTRASTON));
+        unsafe {
+            let dc = CreateCompatibleDC(ptr::null_mut());
+            assert!(!dc.is_null());
+            let mut info: BITMAPINFO = mem::zeroed();
+            info.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = WIDTH;
+            info.bmiHeader.biHeight = -HEIGHT;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            let mut pixels = ptr::null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut pixels, ptr::null_mut(), 0);
+            assert!(!bitmap.is_null() && !pixels.is_null());
+            let previous = SelectObject(dc, bitmap);
+            let rect = RECT { left: 0, right: WIDTH, top: 0, bottom: HEIGHT };
+            let message = wide("正在启动本机后端");
+            for dark in [false, true] {
+                for flags in [0, HCF_HIGHCONTRASTON] {
+                    let colors = palette(contrast_enabled(true, flags), dark, (0x080808, 0x00ffff));
+                    draw(dc, &rect, colors, &message[..message.len() - 1]);
+                    assert_eq!(GetPixel(dc, 4, 4), colors.0);
+                    assert_eq!(GetPixel(dc, WIDTH / 2, 64), colors.3);
+                    for (top, bottom) in [(83, 135), (150, 180)] {
+                        let ink = (top..bottom).any(|y| (16..WIDTH - 16).any(|x| {
+                            let pixel = GetPixel(dc, x, y);
+                            pixel != CLR_INVALID && pixel != colors.0
+                        }));
+                        assert!(ink);
+                    }
+                }
+            }
+            SelectObject(dc, previous);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+        }
     }
 
     unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

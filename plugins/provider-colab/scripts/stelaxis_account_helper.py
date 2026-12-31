@@ -2,7 +2,7 @@
 """Stelaxis native Colab account & API helper (runs in google-colab-cli's Python env).
 
 Manages the active `google-colab-cli / oauth_token` keyring slot and Stelaxis's
-completely independent multi-account vault (`stelaxis / account:<id>` + `pending-add`).
+independent candidate account vault. Login is staged until local confirmation.
 Google OAuth tokens NEVER leave this process.
 Contract: exactly one line `__STELAXIS_RESULT__ <json>` per request on stdout.
 """
@@ -20,7 +20,7 @@ try:
     )
     from stelaxis_account_ops import (
         op_adopt, op_begin_add, op_clear_legacy, op_cli_sessions, op_finish_add, op_commit_add, op_list,
-        op_remove, op_rollback_add, op_status, op_use,
+        op_remove, op_rollback_add, op_status, op_use, stage_login,
     )
     from stelaxis_account_vault import (
         CLI_HISTORY_DIR, COLAB_SERVICE, COLAB_USER, Fail, MARKER, MIN_REDACT_LEN, SESSION_RE,
@@ -158,7 +158,7 @@ def run_oauth_login():
                 raise Fail("network_error", "交换 OAuth 授权码时无法连接 Google，请检查代理 (%s)" % type(exc).__name__)
             raise Fail("login_verification_failed", "Google 授权码无效或已过期 (%s)" % type(exc).__name__)
         flow.oauth2session.scope = token.get("scope")
-        kr_set_verified(COLAB_SERVICE, COLAB_USER, flow.credentials.to_json())
+        stage_login(flow.credentials.to_json())
         emit({"ok": True})
         return 0
     except Fail as exc:
@@ -196,7 +196,7 @@ def _dispatch(op, args, payload=None):
     try:
         if handler is None:
             raise Fail("invalid_input", "unknown operation", field="op")
-        result = handler(list(args))
+        result = handler(list(args), payload) if op == "unassign" else handler(list(args))
         result["ok"] = True
         emit(result)
     except Fail as exc:

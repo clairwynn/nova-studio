@@ -153,10 +153,10 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
 
       {slotStatus?.unadoptedEmail ? (
         <div style={{ background: 'var(--stelaxis-accent-soft)', border: '1px solid var(--stelaxis-border)' }} className="rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <span className="truncate">发现 CLI 账号 <strong>{slotStatus.unadoptedEmail}</strong>{slotStatus.emailErrorDetail ? `（${slotStatus.emailErrorDetail}）` : ''}</span>
+          <span className="truncate">命令行与其他版本共用当前登录。认领前不会自动保存账号 <strong>{slotStatus.unadoptedEmail}</strong>{slotStatus.emailErrorDetail ? `（${slotStatus.emailErrorDetail}）` : ''}</span>
           <div className="flex items-center gap-2">
             {slotStatus.emailError !== 'auth_expired' ? <Button variant="primary" size="sm" disabled={locked} onClick={() => void postAction('/accounts/adopt', {}, '已认领账号', '认领失败')}><CheckCircle2 className="w-3.5 h-3.5" />认领账号</Button> : null}
-            <Button variant="secondary" size="sm" disabled={locked} onClick={() => void startOAuth(true)}>重新登录</Button>
+            <Button variant="secondary" size="sm" disabled={locked} onClick={() => void startOAuth(true)}>登录并切换命令行账号</Button>
           </div>
         </div>
       ) : null}

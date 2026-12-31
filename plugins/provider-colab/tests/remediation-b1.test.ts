@@ -21,6 +21,7 @@ it('requires the protected account-bound entry point even for an unbound request
   expect(script).toContain('account-1');
   expect(script).toContain('start_new_session=True');
   expect(script).toContain('os.killpg(child.pid, signal.SIGTERM)');
+  expect(script).toMatch(/signal\.SIGTERM\)[\s\S]*?time\.sleep\(10\)[\s\S]*?signal\.SIGKILL\)/);
 });
 
 it('does not journal exit 77 and journals exit 78 without any destructive reconciliation', async () => {

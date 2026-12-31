@@ -145,6 +145,33 @@ async function runDirectCheck(ctx: StelaxisServerContext, opts: TrackedFetchOpti
 }
 
 describe('quit guard sessions-first timing against real createStelaxisServer', () => {
+  it('catches a new job after early health while the desktop refreshes providers in parallel', async () => {
+    await withIsolatedServer(async (ctx, urls) => {
+      let finishHealth!: () => void;
+      const early = new Promise<void>((resolve) => { finishHealth = resolve; });
+      const requests: string[] = [];
+      const confirmQuit = vi.fn(async () => {});
+      const fetchJson = async <T>(url: string): Promise<T> => {
+        requests.push(url);
+        const value = await injectJson<T>(ctx, url);
+        if (url === HEALTH_URL) { expect(value).toMatchObject({ runsActive: 0 }); finishHealth(); }
+        return value;
+      };
+      await withProvider(ctx, async () => {
+        await early;
+        seedRun(ctx, 'late-during-parallel-refresh', 'preflight');
+        return [];
+      }, async (release) => {
+        const pending = runQuitGuardCheck({ withRunSnapshot: true, fetchJson, confirmQuit });
+        expect(requests).toEqual([SESSIONS_URL + '&includeRuns=1', HEALTH_URL]);
+        expect(await pending).toEqual({ action: 'prompt', state: stateOf(1) });
+        expect(confirmQuit).not.toHaveBeenCalled();
+        expect(release).not.toHaveBeenCalled();
+        expect(urls).not.toContain(STOP_URL);
+      });
+    });
+  });
+
   it('blocks silent quit when a preflight run starts during a slow sessions response', async () => {
     await withIsolatedServer(async (ctx, serverUrls) => {
       expect((await injectJson<CoreHealthResponse>(ctx, HEALTH_URL)).runsActive).toBe(0);

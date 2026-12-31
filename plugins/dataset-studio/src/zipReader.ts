@@ -1,3 +1,6 @@
+import {archiveSize,archiveStream,readArchive,type ArchiveSource} from './archiveSource.js';
+import type {Readable} from 'node:stream';
+
 const EOCD_SIG = 0x06054b50;
 const ZIP64_LOCATOR_SIG = 0x07064b50;
 const ZIP64_EOCD_SIG = 0x06064b50;
@@ -17,7 +20,7 @@ export interface ZipCentralEntry {
   rawEntryName: Buffer;
   isDirectory: boolean;
   header: ZipEntryHeader;
-  getCompressedData(): Buffer;
+  compressedStream(): Promise<Readable>;
 }
 
 function toSafeNumber(value: bigint, label: string): number {
@@ -68,65 +71,82 @@ function yieldTick(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-export async function readZipEntries(
-  buffer: Buffer,
+export async function* readZipEntries(
+  source: ArchiveSource,
   maxFiles: number,
   signal?: AbortSignal,
-): Promise<ZipCentralEntry[]> {
+): AsyncGenerator<ZipCentralEntry> {
   signal?.throwIfAborted();
-  if (buffer.length < 22) throw new Error('无效的 ZIP 压缩包');
-  const eocdOffset = findEocdOffset(buffer);
-  let totalEntries = buffer.readUInt16LE(eocdOffset + 10);
-  let cdSize = buffer.readUInt32LE(eocdOffset + 12);
-  let cdOffset = buffer.readUInt32LE(eocdOffset + 16);
+  const length = archiveSize(source);
+  if (length < 22) throw new Error('无效的 ZIP 压缩包');
+  const start = Math.max(0,length - 22 - 0xffff - 20);
+  const tail = await readArchive(source,start,length-start,signal);
+  const eocdOffset = findEocdOffset(tail);
+  let directoryBoundary = start + eocdOffset;
+  let totalEntries = tail.readUInt16LE(eocdOffset + 10);
+  let cdSize = tail.readUInt32LE(eocdOffset + 12);
+  let cdOffset = tail.readUInt32LE(eocdOffset + 16);
 
   if (
     (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) &&
     eocdOffset >= 20 &&
-    buffer.readUInt32LE(eocdOffset - 20) === ZIP64_LOCATOR_SIG
+    tail.readUInt32LE(eocdOffset - 20) === ZIP64_LOCATOR_SIG
   ) {
-    const zip64EocdOffset = toSafeNumber(buffer.readBigUInt64LE(eocdOffset - 12), 'ZIP64 偏移');
-    if (zip64EocdOffset + 56 > buffer.length || buffer.readUInt32LE(zip64EocdOffset) !== ZIP64_EOCD_SIG) {
+    const zip64EocdOffset = toSafeNumber(tail.readBigUInt64LE(eocdOffset - 12), 'ZIP64 偏移');
+    const extended = await readArchive(source,zip64EocdOffset,56,signal);
+    if (zip64EocdOffset + 56 > directoryBoundary - 20 || extended.readUInt32LE(0) !== ZIP64_EOCD_SIG) {
       throw new Error('无效的 ZIP64 目录记录');
     }
-    totalEntries = toSafeNumber(buffer.readBigUInt64LE(zip64EocdOffset + 32), '条目数');
-    cdSize = toSafeNumber(buffer.readBigUInt64LE(zip64EocdOffset + 40), '目录大小');
-    cdOffset = toSafeNumber(buffer.readBigUInt64LE(zip64EocdOffset + 48), '目录偏移');
+    directoryBoundary = zip64EocdOffset;
+    totalEntries = toSafeNumber(extended.readBigUInt64LE(32), '条目数');
+    cdSize = toSafeNumber(extended.readBigUInt64LE(40), '目录大小');
+    cdOffset = toSafeNumber(extended.readBigUInt64LE(48), '目录偏移');
   }
 
   if (totalEntries > maxFiles) throw new Error('压缩包条目数超出上限');
-  if (cdOffset > buffer.length || cdOffset + cdSize > buffer.length) {
+  if (cdOffset > directoryBoundary || cdSize > directoryBoundary - cdOffset) {
     throw new Error('ZIP 中央目录范围无效');
   }
 
-  const entries: ZipCentralEntry[] = [];
   let cursor = cdOffset;
   const cdEnd = cdOffset + cdSize;
+  // One read-ahead window for small directory records. Large comments are skipped.
+  let windowStart = -1, windowBytes:Buffer = Buffer.alloc(0);
+  async function directoryAt(offset:number,bytes:number) {
+    if (offset < cdOffset || offset > cdEnd-bytes) throw new Error('ZIP 中央目录条目损坏');
+    if (windowStart < 0 || offset < windowStart || offset+bytes > windowStart+windowBytes.length) {
+      windowStart = offset;
+      windowBytes = await readArchive(source,offset,Math.min(cdEnd-offset,Math.max(65536,bytes)),signal);
+    }
+    return windowBytes.subarray(offset-windowStart,offset-windowStart+bytes);
+  }
   for (let index = 0; index < totalEntries; index++) {
     if (index > 0 && (index & 0xff) === 0) {
       signal?.throwIfAborted();
       await yieldTick();
     }
-    if (cursor + 46 > cdEnd || buffer.readUInt32LE(cursor) !== CD_SIG) {
+    const fixed = await directoryAt(cursor,46);
+    if (fixed.readUInt32LE(0) !== CD_SIG) {
       throw new Error('ZIP 中央目录条目损坏');
     }
-    const flags = buffer.readUInt16LE(cursor + 8);
-    const method = buffer.readUInt16LE(cursor + 10);
-    const crc = buffer.readUInt32LE(cursor + 16);
-    const rawCompressedSize = buffer.readUInt32LE(cursor + 20);
-    const rawSize = buffer.readUInt32LE(cursor + 24);
-    const nameLen = buffer.readUInt16LE(cursor + 28);
-    const extraLen = buffer.readUInt16LE(cursor + 30);
-    const commentLen = buffer.readUInt16LE(cursor + 32);
-    const attr = buffer.readUInt32LE(cursor + 38);
-    const rawLocalOffset = buffer.readUInt32LE(cursor + 42);
+    const flags = fixed.readUInt16LE(8);
+    const method = fixed.readUInt16LE(10);
+    const crc = fixed.readUInt32LE(16);
+    const rawCompressedSize = fixed.readUInt32LE(20);
+    const rawSize = fixed.readUInt32LE(24);
+    const nameLen = fixed.readUInt16LE(28);
+    const extraLen = fixed.readUInt16LE(30);
+    const commentLen = fixed.readUInt16LE(32);
+    const attr = fixed.readUInt32LE(38);
+    const rawLocalOffset = fixed.readUInt32LE(42);
     const nameStart = cursor + 46;
     const extraStart = nameStart + nameLen;
     const nextCursor = extraStart + extraLen + commentLen;
     if (nextCursor > cdEnd) throw new Error('ZIP 条目元数据越界');
 
-    const rawEntryName = buffer.subarray(nameStart, extraStart);
-    const extra = buffer.subarray(extraStart, extraStart + extraLen);
+    const metadata = await directoryAt(nameStart,nameLen+extraLen);
+    const rawEntryName = metadata.subarray(0,nameLen);
+    const extra = metadata.subarray(nameLen);
     const { size, compressedSize, localOffset } =
       rawSize === 0xffffffff || rawCompressedSize === 0xffffffff || rawLocalOffset === 0xffffffff
         ? parseZip64Extra(extra, rawSize, rawCompressedSize, rawLocalOffset)
@@ -137,22 +157,22 @@ export async function readZipEntries(
     const isDirectory = lastByte === 0x2f || lastByte === 0x5c || unixMode === 0o040000;
     const header: ZipEntryHeader = { attr, flags, method, crc, compressedSize, size };
 
-    entries.push({
+    yield {
       rawEntryName,
       isDirectory,
       header,
-      getCompressedData() {
-        if (localOffset + 30 > buffer.length || buffer.readUInt32LE(localOffset) !== LFH_SIG) {
+      async compressedStream() {
+        const local = await readArchive(source,localOffset,30,signal);
+        if (local.readUInt32LE(0) !== LFH_SIG || local.readUInt16LE(8)!==method || (local.readUInt16LE(6)&1)!==0) {
           throw new Error('ZIP 本地文件头无效');
         }
-        const lfNameLen = buffer.readUInt16LE(localOffset + 26);
-        const lfExtraLen = buffer.readUInt16LE(localOffset + 28);
+        const lfNameLen = local.readUInt16LE(26);
+        const lfExtraLen = local.readUInt16LE(28);
         const dataStart = localOffset + 30 + lfNameLen + lfExtraLen;
-        if (dataStart > buffer.length) throw new Error('ZIP 压缩数据偏移越界');
-        return buffer.subarray(dataStart, Math.min(buffer.length, dataStart + compressedSize));
+        if (dataStart > cdOffset || compressedSize > cdOffset-dataStart) throw new Error('ZIP 压缩数据偏移越界');
+        return archiveStream(source,dataStart,compressedSize,signal);
       },
-    });
+    };
     cursor = nextCursor;
   }
-  return entries;
 }

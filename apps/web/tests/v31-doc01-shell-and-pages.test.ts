@@ -101,7 +101,7 @@ describe('Doc 01 §2: ShellFeedback copy hygiene, AppShell layout & SidebarVisit
     });
     const h = createTreeHarness();
     const { AppShell } = h.evalMod(path.join(WEB_SRC, 'components/AppShell.tsx'), {
-      '../../package.json': { version: '3.0.0' },
+      '../../package.json': { version: '3.1.0' },
       'react-router-dom': { Link: 'Link', useLocation: () => ({ pathname: '/' }), useNavigate: () => () => {} },
       '@tanstack/react-query': { useQuery: () => ({ data: { scopes: [] } }) },
       '@stelaxis/ui': { StatusDot: 'StatusDot', cn: (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(' '), hasActiveOverlay: () => false, hasLockedOverlay: () => false },
@@ -111,7 +111,7 @@ describe('Doc 01 §2: ShellFeedback copy hygiene, AppShell layout & SidebarVisit
       '../lib/hostDiscovery.js': hostDiscovery,
       '../lib/pluginHost.js': { PluginTopbarSlot: 'PluginTopbarSlot' },
       '../lib/useSidebarIcons.js': { useSidebarIcons: () => () => 'Icon' },
-      '../lib/spotlightSearch.js': { shortcutDestination: () => undefined, spotlightDestinations: () => [] },
+      '../lib/shellNavigation.js': { ...hostDiscovery, shortcutDestination: () => undefined, spotlightDestinations: () => [] },
       '../lib/theme.js': { useTheme: () => ({ resolved: 'light', setMode: () => {} }) },
       './QuitGuardEntry.js': { QuitGuardEntry: () => null },
       './ShellFeedback.js': { ShellFeedback: () => null },

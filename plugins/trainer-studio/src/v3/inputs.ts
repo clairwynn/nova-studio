@@ -1,7 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { PluginContext, TrainingPlanV3, VerifiedModelInventory } from '@stelaxis/plugin-sdk';
-import { mediaModality, modalityProblem } from '../datasetModes.js';
+import type { ModelPackMeta, PluginContext, TrainingPlanV3, VerifiedModelInventory } from '@stelaxis/plugin-sdk';
+import { mediaModality, mediaPackIssue, modalityProblem } from '../datasetModes.js';
+import { inspectMediaAlbum, type MediaAlbum } from './mediaAlbum.js';
 import { resolveTrainingDataset } from '../trainingDataset.js';
 import { record, text } from './compute.js';
 import { canonicalModelRole, normalizeModelRoles } from './modelRoles.js';
@@ -11,6 +12,7 @@ const video = /\.(?:mp4|mkv|avi|mov|webm|gif|m4v)$/i;
 export interface TrainingSource {
   id: string; name: string; path: string; captionExt: string; count: number; bytes: number;
   missing: number; repeats: number; isReg: boolean;
+  media?: MediaAlbum;
 }
 
 /** Match the Python index and the provider's dataset-only archive. */
@@ -68,7 +70,14 @@ async function inspectFolder(dir: string, ext: string, signal: AbortSignal) {
   return { path: root, count, missing, bytes };
 }
 
-export async function datasetsFor(ctx: PluginContext, plan: TrainingPlanV3, provider: string, signal: AbortSignal) {
+export async function datasetsFor(ctx: PluginContext, plan: TrainingPlanV3, provider: string, signal: AbortSignal, pack?:ModelPackMeta) {
+  const issue=mediaPackIssue(pack);
+  if(issue)throw new Error(issue);
+  const kind=pack?.modality==='video'||pack?.modality==='edit'?pack.modality:undefined;
+  if(kind&&(plan.mode!=='engine'||pack?.id!==plan.modelPackId||!provider||
+      plan.datasets.some(item=>!item.id||item.localPath||item.captionExt!=='txt'))) {
+    throw new Error('视频和配对素材需选择同一插件中的已登记相册，并使用 txt 标注');
+  }
   const sources: TrainingSource[] = [];
   for (const item of plan.datasets) {
     if (item.id && item.localPath) throw new Error('数据来源冲突，请使用相册或本机目录其中之一');
@@ -82,10 +91,11 @@ export async function datasetsFor(ctx: PluginContext, plan: TrainingPlanV3, prov
     if (item.id && dataset.id !== item.id) throw new Error('数据集标识已变化，请重新选择');
     if(health?.truncatedByDepth)throw new Error('相册目录过深，扫描未完成');
     if(health?.unpairedCount)throw new Error('相册含 '+health.unpairedCount+' 个未配对素材');
-    const healthMismatch=modalityProblem(health?.modality);
+    const healthMismatch=kind?(health?.modality&&health.modality!==(kind==='video'?'video':'pair')?'相册类型与模型包不匹配':''):
+      modalityProblem(health?.modality);
     if(healthMismatch)throw new Error(healthMismatch);
     if (health?.corruptedCount || health?.captionReadErrorCount) throw new Error('相册含损坏图片或无法读取的标注');
-    if (connection?.listMedia) {
+    if (!kind&&connection?.listMedia) {
       const media = await connection.listMedia(dataset.id);
       const unpaired=media.filter(item=>item.unpaired).length;
       if(unpaired)throw new Error('相册含 '+unpaired+' 个未配对素材');
@@ -96,7 +106,10 @@ export async function datasetsFor(ctx: PluginContext, plan: TrainingPlanV3, prov
     if(health?.readyForTraining===false&&!health.missingCaptionCount&&!health.emptyCaptionCount&&!health.smallImageCount){
       throw new Error('数据集插件报告素材尚不可训练');
     }
-    const folder = await inspectFolder(dataset.localPath, item.captionExt, signal);
+    if(kind&&(!connection||connection.id!==provider))throw new Error('相册插件已变更');
+    const folder = kind?await inspectMediaAlbum(connection!,dataset.id,dataset.localPath,kind,signal):
+      await inspectFolder(dataset.localPath,item.captionExt,signal);
+    if(kind&&health&&health.totalImages!==folder.count)throw new Error('相册清单和体检计数不一致，请刷新');
     if (sources.some(s => s.path === folder.path)) throw new Error('同一素材目录不能重复选择，请使用重复次数字段');
     sources.push({ id: dataset.id, name: dataset.name, captionExt: item.captionExt, repeats: item.repeats,
       isReg: item.isReg, ...folder });

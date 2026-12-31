@@ -61,6 +61,7 @@ export const ModelPackManifestSchema = configTree.pipe(z.object({
   adapterFamily: z.enum(BUILTIN_IDS).optional(),
   version: z.string().max(100).regex(version),
   modality: z.enum(['image','video','edit']),
+  datasetAdapter: z.literal('media-v1').optional(),
   alignment: z.number().int().min(1).max(1024).optional(),
   variants: z.array(z.object({id:PackIdSchema,label:z.string().max(100).optional(),
     description:z.string().max(600).optional()}).strict()).max(64)
@@ -81,6 +82,10 @@ export function parsePackManifest(raw: unknown): ModelPackMeta {
     const value = raw instanceof Uint8Array ? checkedText(raw) : raw;
     const parsed = typeof value === 'string' ? parseRawConfig(value, 'json') : value;
     const result = ModelPackManifestSchema.parse(parsed);
+    if (result.datasetAdapter && (result.execution !== 'adapter' || result.modality === 'image' ||
+        result.adapterFamily || BUILTIN_IDS.some(id => id === result.id || id === result.family))) {
+      throw new Error('media-v1 requires an independent adapter');
+    }
     validatePackOptions(result.optionsSchema,result.defaults);
     if (Buffer.byteLength(JSON.stringify(result)) > MAX_MANIFEST_BYTES) throw new Error('size');
     return result;

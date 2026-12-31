@@ -44,21 +44,25 @@ export function thumbnails(cacheRoot:string,ffmpeg:()=>string|undefined){
     void trim().catch(()=>{});
     return bytes;
   }
-  return async function thumb(root:string,key:string,size:number,ifNoneMatch?:string):Promise<PluginHttpResponse>{
+  return async function thumb(root:string,key:string,size:number,ifNoneMatch?:string,approved?:string):Promise<PluginHttpResponse>{
     const file=mediaFile(root,key),version=token(file);
+    if(approved!==undefined&&approved!==version)throw new Error('素材已变化，请刷新相册');
     const hash=checksum(Buffer.from(JSON.stringify([root,key,version,size])));
     const etag='"'+hash+'"';
     const headers={'Cache-Control':'private, max-age=31536000, immutable','ETag':etag,'Content-Type':'image/webp',
       'X-Content-Type-Options':'nosniff'};
     if(ifNoneMatch?.split(',').some(s=>s.trim()===etag||s.trim()==='W/'+etag||s.trim()==='*')){
       const cached=path.join(cacheRoot,hash+'.webp');
-      if((await fs.promises.lstat(cached).catch(()=>null))?.isFile())return {status:304,headers,body:''};
+      if((await fs.promises.lstat(cached).catch(()=>null))?.isFile()&&token(mediaFile(root,key))===version)
+        return {status:304,headers,body:''};
     }
     let result=pending.get(hash);
     if(!result){
       result=materialize(hash,file,version,size).finally(()=>pending.delete(hash));
       pending.set(hash,result);
     }
-    return {headers,body:await result};
+    const body=await result;
+    if(token(mediaFile(root,key))!==version)throw new Error('素材已变化，请刷新相册');
+    return {headers,body};
   };
 }

@@ -7,6 +7,7 @@ import { ArtifactId } from './artifactResume.js';
 import { resolveIsolatedLocalOutputDir } from '../trainReattach.js';
 import { isProtectedGpu } from '../policy.js';
 import { parseFallbacks, record, text, tier } from './compute.js';
+import { effectiveMinimum } from '../fallbackLimits.js';
 import { nativeId, readPlan, type Body } from './prepare.js';
 import { execute, follow, safeMessage, task, type Active } from './lifecycle.js';
 
@@ -44,7 +45,9 @@ export function fromRequest(ctx: PluginContext, p: Body, opts?: TrainStartOption
   const datasetId = plan.datasets.find(d => !d.isReg)?.id;
   const reuse = text(p.reuseSession);
   const minMib = typeof p.minVramMib === 'number' && Number.isFinite(p.minVramMib) ? p.minVramMib : 0;
-  const fallbackTiers = parseFallbacks(p.fallbackTiers, tier(p.hardware), minMib, Boolean(reuse));
+  const hardware = tier(p.hardware);
+  const bound = effectiveMinimum(hardware, minMib, Boolean(reuse), provider.defaultMinVramMib);
+  const fallbackTiers = parseFallbacks(p.fallbackTiers, hardware, bound, Boolean(reuse), provider.fallbackVramMib);
   const autoStop = p.autoStopOnFinish === true && !reuse && !isProtectedGpu(text(p.hardware));
   const payload: Body = {
     engineId: nativeId, modelPackId: plan.modelPackId, profileId: plan.modelPackId, jobName: plan.jobName, mode: plan.mode,

@@ -1,4 +1,4 @@
-import { localInventory } from './cacheInventory.js';
+import { localInventory,prepareLocalInventory } from './cacheInventory.js';
 import {setTimeout as delay} from 'node:timers/promises';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
@@ -81,6 +81,9 @@ type Binding={session:ComputeSession;provider:ComputeProvider;root:string;key:st
 export function cacheOperations(ctx:PluginContext,library:ModelLibrary,transfers?:Pick<Transfers,'list'|'clean'>){
   const bindings=new Map<string,Binding>();
   const local=localInventory();
+  const prepare=prepareLocalInventory(()=>readStorageSettings(ctx).localCacheVolumeDir,local.read);
+  ctx.subscriptions.push({dispose(){prepare.dispose();local.invalidate();}});
+  prepare.schedule();
   const localBindings=new Map<string,string>();
   const oldLocations=new Map<string,{root:string;cacheKey:string}>();
   const seenRoots=new Map<string,{local:boolean;entries:CacheEntryItem[]}>();
@@ -91,7 +94,10 @@ export function cacheOperations(ctx:PluginContext,library:ModelLibrary,transfers
     try{return validateRemoteCacheDir(config.remoteCacheDir);}catch{return DEFAULT_REMOTE_CACHE_DIR;}};
   const invalidate=()=>{version++;latest=undefined;local.invalidate();};
   for(const type of ['storage.cache.changed','compute.changed','settings.changed'] as const){
-    const sub=ctx.events.on?.(type,invalidate);
+    const sub=ctx.events.on?.(type,event=>{
+      invalidate();
+      if(event?.type==='settings.changed'&&event.scope===ctx.pluginId)prepare.schedule();
+    });
     if(sub)ctx.subscriptions.push(sub);
   }
   function withPrevious(root:string,current:CacheStatusResponse):CacheStatusResponse{
@@ -111,8 +117,7 @@ export function cacheOperations(ctx:PluginContext,library:ModelLibrary,transfers
     seenRoots.delete(root);seenRoots.set(root,{local,entries});
     while(seenRoots.size>4)seenRoots.delete(seenRoots.keys().next().value!);
   }
-  async function inventory():Promise<CacheEntryItem[]>{
-    const config=readStorageSettings(ctx);
+  async function inventory(config=readStorageSettings(ctx)):Promise<CacheEntryItem[]>{
     if(config.localCacheVolumeDir)return (await local.read(config.localCacheVolumeDir)).entries;
     const root=nowRoot();
     if(latest?.root===root&&latest.until>Date.now())return latest.status.entries;

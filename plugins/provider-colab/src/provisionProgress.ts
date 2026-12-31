@@ -8,7 +8,7 @@ import type { ActiveProvisionTask } from './provisionerGuards.js';
 export { notifyProvisionObserver } from './provisionObserver.js';
 
 export function updateProvisionTarget(task: ActiveProvisionTask, name: string, account: SavedAccountMeta, hardware: GpuTier) {
-  if (task.accountId !== account.id) task.cooldownUntilMs = undefined;
+  if (task.accountId !== account.id || task.hardware !== hardware) task.cooldownUntilMs = undefined;
   task.sessionName = name;
   task.accountId = account.id;
   task.accountEmail = account.email;
@@ -38,6 +38,8 @@ export function rejectionSwitchReason(kind: CooldownRejectionKind): string {
 }
 
 export function cooldownBlockMessage(kind: string): string {
+  if (kind === '503_exhausted') return '当前账号的所选档位暂无可用算力（503），仍在冷却期';
+  if (kind === '412_limit') return '当前账号的所选档位处于云端限制冷却期（412）';
   return kind === 'auth_invalid' ? '当前账号需要重新授权' : '当前账号处于云端限制冷却期';
 }
 

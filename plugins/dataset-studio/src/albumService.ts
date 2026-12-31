@@ -9,9 +9,11 @@ import { commitCaption } from './captionCommit.js';
 import { albumReader, committedCaption, indexCollected, readEntryCaption, refreshCaption } from './albumIndex.js';
 import { invalidateDatasetHealthCache } from './analyzer.js';
 import { inspectImageBuffer } from './imageHeader.js';
-import { getImageMime, readCaptionFileAtPath, writeCaptionAtomically } from './utils.js';
+import { getImageMime, readCaptionFileAtPath } from './utils.js';
+import { applyCaptionSnapshot } from './captionTransactions.js';
+import { normalizePathForCmp } from './pathSafety.js';
 import { mediaFile, publishNew, writable, checksum } from './albumPaths.js';
-import { restoreCaptionUndoEntry, type CaptionUndoEntry, type CaptionUndoStore } from './captionUndo.js';
+import type { CaptionUndoEntry, CaptionUndoStore } from './captionUndo.js';
 import { transformCaptionTokens, type CaptionBatchPayload } from './captionBatch.js';
 
 const captionText=z.string().max(500_000).refine(s=>!s.includes('\0'));
@@ -59,7 +61,7 @@ export function createAlbumService(ctx:PluginContext, store:DatasetStoreHelpers,
     if(revision!==undefined&&revision!==refreshCaption(root,item).revision)throw new Error('打标素材已变化');
     return {bytes,mime:getImageMime(path.extname(file))};
   };
-  async function saveCaption(id:string,key:string,text:string,revision:string,signal?:AbortSignal){
+  async function updateCaption(id:string,key:string,text:string,revision:string,signal?:AbortSignal){
     const root=dir(id);
     captionText.parse(text);
     const item=await cache.preview(root,key,true);
@@ -73,15 +75,21 @@ export function createAlbumService(ctx:PluginContext, store:DatasetStoreHelpers,
       if(fresh.revision!==revision)throw new Error('素材或标注已更改，请刷新后再保存');
       return fresh;
     };
-    if(item.captionReadFile===item.captionFile&&item.caption===text&&item.hasCaptionFile){recheck();return;}
+    if(item.captionReadFile===item.captionFile&&item.caption===text&&item.hasCaptionFile)return {item:recheck(),linked:[]};
     if(!item.captionEditable)throw new Error('标注读取失败，已锁定只读');
     const file=mediaFile(root,item.captionFile,false,true);
     if(path.dirname(file)!==root)await fs.promises.mkdir(path.dirname(file),{recursive:true});
     const bytes=Buffer.from(text);
-    const fresh=await commitCaption(root,file,bytes,()=>guard(id,root),recheck,true);
-    cache.update(root,committedCaption(root,fresh,bytes),true);
-    invalidateOverview(root,true);
-    publish(signal);
+    return commitCaption(root,file,bytes,()=>guard(id,root),recheck,fresh=>{
+      const saved=committedCaption(root,fresh,bytes);
+      const linked=cache.publishCaption(root,fresh,saved,bytes);
+      invalidateOverview(root,true);
+      publish(signal);
+      return {item:saved,linked};
+    },true);
+  }
+  async function saveCaption(id:string,key:string,text:string,revision:string,signal?:AbortSignal){
+    await updateCaption(id,key,text,revision,signal);
   }
   async function collectMedia(id:string,key:string,image:Uint8Array,caption:string,signal?:AbortSignal,expected?:{width:number;height:number}){
     const root=dir(id);
@@ -105,12 +113,30 @@ export function createAlbumService(ctx:PluginContext, store:DatasetStoreHelpers,
     publish(signal);
   }
   async function batch(id:string,items:Awaited<ReturnType<typeof list>>,payload:CaptionBatchPayload,preview?:string,signal?:AbortSignal){
-    const root=dir(id),planned:CaptionUndoEntry[]=[],seen=new Set<string>();
+    const root=dir(id),planned:CaptionUndoEntry[]=[];
+    const groups=new Map<string,typeof items>();
     if(!payload.dryRun)await guard(id,root);
     signal?.throwIfAborted();
     for(const item of items){
-      if(seen.has(item.captionFile.toLowerCase()))continue;
-      seen.add(item.captionFile.toLowerCase());
+      const key=normalizePathForCmp(item.captionFile);
+      const group=groups.get(key)??[];
+      if(!item.captionEditable)throw new Error('标注读取失败，已锁定只读 · '+item.filename);
+      if(group.length&&group[0]!.caption!==item.caption)throw new Error('同名标注内容不一致，请分开处理');
+      group.push(item);
+      groups.set(key,group);
+    }
+    const verify=(entry:CaptionUndoEntry)=>{
+      const key=normalizePathForCmp(path.relative(root,entry.capPath).split(path.sep).join('/'));
+      const group=groups.get(key);
+      if(!group)throw new Error('标注目标已变化');
+      for(const item of group){
+        const fresh=refreshCaption(root,item);
+        if(!fresh.captionEditable||fresh.revision!==item.revision)
+          throw new Error('素材或标注已更改，请刷新后再试 · '+item.filename);
+      }
+    };
+    for(const group of groups.values()){
+      const item=group[0]!;
       const capPath=mediaFile(root,item.captionFile),before=readCaptionFileAtPath(root,capPath);
       const {prior}=readEntryCaption(root,item);
       if(!item.captionEditable||before.readError||before.unsafeSymlink||prior.readError||prior.unsafeSymlink)
@@ -124,21 +150,14 @@ export function createAlbumService(ctx:PluginContext, store:DatasetStoreHelpers,
         previousBytesBase64:before.rawBytes?.toString('base64')??null,previousSha256:before.rawBytes?checksum(before.rawBytes):null,
         afterContent:out.text,afterBytesBase64:bytes.toString('base64'),afterExisted:true,afterSha256:checksum(bytes)});
     }
-    const previewId=checksum(Buffer.from(JSON.stringify(planned.map(p=>[p.filename,p.previousSha256,p.afterSha256]))));
+    const previewId=checksum(Buffer.from(JSON.stringify([
+      items.map(item=>[item.filename,item.captionFile,item.revision]),
+      planned.map(p=>[p.filename,p.previousSha256,p.afterSha256]),
+    ])));
     if(!payload.dryRun&&preview&&previewId!==preview)throw new Error('标注在预览后发生变化，请重新预览');
     if(!payload.dryRun && planned.length){
-      const applied:CaptionUndoEntry[]=[];
-      try{
-        for(const p of planned){
-          await fs.promises.mkdir(path.dirname(p.capPath),{recursive:true});
-          writeCaptionAtomically(root,p.capPath,p.afterContent);
-          applied.push(p);
-        }
-        undo.push(root,{action:payload.action,createdAt:Date.now(),entries:applied,snapshotId:randomUUID()});
-      }catch(error){
-        for(const p of applied.reverse())restoreCaptionUndoEntry(root,p);
-        throw error;
-      }
+      await applyCaptionSnapshot(root,{action:payload.action,createdAt:Date.now(),entries:planned,snapshotId:randomUUID()},
+        undo,{signal,guard:()=>guard(id,root)},verify);
       changed(root);
     }
     return {previewId,affectedCount:planned.length,previews:planned.slice(0,10).map(p=>({
@@ -154,5 +173,5 @@ export function createAlbumService(ctx:PluginContext, store:DatasetStoreHelpers,
   const extension:Partial<DatasetProvider>&{beginDatasetWrites:typeof beginDatasetWrites}={
     listMedia:list,readMedia,videoSource,saveCaption,collectMedia,beginDatasetWrites,
   };
-  return {extension,cache,dir,changed,guard,list,saveCaption,batch};
+  return {extension,cache,dir,changed,guard,list,saveCaption,updateCaption,batch};
 }

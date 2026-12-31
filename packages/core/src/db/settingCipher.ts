@@ -33,6 +33,33 @@ export function reveal(db:DatabaseSync,scope:string,key:string,stored:string){
   }catch{throw new Error('无法读取加密设置，请检查此数据目录配套的密钥文件');}
 }
 
+const hasEncryptedSettings = (db: DatabaseSync) =>
+  !!db.prepare("SELECT 1 FROM settings WHERE is_secret=1 AND value_json LIKE 'sx3:aes-gcm:%' LIMIT 1").get();
+
+// Node's permission model requires a FileHandle for sync(). Prepare it while the
+// new connection owns the schema write transaction, before any secret can be saved.
+export async function prepareSettingsKey(db: DatabaseSync, location: string) {
+  const file = location + '.key';
+  if (location === ':memory:' || fs.existsSync(file) || hasEncryptedSettings(db)) return;
+  const handle = await fs.promises.open(file, 'wx', 0o600);
+  let created: fs.BigIntStats | undefined;
+  try {
+    try {
+      created = await handle.stat({ bigint: true });
+      await handle.writeFile(randomBytes(32));
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  } catch (failure) {
+    // Never remove a pre-existing or replaced key, including a link at the same path.
+    const current = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (created?.ino && current?.isFile() && !current.isSymbolicLink() && current.nlink === 1n &&
+        current.dev === created.dev && current.ino === created.ino) fs.unlinkSync(file);
+    throw failure;
+  }
+}
+
 export function bindSettingsCipher(db:DatabaseSync,location:string){
   let master:Buffer|undefined;
   const file=location+'.key';
@@ -40,8 +67,8 @@ export function bindSettingsCipher(db:DatabaseSync,location:string){
     if(master)return master;
     if(location===':memory:')return master=randomBytes(32);
     if(create&&!fs.existsSync(file)){
-      const encrypted=db.prepare("SELECT 1 FROM settings WHERE is_secret=1 AND value_json LIKE 'sx3:aes-gcm:%' LIMIT 1").get();
-      if(encrypted)throw new Error('密钥缺失，已停止保存');
+      if(hasEncryptedSettings(db))throw new Error('密钥缺失，已停止保存');
+      if(process.permission)throw new Error('密钥未准备就绪，已停止保存');
       fs.writeFileSync(file,randomBytes(32),{flag:'wx',mode:0o600,flush:true});
     }
     const meta=fs.lstatSync(file);

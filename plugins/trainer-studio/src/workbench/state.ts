@@ -61,19 +61,28 @@ export interface Preset {
 export interface Initial {
   scope:string; draft:Draft|null; presets:Preset[]; defaults:{engine:Data;script:Data;dataset:Data};
 }
-export interface Provider { id:string; name:string; mount:boolean; tiers:GpuTier[] }
+export interface Provider {
+  id:string; name:string; mount:boolean; tiers:GpuTier[];
+  fallbackVramMib?:Readonly<Partial<Record<GpuTier,number>>>;
+  largerTierVramMib?:Readonly<Partial<Record<GpuTier,number>>>;
+  defaultMinVramMib?:number;
+}
 export interface Album {
   id:string; name:string; cover?:string; images:number; videos:number; paired?:boolean; resolution?:string;
   broken:boolean; review:boolean; provider:string;
-  missing?:number; corrupted?:number; unpaired?:number; small?:number; transparent?:number;
+  missing?:number; corrupted?:number; unpaired?:number; pairs?:number; clips?:number; small?:number; transparent?:number;
 }
 export interface Catalog {
   albums: Album[]; packs: ModelPackMeta[]; providers:Provider[]; storage:boolean; drive:boolean;
   workflow:boolean; comfy:string|null; engine:boolean; albumError?:string;
 }
 export interface Hardware {
+  defaultMinVramMib?:number;
+  largerRates?:Partial<Record<GpuTier,{rate:number|null;rateSource?:'session'|'reference'}>>;
   usable:boolean; accountId?:string; accountEmail?:string; accountName?:string; rates?:Partial<Record<GpuTier,number>>; balance:number|null; stale:boolean; message?:string;
-  sessions:{ id:string; name:string; hardware:GpuTier; gpuName?:string; vram?:number; lock?:string; blocked:boolean; blockedReason?:string }[];
+  rateSources?:Partial<Record<GpuTier,'session'|'reference'>>;
+  sessions:{ id:string; name:string; hardware:string; gpuName?:string; vram?:number; lock?:string; blocked:boolean;
+    blockedReason?:string; rate?:number|null; rateSource?:'session'|'reference' }[];
 }
 export interface Form {
   host:Host; mode:Mode; sheet:Sheet; catalog:Catalog; defaults:Initial['defaults'];

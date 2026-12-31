@@ -14,8 +14,10 @@ import { useEntry } from './useEntry.js';
 import { useRecords, type Records } from './useRecords.js';
 import { VramBudgetBar } from './VramBudgetBar.js';
 import { useParamValidation } from './useParamValidation.js';
-import { scriptEntryIssue, usePreflight } from './usePreflight.js';
+import { usePreflight } from './usePreflight.js';
 import { restoreSheet, type Restore } from './restore.js';
+import { PausedModelReview } from './PausedModelReview.js';
+import { resumeRoute } from './resumeRoute.js';
 import { failure, value, type Data, type Form, type Sheet } from './state.js';
 
 const labels=['数据集','训练参数','显卡选择','启动'];
@@ -68,21 +70,43 @@ function Wizard({form:currentForm,store,records,step,go,view,openHistory,paused,
   const form={...currentForm,validation};
   const {host,catalog,sheet,mode}=form;
   const device=useHardware(host,sheet.settings.providerId,step>=2);
-  const gate=usePreflight(form,device,step===3&&catalog.engine&&!!catalog.providers.length,paused,submitted,store.flush);
+  useEffect(()=>{
+    const minimum=device.info?.defaultMinVramMib;
+    if(minimum!==undefined)store.rememberMinimum(sheet.settings.providerId,minimum);
+  },[store.rememberMinimum,sheet.settings.providerId,device.info?.defaultMinVramMib]);
+  const path=paused && step>=2 ? resumeRoute(records.history.find(r=>r.id===paused),
+    sheet.settings.providerId,device.busy?undefined:device.info) : 'select';
+  const select=path==='select';
+  const gate=usePreflight(form,device,select&&step===3&&catalog.engine&&!!catalog.providers.length,paused,submitted,store.flush);
   const hasEngine=catalog.engine;
   const ready=hasEngine&&!!catalog.providers.length;
-  const mainSource=mode==='script'?!scriptEntryIssue(sheet.config):
+  const mainSource=mode==='script'||
     !!sheet.settings.evidence&&sheet.settings.evidence.modelPackId===sheet.config.modelPackId&&
     (!sheet.config.initWeightsPath||!!sheet.settings.initSha256||!!sheet.settings.handoff);
   const datasetProblem=dataIssue(form);
   const params=validation??gate.result?.validation;
   const valid:StepState[]=[datasetProblem?'error':'ok',
     !hasEngine||params?.errors.some(item=>!item.field.startsWith('datasets'))||!mainSource?'error':params?'ok':'unknown',
-    !ready||device.error?'error':!device.info||device.busy?'unknown':hardwareIssue(form,device)?'error':'ok',
+    !ready||device.error?'error':!device.info||device.busy?'unknown':!select?'unknown':hardwareIssue(form,device)?'error':'ok',
     !ready||gate.result?.error||gate.error?'error':gate.result?.report?.ok&&!gate.block?'ok':'unknown'];
   const busy=gate.busy;
   const blocked=!!records.live&&records.live.id!==paused;
   const changeStep=(n:number)=>{if(!busy)go(n);};
+  const activeStep=useRef<HTMLDivElement>(null);
+  const advance=()=>{
+    if(step===1&&!paused){
+      const invalid=activeStep.current?.querySelectorAll<HTMLElement>(
+        'input[aria-invalid="true"]:enabled,textarea[aria-invalid="true"]:enabled,select[aria-invalid="true"]:enabled',
+      );
+      const first=Array.from(invalid??[]).find(field=>!field.closest('[hidden]')&&field.getClientRects().length>0);
+      if(first){
+        first.focus({preventScroll:true});
+        first.scrollIntoView({block:'center',inline:'nearest'});
+        return;
+      }
+    }
+    changeStep(step+1);
+  };
   return <div className="min-h-full flex flex-col">
     <Header step={step} go={changeStep} history={openHistory} monitor={view} records={records} valid={valid} form={form}/>
     <div className={'flex-1 w-full min-w-0 mx-auto space-y-4 '+(step===1?'max-w-[1600px] px-4 py-3':'max-w-5xl px-5 sm:px-7 py-6')}>
@@ -92,7 +116,9 @@ function Wizard({form:currentForm,store,records,step,go,view,openHistory,paused,
       {paused&&<Card className="flex flex-wrap gap-3 items-center px-4 py-3">
         <div className="flex-1 min-w-0"><strong>续训暂停任务 #{paused}</strong>
           <p data-stelaxis-copy={value(sheet.config.resumeStatePath)} role="button" tabIndex={0} aria-label="复制断点路径" style={quiet} className="truncate text-xs" title={value(sheet.config.resumeStatePath)}>{value(sheet.config.resumeStatePath)}</p>
-        </div><Button onClick={()=>view(paused)} disabled={busy}>查看监控</Button>
+        </div>
+        {hasEngine&&<PausedModelReview key={paused} form={form} id={paused} disabled={busy}/>}
+        <Button onClick={()=>view(paused)} disabled={busy}>查看监控</Button>
         <Button onClick={clearPause} disabled={busy}>退出续训</Button>
       </Card>}
       {!hasEngine&&<Missing host={host}>训练引擎未启用，仍可选择本机目录和查看历史。</Missing>}
@@ -100,8 +126,15 @@ function Wizard({form:currentForm,store,records,step,go,view,openHistory,paused,
       {blocked&&step===3&&records.live&&<Card className="flex justify-between gap-3 items-center p-4">
         <p>已有正在运行或已暂停的训练。</p><Button onClick={()=>view(records.live!.id)}>查看监控</Button>
       </Card>}
-      <div key={step} className="stelaxis-training-step">
-        {step===0?<DatasetStep form={form}/>:step===1&&hasEngine?<Parameters form={form} mode={store.switchMode} resuming={!!paused}
+      <div key={step} className="stelaxis-training-step" ref={activeStep}>
+        {paused&&!select?<Card className="space-y-3 p-4">
+          <p role="status">{path==='monitor'?'原会话仍在运行。请在监控页点“恢复”，沿用原会话与断点。':
+            device.busy?'正在核对原会话…':device.error||'尚未核实原会话。请确认已切回原账号，再刷新算力状态。'}</p>
+          <div className="flex gap-2">
+            <Button disabled={busy||device.busy} onClick={device.refresh}>刷新会话</Button>
+            {path==='check'&&<Button disabled={busy} onClick={()=>host.navigate('/p/'+sheet.settings.providerId)}>查看算力账号</Button>}
+          </div>
+        </Card>:step===0?<DatasetStep form={form}/>:step===1&&hasEngine?<Parameters form={form} mode={store.switchMode} resuming={!!paused}
           list={store.initial?.presets??[]} update={store.updateShelf}/>:step===2&&catalog.providers.length?
           <HardwareStep form={form} device={device} resuming={!!paused}/>:step===3&&ready?
           <LaunchStep form={form} gate={gate} device={device} paused={paused} jump={changeStep}/>:null}
@@ -111,9 +144,9 @@ function Wizard({form:currentForm,store,records,step,go,view,openHistory,paused,
     <footer className="sticky bottom-0 z-10 flex items-center gap-3 px-5 py-3 border-t" style={bg}>
       {step>0&&<Button disabled={busy} onClick={()=>changeStep(step-1)}><ArrowLeft size={14}/>上一步</Button>}
       <div className="flex-1 min-w-0 flex items-center justify-end gap-2 flex-wrap">
-        {step<3?<>
+        {paused&&!select?<Button disabled={busy} variant="primary" onClick={()=>view(paused)}>回监控页恢复</Button>:step<3?<>
           {(!hasEngine||step>=1&&!catalog.providers.length)&&<span className="text-xs" style={quiet}>{!hasEngine?'训练引擎未启用':'尚未启用算力插件'}</span>}
-          <Button disabled={busy||!hasEngine||step>=1&&!catalog.providers.length} variant="primary" onClick={()=>changeStep(step+1)}>下一步<ArrowRight size={14}/></Button>
+          <Button disabled={busy||!hasEngine||step>=1&&!catalog.providers.length} variant="primary" onClick={advance}>下一步<ArrowRight size={14}/></Button>
         </>:ready&&!blocked?<LaunchActions gate={gate} form={form} paused={paused}/>:<>
           {blocked&&<span className="text-xs" style={quiet}>已有运行中或已暂停的训练</span>}
           <Button variant="primary" disabled>启动训练</Button>
@@ -150,14 +183,15 @@ export function Workspace({host}:{host:PluginClientHost}){
       if(changed.current!==token)return;
       if(paused)fix({id:run.id,sheet:result.sheet});
       else {store.replace(result.mode,result.sheet);fix(undefined);}
-      drawer(false);open(undefined);page(paused?2:1);
+      drawer(false);open(undefined);page(paused&&result.sheet.settings.evidence?2:1);
     }catch(e){host.toast('error','配置未恢复',failure(e));}
     finally{if(changed.current===token)move(false);}
   };
   const active=screen&&records.run?.id===screen.id?records.run:undefined;
   const form=store.form&&pause?{...store.form,sheet:pause.sheet,mode:'engine' as const,disabled:true,
     change:()=>undefined,set:()=>undefined,options:(next:Partial<Sheet['settings']>)=>fix(p=>p&&({...p,sheet:{...p.sheet,settings:{...p.sheet.settings,...next}}}))}:store.form;
-  return <div className="h-full min-w-0 text-[13px] tabular-nums" ref={root} style={{color:'var(--stelaxis-text)',background:'var(--stelaxis-sidebar)'}}>
+  return <div className="h-full min-w-0 text-[13px] tabular-nums" ref={root} data-stelaxis-unsaved={store.unprotected}
+    style={{color:'var(--stelaxis-text)',background:'var(--stelaxis-sidebar)'}}>
     {pending?<Skeleton label="正在恢复配置"/>:screen?active?
       <Monitor key={screen.id+screen.tab} tab={screen.tab} host={host} records={records} run={active} exit={()=>open(undefined)}
         openHistory={()=>drawer(true)} comfy={store.catalog?.comfy??undefined} restore={(...args)=>void restore(...args)}/>:

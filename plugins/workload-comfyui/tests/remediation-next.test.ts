@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,6 +11,7 @@ import { backups } from '../src/backup.js';
 import { handleDeployFailure } from '../src/comfyLifecycleOps.js';
 import { ComfyLaunchRequestSchema } from '../src/comfyPresets.js';
 import { acquireForDeploy } from '../src/deployment.js';
+import { readProviderPendingAllocations } from '../src/comfyProviderInspect.js';
 import { normalizeComfyFallbacks } from '../src/fallbackTiers.js';
 import { validateHttpsRepoUrl } from '../src/helpers.js';
 import { inspectPython } from '../src/remote.js';
@@ -19,6 +21,43 @@ const digest='f'.repeat(64);
 const bytes=(value:unknown)=>JSON.stringify(value);
 const localDir=()=>fs.mkdtempSync(path.join(os.tmpdir(),'comfy-next-fixture-'));
 const asset={role:'vae',sourceType:'huggingface',repoOrUrl:'fixture/weights',revision:'main',filename:'a.safetensors',targetSubdir:'vae',requiresAuth:false} as const;
+
+it('does not let an empty provider list erase pending entries seen in the snapshot',async()=>{
+  const row={accountId:'acct',sessionName:'vm',endpoint:'ep',hardware:'L4'};
+  const provider={listPendingAllocations:()=>[]} as unknown as ComputeProvider;
+  const snapshot={pendingAllocations:[row]} as unknown as Parameters<typeof readProviderPendingAllocations>[1];
+  await expect(readProviderPendingAllocations(provider,snapshot)).resolves.toMatchObject([row]);
+  await expect(readProviderPendingAllocations({...provider,listPendingAllocations:()=>{throw new Error('offline');}},snapshot))
+    .rejects.toThrow('offline');
+});
+
+it('checks local output contents before a backup stop, recovers changed copies and keeps the session if unrecoverable',async()=>{
+  const root=localDir();
+  try{
+    const content='abc',sha256=createHash('sha256').update(content).digest('hex');
+    const row={name:'test.png',bytes:content.length,sha256,tag:'same'};
+    let present=true;
+    const exec=vi.fn(async(_session:ComputeSession,script:string)=>{
+      const args=JSON.parse(Buffer.from(script.split('\n')[1]!.split(' ')[4]!,'base64').toString()) as {seen:Record<string,unknown>};
+      return {ok:true,exitCode:0,stdout:'STELAXIS_COMFY:'+bytes({workflows:[],nodes:[],outputs:present&&!args.seen[row.name]?[row]:[]}),stderr:''};
+    });
+    const downloadFile=vi.fn(async(_session:ComputeSession,_remote:string,dest:string)=>fs.writeFileSync(dest,content));
+    const provider={exec,downloadFile} as unknown as ComputeProvider;
+    const ctx={dataDir:root,events:{emit:vi.fn()},registry:{getStorageProvider:()=>null}} as unknown as PluginContext;
+    const backup=backups(ctx,'fixture',{provider,session:{} as ComputeSession,signal},'/content/fixture/output',root);
+    await backup.refresh();
+    const original=backup.preview(sha256);
+    fs.writeFileSync(original,'xyz');
+    await backup.refresh([],true);
+    expect(fs.readFileSync(original,'utf8')).toBe('xyz');
+    const recovered=backup.preview(sha256);
+    expect(fs.readFileSync(recovered,'utf8')).toBe(content);
+    expect(downloadFile).toHaveBeenCalledTimes(2);
+    fs.unlinkSync(recovered);
+    present=false;
+    await expect(backup.refresh([],true)).rejects.toThrow(/保留会话/);
+  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
 
 it('only asks storage for scoped source checks and trusts linked size or a verified HF revision',async()=>{
   const checkSourceAccess=vi.fn(async()=>({ok:true,detail:'fixture',metadata:{linkedSize:4096,contentLength:10,repoCommit:'a'.repeat(40)}}));

@@ -11,6 +11,9 @@ import { normalizeModelRoles } from './modelRoles.js';
 import { fromFavorite } from './favorite.js';
 import { mountDriveIfNeeded } from '../trainLaunchHelpers.js';
 import { nativeId, remoteBase, type Job } from './prepare.js';
+import { initialWeightName } from './checkpoints.js';
+import { stageMediaAlbum } from './mediaAlbum.js';
+import { mediaPackIssue } from '../datasetModes.js';
 
 export interface Stage {
   ctx: PluginContext; id: string; job: Job; ctrl: ActiveRunControl; session: ComputeSession; remote: RemoteTrainContext;
@@ -42,8 +45,10 @@ export function specification(stage: Stage, probeId: string): TrainJobSpec {
     batchSize: plan.batchSize, gradAccum: plan.gradAccum, saveEvery: plan.saveEvery,
     resolution: plan.datasets.find(d => !d.isReg)!.resolution[0]!, disableSampling: plan.disableSampling,
     cacheTextEmbeddings: plan.cacheTextEmbeddings,
-    resumeCheckpointPath: resume && remote.remoteRunDir + (resume.mode === 'resumeStatePath' ? '/resume' : '/resume/init.safetensors'),
+    resumeCheckpointPath: resume && remote.remoteRunDir +
+      (resume.mode === 'resumeStatePath' ? '/resume' : '/resume/' + initialWeightName(resume.files[0]!.path)),
     extraConfig: { stelaxisV3: plan.config, stelaxisProofId: job.proofId, stelaxisAssets: roles, __stelaxisSmokeProbeId: probeId,
+      ...(primary.media?{__stelaxisMediaDigests:sources.map(s=>s.media?.digest)}:{}),
       __stelaxisHardware: stage.session.hardware, __stelaxisPrepareEnv: job.prepareEnv, __stelaxisSmokeRequested:job.smoke },
   };
 }
@@ -106,11 +111,15 @@ export async function stageInputs(stage: Stage, beforeUpload?: () => Promise<voi
   const provider = job.target.provider;
   const run = ctx.runs.getRun(id)!;
   const root = remote.remoteRunDir;
+  const media=job.pack?.modality==='video'||job.pack?.modality==='edit';
+  if(media&&(job.useDrive||session.driveMounted||!job.smoke||job.plan.mode!=='engine'||
+      job.sources.some(item=>item.media?.kind!==job.pack?.modality)||remote.remoteDatasetDir!==root+'/datasets'))
+    throw new Error('外装数据接口要求单步试跑、已复核相册和未挂载云盘的独立任务目录');
   const assets = transfers(root, job.model);
   const cloud = job.model ? cloudInventory(job.model,job.pack) : [];
   const resume = job.resume;
   const inputs = resume?.files.map(f => ({ localPath: f.path, sha256: f.sha256, bytes: f.size,
-    target: root + '/resume/' + (resume.mode === 'resumeStatePath' ? path.basename(f.path) : 'init.safetensors') })) ?? [];
+    target: root + '/resume/' + (resume.mode === 'resumeStatePath' ? path.basename(f.path) : initialWeightName(f.path)) })) ?? [];
   const bytes = [...assets, ...cloud, ...inputs, ...job.sources].reduce((sum, f) => sum + f.bytes, 0);
   const disk = await checkRemoteDiskPreflight({ provider, session, remoteDir: '/content', signal, assets: [{ approxBytes: bytes }] });
   if (!disk.ok || disk.code === 'REMOTE_DISK_CHECK_FAILED') throw new Error(disk.detail);
@@ -120,10 +129,29 @@ export async function stageInputs(stage: Stage, beforeUpload?: () => Promise<voi
     shQuote(root), '无法建立本次独立训练目录');
   await beforeUpload?.();
   signal.throwIfAborted();
-  ctx.runs.updateRun(id, { status: 'uploading', metrics: { message: '正在传输训练图片与配套标注' } });
+  if(media){
+    const fresh=(await job.engine.listModelPacks?.())?.find(pack=>pack.id===job.plan.modelPackId);
+    if(!fresh||mediaPackIssue(fresh)||fresh.modality!==job.pack?.modality||fresh.family!==job.pack?.family||
+        ctx.registry.getTrainingEngine(nativeId)!==job.engine)throw new Error('外装适配器或授权已变化');
+    const folder=shQuote(remote.remoteDatasetDir);
+    await runScript(stage,'set -eu\numask 077\nmkdir -- '+folder+'\ntest "$(realpath -- '+folder+')" = '+folder,
+      '无法安全创建相册传输目录');
+  }
+  ctx.runs.updateRun(id, { status: 'uploading', metrics: { message: '正在传输训练素材与配套标注' } });
   for (const [i, item] of job.sources.entries()) {
     signal.throwIfAborted();
     const dst = remote.remoteDatasetDir + (job.sources.length > 1 ? '/' + i : '');
+    if (item.media) {
+      const dp=ctx.registry.getDatasetProvider(item.media.provider);
+      if(!dp||!job.smoke||job.pack?.modality!==item.media.kind||job.plan.mode!=='engine')
+        throw new Error('外装模型包与数据清单不再匹配');
+      if (job.sources.length>1)await runScript(stage,'set -eu\numask 077\nmkdir -- '+shQuote(dst),
+        '无法安全创建相册子目录');
+      await stageMediaAlbum(dp,item.media,signal,({localPath,name,bytes,sha256})=>
+        push(stage,{localPath,target:dst+'/'+name,bytes,sha256},false));
+      continue;
+    }
+    if(job.pack?.modality==='video'||job.pack?.modality==='edit')throw new Error('缺少已核对的相册清单');
     const r = await provider.packAndUploadDir!(session, item.path, dst, { datasetOnly: true, captionExt: item.captionExt, signal });
     if (!r || r.fileCount < item.count || !(r.archiveBytes > 0)) throw new Error('传输后缺少训练素材');
   }

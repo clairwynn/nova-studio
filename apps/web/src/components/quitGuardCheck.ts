@@ -1,7 +1,9 @@
 import type { ComputeSession } from '@stelaxis/plugin-sdk';
-import { isRecord, isValidSessionsResponse, settleFetch, SESSIONS_PATH, type Settled } from './quitGuardSessions.js';
+import { HEALTH_PATH, isRecord, isValidSessionsResponse, readParallelQuitChecks, SESSIONS_PATH,
+  settleFetch, type Settled } from './quitGuardSessions.js';
 
 export interface AggregatedSessionsResponse {
+  runsActive?: number;
   providersCount?: number;
   complete?: boolean;
   sessions: ComputeSession[];
@@ -27,6 +29,7 @@ export interface QuitGuardState {
 }
 
 export interface QuitGuardDeps {
+  withRunSnapshot?: boolean;
   fetchJson: <T>(path: string, init?: RequestInit) => Promise<T>;
   confirmQuit: () => Promise<void>;
 }
@@ -60,8 +63,6 @@ export interface QuitGuardController {
   reviewStopPrompt: (expectedEpoch: number, state: QuitGuardState) => void;
   syncRemainingBillingSessions: (expectedEpoch: number, remaining: ComputeSession[]) => boolean;
 }
-
-const HEALTH_PATH = '/api/core/health';
 
 const isValidHealthResponse = (v: unknown): v is CoreHealthResponse =>
   isRecord(v) && v.ok === true && typeof v.runsActive === 'number' && Number.isSafeInteger(v.runsActive) && v.runsActive >= 0;
@@ -108,8 +109,10 @@ const isIdleSafeState = (s: QuitGuardState): boolean =>
   !s.sessionsIncomplete && s.checkError === null && s.billingSessions.length === 0 && s.providerErrors.length === 0 && s.activeRunsCount === 0;
 
 export async function runQuitGuardCheck(deps: QuitGuardDeps): Promise<QuitGuardResult> {
-  const sessionsRes = await settleFetch<AggregatedSessionsResponse>(deps.fetchJson, SESSIONS_PATH);
-  const healthRes = await settleFetch<CoreHealthResponse>(deps.fetchJson, HEALTH_PATH);
+  const [sessionsRes, healthRes] = deps.withRunSnapshot ? await readParallelQuitChecks(deps) : [
+    await settleFetch<AggregatedSessionsResponse>(deps.fetchJson, SESSIONS_PATH),
+    await settleFetch<CoreHealthResponse>(deps.fetchJson, HEALTH_PATH),
+  ] as const;
   const state = buildQuitGuardState(sessionsRes, healthRes);
   if (isIdleSafeState(state)) {
     await deps.confirmQuit();
@@ -214,10 +217,14 @@ export function createQuitGuardController(deps: QuitGuardControllerDeps): QuitGu
     try {
       deps.onCheckStart?.();
       if (!isCurrent()) return null;
-      // Health must be sampled after the cloud refresh: a run can start while that refresh is pending.
-      const sessionsRes = await settleFetch<AggregatedSessionsResponse>(deps.fetchJson, SESSIONS_PATH);
-      if (!isCurrent()) return null;
-      const healthRes = await settleFetch<CoreHealthResponse>(deps.fetchJson, HEALTH_PATH);
+      let sessionsRes: Settled<AggregatedSessionsResponse>, healthRes: Settled<CoreHealthResponse>;
+      if (deps.withRunSnapshot) [sessionsRes, healthRes] = await readParallelQuitChecks(deps);
+      else {
+        // Older responses have no late run count. Check cancellation before the second request.
+        sessionsRes = await settleFetch<AggregatedSessionsResponse>(deps.fetchJson, SESSIONS_PATH);
+        if (!isCurrent()) return null;
+        healthRes = await settleFetch<CoreHealthResponse>(deps.fetchJson, HEALTH_PATH);
+      }
       if (!isCurrent()) return null;
 
       const state = buildQuitGuardState(sessionsRes, healthRes);

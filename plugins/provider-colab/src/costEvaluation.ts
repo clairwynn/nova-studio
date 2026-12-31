@@ -69,7 +69,7 @@ export function evaluateSessionCostGuard(opts: {
     return { warnings, shouldStop: false };
   }
   if (!session.watchdogArmed && session.autoStopAtMs !== null) {
-    warnings.push('仅本机守卫生效（VM 独立看门狗未武装，退出软件后不会自动停卡）');
+    warnings.push('本机守卫已启用，云端看门狗状态未确认，退出后请核对会话');
   }
 
   return { warnings, shouldStop, stopReason };

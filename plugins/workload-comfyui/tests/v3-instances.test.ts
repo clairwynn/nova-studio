@@ -82,6 +82,28 @@ function rig(){
   return {state,log,records,sessions,forwards,fleet,locks,account,launch,info};
 }
 describe('V3 instance ownership with a fake compute port',()=>{
+  it('does not access a paused, pending, or unarchived VM, including during a live operation',async()=>{
+    const h=rig();
+    for(const hold of ['paused','pending','unarchived','busy'] as const){
+      h.sessions[1]!.releaseHold=hold;
+      await expect(h.launch('second')).rejects.toThrow(/复用会话/);
+    }
+    expect(h.state.acquired).toBe(0);
+    expect(h.log).toHaveLength(0);
+    delete h.sessions[1]!.releaseHold;
+    const {run}=await h.launch('second');
+    await vi.waitFor(()=>expect(h.fleet.get(run.id).monitor).toBeDefined());
+    const slot=h.fleet.get(run.id),work=vi.fn(async()=>true);
+    h.sessions[1]!.releaseHold='pending';
+    await expect(h.fleet.withBusy(slot,work)).rejects.toThrow(/已变化/);
+    delete h.sessions[1]!.releaseHold;
+    h.state.sessionsFresh=false;
+    await expect(h.fleet.withBusy(slot,work)).rejects.toThrow(/已变化/);
+    expect(work).not.toHaveBeenCalled();
+    expect(h.state.released).toBe(0);
+    expect(slot.busy).toBe(false);
+  });
+
   it('isolates two live services, reopens exactly one broken tunnel and never releases reused sessions',async()=>{
     const h=rig();
     const a=await h.launch('first');

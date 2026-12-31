@@ -110,3 +110,29 @@ export function localInventory(){
     },
   };
 }
+
+// Share the ordinary inventory promise with the first reader. Never prefetch a
+// session, network share or weight body. Changes during a read coalesce into
+// at most one follow-up for the latest configured directory.
+export function prepareLocalInventory(currentRoot:()=>string,read:(root:string)=>Promise<unknown>){
+  let closed=false,queued=false,working=false;
+  async function drain(){
+    try{
+      while(queued&&!closed){
+        queued=false;
+        try{
+          const root=currentRoot();
+          if(root&&path.isAbsolute(root)&&!/^[/\\]{2}/.test(root))await read(root);
+        }catch{ /* A failed prefetch must not replace the normal request's error handling. */ }
+      }
+    }finally{working=false;}
+  }
+  function schedule(){
+    if(closed)return;
+    queued=true;
+    if(working)return;
+    working=true;
+    queueMicrotask(()=>{void drain();});
+  }
+  return {schedule,dispose(){closed=true;queued=false;}};
+}

@@ -129,22 +129,47 @@ export function backups(ctx:PluginContext,runId:string,io:Channel,out:string,out
       throw new Error('同名文件过多');
     }finally{fs.rmSync(temp,{force:true});}
   }
+  async function intact(entry:Backed){
+    const local=safeUnder(output,entry.local);
+    const stat=await fs.promises.lstat(local).catch((error:NodeJS.ErrnoException)=>{
+      if(error.code==='ENOENT')return undefined;
+      throw error;
+    });
+    return !!stat&&stat.isFile()&&stat.size===entry.bytes&&await digest(local,io.signal)===entry.sha256;
+  }
   async function scan(completed:string[]=[],closing=false){
     const seen=Object.fromEntries(state.outputs.map(f=>[f.name,{tag:f.tag,sha256:f.sha256}]));
+    // Regular refreshes remain incremental. Before releasing a VM, verify the local copies
+    // and request any missing or replaced files again without overwriting the user's edits.
+    const missing=new Set<string>();
+    if(closing){
+      for(const f of new Map(state.outputs.map(row=>[row.name,row])).values()){
+        io.signal.throwIfAborted();
+        if(!await intact(f)){missing.add(f.name);delete seen[f.name];}
+      }
+    }
     const data=await invoke(io,'backup-scan',scanBackup,{out,seen,completed,closing},inventory,270000);
     metadata(data);
     const backed=new Map(state.outputs.map(f=>[JSON.stringify([f.name,f.sha256]),f]));
     for(const f of data.outputs){
       if(!/\.(?:png|jpe?g|webp|mp4|webm)$/i.test(f.name))throw new Error('文件格式超出允许范围');
       const prior=backed.get(JSON.stringify([f.name,f.sha256]));
-      if(prior){if(prior.tag!==f.tag){prior.tag=f.tag;writeJsonAtomicUtf8(stateFile,state);}continue;}
+      if(prior&&(!closing||await intact(prior))){
+        missing.delete(f.name);
+        if(prior.tag!==f.tag){prior.tag=f.tag;writeJsonAtomicUtf8(stateFile,state);}
+        continue;
+      }
       const remote=out+'/'+relative(f.name),localPath=safeUnder(output,f.name);
       const dest=await copy(remote,f,localPath,true);
       const entry:Backed={...f,local:relative(path.relative(output,dest))};
-      state.outputs.push(entry);writeJsonAtomicUtf8(stateFile,state);
+      if(prior)Object.assign(prior,entry);
+      else state.outputs.push(entry);
+      missing.delete(f.name);
+      writeJsonAtomicUtf8(stateFile,state);
       ctx.events.emit({type:'storage.artifact.changed'});
       ctx.events.emit({type:'comfyui.instance.changed',runId});
     }
+    if(missing.size)throw new Error('有云端作品尚未完成回传，已保留会话');
     return data;
   }
   async function refresh(completed:string[]=[],closing=false){

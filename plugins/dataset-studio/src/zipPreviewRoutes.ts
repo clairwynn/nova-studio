@@ -7,6 +7,7 @@ import { writable } from './albumPaths.js';
 import { invalidateDatasetHealthCache } from './analyzer.js';
 import { resolveSingleSegmentChild,sanitizeDatasetName } from './pathSafety.js';
 import { prepareZip,type PreparedZip } from './zipPreview.js';
+import { archiveSourceSchema } from './archiveSource.js';
 
 const title=z.string().trim().min(1).max(80);
 const schema=z.discriminatedUnion('mode',[
@@ -15,8 +16,6 @@ const schema=z.discriminatedUnion('mode',[
 ]);
 type Choice=z.infer<typeof schema>;
 const archiveId=z.string().uuid();
-const maxUpload=512*1024**2;
-const zipUploadSchema=z.instanceof(Buffer).refine(buf=>buf.length>0&&buf.length<=maxUpload);
 const expiry=10*60_000;
 class ArchiveConflict extends Error {}
 
@@ -103,13 +102,13 @@ export function registerZipPreviewRoutes(ctx:PluginContext,resolveRoot:()=>strin
     lifetime.abort();
     await Promise.all([...sessions.keys()].map(release));
   }});
-  ctx.registerRoute({method:'POST',path:'/datasets/import-preview',async handler(req){
+  ctx.registerRoute({method:'POST',path:'/datasets/import-preview',binaryUpload:'staged',async handler(req){
     if(loading||closed||sessions.size>=2)return {status:409,body:{error:'请先完成或取消正在预览的导入'}};
     loading=true;
     try{
       const input=z.object({filename:z.string().min(1).max(255).regex(/\.zip$/i),datasetName:z.string().max(160).optional()})
         .parse(req.query);
-      const parsedBody=zipUploadSchema.safeParse(req.body);
+      const parsedBody=archiveSourceSchema.safeParse(req.body??req.upload);
       if(!parsedBody.success)throw new Error('请选择 512 MiB 以内的 ZIP 文件');
       const name=sanitizeDatasetName(input.datasetName?.trim()||input.filename.slice(0,-4));
       if(!name)throw new Error('相册名称无效');

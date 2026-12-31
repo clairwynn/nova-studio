@@ -3,10 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { expect,it,vi } from 'vitest';
-import type { ModelAssetSource } from '@stelaxis/plugin-sdk';
+import type { ModelAssetSource,PluginContext,PluginRouteDefinition } from '@stelaxis/plugin-sdk';
+import { registerStorageRoutes } from '../src/routes.js';
 import { checkSourceAccess,resolveModelAssetSource } from '../src/sources.js';
 import { computeModelCacheKey,writeCacheEntryAtomic,verifyCacheEntry } from '../src/cacheIndex.js';
-import { inspectMetadata,localInventory } from '../src/cacheInventory.js';
+import { inspectMetadata,localInventory,prepareLocalInventory } from '../src/cacheInventory.js';
 import { PYTHON_MODEL_VALIDATION } from '../src/pythonModelValidation.js';
 import { PYTHON_SOURCE_VERSION } from '../src/pythonSourceVersion.js';
 
@@ -130,6 +131,10 @@ with tempfile.TemporaryDirectory(dir=os.environ.get("TMP")) as root:
     validate_model_file(fp,fp,"")
     save(honest[:-1])
     fails(lambda:validate_model_file(fp,fp,""))
+    for dtype,shape in [("F16",[2]),("F32",[1]),("F16",[0]),("UNKNOWN",[1]),("F16",[1]*65)]:
+        bad=json.dumps({"t":{"dtype":dtype,"shape":shape,"data_offsets":[0,2]}}).encode()
+        save(len(bad).to_bytes(8,"little")+bad+b"xx")
+        fails(lambda:validate_model_file(fp,fp,""))
     save(b"<!doctype html> login")
     fails(lambda:validate_model_file(fp,fp,"a"*64))
     index=os.path.join(root,"a.safetensors.index.json")
@@ -142,4 +147,54 @@ print("ok")
   const result=spawnSync('python',['-I','-B','-X','utf8','-'],{input:python,encoding:'utf8',windowsHide:true});
   expect(result.status,result.stderr).toBe(0);
   expect(result.stdout.trim()).toBe('ok');
+});
+
+it.each(['local','remote_drive'] as const)('overlaps provider lookup only with local metadata (%s)',async mode=>{
+  const routes=new Map<string,PluginRouteDefinition>();
+  const overview=vi.fn(async()=>({sessions:[]}));
+  const get=vi.fn((key:string,fallback:unknown)=>key==='cacheMode'?mode:fallback);
+  const ctx={
+    appDataRoot:os.tmpdir(),settings:{get,getCore:(_:string,fallback:unknown)=>fallback},
+    registry:{listComputeProviders:()=>[{getOverview:overview}],listTrainingEngines:()=>[]},
+    registerRoute:(route:PluginRouteDefinition)=>routes.set(route.method+' '+route.path,route),
+  } as unknown as PluginContext;
+  let finish!:()=>void;
+  const held=new Promise<void>(resolve=>{finish=resolve;});
+  const inventory=vi.fn(async (_settings:unknown)=>{await held;return [];});
+  type Args=Parameters<typeof registerStorageRoutes>;
+  registerStorageRoutes(ctx,{list:()=>[]} as unknown as Args[1],new Set(),
+    {inventory} as unknown as Args[3],{} as Args[4]);
+  const read=routes.get('GET /sources')!.handler;
+  const response=read({method:'GET',path:'/sources',query:{},params:{},body:null,headers:{},signal:new AbortController().signal});
+  try{
+    expect(inventory).toHaveBeenCalledWith(expect.objectContaining({cacheMode:mode}));
+    expect(overview).toHaveBeenCalledTimes(mode==='local'?1:0);
+  }finally{finish();}
+  expect((await response).body).toMatchObject({ok:true,sources:[],status:{computeAvailable:true}});
+  expect(overview).toHaveBeenCalledTimes(1);
+  expect(get.mock.calls.filter(([key])=>key==='cacheMode')).toHaveLength(1);
+});
+
+it('prepares only the latest local inventory and stops scheduling on disposal',async()=>{
+  let root='';
+  const names:string[]=[];
+  let finish!:()=>void;
+  const held=new Promise<void>(resolve=>{finish=resolve;});
+  const job=prepareLocalInventory(()=>root,async dir=>{names.push(dir);await held;});
+  for(const ignored of ['','relative','//host/share','\\\\host\\share']){
+    root=ignored;job.schedule();await Promise.resolve();
+  }
+  expect(names).toEqual([]);
+  const first=path.join(os.tmpdir(),'first'),next=path.join(os.tmpdir(),'latest');
+  root=first;
+  job.schedule();job.schedule();await Promise.resolve();
+  expect(names).toEqual([first]);
+  root=path.join(os.tmpdir(),'inactive');job.schedule();
+  root=next;job.schedule();
+  finish();
+  await new Promise<void>(resolve=>setImmediate(resolve));
+  expect(names).toEqual([first,next]);
+  job.schedule();job.dispose();job.schedule();
+  await new Promise<void>(resolve=>setImmediate(resolve));
+  expect(names).toEqual([first,next]);
 });

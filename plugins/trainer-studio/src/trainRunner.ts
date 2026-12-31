@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import {
-  computeSessionKey, isTerminalRunStatus, VALID_GPU_TIERS,
-  type ComputeProvider, type GpuTier, type PluginContext, type RunRecord, type TrainingWorkloadStartOptions,
+  isTerminalRunStatus,
+  type PluginContext, type RunRecord, type TrainingWorkloadStartOptions,
 } from '@stelaxis/plugin-sdk';
 import { INTERNAL_RESUME_FINGERPRINT_KEY, validateResumeCheckpointFile, type WeightFingerprint } from './artifactPolicy.js';
 import { resolveEngineProfile } from './datasetHealth.js';
@@ -17,6 +17,8 @@ import { INTERNAL_SMOKE_PROBE_ID_KEY, type PreflightActionHint, type TrainerPref
 import { checkApprovedResumeInput } from './resumeSpec.js';
 import { detectProtectedG4Hardware } from './sessionReleaseGuard.js';
 import { executeTrainPipeline } from './trainLaunch.js';
+import { inspectCompatSession } from './compatSession.js';
+import { pendingCompatLaunch } from './compatLaunch.js';
 import { buildIsolatedOutputSegment, resolveIsolatedLocalOutputDir } from './trainReattach.js';
 import { evaluateTrainingEstimate, resolveGpuVramGb, StartTrainPayloadSchema, type EstimateResult } from './validator.js';
 
@@ -49,26 +51,6 @@ function hasActiveControl(ctx: PluginContext, controls: Map<string, ActiveRunCon
     if (!rec || !isTerminalRunStatus(rec.status)) return true;
   }
   return false;
-}
-
-async function inspectReusedSession(
-  ctx: PluginContext, provider: ComputeProvider, reuseSession: string | undefined, fallbackHw: GpuTier, expectedAccountId: string,
-): Promise<{ ok: true; hardware: GpuTier; gpuName?: string } | { ok: false; error: string }> {
-  if (!reuseSession || typeof provider.getOverview !== 'function') return { ok: true, hardware: fallbackHw };
-  let ov: Awaited<ReturnType<NonNullable<typeof provider.getOverview>>> | null = null;
-  try { ov = await provider.getOverview({ bypassCache: true }); } catch { return { ok: true, hardware: fallbackHw }; }
-  const live = ov?.sessions.find((s) => s.name === reuseSession);
-  if (!live) return { ok: true, hardware: fallbackHw };
-  if (live.unmanaged) return { ok: false, error: `复用会话 ${live.name} 未纳管，拒绝启动训练` };
-  const lock = live.lockOwner ?? (live.providerId && (live.endpoint || live.id) ? ctx.runs.getSessionLockOwner?.(computeSessionKey(live)) : null);
-  if (lock) return { ok: false, error: `复用会话 ${live.name} 已被任务占用（${lock.label}），拒绝启动训练` };
-  const liveAcc = normalizeTrimmed(live.accountId), activeAcc = normalizeTrimmed(ov?.activeAccountId);
-  if (expectedAccountId && (!liveAcc || liveAcc !== expectedAccountId)) {
-    return { ok: false, error: `复用会话 ${live.name} 账号（${liveAcc || '未知'}）与核准账号（${expectedAccountId}）不一致，拒绝启动训练` };
-  }
-  if (liveAcc && activeAcc && liveAcc !== activeAcc) return { ok: false, error: `复用会话 ${live.name} 属于其他账号，与当前活跃账号不匹配，拒绝启动训练` };
-  const hardware = (VALID_GPU_TIERS as readonly string[]).includes(live.hardware) ? (live.hardware as GpuTier) : fallbackHw;
-  return { ok: true, hardware, gpuName: live.gpuName };
 }
 
 export function createTrainStartController(
@@ -133,6 +115,7 @@ export function createTrainStartController(
       const extraErr = validateStartExtraConfig(body);
       if (extraErr) return { ok: false, status: 400, error: extraErr };
       if (startInFlight || hasActiveControl(ctx, controls)) return { ok: false, status: 409, error: '当前已有训练任务正在启动或运行中，请勿重复启动' };
+      if (pendingCompatLaunch(ctx)) return {ok:false,status:409,error:'已有训练启动回执待核对，请先接回原会话'};
       startInFlight = true;
       try {
         const provider = ctx.registry.getComputeProvider(body.providerId);
@@ -149,8 +132,9 @@ export function createTrainStartController(
         const modelSource = await resolveTrainingModelSource(ctx, engine, profileResolved.profile, body.storageFavorite, body.storageFavoriteIdentity);
         if (!modelSource.ok) return { ok: false, status: 400, error: modelSource.error };
         const profile = modelSource.profile;
-        const reused = await inspectReusedSession(ctx, provider, body.reuseSession, body.hardware, expectedAccountId);
-        if (!reused.ok) return { ok: false, status: 400, error: reused.error };
+        let reused:Awaited<ReturnType<typeof inspectCompatSession>>;
+        try { reused=await inspectCompatSession(ctx,provider,body.reuseSession,body.hardware,expectedAccountId); }
+        catch (e) { return {ok:false,status:400,error:e instanceof Error?e.message:'算力会话核验失败'}; }
         const effectiveHardware = reused.hardware, reusedGpuName = reused.gpuName;
 
         const tierCapGb = resolveGpuVramGb(effectiveHardware, { highMem: body.highMem });
@@ -216,7 +200,7 @@ export function createTrainStartController(
             id: runId, pluginId: ctx.pluginId, kind: 'train', title: safeJobName, status: 'preflight',
             providerId: provider.id, engineId: engine.id, session: null, remoteRunDir,
             config: {
-              ...effectiveBody, ...rc, extraConfig, useDrive: effectiveUseDrive, jobName: safeJobName, localOutputDir, driveOutputDir,
+              ...effectiveBody, ...rc, extraConfig, launchPending:false, compatLaunchId:undefined, compatSessionKey:undefined, useDrive: effectiveUseDrive, jobName: safeJobName, localOutputDir, driveOutputDir,
               __stelaxisStorageProviderId: modelSource.favorite ? modelSource.storageProvider?.id : undefined,
               autoStop: effectiveAutoStop, autoStopOnFinish: effectiveAutoStop, enableSmokeTest: effectiveEnableSmokeTest, protectedG4,
               ...(body.reuseSession ? { reuseSession: body.reuseSession } : {}), ...(queueId ? { queueId } : {}),
@@ -245,7 +229,7 @@ export function createTrainStartController(
           ctx, run, ctrl, grabLock, cleanupControl, provider, engine, profile, modelSource, profileId: profile.id,
           dataset, body: effectiveBody, resolvedConfig: rc, extraConfig, safeJobName, remoteRunDir, remoteDatasetDir, remoteOutputDir,
           remoteSecretsPath, effectiveUseDrive, driveSubdir, driveOutputDir, localOutputDir, resumePath, protectedG4, relayCheckpoint,
-          expectedAccountId: expectedAccountId || undefined, preReport, enableSmokeTest: effectiveEnableSmokeTest,
+          expectedAccountId: reused.accountId, selectedSession:reused.selected, preReport, enableSmokeTest: effectiveEnableSmokeTest,
         });
         return { ok: true, status: 200, run, estimate, preflightReport: preReport };
       } finally { startInFlight = false; }

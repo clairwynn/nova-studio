@@ -1,4 +1,4 @@
-import type { ComputeOverview, ComputeProvider, ComputeSession, RunRecord } from '@stelaxis/plugin-sdk';
+import { pendingForSession, type ComputeOverview, type ComputeProvider, type ComputeSession, type RunRecord } from '@stelaxis/plugin-sdk';
 import { DEFAULT_COMFY_PORT } from './portProbe.js';
 
 export interface PendingAllocationSummary {
@@ -68,25 +68,16 @@ export async function readProviderPendingAllocations(
   provider: ComputeProvider,
   overview: ComputeOverview | null,
 ): Promise<PendingAllocationSummary[]> {
-  let rawList: unknown = undefined;
-  const maybeProvider: unknown = provider;
-  if (isRecord(maybeProvider) && typeof maybeProvider.listPendingAllocations === 'function') {
-    try {
-      rawList = await Promise.resolve((maybeProvider.listPendingAllocations as () => unknown)());
-    } catch {
-      rawList = undefined;
-    }
-  }
-  if (!Array.isArray(rawList) && isRecord(overview) && Array.isArray(overview.pendingAllocations)) {
-    rawList = overview.pendingAllocations;
-  }
-  if (!Array.isArray(rawList)) return [];
-  const out: PendingAllocationSummary[] = [];
-  for (const item of rawList) {
+  const snapshot = overview?.pendingAllocations ?? [];
+  const current = provider.listPendingAllocations ? await provider.listPendingAllocations() : [];
+  if (!Array.isArray(snapshot) || !Array.isArray(current)) throw new Error('无法确认挂起开卡记录');
+  const out = new Map<string, PendingAllocationSummary>();
+  for (const item of [...snapshot, ...current]) {
     const parsed = normalizePendingEntry(item);
-    if (parsed) out.push(parsed);
+    if (!parsed) throw new Error('挂起开卡记录不完整');
+    out.set(JSON.stringify([parsed.id, parsed.accountId, parsed.sessionName, parsed.endpoint, parsed.idempotencyKey]), parsed);
   }
-  return out;
+  return [...out.values()];
 }
 
 export function findBlockingPendingAllocation(
@@ -116,6 +107,7 @@ export function findReusableOverviewSession(
   const session = matches[0];
   if (matches.length !== 1 || !session || !session.endpoint || !session.startedAt ||
       session.status !== 'running' || session.unmanaged || session.lockOwner ||
+      (session.releaseHold && session.releaseHold !== 'reused') || pendingForSession(overview, session) ||
       findBlockingPendingAllocation(pending, { reuseSession: session.name }) ||
       findBlockingPendingAllocation(pending, { reuseSession: session.endpoint })) return null;
   return { ...session };

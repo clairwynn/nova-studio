@@ -164,8 +164,7 @@ async function recentSessions(ctx: PluginContext) {
     })]);
   } finally { clearTimeout(timer); }
 }
-export async function buildSourceProviderStatus(ctx: PluginContext): Promise<SourceProviderStatus> {
-  const settings = readStorageSettings(ctx);
+export async function buildSourceProviderStatus(ctx:PluginContext,settings=readStorageSettings(ctx)):Promise<SourceProviderStatus> {
   const { computeAvailable, activeSessions } = await recentSessions(ctx);
   return {
     hfEndpoint: settings.hfEndpoint,

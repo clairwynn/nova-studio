@@ -50,7 +50,8 @@ export function QueueCards({state,act,busy,pipelines=false}:{state:WorkflowState
             </div>
             <div className="flex gap-3 flex-wrap text-xs tabular-nums text-[var(--stelaxis-text-secondary)]">
               {i.blockedReason?.includes('余额')&&<Badge tone="warning">{/未知|过期|不明/.test(i.blockedReason)?'余额待核对':'余额不足'}</Badge>}
-              <span>预计 {amount(i.estimatedCu||null)} CU</span><span>实际 {amount(cost)} CU</span>
+              <span>预计 {amount(i.estimatedCu||null)} CU{i.payload.cuRateSource==='reference'&&i.payload.cuBasis!=='manual'?'（参考价）':''}</span>
+              <span>实际 {amount(cost)} CU</span>
               {i.scheduleAt&&<span>{new Date(i.scheduleAt).toLocaleString()}</span>}
               {i.latestCheckpointPath&&<button type="button" data-stelaxis-copy={i.latestCheckpointPath} aria-label="复制断点路径" title={i.latestCheckpointPath}>已回传断点 {i.lastCheckpointStep||''}</button>}
             </div>

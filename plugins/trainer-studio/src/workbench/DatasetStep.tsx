@@ -1,36 +1,41 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, FolderOpen, FolderPlus, Images, Plus, X } from 'lucide-react';
 import { Badge, Button, Card, Input, Select, StatusDot } from '@stelaxis/ui';
+import { mediaPackIssue } from '../datasetModes.js';
 import { datasetId, failure, locked, plug, post, rows, studio, value, type Album, type Data, type Form } from './state.js';
 
 const muted = { color:'var(--stelaxis-text-secondary)' };
 interface Review {name:string;images?:number;videos?:number;pairs?:number;unpaired?:number;missing?:number;corrupted?:number;
   small?:number;transparent?:number;resolution?:string;bytes?:number;symlinks?:number;truncated?:boolean}
 export const normalizedPath=(path:string)=>path.trim().replace(/\\/gu,'/').replace(/\/+/gu,'/').replace(/\/+$/u,'').toLocaleLowerCase();
-export interface AlbumCheckOptions { mode?:Form['mode']; modality?:'image'|'video'|'edit' }
+export interface AlbumCheckOptions { mode?:Form['mode']; modality?:'image'|'video'|'edit'; issue?:string }
 export function albumProblem(a:Album,opts?:AlbumCheckOptions){
   if(a.broken)return '源路径已失效';
   if(opts?.mode==='script')return !(a.images||a.videos)?'相册没有有效素材':'';
-  if(opts?.modality==='video')return a.paired?'相册包含配对素材':!(a.videos||a.images)?'相册没有有效素材':'';
-  if(opts?.modality==='edit')return a.videos?'相册包含视频':!a.images?'相册没有有效图片':'';
+  if(opts?.issue)return opts.issue;
+  if(opts?.modality==='video')return a.paired||a.images||!a.videos?'请选择纯视频相册':
+    a.clips?'请先将片段另存为独立视频':a.corrupted?'相册含损坏视频':'';
+  if(opts?.modality==='edit')return a.videos||!a.images||!a.paired||a.unpaired||a.pairs!==undefined&&a.pairs!==a.images?
+    '请选择完整的源图与目标图配对相册':a.corrupted?'相册含损坏图片':'';
   return a.paired?'相册包含配对素材':a.videos?'相册包含视频':!a.images?'相册没有有效图片':'';
 }
 const edge = { borderColor:'var(--stelaxis-border)' };
-function albumOptions(form:Form):AlbumCheckOptions{
+export function albumOptions(form:Form):AlbumCheckOptions{
   const pack=form.catalog.packs?.find(item=>item.id===form.sheet.config.modelPackId);
-  return {mode:form.mode,modality:pack?.modality};
+  return {mode:form.mode,modality:pack?.modality,issue:form.mode==='engine'?mediaPackIssue(pack):''};
 }
 
 export function dataIssue(form:Form) {
   const opts=albumOptions(form);
-  if(form.mode==='engine'&&(opts.modality==='edit'||opts.modality==='video')){
-    return '当前训练传输尚未支持'+(opts.modality==='video'?'视频':'配对')+'模型包的数据';
-  }
+  if(opts.issue)return opts.issue;
   const chosen=rows(form.sheet.config.datasets);
   if (!chosen.length) return '请添加训练数据集';
   if (chosen.every(d=>d.isReg)) return '至少选择一份主数据';
   for(const d of chosen) {
-    if (d.localPath) continue;
+    if (d.localPath) {
+      if(form.mode==='engine'&&(opts.modality==='edit'||opts.modality==='video'))return '请将视频或配对素材登记为相册后选择';
+      continue;
+    }
     const album=form.catalog.albums.find(a=>a.id===d.id&&a.provider===form.sheet.settings.datasetProviderId);
     if(!album)return '源路径已失效 · '+value(d.id);
     const problem=albumProblem(album,opts);
@@ -75,6 +80,8 @@ function AlbumTile({ album:a, chosen, form, toggle }:{album:Album;chosen:boolean
 
 export function DatasetStep({form}:{form:Form}) {
   const {host,catalog,sheet:{config,settings},disabled}=form;
+  const selectedMode=albumOptions(form).modality;
+  const albumOnly=form.mode==='engine'&&(selectedMode==='video'||selectedMode==='edit');
   const [path, type]=useState('');
   const selected=rows(config.datasets);
   const [hint, explain]=useState('');
@@ -153,7 +160,9 @@ export function DatasetStep({form}:{form:Form}) {
         {manage&&<Button onClick={()=>host.navigate('/p/'+datasetId)}>去数据集</Button>}
       </Card>}
     </section>
-    <section>
+    {albumOnly?<p className="text-sm" style={muted}>
+      请从已登记的相册中选择{selectedMode==='video'?'完整视频':'源图和目标图配对'}。外装适配器将读取素材与标注，请在启动页开启单步试跑。
+    </p>:<section>
       <h2 className="mb-3 font-semibold">直接填写本机路径</h2>
       <Card className="p-4">
         <div className="flex flex-wrap gap-2">
@@ -169,7 +178,7 @@ export function DatasetStep({form}:{form:Form}) {
         </div>}
         {hint&&<p className="mt-2 text-xs" role="alert" style={{color:'var(--stelaxis-red)'}}>{hint}</p>}
       </Card>
-    </section>
+    </section>}
     <section>
       <div className="flex gap-2 items-center mb-3"><h2 className="font-semibold">已选数据集</h2><Badge>{selected.length}</Badge></div>
       {selected.length?<Card>{selected.map((item,i)=>{

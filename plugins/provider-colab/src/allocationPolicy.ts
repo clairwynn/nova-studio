@@ -1,9 +1,9 @@
 import type { GpuTier } from '@stelaxis/plugin-sdk';
 import type { ColabAcquireRequest } from './provisionerGuards.js';
 
-const conservativeVramMib: Partial<Record<GpuTier, number>> = {
+export const conservativeVramMib: Readonly<Partial<Record<GpuTier, number>>> = Object.freeze({
   H100: 80_000, A100: 40_000, L4: 22_500, T4: 15_000, G4: 96_000,
-};
+});
 const downgrade: Partial<Record<GpuTier, readonly GpuTier[]>> = {
   H100: ['A100', 'L4', 'T4'],
   A100: ['L4', 'T4'],

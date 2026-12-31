@@ -62,7 +62,7 @@ describe('Doc 04 script environment, telemetry, diagnostics, and routes', () => 
     };
     const kohya = parseTrainConfig({
       mode: 'script', horizonMode: 'epochs', epochs: 5, steps: 200, batchSize: 2, gradAccum: 4, seed: 7,
-      outputFormat: 'kohya', triggerWord: 'sks', datasets: [{ id: 'a', resolution: [512, 768] }],
+      outputFormat: 'kohya', deterministic: true, triggerWord: 'sks', datasets: [{ id: 'a', resolution: [512, 768] }],
       scriptMode: {
         templateId: 'kohya-entrypoint', launchCommand: 'python train.py',
         env: { TRAIN_ENTRYPOINT: 'train.py', BASE_MODEL: '/m', API_TOKEN: '$REAL_TOKEN' },
@@ -77,6 +77,7 @@ describe('Doc 04 script environment, telemetry, diagnostics, and routes', () => 
       STELAXIS_STEPS: '0', STELAXIS_EPOCHS: '5', STELAXIS_HORIZON_MODE: 'epochs',
       STELAXIS_LIMIT_FLAG: '--max_train_epochs', STELAXIS_LIMIT_VALUE: '5',
       STELAXIS_BATCH_SIZE: '2', STELAXIS_GRAD_ACCUM: '4', STELAXIS_SEED: '7', STELAXIS_OUTPUT_FORMAT: 'kohya',
+      STELAXIS_DETERMINISTIC: '1',
       STELAXIS_RESOLUTION: '512', STELAXIS_RESOLUTIONS: '512,768',
       STELAXIS_CONFIG_FILE: '/content/runs/run-42/my_kohya.toml',
       STELAXIS_CONTROL_DIR: '/content/runs/run-42/control',
@@ -94,6 +95,7 @@ describe('Doc 04 script environment, telemetry, diagnostics, and routes', () => 
     });
     if (debugCfg.mode !== 'script') throw new Error('expected script mode');
     expect(scriptEnvironment(ctx, debugCfg).STELAXIS_OUTPUT_DIR).toBe('/content/runs/run-42/.stelaxis-debug-sim');
+    expect(scriptEnvironment(ctx, debugCfg).STELAXIS_DETERMINISTIC).toBe('0');
   });
 
   it('extracts extended metrics up to 2048 chars and maps all runtime diagnostic markers objectively', () => {

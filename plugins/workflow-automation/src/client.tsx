@@ -105,7 +105,8 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
   const jobCu=native&&quoted===null&&Number.isFinite(+manualCu)&&+manualCu>0?+manualCu:quoted;
   const quoteStatus = (source: TrainerDraft | null, inputs: DraftCostInputs, amount: number | null, allowQuote: boolean) => source && (
     <div className="flex items-center gap-2 text-xs" data-testid="workflow-draft-estimate">
-      {amount === null ? <>参数已修改或原估算缺失。<Button size="sm" variant="secondary" disabled={!allowQuote || draftEstimate.busy} onClick={() => void draftEstimate.reestimate(source, inputs)}>重新估算 CU</Button></> : <span>预计每项 {amount} CU</span>}
+      {amount === null ? <>参数已修改或原估算缺失。<Button size="sm" variant="secondary" disabled={!allowQuote || draftEstimate.busy} onClick={() => void draftEstimate.reestimate(source, inputs)}>重新估算 CU</Button></> :
+        <span>预计每项 {amount>0&&amount<0.0001?'<0.0001':Number(amount.toFixed(4))} CU{source.rateSource==='reference'?'（参考价）':''}</span>}
     </div>
   );
   const act = useCallback(async (path: string, body: unknown, okMsg: string): Promise<boolean> => {
@@ -135,7 +136,11 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
     const payload=structuredClone(makeTrainingPayload(jobDraft,jobDs,jobDraft?.draft.engineId??engineId,
       {jobName:title,learningRate:lr,loraRank:rank,steps,autoRelayOnDisconnect:job.relay}));
     const cfg=configFor(payload);
-    if(native&&jobCu!==null){payload.estimatedCu=jobCu;payload.cuBasis=quoted===null?'manual':'estimate';}
+    if(native&&jobCu!==null){
+      payload.estimatedCu=jobCu;payload.cuBasis=quoted===null?'manual':'estimate';
+      if(quoted!==null&&jobDraft?.rateSource)payload.cuRateSource=jobDraft.rateSource;
+      else delete payload.cuRateSource;
+    }
     if(cfg.mode==='engine'&&!locked){
       cfg.jobName=title;cfg.steps=steps;
       cfg.network={...object(cfg.network),linearDim:rank};cfg.optimizer={...object(cfg.optimizer),lr};
@@ -216,7 +221,7 @@ const Page: React.FC<{ host: PluginClientHost; pluginId: string }> = ({ host, pl
           {!jobDraft?.draft.expectedAccountId && <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={autoSwitch} onChange={(e) => setAutoSwitch(e.target.checked)} />余额低于阈值时切换至可核实账号</label>}
           {native&&quoted===null?<label className="block text-xs">单项预算参考（CU）
             <Input aria-label="单项预算参考" type="number" step="any" min="0.0001" value={manualCu}
-              placeholder="暂无实测速率，请填写预计消耗" onChange={e=>setManualCu(e.target.value)}/>
+              placeholder="缺少当前配置的估算，请填写预计消耗" onChange={e=>setManualCu(e.target.value)}/>
             <span className="text-[var(--stelaxis-text-secondary)]">仅用于核对队列预算，实际消耗以算力账单为准。</span>
           </label>:quoteStatus(jobDraft, jobInputs, jobCu, Boolean(jobDs && !draftBlocked(jobDraft)))}
           <div className="flex justify-end gap-2"><Button variant="secondary" disabled={busy} onClick={guard.requestClose}>取消</Button><Button variant="primary" disabled={busy || !job.title.trim() || !jobDs || draftBlocked(jobDraft) || Boolean(jobDraft && jobCu === null)} onClick={() => void handleAddSingle()}>确认入队</Button></div>

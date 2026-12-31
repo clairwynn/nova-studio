@@ -1,5 +1,5 @@
-const endpoint = 'https://api.github.com/repos/clairwynn/nova-studio/releases/latest';
-const publicReleases = 'https://github.com/clairwynn/nova-studio/releases/';
+const endpoint = 'https://api.github.com/repos/clairwynn/stelaxis/releases/latest';
+const publicReleases = 'https://github.com/clairwynn/stelaxis/releases/';
 const versionTag = /^v?((?:0|[1-9]\d{0,7})\.(?:0|[1-9]\d{0,7})\.(?:0|[1-9]\d{0,7}))$/;
 const record = (value: unknown): Record<string,unknown> =>
   value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string,unknown> : {};

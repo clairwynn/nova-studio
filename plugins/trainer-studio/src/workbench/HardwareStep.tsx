@@ -3,6 +3,8 @@ import { Cpu, RefreshCw, ShieldCheck } from 'lucide-react';
 import { Badge, Button, Input, Modal, Select, StatusDot, Switch, Tabs } from '@stelaxis/ui';
 import { Area, Group, border, quiet, red } from './Controls.js';
 import { estimatedVram, tierVram } from './VramBudgetBar.js';
+import { canToggleFallback, currentProvider, fallbackChoices } from './fallbackChoices.js';
+import { effectiveMinimum, primaryCapacityGb, requiresNativeBf16, t4PrecisionIssue } from '../fallbackLimits.js';
 import { failure, isProtected, post, studio, type Form, type Hardware, type Host } from './state.js';
 import type { GpuTier } from '@stelaxis/plugin-sdk';
 
@@ -45,10 +47,12 @@ export type DeviceState=ReturnType<typeof useHardware>;
 const drivePath=/^[\p{L}\p{N}_-][\p{L}\p{N} _.-]{0,79}$/u;
 export function hardwareIssue(form:Form,device:DeviceState){
   const settings=form.sheet.settings, info=device.info;
-  const provider=form.catalog.providers.find(p=>p.id===settings.providerId);
+  const provider=currentProvider(form,info);
   if(!provider||!provider.tiers.includes(settings.hardware))return '请选择可用的算力插件与档位';
-  const capacity=tierVram[settings.hardware];
-  if(!settings.reuseSession&&settings.minVramMib>0&&(!capacity||settings.minVramMib>capacity*1024))return '最小显存超过所选档位容量';
+  if(settings.hardware==='T4'&&requiresNativeBf16(form.mode,form.validation?.config??form.sheet.config))return t4PrecisionIssue;
+  const min=effectiveMinimum(settings.hardware,settings.minVramMib,!!settings.reuseSession,provider.defaultMinVramMib);
+  const capacity=primaryCapacityGb(settings.hardware,tierVram[settings.hardware]??0,min,provider.largerTierVramMib);
+  if(!settings.reuseSession&&min>0&&(!capacity||min>capacity*1024))return '最小显存超过所选档位容量';
   if(settings.useDrive&&form.catalog.drive&&provider.mount&&!drivePath.test(settings.driveSubdir))return '云盘备份位置不可用';
   if(device.busy)return '正在读取算力状态';
   if(!info?.usable)return device.error||info?.message||'无法确认算力状态';
@@ -62,11 +66,10 @@ export function hardwareIssue(form:Form,device:DeviceState){
   }
   return '';
 }
-const limits=[0,22528,40960,76800].map(n=>({value:String(n),label:n?(n/1024)+'G':'不限'}));
 export function HardwareStep({form,device,resuming=false}:{form:Form;device:DeviceState;resuming?:boolean}){
   const {host,catalog,sheet:{config,settings:s},options:set}=form;
   const [confirm,ask]=useState<GpuTier>();
-  const provider=catalog.providers.find(p=>p.id===s.providerId);
+  const provider=currentProvider(form,device.info);
   const pack=catalog.packs.find(p=>p.id===config.modelPackId);
   const h=device.info, live=h?.sessions.find(item=>item.id===s.reuseSession);
   const estimate=estimatedVram(form);
@@ -78,11 +81,18 @@ export function HardwareStep({form,device,resuming=false}:{form:Form;device:Devi
   const effectiveDrive=Boolean(catalog.storage&&catalog.drive&&provider?.mount&&s.useDrive);
   const effectiveCache=Boolean(catalog.storage&&s.cache);
   const accountLabel=[h?.accountName,h?.accountEmail].filter(Boolean).join(' · ')||h?.accountId||'未确认当前账号';
-  const baseCap=tierVram[s.hardware]??0, minGb=s.minVramMib/1024;
-  const eligibleFallbacks=!s.reuseSession&&!protect&&baseCap>0
-    ?(provider?.tiers??[]).filter(t=>!isProtected(t)&&t!==s.hardware&&(tierVram[t]??0)>0&&(tierVram[t]??0)<baseCap&&(tierVram[t]??0)>=minGb)
-      .sort((a,b)=>(tierVram[b]??0)-(tierVram[a]??0)):[];
+  const inherited=effectiveMinimum(s.hardware,0,!!s.reuseSession,provider?.defaultMinVramMib);
+  const limits=[0,22528,40960,76800].map(n=>({value:String(n),label:n?(n/1024)+'G':inherited?'默认 '+inherited+' MiB':'不限'}));
+  const bf16=requiresNativeBf16(form.mode,form.validation?.config??config);
+  const candidates=s.reuseSession||protect?[]:fallbackChoices(provider,s.hardware,s.minVramMib);
+  const eligibleFallbacks=candidates.filter(t=>t!=='T4'||!bf16);
+  const belowMinimum=!provider||s.reuseSession||protect||!(s.minVramMib||inherited)?[]:
+    fallbackChoices({...provider,defaultMinVramMib:0},s.hardware,0).filter(t=>!candidates.includes(t));
   const selectedFallbacks=eligibleFallbacks.filter(t=>(s.fallbackTiers??[]).includes(t));
+  useEffect(()=>{
+    if(resuming||form.disabled||device.busy||!h||s.reuseSession||!s.fallbackTiers?.length)return;
+    if(selectedFallbacks.length<s.fallbackTiers.length)set({fallbackTiers:selectedFallbacks.length?selectedFallbacks:undefined});
+  },[resuming,form.disabled,device.busy,h,s.reuseSession,s.minVramMib,s.fallbackTiers,inherited,bf16]);
   const choose=(tier:GpuTier)=>{set({hardware:tier,fallbackTiers:undefined,reuseSession:undefined,autoStopOnFinish:false});ask(undefined);};
   return <div className="space-y-4">
     <Group title="算力与显卡" action={<div className="flex items-center gap-3">
@@ -104,7 +114,13 @@ export function HardwareStep({form,device,resuming=false}:{form:Form;device:Devi
       {resuming&&<p className="text-xs" style={quiet}>续训沿用原算力插件和会话配置。原会话结束后可重新选择显卡。</p>}
       <div className="grid gap-3 [grid-template-columns:repeat(auto-fit,minmax(124px,1fr))]">
         {provider?.tiers.map(tier=>{
-          const current=s.hardware===tier, capacity=tierVram[tier], price=h?.rates?.[tier];
+          const current=s.hardware===tier, nominal=tierVram[tier]??0;
+          const chosen=current && live?.hardware===tier ? live : undefined;
+          const min=effectiveMinimum(tier,s.minVramMib,!!chosen,provider.defaultMinVramMib);
+          const capacity=chosen?.vram?chosen.vram/1024:primaryCapacityGb(tier,nominal,min,provider.largerTierVramMib);
+          const larger=capacity>nominal;
+          const price=chosen ? chosen.rate : larger?h?.largerRates?.[tier]?.rate:h?.rates?.[tier];
+          const source=chosen ? chosen.rateSource : larger?h?.largerRates?.[tier]?.rateSource:h?.rateSources?.[tier];
           return <div key={tier} className={'relative flex flex-col items-start gap-2 rounded-xl p-4 border transition-colors'+(lockedSession&&!current?' opacity-60':'')}
             style={{background:current?'var(--stelaxis-accent-soft)':'var(--stelaxis-surface)',
               color:current?'var(--stelaxis-accent)':'var(--stelaxis-text)',borderColor:current?'var(--stelaxis-accent)':'var(--stelaxis-border)'}}>
@@ -113,9 +129,10 @@ export function HardwareStep({form,device,resuming=false}:{form:Form;device:Devi
               onClick={()=>{if(lockedSession||current)return;if(s.reuseSession)ask(tier);else choose(tier);}}/>
             {isProtected(tier)?<ShieldCheck size={18} aria-hidden/>:<Cpu size={18} aria-hidden/>}
             <strong className="text-base" aria-hidden>{tier}</strong>
-            <span className="text-xs" style={quiet}>{capacity?capacity+' GB · ':''}{price===undefined?'CU/h 未登记':price.toFixed(2)+' CU/h'}</span>
+            <span className="text-xs" style={quiet}>{capacity?Number(capacity.toFixed(1))+' GB · ':''}
+              {price==null?'CU/h 未登记':(source==='reference'?'参考 ':'会话估算 ')+price.toFixed(2)+' CU/h'}</span>
             {pack?.defaultHardware===tier&&<span className="text-xs">模型包默认</span>}
-            {capacity&&estimate!==null&&<>
+            {capacity>0&&estimate!==null&&<>
               <meter aria-label={tier+'显存预算'} className="w-full" min={0} max={capacity} value={Math.min(capacity,estimate)}/>
               <span className="text-[11px]" style={estimate>capacity?red:quiet}>预计 {estimate.toFixed(1)} GB{estimate>capacity?'（超出参考容量）':''}</span>
             </>}
@@ -125,7 +142,9 @@ export function HardwareStep({form,device,resuming=false}:{form:Form;device:Devi
       <Area title="复用已有会话">
         <Select aria-label="复用已有会话" disabled={lockedSession} value={s.reuseSession??''} onChange={e=>{
           const session=h?.sessions.find(item=>item.id===e.target.value&&!item.blocked);
-          set({reuseSession:session?.id,hardware:session?.hardware??s.hardware,fallbackTiers:session?undefined:s.fallbackTiers,autoStopOnFinish:false});
+          const selected=provider?.tiers.find(t=>t===session?.hardware);
+          if(e.target.value&&(!selected||!session))return;
+          set({reuseSession:session?.id,hardware:selected??s.hardware,fallbackTiers:session?undefined:s.fallbackTiers,autoStopOnFinish:false});
         }}>
           <option value="">新建会话</option>
           {s.reuseSession&&!live&&<option disabled value={s.reuseSession}>所选会话不可用</option>}
@@ -141,20 +160,25 @@ export function HardwareStep({form,device,resuming=false}:{form:Form;device:Devi
         <fieldset disabled={lockedSession} className={lockedSession?'opacity-60':''}>
           <Tabs options={limits} value={String(s.minVramMib)} onChange={n=>{
             if(lockedSession)return;
-            const minVramMib=Number(n), nextMinGb=minVramMib/1024;
-            const nextFallbacks=selectedFallbacks.filter(t=>(tierVram[t]??0)>=nextMinGb);
+            const minVramMib=Number(n);
+            const nextFallbacks=fallbackChoices(provider,s.hardware,minVramMib).filter(t=>selectedFallbacks.includes(t));
             set({minVramMib,fallbackTiers:nextFallbacks.length?nextFallbacks:undefined});
           }}/>
         </fieldset>
       </div>
+      {!s.minVramMib&&!s.reuseSession&&s.hardware!=='CPU'&&!!provider?.fallbackVramMib&&
+        <p className="text-xs" style={quiet}>使用默认值时，排队任务会在申请前重新核对当时的显存下限。</p>}
+      {bf16&&candidates.includes('T4')&&<p className="text-xs" style={quiet}>T4 不支持原生 BF16，已从降档备选中排除。</p>}
+      {belowMinimum.length>0&&<p className="text-xs" style={quiet}>
+        {belowMinimum.join('、')} 的{provider?.fallbackVramMib?'保守显存估算':'参考显存'}低于下限，已从降档备选中排除。
+      </p>}
       {eligibleFallbacks.length>0&&!lockedSession&&<fieldset className="space-y-2 border-t pt-3" style={border}>
         <legend className="text-xs font-medium" style={quiet}>容量不足时的降档备选</legend>
-        <p className="text-xs" style={quiet}>按勾选顺序尝试，只降档且不切换至受保护显卡。{selectedFallbacks.length>0&&' '+[s.hardware,...selectedFallbacks].join(' → ')}</p>
+        <p className="text-xs" style={quiet}>按勾选顺序逐档降低显存。要调整顺序，先取消较低档位。受保护显卡不参与降档。{selectedFallbacks.length>0&&' '+[s.hardware,...selectedFallbacks].join(' → ')}</p>
         <div className="flex flex-wrap gap-3">
           {eligibleFallbacks.map(tier=><label key={tier} className="flex items-center gap-1.5 text-xs cursor-pointer">
-            <input type="checkbox" checked={selectedFallbacks.includes(tier)} onChange={e=>{
-              const next=(e.target.checked?[...selectedFallbacks,tier]:selectedFallbacks.filter(t=>t!==tier))
-                .sort((a,b)=>(tierVram[b]??0)-(tierVram[a]??0));
+            <input type="checkbox" disabled={!canToggleFallback(tier,selectedFallbacks)} checked={selectedFallbacks.includes(tier)} onChange={e=>{
+              const next=e.target.checked?[...selectedFallbacks,tier]:selectedFallbacks.filter(t=>t!==tier);
               set({fallbackTiers:next.length?next:undefined});
             }}/>
             {tier}
@@ -176,7 +200,7 @@ export function HardwareStep({form,device,resuming=false}:{form:Form;device:Devi
         <Switch ariaLabel="完训自动停卡" checked={!block&&s.autoStopOnFinish} disabled={block} onChange={v=>set({autoStopOnFinish:v})}/>
       </div>
       {form.mode==='engine'&&!resuming&&<div className="flex items-center justify-between gap-3 border-t pt-4" style={border}>
-        <div>补齐运行依赖<p className="text-xs mt-1" style={quiet}>在所选会话创建独立环境，需要联网。</p></div>
+        <div>补齐运行依赖<p className="text-xs mt-1" style={quiet}>缺少常用依赖时在会话内创建独立环境，需要联网。PyTorch 和 GPU 专用扩展须预装。</p></div>
         <Switch ariaLabel="补齐运行依赖" checked={s.prepareEnv} onChange={v=>set({prepareEnv:v})}/>
       </div>}
       {catalog.storage&&!resuming&&<>

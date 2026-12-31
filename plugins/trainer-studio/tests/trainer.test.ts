@@ -41,6 +41,7 @@ import {
   shouldAutoStopAfterFinish,
   shouldReleaseOnPrelaunchFailure,
 } from '../src/policy.js';
+import { compatHarness } from './compatHarness.js';
 import trainerPlugin, {
   parseModelProfileInput,
   type RunHistoryItem,
@@ -891,9 +892,7 @@ async function createRealPluginWorld(opts: RealPluginWorldOptions = {}): Promise
   const trainerManifest = JSON.parse(
     fs.readFileSync(path.join(TRAINER_PLUGIN_ROOT, 'stelaxis.plugin.json'), 'utf8'),
   ) as PluginManifest;
-  await trainerPlugin.activate(
-    makePluginCtx(trainerManifest, TRAINER_PLUGIN_ROOT, trainerDataDir, true),
-  );
+  await trainerPlugin.activate(compatHarness(makePluginCtx(trainerManifest, TRAINER_PLUGIN_ROOT, trainerDataDir, true)));
 
   const invokeTrainer = async <T = Record<string, unknown>>(
     method: PluginRouteDefinition['method'],
@@ -3202,7 +3201,7 @@ describe('P09 regression: telemetry, 200-point cap, event deduplication, sample 
     world.compute.resetCounters();
     world.clearEmittedEvents();
     const reattachSession: ComputeSession = {
-      id: 'sess-reattach',
+      id: 'sess-reattach', accountId:'acc-1',endpoint:'test-ep-sess-reattach',startedAt:'test-time-sess-reattach',
       name: 'live-reattach-l4',
       providerId: 'mock.compute',
       hardware: 'L4',

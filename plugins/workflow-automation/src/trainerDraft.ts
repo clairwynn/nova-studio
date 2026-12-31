@@ -5,7 +5,10 @@ type TrainerConfig = Record<string, unknown> & {
   datasetId: string; datasetProviderId: string; engineId: string; jobName: string;
   learningRate: number; loraRank: number; steps: number;
 };
-export interface TrainerDraft { mode: 'queue' | 'grid' | 'pipeline'; draft: TrainerConfig; estimatedCu: number | null; autoRelayOnDisconnect: boolean; engineLabel?: string; profileLabel?: string }
+export interface TrainerDraft {
+  mode: 'queue' | 'grid' | 'pipeline'; draft: TrainerConfig; estimatedCu: number | null;
+  rateSource?: 'session' | 'reference'; autoRelayOnDisconnect: boolean; engineLabel?: string; profileLabel?: string;
+}
 
 const hasText = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
 const positive = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0;
@@ -34,7 +37,12 @@ export function readTrainerDraft(handoff?: PluginClientHost['handoff']): Trainer
   if ((draft.storageFavorite !== undefined || draft.storageFavoriteIdentity !== undefined)
       && (!hasText(draft.storageFavorite) || !hasText(draft.storageFavoriteIdentity) || !/^[a-f0-9]{64}$/.test(draft.storageFavoriteIdentity))) return null;
   const label = (value: unknown): string | undefined => hasText(value) && value.length <= 120 && !credentialText.test(value) ? value.trim() : undefined;
-  return { mode, draft: draft as TrainerConfig, estimatedCu: typeof estimatedCu === 'number' && Number.isFinite(estimatedCu) && estimatedCu >= 0 ? estimatedCu : null,
+  const rate = handoff.payload.rateSource ?? draft.cuRateSource;
+  const amount = typeof estimatedCu === 'number' && Number.isFinite(estimatedCu) && estimatedCu >= 0 ? estimatedCu : null;
+  const rateSource = amount !== null && (rate === 'session' || rate === 'reference') ? rate : undefined;
+  const inherited = rateSource ? { ...draft, cuRateSource: rateSource } : draft;
+  return { mode, draft: inherited as TrainerConfig, estimatedCu: amount,
+    ...(rateSource ? { rateSource } : {}),
     autoRelayOnDisconnect: autoRelayOnDisconnect === true, engineLabel: label(engineLabel), profileLabel: label(profileLabel) };
 }
 

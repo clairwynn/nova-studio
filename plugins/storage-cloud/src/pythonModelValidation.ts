@@ -18,21 +18,30 @@ def inspect_safetensors(fp):
         span=int.from_bytes(prefix,"little")
         if len(prefix)!=8 or span<2 or span>64*1024**2 or span>size-8:
             raise RuntimeError("safetensors 文件头长度无效或响应截断")
-        header=json.loads(source.read(span),object_pairs_hook=strict_object)
+        raw=source.read(span)
+        if not raw.startswith(b"{"):raise RuntimeError("safetensors 文件头起始无效")
+        header=json.loads(raw.decode("utf-8"),object_pairs_hook=strict_object)
     if not isinstance(header,dict): raise RuntimeError("safetensors 头不是 JSON 对象")
+    widths={"BOOL":1,"U8":1,"I8":1,"F8_E4M3":1,"F8_E5M2":1,"F8_E8M0":1,
+            "U16":2,"I16":2,"F16":2,"BF16":2,"U32":4,"I32":4,"F32":4,"U64":8,"I64":8,"F64":8}
     offsets=[]
     for name,t in header.items():
         if name=="__metadata__":
             if not isinstance(t,dict) or not all(isinstance(v,str) for v in t.values()):
                 raise RuntimeError("safetensors 元数据无效")
             continue
-        if not isinstance(t,dict) or not isinstance(t.get("dtype"),str) or not t["dtype"]:
+        if not isinstance(t,dict) or not isinstance(t.get("dtype"),str) or t["dtype"] not in widths:
             raise RuntimeError("safetensors 张量类型无效")
         shape,window=t.get("shape"),t.get("data_offsets")
-        if not isinstance(shape,list) or any(type(d) is not int or d<0 for d in shape):
+        if not isinstance(shape,list) or len(shape)>64 or any(type(d) is not int or d<0 or d>2**53-1 for d in shape):
             raise RuntimeError("safetensors 张量形状无效")
         if not isinstance(window,list) or len(window)!=2 or any(type(n) is not int for n in window) or not 0<=window[0]<=window[1]<=size-8-span:
             raise RuntimeError("safetensors 张量范围无效")
+        expected=0 if 0 in shape else widths[t["dtype"]]
+        for dimension in shape:
+            expected*=dimension
+            if expected>size:break
+        if expected!=window[1]-window[0]:raise RuntimeError("safetensors 张量形状与字节数不符")
         offsets.append(tuple(window))
     end=0
     for start,stop in sorted(offsets):

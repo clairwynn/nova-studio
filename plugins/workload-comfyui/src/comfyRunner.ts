@@ -1,6 +1,6 @@
 import { verifyCloudAsset, verifyLaunchAssets } from './assetPreflight.js';
 import crypto from 'node:crypto';
-import {acquireForDeploy,claim,prepareEnvironment,type Lifecycle} from './deployment.js';
+import {acquireForDeploy,claim,finishRestartLease,prepareEnvironment,type Lifecycle} from './deployment.js';
 import {checkedForward,protectedSession,sameSession} from './monitor.js';
 import path from 'node:path';
 import type { ComputeProvider, ComputeSession, PluginContext, RunRecord } from '@stelaxis/plugin-sdk';
@@ -11,9 +11,7 @@ import {
 } from './comfyLifecycleOps.js';
 import { ComfyLaunchRequestSchema, type ComfyLaunchRequest, type ComfyPresetStore } from './comfyPresets.js';
 import { createManualAssetGuard, ensureLinksActive, prepareComfyLinks, refreshFavoriteSelection, uploadDeliveredLora, type PreparedComfyLinks } from './comfySelections.js';
-import {
-  findReusableOverviewSession,
-} from './comfyProviderInspect.js';
+import { findReusableOverviewSession } from './comfyProviderInspect.js';
 import {
   buildStartComfyScript, defaultProbeComfyLocal, ensureCloudModelAssets,
   sleepAbortable, syncAssetsToSession, verifyAndReattachSession,
@@ -24,7 +22,7 @@ export interface ComfyRunnerDeps {
   lifecycle?:Lifecycle; noBackground?:boolean;
   isPortOccupied?: PortOccupiedChecker; probeLocal?: (localPort: number) => Promise<boolean>; probeAttempts?: number; probeDelayMs?: number;
 }
-interface ActiveRestartOp { epoch: number; runId: string; abort: AbortController; }
+interface ActiveRestartOp { epoch: number; runId: string; abort: AbortController; lock?: ReturnType<typeof claim> }
 const STOPPING_409 = { status: 409, body: { ok: false, error: '当前正在停止 ComfyUI，请稍后重试' } };
 const STALE_START_409 = { status: 409, body: { ok: false, stale: true, error: '启动操作已被停止取代，请重试' } };
 export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetStore, deps: ComfyRunnerDeps = {}) {
@@ -240,9 +238,9 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
     }
     const provider = ctx.registry.getComputeProvider(run.providerId);
     if (!provider) return { status: 400, body: { ok: false, error: '算力引擎未就绪' } };
-    try{claim(ctx,run.session,run.id,!!deps.lifecycle);}catch{return {status:409,body:{ok:false,error:'会话已被其他任务占用'}};}
+    let lock:ReturnType<typeof claim>; try{lock=claim(ctx,run.session,run.id,!!deps.lifecycle);}catch{return {status:409,body:{ok:false,error:'会话已被其他任务占用'}};}
     const myEpoch = ++opEpoch; const restartAbort = new AbortController();
-    activeRestart = { epoch: myEpoch, runId: run.id, abort: restartAbort };
+    const current=activeRestart={epoch:myEpoch,runId:run.id,abort:restartAbort,lock};
     const isStale = () => myEpoch !== opEpoch || restartAbort.signal.aborted;
     const localPort = getRunLocalPort(run);
     try {
@@ -252,7 +250,10 @@ export function createComfyRunner(ctx: PluginContext, presetStore: ComfyPresetSt
         armRunningWatchdog: (id, p, s) => armRunningWatchdog(id, p, s, myEpoch),
         clearActiveIfRun: (id) => { if (myEpoch === opEpoch && activeCtrl && activeCtrl.runId === id) clearActive(); },
       });
-    } finally { if (activeRestart && activeRestart.epoch === myEpoch) activeRestart = null; }
+    } finally {
+      if(activeRestart===current)activeRestart=null;
+      await finishRestartLease(ctx,current,activeRestart);
+    }
   };
   // A running instance is released only on explicit stopSession confirmation.
   const stop = async (opts?: unknown) => {

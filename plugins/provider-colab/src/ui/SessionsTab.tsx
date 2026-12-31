@@ -68,9 +68,10 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
     actPending.current = true;
     setBusyKey(key);
     try {
-      const res = await host.fetchJson<{ watchdogArmed?: boolean }>(`/api/plugins/${pluginId}${endpoint}`, { method: 'POST', body: JSON.stringify(body) });
+      const res = await host.fetchJson<{ ok?: boolean; message?: string; watchdogArmed?: boolean }>(`/api/plugins/${pluginId}${endpoint}`, { method: 'POST', body: JSON.stringify(body) });
+      if (res.ok === false) throw new Error(res.message || '会话状态已变化，请刷新后重试');
       if ((endpoint === '/sessions/set-auto-stop' || endpoint === '/extend') && res.watchdogArmed === false) {
-        host.toast('warning', '仅本机自停生效', 'VM 看门狗部署失败，关闭客户端后不会自停');
+        host.toast('warning', '云端定时状态未确认', '本机守卫已启用，退出后请核对会话');
       } else host.toast('success', okTitle);
       onRefresh();
       return true;
@@ -199,13 +200,13 @@ export const SessionsTab: React.FC<SessionsTabProps> = ({
                       <StatCell label="速率" value={typeof s.estimatedRateCuPerHour === 'number' ? `${s.estimatedRateCuPerHour.toFixed(2)} CU/h` : '测算中'} />
                       <StatCell label="花费" value={!s.unmanaged && typeof s.estimatedSpendCu === 'number' ? `${s.estimatedSpendCu.toFixed(2)} CU` : '—'} />
                       <StatCell label="自动停卡" value={protectedSession ? (s.watchdogArmed ? '取消待核实' : '已禁用') : autoStopRemain ? (
-                        <span className="inline-flex items-center gap-1" title={s.watchdogArmed ? 'VM 看门狗已武装' : 'VM 看门狗未武装，关闭客户端后不会自停'}>
+                        <span className="inline-flex items-center gap-1" title={s.watchdogArmed ? 'VM 看门狗已武装' : '云端看门狗状态未确认'}>
                           {s.watchdogArmed ? <ShieldCheck className="w-3 h-3" style={{ color: 'var(--stelaxis-green)' }} /> : <Shield className="w-3 h-3" style={{ color: 'var(--stelaxis-amber)' }} />}
                           {autoStopRemain}
                         </span>
                       ) : '未设置'} />
                     </div>
-                    {[...(s.guardWarnings ?? []), ...(!protectedSession && s.autoStopAt && !s.watchdogArmed && !(s.guardWarnings ?? []).some((w) => w.includes('看门狗')) ? ['VM 看门狗未启动，关闭客户端后不会自动停卡'] : [])].map((w, idx) => (
+                    {[...(s.guardWarnings ?? []), ...(!protectedSession && s.autoStopAt && !s.watchdogArmed && !(s.guardWarnings ?? []).some((w) => w.includes('看门狗')) ? ['云端看门狗状态未确认，退出后请核对会话'] : [])].map((w, idx) => (
                       <div key={idx} style={{ background: 'color-mix(in srgb, var(--stelaxis-amber) 9%, transparent)', color: 'var(--stelaxis-amber)' }} className="rounded-xl px-3 py-2 text-xs flex items-center gap-2">
                         <AlertTriangle className="w-3.5 h-3.5 shrink-0" /><span>{w}</span>
                       </div>

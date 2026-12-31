@@ -119,6 +119,15 @@ describe('launch validation', () => {
     expect(validateTrainConfig({ ...engine, modelPackId: '离线示例' }).ok).toBe(false);
   });
 
+  it('rejects incompatible feature caching and live preview settings before allocation', () => {
+    const stochastic = {...engine,packOptions:{vaeLatentMode:'sample'}};
+    expect(validateTrainConfig(stochastic).errors[0]?.field).toBe('caching.cacheLatents');
+    expect(validateTrainConfig({...stochastic,caching:{cacheLatents:false}}).ok).toBe(true);
+    const preview = {...engine,sampling:{enabled:false,useEma:true}};
+    expect(validateTrainConfig(preview).errors[0]?.field).toBe('sampling.useEma');
+    expect(validateTrainConfig({...preview,saving:{ema:{enabled:true}}}).ok).toBe(true);
+  });
+
   it('rejects incompatible denoising and sampler options before allocation', () => {
     const report=validateTrainConfig({ ...engine, sampling:{enabled:true, sampler:'other',width:1025},
       diffusion:{noiseScheduler:'ddpm',timestepSampling:'shift',weightingScheme:'logit_normal'} });

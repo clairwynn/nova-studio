@@ -8,6 +8,7 @@ import type { ComputeProvider, ComputeSession } from '@stelaxis/plugin-sdk';
 import { classifyArtifactFile, computeFileSha256, DELIVERABLE_WEIGHT_EXTS, isUnchangedResumeInput, normalizeArtifactRelPath, parseWeightStep, type WeightFingerprint } from './artifactPolicy.js';
 import { FORBIDDEN_STAGE_RE, isAllowedSampleRelPath, isSmokeArtifactPath, sanitizeDeliveryRelPath } from './deliveryArtifactPaths.js';
 import { isDownloadNonEmpty, shQuote } from './policy.js';
+import { checkScriptWeight, matchesScriptWeight, type ScriptWeights } from './v3/scriptArtifacts.js';
 
 export { isSmokeArtifactPath, sanitizeDeliveryRelPath } from './deliveryArtifactPaths.js';
 
@@ -20,13 +21,14 @@ export interface RemoteDeliveryFileEntry { relPath: string; remotePath: string; 
 export interface RemoteDeliveryInventoryResult { ok: boolean; mode: 'inventory' | 'legacy_fallback'; entries: RemoteDeliveryFileEntry[]; totalBytes: number; weightCount: number; skippedCount: number; error?: string; }
 export interface VerifiedStagedFile { relPath: string; stagingPath: string; kind: DeliveryFileKind; bytes: number; sha256: string; }
 export interface DeliveryProgressInfo { fileRelPath: string; transferredBytes: number; totalBytes: number; chunkIndex: number; totalChunks: number; overallTransferredBytes: number; overallTotalBytes: number; }
-export interface CollectRemoteDeliveryInventoryOptions { provider: Pick<ComputeProvider, 'exec'>; session: ComputeSession; remoteOutputDir: string; remoteRunDir?: string; resumeInputFingerprint?: WeightFingerprint | null; signal?: AbortSignal; timeoutMs?: number; }
+export interface CollectRemoteDeliveryInventoryOptions { provider: Pick<ComputeProvider, 'exec'>; session: ComputeSession; remoteOutputDir: string; remoteRunDir?: string; resumeInputFingerprint?: WeightFingerprint | null; signal?: AbortSignal; timeoutMs?: number; scriptWeights?: ScriptWeights; }
 export interface ExcludedWeightFingerprint { relPath?: string; size: number; sha256: string; }
 export interface DownloadAndVerifyDeliveryStagingOptions {
   provider: ComputeProvider; session: ComputeSession; remoteOutputDir: string; remoteRunDir?: string; localOutputDir: string; runId: string;
   resumeInputFingerprint?: WeightFingerprint | null; excludeWeightFingerprints?: readonly ExcludedWeightFingerprint[]; signal?: AbortSignal; chunkBytes?: number;
   minFreeDiskBytes?: number; getFreeDiskBytes?: (targetPath: string) => number | Promise<number>; filterVerifiedWeights?: (candidates: readonly string[]) => string[];
   adapterRoot?: string;
+  scriptWeights?: ScriptWeights;
   canRecordArtifactPath?: (value: string) => boolean;
   requireVerifiedWeights?: boolean; requireCompleteDelivery?: boolean; expectedSamplePaths?: readonly string[]; onProgress?: (info: DeliveryProgressInfo) => void; onLog?: (level: 'info' | 'warn' | 'error', message: string) => void;
 }
@@ -160,7 +162,7 @@ export async function downloadAndVerifyDeliveryStaging(opts: DownloadAndVerifyDe
   if (!opts.localOutputDir?.trim() || opts.localOutputDir.includes('\0') || !opts.remoteOutputDir?.trim() || opts.remoteOutputDir.includes('\0')) return fail('inventory', 'INVALID_PATH', '本地或远端产物目录路径非法');
   const localAbs = path.resolve(opts.localOutputDir), parentDir = path.dirname(localAbs), stageParent = parentDir && parentDir !== localAbs ? parentDir : os.tmpdir();
   const resumeFp = opts.resumeInputFingerprint ?? null, chunkBytes = opts.chunkBytes && Number.isSafeInteger(opts.chunkBytes) && opts.chunkBytes > 0 ? opts.chunkBytes : DELIVERY_CHUNK_BYTES;
-  const inv = typeof opts.provider.exec === 'function' && typeof opts.provider.downloadFile === 'function' ? await collectRemoteDeliveryInventory({ provider: opts.provider, session: opts.session, remoteOutputDir: opts.remoteOutputDir, remoteRunDir: opts.remoteRunDir, resumeInputFingerprint: resumeFp, signal: opts.signal }) : { ok: false, mode: 'legacy_fallback' as const, entries: [], totalBytes: 0, weightCount: 0, skippedCount: 0 };
+  const inv = typeof opts.provider.exec === 'function' && typeof opts.provider.downloadFile === 'function' ? await collectRemoteDeliveryInventory({ provider: opts.provider, session: opts.session, remoteOutputDir: opts.remoteOutputDir, remoteRunDir: opts.remoteRunDir, resumeInputFingerprint: resumeFp, signal: opts.signal, scriptWeights:opts.scriptWeights }) : { ok: false, mode: 'legacy_fallback' as const, entries: [], totalBytes: 0, weightCount: 0, skippedCount: 0 };
   if (opts.signal?.aborted) return fail(inv.mode, 'ABORTED', '产物下载已中止');
   if (inv.mode === 'inventory' && !inv.ok) return fail('inventory', 'INVENTORY_FAILED', inv.error || '远端交付清单采集失败');
   const canRecordPath = opts.canRecordArtifactPath;
@@ -188,6 +190,12 @@ export async function downloadAndVerifyDeliveryStaging(opts: DownloadAndVerifyDe
     ? new Set(opts.filterVerifiedWeights(entries.filter((file) => file.kind === 'weight').map((file) => file.relPath)))
     : null;
   const selected = allowedWeights ? entries.filter((file) => file.kind !== 'weight' || allowedWeights.has(file.relPath)) : entries;
+  const declared=[...(opts.scriptWeights?.keys()??[])];
+  const expectedScripts=declared.length&&opts.filterVerifiedWeights?opts.filterVerifiedWeights(declared).filter(name=>opts.scriptWeights?.has(name)):declared;
+  if (declared.length && (inv.mode!=='inventory'||expectedScripts.some(name=>!selected.some(f=>f.kind==='weight'&&
+      f.relPath===name&&matchesScriptWeight(opts.scriptWeights,name,f.bytes,f.sha256))))) {
+    return fail('inventory','INCOMPLETE_ARTIFACTS','脚本权重清单不全，或文件与脚本核验回执不一致');
+  }
   if (allowedWeights?.size === 0) return fail('inventory', 'NO_VALID_WEIGHTS', '清单未包含当前步有效权重');
   const downloadBytes = selected.reduce((sum, file) => sum + file.bytes, 0);
   const disk = await checkLocalDiskSpace(stageParent, downloadBytes, opts.minFreeDiskBytes, opts.getFreeDiskBytes);
@@ -212,7 +220,11 @@ export async function downloadAndVerifyDeliveryStaging(opts: DownloadAndVerifyDe
         if (sha256 !== entry.sha256) throw new StageError('HASH_MISMATCH', `文件 SHA-256 校验不匹配（${entry.relPath}）`);
         if (entry.kind === 'weight') {
           if (isSmokeArtifactPath(entry.relPath)) throw new StageError('INVALID_PATH', `拒绝交付冒烟产物：${entry.relPath}`);
-          const cls = await classifyArtifactFile(entry.relPath, { fullPath: targetPath });
+          const extended=matchesScriptWeight(opts.scriptWeights,entry.relPath,st.size,sha256);
+          const cls: Awaited<ReturnType<typeof classifyArtifactFile>> = extended
+            ? (await checkScriptWeight(targetPath,entry.relPath,st.size) ? {ok:true,kind:'model_weight'} :
+              {ok:false,kind:'corrupt_archive',reason:'脚本权重结构无效'})
+            : await classifyArtifactFile(entry.relPath, { fullPath: targetPath });
           if (!cls.ok) {
             if (cls.kind === 'optimizer_archive') {
               rejectedOptimizerReason ??= cls.reason || '检测到纯优化器归档：' + entry.relPath;
@@ -244,7 +256,9 @@ export async function downloadAndVerifyDeliveryStaging(opts: DownloadAndVerifyDe
     }
     if (weights.length === 0 && rejectedOptimizerReason) throw new StageError('DOWNLOAD_FAILED', rejectedOptimizerReason);
     if (weights.length === 0) throw new StageError(skippedCorruptCount > 0 ? 'CORRUPT_WEIGHT' : 'NO_VALID_WEIGHTS', skippedCorruptCount > 0 ? '检测到截断或损坏的模型权重，未核验到完整有效模型权重' : '未核验到至少 1 个有效可交付模型权重');
-    return { ok: true, deliveryVerified: true, mode: inv.mode, stagingDir, files: stagedFiles, weights, loraFiles: weights.map((w) => w.relPath), totalBytes: stagedFiles.reduce((s, f) => s + f.bytes, 0), totalWeightBytes: weights.reduce((s, f) => s + f.bytes, 0), primaryWeight: pickPrimaryWeight(weights), ...(skippedCorruptCount > 0 ? { skippedCorruptCount } : {}) };
+    if(expectedScripts.some(name=>!weights.some(f=>f.relPath===name)))throw new StageError('INCOMPLETE_ARTIFACTS','脚本权重未通过完整交付核验');
+    const loraFiles=weights.filter(w=>!opts.scriptWeights?.has(w.relPath)).map(w=>w.relPath);
+    return { ok: true, deliveryVerified: true, mode: inv.mode, stagingDir, files: stagedFiles, weights, loraFiles, totalBytes: stagedFiles.reduce((s, f) => s + f.bytes, 0), totalWeightBytes: weights.reduce((s, f) => s + f.bytes, 0), primaryWeight: pickPrimaryWeight(weights), ...(skippedCorruptCount > 0 ? { skippedCorruptCount } : {}) };
   } catch (err) {
     await rmSafe(stagingDir);
     return err instanceof StageError ? fail(inv.mode, err.code, err.message) : opts.signal?.aborted ? fail(inv.mode, 'ABORTED', '产物下载已中止') : fail(inv.mode, 'DOWNLOAD_FAILED', `产物暂存下载失败：${errMsg(err)}`);

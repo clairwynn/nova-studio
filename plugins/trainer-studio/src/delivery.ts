@@ -1,6 +1,7 @@
 import { readRunDeliveryState, resolveOutputRoot, toDeliveredLoraPaths, safeDeliveryRequirements } from './deliveryState.js';
 export { readRunDeliveryState } from './deliveryState.js';
 import { adapterMetadata, adapterRoot, verifyAdapterSet } from './v3/adapterDelivery.js';
+import { scriptWeightsFor } from './v3/scriptArtifacts.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -114,11 +115,13 @@ export async function executeDeliveryTransaction(opts: ExecuteDeliveryTransactio
   if (!requirements) return failLocalDelivery(ctx, run.id, requiredTargets, undefined, '交付目录含敏感信息，请核对目录配置', false, 'INVALID_PATH');
   const { remoteOutputDir, remoteRunDir, localOutputDir, driveOutputDir, resumeInputFingerprint, requireCompleteDelivery } = requirements;
   const outputRoot = resolveOutputRoot(ctx, opts.localOutputRoot);
-  const filterVerifiedWeights = (candidates: readonly string[]) => selectDeliveryWeights(candidates, requirements);
   const failLocal = (reason: string, retryable: boolean, errorCode?: DeliveryStagingErrorCode): DeliveryTransactionResult =>
     failLocalDelivery(ctx, run.id, requiredTargets, requirements, redact(reason), retryable, errorCode);
+  const scriptWeights=scriptWeightsFor(run,remoteOutputDir);
+  if(scriptWeights instanceof Error)return failLocal(scriptWeights.message,false,'INVALID_PATH');
+  const filterVerifiedWeights = (candidates: readonly string[]) => selectDeliveryWeights(candidates, requirements,scriptWeights);
   const staged = await downloadAndVerifyDeliveryStaging({
-    provider, session, remoteOutputDir, remoteRunDir, localOutputDir, runId: run.id, resumeInputFingerprint,
+    provider, session, remoteOutputDir, remoteRunDir, localOutputDir, runId: run.id, resumeInputFingerprint,scriptWeights,
     excludeWeightFingerprints: requirements.excludeWeightFingerprints, signal: ctrl.abort.signal,
     chunkBytes: opts.chunkBytes, minFreeDiskBytes: opts.minFreeDiskBytes, getFreeDiskBytes: opts.getFreeDiskBytes, filterVerifiedWeights,
     adapterRoot: adapterRoot(run), canRecordArtifactPath, requireCompleteDelivery, expectedSamplePaths: requirements.expectedSamplePaths,
@@ -170,7 +173,7 @@ export async function executeDeliveryTransaction(opts: ExecuteDeliveryTransactio
   const extRes = await runExternalTargets(externalTargets, {
     ctx, run, ctrl, jobName, safeJobName, localOutputDir, remoteOutputDir, driveOutputDir, provider, session, storageProvider,
     extTargets, resumeFp: resumeInputFingerprint, filterVerifiedWeights, manifestSha256, verifiedFiles, secrets,
-    expectedWeights: requireCompleteDelivery ? verifiedFiles.filter(file => classifyArtifactPath(file.file).ok || adapterMetadata(file.file)) : undefined,
+    expectedWeights: requireCompleteDelivery ? verifiedFiles.filter(file => classifyArtifactPath(file.file).ok || adapterMetadata(file.file) || scriptWeights.has(file.file)) : undefined,
   });
   if (ctrl.cancelled || ctrl.abort.signal.aborted) return failLocal('交付已取消', false);
   const localError = externalTargets.length > 0 ? await checkCommittedLocal(localOutputDir, run.id, manifestSha256) : undefined;
@@ -228,6 +231,8 @@ export async function retryDeliveryArchive(opts: RetryDeliveryArchiveOptions): P
     if (run.status !== 'completed' && run.status !== 'failed') return failR(409, '该任务的终态不允许重试交付');
     if (!prev || !requirements?.requireCompleteDelivery) return failR(409, '缺少完整的原始交付校验条件，请保留云卡并核对本机和远端产物', [], prev ?? undefined);
     const { remoteOutputDir, remoteRunDir, localOutputDir, driveOutputDir, resumeInputFingerprint } = requirements;
+    const scriptWeights=scriptWeightsFor(run,remoteOutputDir);
+    if(scriptWeights instanceof Error)return failR(409,scriptWeights.message,[],prev);
     const provider = opts.provider !== undefined ? opts.provider : ctx.registry?.getComputeProvider?.(run.providerId);
     const session = opts.session !== undefined ? opts.session : run.session;
     const ctrl: ActiveRunControl = { runId: run.id, abort: new AbortController(), cancelled: false, stopSessionRequested: false };
@@ -268,9 +273,9 @@ export async function retryDeliveryArchive(opts: RetryDeliveryArchiveOptions): P
     const extRes = await runExternalTargets(pending, {
       ctx, run, ctrl, jobName, safeJobName, localOutputDir, remoteOutputDir, driveOutputDir, provider, session, storageProvider,
       extTargets: resolveExternalTargets(run, localOutputDir, safeJobName, opts.archiveTargets), resumeFp: resumeInputFingerprint,
-      filterVerifiedWeights: (candidates) => selectDeliveryWeights(candidates, requirements),
+      filterVerifiedWeights: (candidates) => selectDeliveryWeights(candidates, requirements,scriptWeights),
       manifestSha256: prev.manifestSha256, verifiedFiles, secrets,
-      expectedWeights: requirements.requireCompleteDelivery ? verifiedFiles.filter(f => classifyArtifactPath(f.file).ok || adapterMetadata(f.file)) : undefined,
+      expectedWeights: requirements.requireCompleteDelivery ? verifiedFiles.filter(f => classifyArtifactPath(f.file).ok || adapterMetadata(f.file) || scriptWeights.has(f.file)) : undefined,
     });
     for (const target of extRes.completed) completedSet.add(target);
     const localError = pending.length > 0 ? await checkCommittedLocal(localOutputDir, run.id, prev.manifestSha256) : undefined;

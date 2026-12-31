@@ -9,6 +9,7 @@ POST http://$TBE_RUNTIME_ADDR/unassign.
 import argparse
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -81,6 +82,26 @@ class Watchdog:
                 continue
         return None
 
+    def matches_hardware(self):
+        expected = self.config.get("expected_hardware")
+        gpu_tiers = {"T4", "L4", "A100", "H100"}
+        if expected not in gpu_tiers | {"CPU", "V5E1", "V6E1"}:
+            return False
+        try:
+            rows = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                capture_output=True, text=True, timeout=10, check=True,
+            ).stdout.strip().upper().splitlines()
+        except FileNotFoundError:
+            return expected in {"CPU", "V5E1", "V6E1"}
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if len(rows) != 1:
+            return False
+        words = re.findall(r"[A-Z0-9]+", rows[0])
+        return ("G4" not in words and "RTXPRO6000" not in "".join(words)
+                and (set(words) & gpu_tiers) == {expected})
+
     def release(self, reason):
         addr = self.runtime_addr()
         if not addr:
@@ -90,14 +111,21 @@ class Watchdog:
         for attempt in range(1, RELEASE_ATTEMPTS + 1):
             try:
                 # A reuse or extension can cancel an earlier release even during backoff.
-                with open(self.config_path, encoding="utf-8") as source:
-                    latest = json.load(source)
-                if not isinstance(latest, dict) or latest != self.config or latest.get("cancelled") is not False:
-                    self.log("automatic release cancelled or superseded")
+                if not self.matches_hardware():
+                    self.log("automatic release blocked: hardware not confirmed")
                     return False
-                req = urllib.request.Request("http://%s/unassign" % addr, data=b"", method="POST")
-                with opener.open(req, timeout=30) as resp:
-                    status = resp.status
+                with open(self.config_path + ".lock", "a", encoding="utf-8") as timer_lock:
+                    if os.name == "posix":
+                        import fcntl
+                        fcntl.flock(timer_lock, fcntl.LOCK_EX)
+                    with open(self.config_path, encoding="utf-8") as source:
+                        latest = json.load(source)
+                    if not isinstance(latest, dict) or latest != self.config or latest.get("cancelled") is not False:
+                        self.log("automatic release cancelled or superseded")
+                        return False
+                    req = urllib.request.Request("http://%s/unassign" % addr, data=b"", method="POST")
+                    with opener.open(req, timeout=30) as resp:
+                        status = resp.status
                 if status == 200:
                     self.log("released runtime (%s)" % reason)
                     return True

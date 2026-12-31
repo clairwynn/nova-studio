@@ -11,9 +11,9 @@ export interface SessionReleaseState {
 
 const PRIORITY: Record<NonNullable<Hold>, number> = {
   reused: 1,
-  unarchived: 2,
-  busy: 3,
-  paused: 4,
+  busy: 2,
+  paused: 3,
+  unarchived: 4,
   pending: 5,
 };
 
@@ -45,14 +45,16 @@ export function inspectSessionReleaseState(
   }
 
   const key = computeSessionKey(session);
-  for (const owner of [session.lockOwner, locks.owner(key)]) {
+  const localOwner = locks.owner(key);
+  let locked = false;
+  for (const owner of [session.lockOwner, localOwner]) {
     if (owner && (!ignoreLockOwnerId || owner.ownerRunId !== ignoreLockOwnerId)) {
-      raise('busy');
+      locked = true;
     }
   }
 
   const records = storage.db.prepare(`
-    SELECT kind, status, session_json,
+    SELECT id, kind, status, session_json,
       CASE WHEN json_valid(config_json) THEN json_extract(config_json, '$.launchPending') ELSE 1 END AS pending,
       CASE WHEN json_valid(metrics_json) THEN
         CASE WHEN json_type(metrics_json, '$.deliveryState') = 'object' THEN
@@ -87,11 +89,21 @@ export function inspectSessionReleaseState(
     if (attached.accountId && session.accountId && attached.accountId !== session.accountId) continue;
     if (attached.reused) raise('reused');
     if (row.pending) { raise('pending'); continue; }
-    if (row.status === 'paused') { raise('paused'); continue; }
-    if (!isTerminalRunStatus(row.status as RunStatus)) raise('busy');
+    if (row.status === 'paused') {
+      // Only the paused owner may waive its own hold after checkpoint review.
+      raise(localOwner && row.id !== localOwner.ownerRunId ? 'pending' : 'paused');
+      continue;
+    }
+    if (!isTerminalRunStatus(row.status as RunStatus)) {
+      // A caller may waive its own startup/finish lock, never another live
+      // job on the same endpoint. Keep terminal delivery holds visible too.
+      if (localOwner && row.id !== localOwner.ownerRunId) raise('pending');
+      else raise('busy');
+    }
     else if (row.kind === 'train' && (row.status === 'failed' || row.archived !== 1)) raise('unarchived');
   }
-  return { releaseHold: hold, reused };
+  if ((hold === 'busy' || hold === 'paused') && reused && localOwner) hold = 'reused';
+  return { releaseHold: hold ?? (locked ? 'busy' : undefined), reused };
 }
 
 export function sessionReleaseHold(

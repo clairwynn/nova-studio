@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Badge, Button, Input, Select, Tabs, Textarea } from '@stelaxis/ui';
+import { Badge, Button, Input, Modal, Select, Tabs, Textarea } from '@stelaxis/ui';
 import { ArrowDown, ArrowUp, Play, Plus, Trash2 } from 'lucide-react';
 import { Area, FieldGrid, Group, border, grid, keyStyle, quiet, red } from './Controls.js';
 import type { Validation } from './request.js';
@@ -7,12 +7,14 @@ import { engine, failure, post, rows, value, type Data, type Form } from './stat
 
 const stages:Record<string,string>={pre_install:'安装前',pre_train:'训练前',on_step:'训练步',on_save:'保存时',on_sample:'出图时',post_train:'训练后'};
 const postStatuses:[string,string][]=[['completed','完成'],['paused','暂停'],['failed','失败']];
-interface DryRunResult { ok?:boolean; exitCode?:number; stdout?:string; stderr?:string; elapsedMs?:number; error?:string }
+type Trial = 'syntax' | 'sandbox';
+interface DryRunResult { mode?:Trial; ok?:boolean; exitCode?:number; stdout?:string; stderr?:string; elapsedMs?:number; error?:string }
 
 export function Hooks({form}:{form:Form}){
   const [stage,choose]=useState('pre_train');
   const [testing,setTesting]=useState<string>('');
   const [results,setResults]=useState<Record<string,DryRunResult>>({});
+  const [trial,review]=useState<{i:number;key:string;config:Data;sha256:string;approved:boolean}>();
   const abort=useRef<AbortController|undefined>(undefined);
   useEffect(()=>()=>abort.current?.abort(),[]);
   const hooks=rows(form.sheet.config.hooks);
@@ -20,7 +22,7 @@ export function Hooks({form}:{form:Form}){
   while(keys.current.length<hooks.length)keys.current.push(crypto.randomUUID());
   if(keys.current.length>hooks.length)keys.current.length=hooks.length;
   const entries=hooks.map((item,i)=>({item,i})).filter(row=>row.item.stage===stage);
-  const put=(next:Data[])=>{abort.current?.abort();setTesting('');form.set('hooks',next);};
+  const put=(next:Data[])=>{abort.current?.abort();setTesting('');setResults({});review(undefined);form.set('hooks',next);};
   const modify=(i:number,key:string,v:unknown)=>put(hooks.map((row,n)=>n===i?{...row,[key]:v}:row));
   const reorder=(a:number,b:number)=>{
     const next=[...hooks];[next[a],next[b]]=[next[b]!,next[a]!];
@@ -33,7 +35,7 @@ export function Hooks({form}:{form:Form}){
     if(!next.length)return;
     modify(i,'postTrainOn',next);
   };
-  const runTest=async(i:number,key:string)=>{
+  const runTest=async(i:number,key:string,mode:Trial,confirmed?:string)=>{
     abort.current?.abort();
     const ctrl=new AbortController();abort.current=ctrl;
     setTesting(key);
@@ -43,11 +45,21 @@ export function Hooks({form}:{form:Form}){
       });
       if(ctrl.signal.aborted)return;
       if(!check.ok||!check.config||!check.executionReview?.sha256){
-        const err=check.errors[0];
+        const err=check.errors?.[0];
         throw new Error(err?err.field+' · '+err.fact:'钩子配置尚未通过校验');
       }
+      const sha256=check.executionReview.sha256;
+      if(mode==='sandbox'){
+        if(form.disabled)throw new Error('当前配置为只读，无法试跑');
+        if(!confirmed){
+          const {approvals}=await form.host.fetchJson<{approvals:{sha256:string}[]}>(engine+'/hooks/approvals',{signal:ctrl.signal});
+          if(!ctrl.signal.aborted)review({i,key,config:form.sheet.config,sha256,approved:approvals.some(item=>item.sha256===sha256)});
+          return;
+        }
+        if(confirmed!==sha256)throw new Error('可执行内容已变化，请重新核对');
+      }
       const res=await form.host.fetchJson<DryRunResult>(engine+'/hooks/test',{
-        ...post({config:check.config,sha256:check.executionReview.sha256,hookIndex:i,mode:'syntax'}),signal:ctrl.signal,
+        ...post({config:check.config,sha256,hookIndex:i,mode}),signal:ctrl.signal,
       });
       if(!ctrl.signal.aborted)setResults(prev=>({...prev,[key]:res}));
     }catch(e){
@@ -74,8 +86,11 @@ export function Hooks({form}:{form:Form}){
         return <div key={rowKey} className="space-y-3">
           <div className="flex justify-between items-center gap-2 flex-wrap"><Badge>{stage} · {pos+1}</Badge>
             <div className="flex gap-1 items-center">
-              <Button size="sm" variant="ghost" aria-label={'试跑钩子 '+(pos+1)} disabled={busy||!value(item.script).trim()}
-                onClick={()=>void runTest(i,rowKey)}><Play size={13}/>{busy?'试跑中…':'试跑钩子'}</Button>
+              <Button size="sm" variant="ghost" aria-label={'检查钩子语法 '+(pos+1)} disabled={!!testing||!value(item.script).trim()}
+                onClick={()=>void runTest(i,rowKey,'syntax')}>检查语法</Button>
+              {busy?<Button size="sm" onClick={()=>{abort.current?.abort();setTesting('');}}>取消检查</Button>:
+                <Button size="sm" variant="ghost" aria-label={'试跑钩子 '+(pos+1)} disabled={!!testing||form.disabled||!value(item.script).trim()}
+                  onClick={()=>void runTest(i,rowKey,'sandbox')}><Play size={13}/>试跑钩子</Button>}
               <Button size="sm" variant="ghost" aria-label={'上移钩子 '+(pos+1)} disabled={form.disabled||pos===0}
                 onClick={()=>reorder(i,entries[pos-1]!.i)}><ArrowUp size={14}/></Button>
               <Button size="sm" variant="ghost" aria-label={'下移钩子 '+(pos+1)} disabled={form.disabled||pos===entries.length-1}
@@ -114,7 +129,7 @@ export function Hooks({form}:{form:Form}){
           {outcome&&<div className="rounded-xl border p-3 space-y-1.5 text-xs" style={border} role="status">
             {outcome.error?<p style={red}>{outcome.error}</p>:<>
               <div className="flex items-center gap-2 flex-wrap">
-                <Badge tone={outcome.ok?'success':'danger'}>{outcome.ok?'语法通过':'退出码 '+String(outcome.exitCode)}</Badge>
+                <Badge tone={outcome.ok?'success':'danger'}>{outcome.ok?(outcome.mode==='sandbox'?'隔离试跑通过':'语法通过'):'退出码 '+String(outcome.exitCode)}</Badge>
                 {outcome.elapsedMs!==undefined&&<span style={quiet}>{outcome.elapsedMs} ms</span>}
               </div>
               {outcome.stdout&&<pre className={keyStyle+' whitespace-pre-wrap break-all'}>{outcome.stdout}</pre>}
@@ -124,6 +139,19 @@ export function Hooks({form}:{form:Form}){
         </div>;
       })}
     </Group>
+    {trial&&<Modal open title="在本机隔离试跑" onClose={()=>review(undefined)}>
+      <div className="space-y-3 text-sm">
+        <p>使用 Windows 临时隔离环境和第 20 步样例事件。只运行所选钩子，最长 15 秒，限单进程。外部工具和第三方 Python 包不可用。</p>
+        <pre className={keyStyle+' max-h-40 overflow-auto whitespace-pre-wrap break-words'}>{value(rows(trial.config.hooks)[trial.i]?.script)}</pre>
+        {!trial.approved&&<p role="alert" style={red}>此配置尚未获得执行授权。可在启动核对页审阅并批准，在训练引擎页撤销。</p>}
+        {trial.config!==form.sheet.config&&<p role="alert" style={red}>配置已变化，请重新核对。</p>}
+        <div className="flex justify-end gap-2">
+          <Button data-stelaxis-cancel onClick={()=>review(undefined)}>取消</Button>
+          <Button variant="primary" disabled={!trial.approved||trial.config!==form.sheet.config||form.disabled}
+            onClick={()=>{review(undefined);void runTest(trial.i,trial.key,'sandbox',trial.sha256);}}>运行所选钩子</Button>
+        </div>
+      </div>
+    </Modal>}
     {form.mode==='script'&&<Group title="附加启动参数"><FieldGrid form={form} fields={[[ 'extraArgs','逐项参数','lines' ]]}/></Group>}
   </>;
 }

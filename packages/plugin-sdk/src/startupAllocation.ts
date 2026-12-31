@@ -1,6 +1,8 @@
 import { computeSessionKey, type ComputeOverview, type ComputeProvider, type ComputeSession } from './compute.js';
 import type { PluginContext } from './plugin.js';
 
+const rollingBack = new WeakMap<PluginContext['runs'], Set<string>>();
+
 export function sameComputeSession(a: ComputeSession, b: ComputeSession): boolean {
   return !!a.accountId && !!a.startedAt && !!a.endpoint && !!a.id && a.providerId === b.providerId &&
     a.accountId === b.accountId && a.startedAt === b.startedAt && a.endpoint === b.endpoint &&
@@ -38,13 +40,24 @@ export async function rollbackStartup(ctx: Pick<PluginContext, 'runs' | 'events'
     return false;
   };
   const key = computeSessionKey(session);
-  const owned = (s: ComputeSession) => !s.lockOwner || s.lockOwner.ownerRunId === runId;
-  const free = () => {
+  const eligible = (s: ComputeSession) => {
     const owner = ctx.runs.getSessionLockOwner?.(key);
-    return !owner || owner.ownerRunId === runId;
+    if ((owner && owner.ownerRunId !== runId) || (s.lockOwner && s.lockOwner.ownerRunId !== runId)) return false;
+    // A local rollout can report our own startup lock as busy. No other hold is ours to waive.
+    return [s.releaseHold, ctx.runs.getSessionReleaseHold?.(s)].every(hold =>
+      !hold || (hold === 'busy' && owner?.ownerRunId === runId));
   };
+  const active = rollingBack.get(ctx.runs) ?? new Set<string>();
+  if (active.has(key)) return false;
+  rollingBack.set(ctx.runs, active);
+  active.add(key);
+  let temporary: { dispose(): void | Promise<void> } | null = null;
   try {
-    if (!provider.releaseConfirmedSession || !owned(session) || !free()) return warn();
+    if (!provider.releaseConfirmedSession || !eligible(session)) return warn();
+    if (!ctx.runs.getSessionLockOwner?.(key) && ctx.runs.acquireSessionLock) {
+      temporary = ctx.runs.acquireSessionLock(key, runId, '核对启动回收');
+      if (!temporary) return warn();
+    }
     const overview = await provider.getOverview({ bypassCache: true });
     const live = overview.sessions.filter(s => s.endpoint === session.endpoint);
     const current = live[0];
@@ -52,8 +65,9 @@ export async function rollbackStartup(ctx: Pick<PluginContext, 'runs' | 'events'
       pendingForSession({ ...overview, pendingAllocations: provider.listPendingAllocations?.() }, session);
     if (!overview.connected || !overview.canMutate || overview.sessionsFresh !== true ||
         overview.activeAccountId !== accountId || hasPending || live.length !== 1 || !current || !sameComputeSession(session, current) ||
-        current.status !== 'running' || current.reused || current.unmanaged || !owned(current) || !safeTier(current) ||
-        !free()) return warn();
+        current.status !== 'running' || current.reused || current.unmanaged || !safeTier(current) ||
+        !eligible(current) || !eligible(session) ||
+        (ctx.runs.acquireSessionLock && ctx.runs.getSessionLockOwner?.(key)?.ownerRunId !== runId)) return warn();
     await provider.releaseConfirmedSession({
       session: { ...session, accountId, endpoint: session.endpoint, startedAt: session.startedAt },
       expectedActiveAccountId: accountId, deadlineMs: Date.now() + 30_000, signal: AbortSignal.timeout(30_000),
@@ -61,4 +75,7 @@ export async function rollbackStartup(ctx: Pick<PluginContext, 'runs' | 'events'
     ctx.runs.appendLog(runId, 'info', '启动未完成，已回收本次新申请的会话 ' + session.name);
     return true;
   } catch { return warn(); }
+  finally {
+    try { await temporary?.dispose(); } finally { active.delete(key); }
+  }
 }

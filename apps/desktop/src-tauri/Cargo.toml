@@ -1,5 +1,5 @@
 [package]
-name = "stelaxis"
+name = "stelaxis31-candidate"
 version = "3.1.0"
 description = "Stelaxis — 原生轻盈、动态热插拔插件化的云端 AI 算力与训练工作台"
 authors = ["WZC628"]

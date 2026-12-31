@@ -41,6 +41,11 @@ export function CodeDrawer({form,close}:{form:Form;close:()=>void}){
   const job=useRef<AbortController|undefined>(undefined);
   const editor=useRef<HTMLTextAreaElement>(null);
   const base=useRef(config);
+  const clean=useRef<{format:Format;text:string}|undefined>(undefined);
+  const opened=useRef({format,text});
+  const unsaved=locked(base.current)
+    ?text!==opened.current.text||format!==opened.current.format
+    :edited;
   const filename=script&&value(file.filename)?value(file.filename).replace(/\.(?:toml|ya?ml|json)$/iu,format==='yaml'&&file.format===format?'.'+value(file.filename).split('.').at(-1):'.'+format):
     'user_config.'+format;
   const load=async(f:Format,source:Data)=>{
@@ -55,6 +60,7 @@ export function CodeDrawer({form,close}:{form:Form;close:()=>void}){
         }),signal:request.signal})).content;
       if(request.signal.aborted)return;
       if(edited){check(undefined);pendingState(true);}
+      else clean.current={format:f,text:content.replace(/\r\n?/g,'\n')};
       select(f);setText(content);scroll(0);
     }catch(e){if(!request.signal.aborted)report(failure(e));}
     finally{if(!request.signal.aborted)wait(false);}
@@ -126,9 +132,13 @@ export function CodeDrawer({form,close}:{form:Form;close:()=>void}){
       </div>
       <textarea className="flex-1 min-w-0 block resize-none py-3 px-3 outline-none font-mono leading-5 text-xs"
         style={{height:'48vh',lineHeight:'20px',color:'var(--stelaxis-text)',background:'var(--stelaxis-surface)'}}
-        wrap="off" ref={editor} aria-label="配置源码" value={text} readOnly={busy} aria-invalid={checked?.ok===false}
+        wrap="off" ref={editor} aria-label="配置源码" data-stelaxis-unsaved={unsaved} value={text} readOnly={busy} aria-invalid={checked?.ok===false}
         autoCapitalize="off" autoCorrect="off" spellCheck={false} onScroll={e=>scroll(e.currentTarget.scrollTop)}
-        onChange={e=>{setText(e.target.value);report('');check(undefined);mark(true);pendingState(true);}}/>
+        onChange={e=>{
+          const next=e.target.value;
+          const changed=clean.current?.format!==format||clean.current.text!==next;
+          setText(next);report('');check(undefined);mark(changed);pendingState(changed);
+        }}/>
     </div>
     <div className="flex justify-between gap-2 flex-wrap items-center text-xs">
       <div style={notice||checked?.error?red:quiet} aria-live="polite">

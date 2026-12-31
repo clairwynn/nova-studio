@@ -1,10 +1,11 @@
 import { expect, it, vi } from 'vitest';
 import type { ComputeSession, PluginContext, RunRecord } from '@stelaxis/plugin-sdk';
-import { dispatchLaunch, LaunchOutcomeUnknown, LaunchOwnershipLost, recoverLaunch } from '../src/v3/launchHandshake.js';
+import { dispatchLaunch as dispatchVerified, LaunchOutcomeUnknown, LaunchOwnershipLost, recoverLaunch } from '../src/v3/launchHandshake.js';
 import { follow } from '../src/v3/lifecycle.js';
 import type { Stage } from '../src/v3/stageFiles.js';
 
 const id = 'isolated-run';
+const dispatchLaunch = (stage: Stage, key?: string) => dispatchVerified(stage, async () => {}, key);
 const remoteRunDir = '/content/runs/'+id+'-1';
 const success = {ok:true,exitCode:0,stdout:'STELAXIS_LAUNCH_FOUND',stderr:''};
 type Patch = Parameters<PluginContext['runs']['updateRun']>[1];
@@ -49,6 +50,21 @@ function fixture(options: { protected?:boolean; reuse?:boolean } = {}) {
     replace:() => {row={...row!,config:{launchAttempt:2,launchPending:false},remoteRunDir:'/content/runs/'+id+'-2'};},
   };
 }
+
+it('rechecks the original approval after disarming and checks lock ownership again after approval',async () => {
+  const revoked = fixture();
+  let approved = true;
+  revoked.completeStartup.mockImplementationOnce(async () => { approved = false; });
+  await expect(dispatchVerified(revoked.stage,async () => {
+    if (!approved) throw new Error('已撤销');
+  }, 'startup-key')).rejects.toThrow('已撤销');
+  expect(revoked.exec).not.toHaveBeenCalled();
+  expect(revoked.current()?.config.launchPending).toBe(false);
+  expect(revoked.stage.ctrl.launchDispatched).toBeUndefined();
+  const lost = fixture();
+  await expect(dispatchVerified(lost.stage,async () => { lost.release(); })).rejects.toBeInstanceOf(LaunchOwnershipLost);
+  expect(lost.exec).not.toHaveBeenCalled();
+});
 
 it('requires a durable launchPending transition before sending the remote command',async () => {
   const f = fixture();

@@ -4,6 +4,7 @@ import type { ColabLedgerStore, ManagedSessionRecord } from './ledger.js';
 import type { ProvisionerDeps } from './provisionerGuards.js';
 import { notifyProvisionObserver } from './provisionObserver.js';
 import { toReusedComputeSession } from './provisionerOps.js';
+import { findPendingAllocation } from './pendingAllocStore.js';
 
 const changes = new WeakMap<ColabLedgerStore, Set<string>>();
 
@@ -31,7 +32,8 @@ export function currentIdentity(ledger: ColabLedgerStore, session: ManagedSessio
     row.endpoint === session.endpoint || (row.accountId === session.accountId && row.name === session.name));
   const current = matches[0];
   if (matches.length !== 1 || !current || current.name !== session.name || current.endpoint !== session.endpoint ||
-      current.accountId !== session.accountId || current.startedAtMs !== session.startedAtMs) throw new ComputeSessionChangedError();
+      current.accountId !== session.accountId || current.startedAtMs !== session.startedAtMs ||
+      current.hardware !== session.hardware || current.gpuName !== session.gpuName) throw new ComputeSessionChangedError();
   return current;
 }
 
@@ -42,6 +44,7 @@ export async function protectReusedSession(
   return withSessionChange(deps.ledger, session.endpoint, async () => {
     const validate = () => {
       if (owner.id !== session.accountId || deps.accounts.getActiveAccountId() !== owner.id ||
+          findPendingAllocation(deps.ledger, { accountId: owner.id, endpoint: session.endpoint, sessionName: session.name }) ||
           deps.accounts.isOAuthInProgress?.()) throw new ComputeSessionChangedError();
       return currentIdentity(deps.ledger, session);
     };

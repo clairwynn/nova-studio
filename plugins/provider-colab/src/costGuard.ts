@@ -1,4 +1,5 @@
-import { computeSessionKey, type ComputeConfirmedRelease, type ComputeSession } from '@stelaxis/plugin-sdk';
+import { computeSessionKey, sameComputeSession, type ComputeConfirmedRelease, type ComputeSession } from '@stelaxis/plugin-sdk';
+import type { DeadlineClaim } from './sessionOwnership.js';
 import type { ColabExecRunner } from './execRunner.js';
 import type { AccountStore } from './accountStore.js';
 import type { ColabLedgerStore, ManagedSessionRecord } from './ledger.js';
@@ -35,15 +36,20 @@ export class ColabCostGuard {
 
   constructor(private readonly deps: CostGuardDeps) {}
 
-  private isHeldByHost(rec: ManagedSessionRecord): boolean {
+  private isHeldByHost(rec: ManagedSessionRecord, claim?: DeadlineClaim): boolean {
     const providerId = this.deps.providerId || 'stelaxis.provider-colab';
     const session: ComputeSession = {
       id: rec.name, name: rec.name, providerId, accountId: rec.accountId, endpoint: rec.endpoint,
       hardware: rec.hardware, gpuName: rec.gpuName, status: 'running',
       startedAt: new Date(rec.startedAtMs).toISOString(), reused: rec.reused,
     };
-    if (this.deps.getSessionReleaseHold?.(session)) return true;
-    return Boolean(this.deps.getSessionLockOwner?.(computeSessionKey(session)));
+    const owner = this.deps.getSessionLockOwner?.(computeSessionKey(session));
+    const hold = this.deps.getSessionReleaseHold?.(session);
+    if (!claim) return Boolean(hold || owner);
+    // Only the route's own short-lived lock may be ignored, for the precise target it claimed.
+    return owner?.ownerRunId !== claim.ownerRunId || !sameComputeSession(session, claim.session) ||
+      (hold !== undefined && hold !== 'busy') || this.deps.ledger.listPendingAllocations().some(
+        item => item.endpoint === rec.endpoint || (item.accountId === rec.accountId && item.sessionName === rec.name));
   }
 
   async runGuardRound(): Promise<void> {
@@ -84,13 +90,14 @@ export class ColabCostGuard {
     accountId?: string,
     bySec?: number,
     mode: 'additive' | 'sliding' = 'additive',
+    claim?: DeadlineClaim,
   ): Promise<{ ok: boolean; autoStopAtMs: number | null; message?: string }> {
     const rec = this.deps.ledger.getManaged(nameOrEp, accountId);
     if (!rec) return { ok: false, autoStopAtMs: null, message: '仅已纳管会话支持自动停卡续期' };
     if (protectsSession(rec)) {
       return { ok: mode === 'sliding', autoStopAtMs: null, message: '受保护会话不启用自动停卡' };
     }
-    if (mode === 'additive' && this.isHeldByHost(rec)) {
+    if (mode === 'additive' && this.isHeldByHost(rec, claim)) {
       return { ok: false, autoStopAtMs: rec.autoStopAtMs, message: '会话正被任务占用、待核对或尚未归档，不可变更自动停卡' };
     }
     return withSessionChange(this.deps.ledger, rec.endpoint, () => this.extendLocked(rec, bySec, mode));
@@ -134,6 +141,7 @@ export class ColabCostGuard {
     }
     if (!armed) {
       armed = await this.deps.execRunner.deployWatchdog(rec.name, rec.accountId, this.deps.pluginRootDir, {
+        hardware: rec.hardware,
         deadlineEpoch: nextAutoStopAtMs / 1000,
         idleTimeoutSec: rec.policy.idleTimeoutSec,
         graceSec: rec.policy.winddownGraceSec,
@@ -153,13 +161,14 @@ export class ColabCostGuard {
       }
       throw err;
     }
-    return { ok: true, autoStopAtMs: nextAutoStopAtMs };
+    return { ok: true, autoStopAtMs: nextAutoStopAtMs, watchdogArmed: armed };
   }
 
   async setAutoStop(
     nameOrEp: string,
     accountId: string | undefined,
     inSec: number,
+    claim?: DeadlineClaim,
   ): Promise<{ ok: boolean; autoStopAtMs: number; watchdogArmed: boolean }> {
     if (typeof inSec !== 'number' || !Number.isFinite(inSec) || inSec <= 0) {
       throw new Error('自动停卡倒计时必须是大于 0 的有效秒数');
@@ -167,7 +176,7 @@ export class ColabCostGuard {
     const rec = this.deps.ledger.getManaged(nameOrEp, accountId);
     if (!rec) throw new Error('找不到对应的已纳管会话');
     if (protectsSession(rec)) throw new Error('受保护会话不启用自动停卡');
-    if (this.isHeldByHost(rec)) throw new Error('会话正被任务占用、待核对或尚未归档，不可设置自动停卡');
+    if (this.isHeldByHost(rec, claim)) throw new Error('会话正被任务占用、待核对或尚未归档，不可设置自动停卡');
     return withSessionChange(this.deps.ledger, rec.endpoint, () => this.setLocked(rec, inSec));
   }
 
@@ -176,6 +185,7 @@ export class ColabCostGuard {
     const safeSec = Math.max(300, Math.min(86_400, Math.round(inSec)));
     const nextAutoStopAtMs = Date.now() + safeSec * 1000;
     const armed = await this.deps.execRunner.deployWatchdog(rec.name, rec.accountId, this.deps.pluginRootDir, {
+      hardware: rec.hardware,
       deadlineEpoch: nextAutoStopAtMs / 1000,
       idleTimeoutSec: rec.policy.idleTimeoutSec,
       graceSec: rec.policy.winddownGraceSec,
@@ -218,7 +228,9 @@ export class ColabCostGuard {
   private async cancelLocked(rec: ManagedSessionRecord) {
     currentIdentity(this.deps.ledger, rec);
     const keepIdleWatchdog = !protectsSession(rec) && rec.policy.idleTimeoutSec !== null && rec.policy.idleTimeoutSec > 0;
-    if (rec.watchdogArmed) {
+    // A lost install receipt does not prove that the VM has no timer. Persist the
+    // cancellation remotely and confirm it before clearing the startup deadline.
+    if (rec.watchdogArmed || rec.autoStopAtMs !== null || rec.policy.idleTimeoutSec !== null) {
       const updated = await this.deps.execRunner.updateWatchdogConfig(
         rec.name,
         rec.accountId,

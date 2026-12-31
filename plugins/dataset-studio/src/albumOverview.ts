@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatasetMedia } from '@stelaxis/plugin-sdk';
-import { pairInfo, stem } from './albumIndex.js';
+import { albumReader, pairInfo, stem } from './albumIndex.js';
 import { checksum, token } from './albumPaths.js';
 import { walkDatasetFilesAsync } from './captionIoAsync.js';
 import { walkDatasetFiles, type WalkDatasetResult } from './utils.js';
@@ -19,9 +19,9 @@ function collect(dir:string){
     group[info.side]++;
     groups.set(info.key,group);
   }
-  function caption(bytes:string){
-    try{const info=fs.lstatSync(path.join(dir,bytes));return info.isFile()&&info.size>0;}
-    catch{return false;}
+  function caption(key:string,alternate?:string):boolean{
+    try{const info=fs.lstatSync(path.join(dir,key));return info.isFile()&&info.size>0;}
+    catch(error){return !!alternate&&(error as NodeJS.ErrnoException).code==='ENOENT'&&caption(alternate);}
   }
   for(const file of files.images){
     const pair=pairInfo(file.filename), group=pair&&groups.get(pair.key);
@@ -30,7 +30,7 @@ function collect(dir:string){
     count++;
     kinds.add(complete?'pair':'image');
     const label=complete?pair.caption:stem(file.filename)+'.txt';
-    if(pair&&!complete||!caption(label)&&!(complete&&pair.alternate&&caption(pair.alternate)))needsReview=true;
+    if(pair&&!complete||!caption(label,complete?pair.alternate:undefined))needsReview=true;
   }
   for(const file of files.videos){
     count++;kinds.add('video');
@@ -55,7 +55,12 @@ export function albumOverview(dir:string){
 }
 
 async function collectAsync(dir:string){
-  const files:WalkDatasetResult=await walkDatasetFilesAsync(dir);
+  // Reuse the directory walk's validated sizes instead of statting each caption again.
+  const normalize=(key:string)=>process.platform==='win32'?key.toLowerCase():key;
+  const captions=new Map<string,number>();
+  const files:WalkDatasetResult=await walkDatasetFilesAsync(dir,undefined,(key,bytes)=>{
+    if(/\.txt$/i.test(key))captions.set(normalize(key),bytes);
+  },true);
   const kinds=new Set<DatasetMedia['kind']>();
   let needsReview=files.truncatedByDepth, count=0;
   const groups=new Map<string,{left:number;right:number}>();
@@ -66,10 +71,7 @@ async function collectAsync(dir:string){
     group[info.side]++;
     groups.set(info.key,group);
   }
-  async function caption(bytes:string){
-    try{const info=await fs.promises.lstat(path.join(dir,bytes));return info.isFile()&&info.size>0;}
-    catch{return false;}
-  }
+  const caption=(key:string)=>captions.get(normalize(key));
   for(const file of files.images){
     const pair=pairInfo(file.filename), group=pair&&groups.get(pair.key);
     const complete=pair&&group?.left===1&&group.right===1;
@@ -77,11 +79,20 @@ async function collectAsync(dir:string){
     count++;
     kinds.add(complete?'pair':'image');
     const label=complete?pair.caption:stem(file.filename)+'.txt';
-    if(pair&&!complete||!(await caption(label))&&!(complete&&pair.alternate&&(await caption(pair.alternate))))needsReview=true;
+    const bytes=caption(label);
+    if(pair&&!complete||bytes===0)needsReview=true;
+    if(bytes===undefined){
+      if(!complete||!pair.alternate||!caption(pair.alternate))needsReview=true;
+      else{
+        // An unreadable or linked canonical caption is not a missing caption.
+        try{await fs.promises.lstat(path.join(dir,label));needsReview=true;}
+        catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')needsReview=true;}
+      }
+    }
   }
   for(const file of files.videos){
     count++;kinds.add('video');
-    if(!(await caption(stem(file.filename)+'.txt')))needsReview=true;
+    if(!caption(stem(file.filename)+'.txt'))needsReview=true;
   }
   const cover=files.images[0]??files.videos[0];
   return {fileCount:files.totalFiles,totalBytes:files.totalBytes,imageCount:files.images.length,
@@ -92,6 +103,8 @@ async function collectAsync(dir:string){
 export async function albumOverviewAsync(dir:string){
   const key=await fs.promises.realpath(dir);
   const rootToken=token(key);
+  const indexed=albumReader.overview(key,rootToken);
+  if(indexed)return indexed;
   const cached=summaries.get(key);
   if(cached&&cached.rootToken===rootToken&&cached.expires>Date.now())return cached.value;
   const value=await collectAsync(key);

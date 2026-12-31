@@ -170,7 +170,7 @@ export async function finalizeAllocatedSession(ctx: PostAllocContext): Promise<P
         sessionName,
         accountId,
         ctx.pluginRootDir,
-        { deadlineEpoch: autoStopAtMs ? autoStopAtMs / 1000 : null, idleTimeoutSec, graceSec: defaults.winddownGraceSec },
+        { hardware: req.hardware, deadlineEpoch: autoStopAtMs ? autoStopAtMs / 1000 : null, idleTimeoutSec, graceSec: defaults.winddownGraceSec },
         signal,
       ).catch(() => false);
     }
@@ -188,6 +188,7 @@ export async function finalizeAllocatedSession(ctx: PostAllocContext): Promise<P
       region,
       highMem: Boolean(req.highMem && HIGH_MEM_ALLOWED.has(req.hardware)),
       startedAtMs: now,
+      reused: false,
       policy: { maxRuntimeSec, idleTimeoutSec, maxSpendCu, minBalanceCu, winddownGraceSec: defaults.winddownGraceSec },
       autoStopAtMs,
       watchdogArmed,
@@ -195,7 +196,7 @@ export async function finalizeAllocatedSession(ctx: PostAllocContext): Promise<P
       estimatedSpendCu: 0,
       lastSpendTickMs: now,
       guardWarnings: isG4 ? ['G4 不自动停卡，使用期间持续计费']
-        : !watchdogArmed && (autoStopAtMs !== null || idleTimeoutSec !== null) ? ['VM 看门狗未启动，本机停卡守卫仍生效'] : [],
+        : !watchdogArmed && (autoStopAtMs !== null || idleTimeoutSec !== null) ? ['云端看门狗状态未确认，本机停卡守卫仍生效'] : [],
       idempotencyKey,
     };
     const pendingQuery = { idempotencyKey, accountId, sessionName, endpoint: assignment.endpoint };

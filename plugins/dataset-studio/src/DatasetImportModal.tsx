@@ -1,5 +1,7 @@
 import { ArchiveImportPreview,type ArchiveChoice } from './ArchiveImportPreview.js';
 import type { ZipImportPreview } from './archiveImportTypes.js';
+import type {RemovalState} from './useDatasetDeletion.js';
+import {humanSize} from './albumTypes.js';
 import React, { useRef, useState } from 'react';
 import { FolderOpen, Image as ImageIcon, Upload } from 'lucide-react';
 import type { DatasetRecord, PluginClientHost } from '@stelaxis/plugin-sdk';
@@ -38,8 +40,9 @@ export const DatasetImportModal: React.FC<DatasetImportModalProps> = ({
   const [formError, setFormError] = useState<string | null>(null);
   const [archiveFile, setArchiveFile] = useState<File | null>(null);
   const [preview,setPreview]=useState<ZipImportPreview>();
-  const [previewLoading,setPreviewLoading]=useState(false);
-  const previewRequest=useRef<AbortController|undefined>(undefined);
+  const [archiveLoading,setArchiveLoading]=useState(false);
+  const archiveRequest=useRef<AbortController|undefined>(undefined);
+  React.useEffect(()=>()=>archiveRequest.current?.abort(),[]);
 
   const discardPreview=async()=>{
     if(!preview)return;
@@ -83,15 +86,16 @@ export const DatasetImportModal: React.FC<DatasetImportModalProps> = ({
       return;
     }
     setArchiveFile(file);
-    const request=/\.zip$/i.test(file.name)?new AbortController():undefined;
-    previewRequest.current=request;
-    setPreviewLoading(Boolean(request));
+    const isPreview=/\.zip$/i.test(file.name);
+    const request=new AbortController();
+    archiveRequest.current=request;
+    setArchiveLoading(true);
     pending.current = true; setBusy(true); setFormError(null);
     try {
       await discardPreview();
       const q = new URLSearchParams({ filename: file.name, datasetName: datasetName.trim() });
-      const init={method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file,signal:request?.signal};
-      if(request){
+      const init={method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file,signal:request.signal};
+      if(isPreview){
         const next=await host.fetchJson<ZipImportPreview>('/api/plugins/'+pluginId+'/datasets/import-preview?'+q.toString(),init);
         setPreview(next);
         return;
@@ -103,10 +107,10 @@ export const DatasetImportModal: React.FC<DatasetImportModalProps> = ({
       host.toast('success', '导入成功', `${res.name} · ${res.extractedFiles} 文件`);
       await finishImport(res.name);
     } catch (err) {
-      if(request?.signal.aborted)setFormError('已取消预览');
+      if(request.signal.aborted)setFormError(isPreview?'已取消预览':'已请求取消，返回相册可核对导入结果');
       else setFormError(err instanceof Error ? err.message : '暂时无法导入这个压缩包，请重试。');
     } finally {
-      previewRequest.current=undefined;setPreviewLoading(false);
+      archiveRequest.current=undefined;setArchiveLoading(false);
       pending.current = false; setBusy(false);
     }
   };
@@ -204,8 +208,8 @@ export const DatasetImportModal: React.FC<DatasetImportModalProps> = ({
               <Upload className="w-3.5 h-3.5" />
               {busy ? '处理中…' : archiveFile?'更换压缩包':'选择压缩包'}
             </Button>
-            {previewLoading&&<Button type="button" variant="secondary" onClick={()=>previewRequest.current?.abort()}>
-              取消预览
+            {archiveLoading&&<Button type="button" variant="secondary" onClick={()=>archiveRequest.current?.abort()}>
+              {archiveFile&&/\.zip$/i.test(archiveFile.name)?'取消预览':'取消导入'}
             </Button>}
             {formError && archiveFile && !preview && <Button type="button" variant="secondary" disabled={busy} onClick={() => void handleArchiveUpload(archiveFile)}>重试导入</Button>}
           </div>
@@ -220,7 +224,7 @@ export const DatasetImportModal: React.FC<DatasetImportModalProps> = ({
 
 interface DatasetDeleteModalProps {
   target: DatasetWithImages | null;
-  referenceState?:{references:string[];error?:string};
+  referenceState?:RemovalState;
   busy: boolean;
   onClose: () => void;
   onConfirm: () => Promise<void>;
@@ -232,17 +236,22 @@ export const DatasetDeleteModal: React.FC<DatasetDeleteModalProps> = ({ target, 
       <div className="space-y-4">
         <p className="text-xs leading-relaxed" style={{ color: 'var(--stelaxis-text-secondary)' }}>
           {target.importMode === 'junction'
-            ? `「${target.name}」仅解除联接，不修改原文件夹。`
-            : `「${target.name}」含 ${target.fileCount} 个文件，删除后不可恢复。`}
+            ? `仅解除「${target.name}」的联接，源文件夹和文件全部保留。`
+            : `将永久删除「${target.name}」整个文件夹，包括原图备份、已移除的文件、隐藏文件和所有子目录。此操作不可撤销。`}
         </p>
-        {!referenceState&&<p role="status">正在检查训练引用</p>}
+        {referenceState?.removal?.action==='deleted'&&<div className="space-y-1 text-sm">
+          <p>共 {referenceState.removal.files} 个文件，{referenceState.removal.folders} 个子目录，占用 {humanSize(referenceState.removal.bytes)}。</p>
+          <p>其中 {referenceState.removal.internalFiles} 个文件位于备份、回收或隐藏路径中。</p>
+          {referenceState.removal.links>0&&<p>另有 {referenceState.removal.links} 个联接或符号链接，仅移除链接本身。</p>}
+        </div>}
+        {!referenceState&&<p role="status">正在核对移除范围和训练引用</p>}
         {referenceState?.error&&<p role="alert">{referenceState.error}</p>}
         {!!referenceState?.references.length&&<p role="status">训练引用 · {referenceState.references.join('、')}</p>}
         <div className="flex justify-end gap-2">
           <Button type="button" data-stelaxis-cancel variant="secondary" disabled={busy} onClick={onClose}>
             取消
           </Button>
-          <Button type="button" data-stelaxis-confirm variant="danger" disabled={busy||!referenceState||!!referenceState.error||!!referenceState.references.length} onClick={() => void onConfirm()}>
+          <Button type="button" data-stelaxis-confirm variant="danger" disabled={busy||!referenceState?.removal||!!referenceState.error||!!referenceState.references.length} onClick={() => void onConfirm()}>
             {target.importMode === 'junction' ? '解除联接' : '确认删除'}
           </Button>
         </div>

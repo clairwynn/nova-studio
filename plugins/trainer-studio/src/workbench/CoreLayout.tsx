@@ -11,7 +11,7 @@ const styles = `
 .sx-band {display:grid;grid-template-columns:142px minmax(0,1fr);align-items:center;gap:12px;padding:11px 16px}
 .sx-band+.sx-band {border-top:1px solid var(--stelaxis-border)}
 .sx-band h3 {font-size:13px;font-weight:600;line-height:1.5}
-.sx-band small {display:block;font-size:11px;line-height:1.45;margin-top:2px;color:var(--stelaxis-text-secondary)}
+.sx-band small {display:block;font-size:11px;line-height:1.45;margin-top:2px;color:var(--stelaxis-text-secondary);overflow-wrap:anywhere}
 .sx-fields {min-width:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,119px),1fr));gap:10px;align-items:start}
 .sx-fields>[data-parameter-grid] {display:contents}
 .sx-fields>div,.sx-fields>[data-parameter-grid]>div {min-width:0;position:relative}
@@ -22,7 +22,9 @@ const styles = `
 .sx-fields div:hover>[data-field-reset],.sx-fields div:focus-within>[data-field-reset] {opacity:1;background:var(--stelaxis-surface)}
 .sx-fields [data-toggle] {align-self:center;min-height:42px}
 .sx-fields details {order:10;grid-column:1/-1}
-.sx-model-toggle {min-width:0;grid-column:span 4;display:grid;grid-template-columns:1fr 1.3fr 1.3fr 1fr auto;align-items:center;gap:12px;
+.sx-optimizer {grid-column:span 2}
+.sx-fields .sx-optimizer-note {order:8}
+.sx-model-toggle {min-width:0;grid-column:3/-1;display:grid;grid-template-columns:minmax(98px,1fr) 1.3fr 1.3fr 1fr auto;align-items:center;gap:12px;
  text-align:left;min-height:54px;padding:7px 12px;border-radius:10px;border:1px solid var(--stelaxis-border)}
 .sx-model-toggle:hover {border-color:var(--stelaxis-accent)}
 .sx-model-toggle span {min-width:0;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -43,6 +45,7 @@ const styles = `
  .sx-model-toggle {grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px}
  .sx-model-toggle svg {display:none}
 }
+@container (max-width:335px) { .sx-optimizer {grid-column:1/-1} }
 `;
 
 export function DailySheet({children}:{children:ReactNode}) {
@@ -65,10 +68,10 @@ export function ModelSummary({form}:{form:Form}) {
     const alias=role==='transformer'?'unet':role;
     const info=s.modelComponents?.[role]??s.modelComponents?.[alias];
     const part=s.modelSources?.[role]??s.modelSources?.[alias];
-    const path=info?.filename??s.pendingAssets?.[role]??s.pendingAssets?.[alias]??
-      (part?.kind==='catalog_file'?part.filename:s.assets[role]||s.assets[alias]);
+    const pending=s.evidence?undefined:s.pendingAssets?.[role]??s.pendingAssets?.[alias];
+    const path=pending??info?.filename??(part?.kind==='catalog_file'?part.filename:s.assets[role]||s.assets[alias]);
     const name=path?.split(/[\\/]/).pop()||(s.evidence?'随模型包':'待选择');
-    const hint=[label,info?.precision,fileSize(info?.bytes)].filter(Boolean).join(' · ');
+    const hint=[label,pending?'待核对':info?.precision,pending?'':fileSize(info?.bytes)].filter(Boolean).join(' · ');
     return <span key={role} title={[hint,path].filter(Boolean).join(' · ')}><small>{hint}</small>{name}</span>;
   };
   return <>

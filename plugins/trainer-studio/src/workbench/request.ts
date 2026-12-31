@@ -1,6 +1,7 @@
 import { isProtected, obj, rows, type Data, type Form } from './state.js';
 import type { DeviceState } from './HardwareStep.js';
-import { tierVram } from './VramBudgetBar.js';
+import { currentProvider, fallbackChoices } from './fallbackChoices.js';
+import { requiresNativeBf16 } from '../fallbackLimits.js';
 
 export type Intent = 'start'|'queue'|'pipeline'|'grid';
 export interface Estimate { estimatedGb:number|null; estimatedSeconds:number|null; estimatedSteps:number|null; precision:string }
@@ -10,18 +11,20 @@ export interface Validation { ok:boolean; errors:Issue[]; risks:Issue[]; estimat
 export interface Check { id:string; label:string; severity:'ok'|'warning'|'error'; detail:string }
 export interface Preview {
   ok:boolean; checks:Check[]; estimate?:Estimate; risks:Issue[]; riskId:string; estimatedCu:number|null;
+  rateSource?:'session'|'reference'; rateCuPerHour?:number|null;
   accountId:string; availableVramGb:number; transferBytes?:number; remoteDiskBytes?:number; assetSizesIncomplete?:boolean;
 }
 export function requestFor(form:Form,device:DeviceState,cfg:Data,pausedRunId?:string) {
   const s=form.sheet.settings;
   const native=cfg.mode==='engine';
   const ds=rows(cfg.datasets).find(d=>!d.isReg);
-  const provider=form.catalog.providers.find(p=>p.id===s.providerId);
+  const provider=currentProvider(form,device.info);
   const reuse=device.info?.sessions.find(item=>item.id===s.reuseSession);
   const auto=!!s.autoStopOnFinish && !isProtected(s.hardware) && !isProtected(reuse?.gpuName??'') && !s.reuseSession && !pausedRunId;
   const useDrive=!!(provider?.mount&&form.catalog.drive&&s.useDrive);
-  const sortedFallbacks=!s.reuseSession&&!isProtected(s.hardware)&&s.fallbackTiers?.length
-    ?[...new Set(s.fallbackTiers)].sort((a,b)=>(tierVram[b]??0)-(tierVram[a]??0)):undefined;
+  const sortedFallbacks=!s.reuseSession&&s.fallbackTiers?.length
+    ?fallbackChoices(provider,s.hardware,s.minVramMib)
+      .filter(t=>s.fallbackTiers?.includes(t)&&(t!=='T4'||!requiresNativeBf16(cfg.mode,cfg))):undefined;
   const fallbacks=sortedFallbacks?.length?sortedFallbacks:undefined;
   const payload={
     engineId:'stelaxis.training-engine',providerId:s.providerId,hardware:s.hardware,fallbackTiers:fallbacks,

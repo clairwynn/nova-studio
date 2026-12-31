@@ -84,8 +84,10 @@ async function main() {
   const runtime = fs.realpathSync(args.runtime ?? path.join(project, 'apps/desktop/src-tauri/resources/runtime'));
   const packageBytes = fs.readFileSync(stagedFile(runtime, 'package.json'));
   const manifest = JSON.parse(packageBytes);
-  const expectedVersion = JSON.parse(fs.readFileSync(path.join(project, 'package.json'), 'utf8')).version;
-  if (manifest.name !== 'stelaxis-runtime' || manifest.version !== expectedVersion) throw new Error(`Expected the staged ${expectedVersion} runtime marker`);
+  const expected = JSON.parse(fs.readFileSync(path.join(project, 'package.json'), 'utf8')).version;
+  if (manifest.name !== 'stelaxis-runtime' || !/^\d+\.\d+\.\d+$/.test(expected) || manifest.version !== expected) {
+    throw new Error('Expected the staged ' + expected + ' runtime marker');
+  }
   const stagedNode = stagedFile(runtime, process.platform === 'win32' ? 'node.exe' : 'node');
   const node = args.node ? fs.realpathSync(args.node) : stagedNode;
   const entry = stagedFile(runtime, 'apps/server/dist/index.js');

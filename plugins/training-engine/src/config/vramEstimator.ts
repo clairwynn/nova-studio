@@ -91,10 +91,16 @@ function perDeviceEstimate(
   const quantized = runtime.quantizeMode !== 'none';
   const supported = ctx.quantizeModes ?? ['qfloat8', 'fp8', 'int8', 'nf4'];
   if (quantized && !supported.includes(runtime.quantizeMode)) unknown.add('runtime.quantizeMode');
+  // FeatureReader keeps the text encoder resident when any training captions are dynamic
+  // or neither a RAM cache nor a disk cache can hold their embeddings.
+  const training = cfg.datasets.filter(d => !cfg.validationDataset || d.id !== cfg.validationDataset);
+  const canOffloadText = cfg.caching.cacheTextEmbeddings && !cfg.network.trainTextEncoder && !cfg.network.trainTextEncoder2 &&
+    (cfg.caching.ramCacheMb > 0 || cfg.caching.cacheTextEmbeddingsToDisk) && training.length > 0 &&
+    !training.some(d => d.shuffleTokens || d.captionDropout > 0 || d.tokenDropout > 0);
   const base = estimateVramFromRule({
     vram: { ...vram, minSupportedVramGb: vram.minVramGb, recommendedVramGb: vram.targetVramGb },
     quantize: quantized && supported.includes(runtime.quantizeMode),
-    cacheTextEmbeddings: cfg.caching.cacheTextEmbeddings,
+    cacheTextEmbeddings: canOffloadText,
     resolution, batchSize: cfg.batchSize, loraRank: rank,
   });
   const modelGb = base.modelGb;

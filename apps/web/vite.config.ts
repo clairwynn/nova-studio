@@ -21,6 +21,9 @@ export default defineConfig({
     emptyOutDir: true,
     manifest: true,
     assetsInlineLimit: 0,
+    // WebView2 natively supports class fields, optional chaining and modulepreload.
+    target: 'es2022',
+    modulePreload: { polyfill: false },
     // Application changes should not invalidate the shared renderer cached by WebView2.
     rollupOptions: {
       output: { manualChunks: { 'react-runtime': ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client'] } },

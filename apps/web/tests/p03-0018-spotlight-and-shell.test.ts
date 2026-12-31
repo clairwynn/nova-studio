@@ -578,6 +578,7 @@ function createSharedRuntime(options?: {
         };
       }
       if (id === '../lib/hostDiscovery.js' || id === './hostDiscovery.js') return loadFile(DISCOVERY_PATH);
+      if (id === '../lib/shellNavigation.js' || id === './shellNavigation.js') return loadFile(path.join(WEB_SRC, 'lib/shellNavigation.ts'));
       if (id === '../lib/spotlightSearch.js') return loadFile(path.join(WEB_SRC, 'lib/spotlightSearch.ts'));
       if (id === '../lib/theme.js') {
         return {

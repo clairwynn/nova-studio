@@ -6,10 +6,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]/"runtime"
 sys.path.insert(0,str(ROOT))
-from stelaxis_train.cli import arguments
+from stelaxis_train.cli import arguments, isolation
 from stelaxis_train.config import load_job, read_object, pack_digest
 
 
@@ -48,6 +49,19 @@ class JobCLI(unittest.TestCase):
         report = self.launch("inspect",0)
         self.assertFalse(report["can_train"])
         self.assertFalse(report["proves_training_pass"])
+
+    def test_offline_switches_survive_secret_removal_and_restore_on_failure(self):
+        switches = ("HF_HUB_OFFLINE", "HF_HUB_DISABLE_TELEMETRY", "HF_HUB_DISABLE_IMPLICIT_TOKEN",
+                    "TRANSFORMERS_OFFLINE", "TOKENIZERS_PARALLELISM")
+        inherited = dict.fromkeys(switches, "0")
+        inherited["HF_TOKEN"] = "fixture"
+        with patch.dict(os.environ, inherited):
+            with self.assertRaisesRegex(RuntimeError, "fixture failure"):
+                with isolation():
+                    self.assertNotIn("HF_TOKEN", os.environ)
+                    self.assertEqual([os.environ[name] for name in switches], ["1", "1", "1", "1", "false"])
+                    raise RuntimeError("fixture failure")
+            self.assertEqual({key: os.environ[key] for key in inherited}, inherited)
 
     def test_real_exit_on_missing_proof_without_touching_output(self):
         for mode in ("run","smoke"):

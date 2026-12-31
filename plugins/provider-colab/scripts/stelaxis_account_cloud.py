@@ -187,32 +187,17 @@ def op_assignments(args):
     return _per_account(args, "assignments <id>...", _assignments_of)
 
 
-def op_unassign(args):
-    if len(args) != 2:
-        raise Fail("invalid_input", "unassign <id> <endpoint>", field="endpoint")
-    account_id, endpoint = args
-    if not ENDPOINT_RE.match(endpoint):
-        raise Fail("invalid_input", "invalid endpoint", field="endpoint")
-    client, session = colab_client(credential_for(account_id, read_slot()))
+def op_unassign(args, payload=None):
+    """Manual and orphan requests use the same live assignment guard as confirmed stops."""
+    if len(args) != 2 or not isinstance(payload, bytes) or len(payload) > 512:
+        raise Fail("compute_session_changed", "stop confirmation required")
     try:
-        unassign = getattr(client, "unassign", None)
-        if unassign is None:
-            raise Fail("unsupported_cli_version", "Client.unassign missing")
-        try:
-            unassign(endpoint)
-        except Exception as exc:
-            status = _status_of(exc)
-            if status == 404:
-                raise Fail("session_gone", "runtime not found")
-            if status is not None:
-                raise Fail("http", "unassign returned HTTP %s" % status)
-            raise Fail("http", "unassign failed (%s)" % type(exc).__name__)
-        return {"endpoint": endpoint}
-    finally:
-        try:
-            session.close()
-        except Exception:
-            pass
+        proof = json.loads(payload.decode("utf-8"))
+    except ValueError:
+        raise Fail("compute_session_changed", "invalid stop confirmation")
+    if not isinstance(proof, list) or len(proof) != 3 or not all(isinstance(v, str) for v in proof):
+        raise Fail("compute_session_changed", "invalid stop confirmation")
+    return op_unassign_confirmed([*args, *proof])
 
 
 def _confirmed_hardware(assignment):

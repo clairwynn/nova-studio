@@ -30,13 +30,25 @@ async function stillThumb(file:string,size:number){
   return encodeWebp({data,width,height,colorSpace:'srgb'});
 }
 
+function localProgram(file:string){
+  if(!path.isAbsolute(file)||/^[\\/]{2}/.test(file))return false;
+  if(process.platform==='win32'&&!/^[a-z]:[\\/][^:]+$/i.test(file))return false;
+  const supported=process.platform==='win32'?/^ffmpeg(?:-[a-z0-9_.-]+)?\.exe$/i:/^ffmpeg(?:-[a-zA-Z0-9_.-]+)?$/;
+  if(!supported.test(path.basename(file)))return false;
+  try{
+    const resolved=fs.realpathSync.native(file);
+    return !/^[\\/]{2}/.test(resolved)&&supported.test(path.basename(resolved))&&fs.statSync(resolved).isFile();
+  }catch{return false;}
+}
+
 function externalThumb(file:string,size:number,program?:string):Promise<Buffer>{
   const name=process.platform==='win32'?'ffmpeg.exe':'ffmpeg';
-  const binary=program??(process.env.PATH??'').split(path.delimiter)
-    .filter(entry=>path.isAbsolute(entry)).map(entry=>path.join(entry,name))
-    .find(file=>fs.statSync(file,{throwIfNoEntry:false})?.isFile());
+  const configured=typeof program==='string'?program.trim():'';
+  if(configured&&!localProgram(configured))throw new Error('请选择可信的本机 FFmpeg 程序');
+  const binary=configured||(process.env.PATH??'').split(path.delimiter)
+    .filter(entry=>path.isAbsolute(entry)&&!/^[\\/]{2}/.test(entry))
+    .map(entry=>path.join(entry,name)).find(localProgram);
   if(!binary)throw new Error('该格式的缩略图需要可用的本机 FFmpeg');
-  if(program&&!path.isAbsolute(program))throw new Error('FFmpeg 需要本机绝对路径');
   const video=/\.(mp4|mov|webm)$/i.test(file);
   const demuxer=video?(file.toLowerCase().endsWith('.webm')?'matroska':'mov'):'image2';
   const scale='scale=min('+size+'\\,iw):min('+size+'\\,ih):force_original_aspect_ratio=decrease';

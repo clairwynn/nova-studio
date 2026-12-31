@@ -1,11 +1,11 @@
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
-import { computeSessionKey, isTerminalRunStatus, TrainControlCommandSchema, VALID_GPU_TIERS,
+import { isTerminalRunStatus, TrainControlCommandSchema, VALID_GPU_TIERS,
   type PluginContext, type PluginHttpResponse, type RunRecord, type TrainingWorkloadCancelResult } from '@stelaxis/plugin-sdk';
 import type { TrainStartController } from '../trainRunner.js';
-import { checkedRun, controlsFor, emergencyStop, liveIdentity } from './commands.js';
+import { checkedRun, controlsFor, emergencyStop } from './commands.js';
 import { nextHandoff, resumeFiles, verifyLocal } from './checkpoints.js';
-import { record, sameSession, text } from './compute.js';
+import { canReleasePaused, record, text } from './compute.js';
 import { lock, reattach, safeMessage, type Active } from './lifecycle.js';
 import { CheckError, nativeId, prepare, type Body } from './prepare.js';
 import { fromRequest, lookup, references, submit } from './submission.js';
@@ -15,7 +15,8 @@ import { registerCloudRoutes } from './cloudRoutes.js';
 import { hardwareStatus, workbenchCatalog } from './catalog.js';
 import { favoriteSummary, selectedFavorite } from './favorite.js';
 import { resume, resumePayload } from './resume.js';
-import { isProtectedGpu, shQuote } from '../policy.js';
+import { recheckPausedModel } from './pausedModel.js';
+import { isProtectedGpu } from '../policy.js';
 import { resolveTrainingDataset } from '../trainingDataset.js';
 
 const empty=z.object({}).strict();
@@ -33,7 +34,10 @@ const localPath=z.string().trim().min(1).max(4096).regex(/^[^\p{Cc}]+$/u);
 const favoriteBody=z.object({storageFavorite:idValue,storageFavoriteIdentity:z.string().regex(/^[a-f0-9]{64}$/i)}).strict();
 const hardwareBody=z.object({providerId:idValue,refresh:z.boolean().optional()}).strict();
 const checkWeightBody=z.object({path:localPath,sha256:z.string().regex(/^[a-f0-9]{64}$/i).optional()}).strict();
-const resumeBody=z.object({target:resumeTarget.optional()}).strict();
+const resumeBody=z.object({
+  target:resumeTarget.optional(),confirmLiveRisk:z.string().regex(/^[a-f0-9]{64}$/).optional(),
+}).strict().refine(body=>!body.target||!body.confirmLiveRisk);
+const recheckBody=z.object({proofId:z.string().uuid(),manifestSha256:z.string().regex(/^[a-f0-9]{64}$/u)}).strict();
 const datasetReviewBody=z.union([
   z.object({localDatasetPath:localPath}).strict(),
   z.object({datasetId:z.string().min(1).max(255),datasetProviderId:idValue}).strict(),
@@ -59,9 +63,9 @@ export function registerNative(ctx: PluginContext, root: () => string, previous:
     if (!ctrl) throw new Error('当前训练未接入监控');
     return ctrl;
   };
-  const startResume = (id: string, selected?: Body) => {
+  const startResume = (id: string, selected?: Body, confirmLiveRisk?: string) => {
     if(releaseMutex.has(id))throw new Error('会话正在释放');
-    return resume(ctx, active, root(), id, selected);
+    return resume(ctx, active, root(), id, selected, confirmLiveRisk);
   };
 
   async function stop(id: string): Promise<TrainingWorkloadCancelResult> {
@@ -75,19 +79,8 @@ export function registerNative(ctx: PluginContext, root: () => string, previous:
       return saved?.status === 'stopped' ? {accepted:true} : {accepted:false,error:'暂停任务记录已变化'};
     }
     const ctrl = current(id);
-    if (run.status === 'running' && run.config.mode==='script') {
-      if(ctrl.gracefulStopRequested)return {accepted:true};
-      const {remote,provider,session}=await liveIdentity(ctx,run,ctrl);
-      const marker=remote.remoteRunDir+'/.stelaxis_graceful_stop';
-      const script='umask 077; test -d '+shQuote(remote.remoteRunDir)+' && test ! -L '+shQuote(marker)+' && touch -- '+shQuote(marker);
-      const result=await provider.exec(session,script,{timeoutMs:20000,ignoreCancel:true});
-      if(!result.ok||result.exitCode!==0)return {accepted:false,error:'未能写入脚本停止标记'};
-      ctrl.gracefulStopRequested=true;
-      ctx.runs.updateRun(id,{config:{autoStopOnFinish:false,studioScriptStopRequested:true},metrics:{message:'已写入停止标记，等待脚本保存并退出'}});
-      ctrl.wakePoll?.();
-      return {accepted:true};
-    }
     if (run.status === 'running') {
+      if (run.config.mode==='script' && ctrl.gracefulStopRequested) return {accepted:true};
       return control(id, { kind: 'graceful_stop', requestId: 'stop-' + id + '-' + run.config.launchAttempt });
     }
     if (run.status === 'finishing' || run.status === 'paused') {
@@ -125,12 +118,25 @@ export function registerNative(ctx: PluginContext, root: () => string, previous:
         manifestSha256:payload.extraConfig.stelaxisHandoff.state!.manifestSha256};
     });
   }});
+  ctx.registerRoute({method:'POST',path:'/v3/runs/:id/recheck-model',handler:async req=>{
+    const d=recheckBody.safeParse(req.body);
+    if(!d.success)return invalid();
+    return reply(async()=>{
+      const id=idValue.parse(req.params.id);
+      return recheckPausedModel(ctx,id,d.data.proofId,d.data.manifestSha256,req.signal,
+        ()=>releaseMutex.has(id)||active.has(id));
+    });
+  }});
   ctx.registerRoute({method:'POST',path:'/v3/preflight',handler:async req=>{
     const d=bodyValue.safeParse(req.body??{}); if(!d.success)return invalid();
     return reply(async()=>{
       const data=d.data;
       const owner=data.pausedRunId===undefined?undefined:idValue.parse(data.pausedRunId);
       const raw:Body=owner?resumePayload(ctx,owner):data;
+      if(owner&&record(data.extraConfig).stelaxisProofId!==undefined&&
+          record(data.extraConfig).stelaxisProofId!==record(raw.extraConfig).stelaxisProofId){
+        throw new Error('续训模型凭证已变化，请重新核对底模');
+      }
       if(owner&&text(raw.providerId)!==text(data.providerId))throw new Error('续训需要使用原算力插件');
       if(owner)for(const k of ['providerId','hardware','fallbackTiers','reuseSession','minVramMib','expectedAccountId','accountId'])raw[k]=data[k];
       const {payload}=fromRequest(ctx,raw);
@@ -162,7 +168,7 @@ export function registerNative(ctx: PluginContext, root: () => string, previous:
   }});
   ctx.registerRoute({method:'POST',path:'/v3/runs/:id/resume',handler:async req=>{
     const d=resumeBody.safeParse(req.body??{}); if(!d.success)return invalid();
-    return reply(async()=>{const id=text(req.params.id);if(releaseMutex.has(id))throw new Error('会话正在释放，请等完成后再恢复');return startResume(id,d.data.target);});
+    return reply(async()=>{const id=text(req.params.id);if(releaseMutex.has(id))throw new Error('会话正在释放，请等完成后再恢复');return startResume(id,d.data.target,d.data.confirmLiveRisk);});
   }});
   ctx.registerRoute({method:'POST',path:'/v3/dataset-review',handler:async req=>{
     const d=datasetReviewBody.safeParse(req.body??{}); if(!d.success)return invalid();
@@ -224,15 +230,12 @@ export function registerNative(ctx: PluginContext, root: () => string, previous:
       if(!provider?.releaseConfirmedSession)throw new Error('算力插件不支持确认释放');
       releaseMutex.add(id);
       try{
-        await resumeFiles(ctx,nextHandoff(ctx,id,'resumeStatePath'),req.signal);
+        const checkpoint=nextHandoff(ctx,id,'resumeStatePath');
+        await resumeFiles(ctx,checkpoint,req.signal);
         const snapshot=await provider.getOverview({bypassCache:true});
-        const found=snapshot.sessions.filter(item=>sameSession(item,session));
         const fresh=getRun(id);
-        if(!snapshot.connected||!snapshot.canMutate||!snapshot.sessionsFresh||snapshot.activeAccountId!==session.accountId||
-            found.length!==1||found[0]?.status!=='running'||found[0].reused||found[0].unmanaged||
-            isProtectedGpu(found[0].hardware,found[0].gpuName)||fresh.status!=='paused'||fresh.config.launchPending===true||
-            !fresh.session||!sameSession(fresh.session,session)||
-            ctx.runs.getSessionLockOwner?.(computeSessionKey(session))?.ownerRunId!==id){
+        if(active.has(id)||!canReleasePaused(ctx,run,fresh,provider,snapshot)||
+            JSON.stringify(nextHandoff(ctx,id,'resumeStatePath'))!==JSON.stringify(checkpoint)){
           throw new Error('会话状态或区域已变化，已保留会话');
         }
         req.signal.throwIfAborted();

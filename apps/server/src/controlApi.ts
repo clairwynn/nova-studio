@@ -1,9 +1,17 @@
 import { checkExternalControlPermission, createControlAccess } from './controlAccess.js';
 export { checkExternalControlPermission } from './controlAccess.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { PluginActionOptionsSchema } from '@stelaxis/plugin-sdk';
+import { ComputeStopRequestSchema, PluginActionOptionsSchema } from '@stelaxis/plugin-sdk';
 import { rejectLegacyWrite, writesLegacyPayload } from './runRoutes.js';
-import type { CoreCapabilityRegistry, StelaxisDatabase, PluginManager } from '@stelaxis/core';
+import type { CoreCapabilityRegistry, StelaxisDatabase, PluginManager, RunOrchestrator } from '@stelaxis/core';
+import { releaseVerifiedCompute } from './computeRoutes.js';
+import { handlerFailure } from './serviceLog.js';
+import { controlReply } from './controlReply.js';
+
+function controlError(req: FastifyRequest, err: unknown) {
+  req.log.error(handlerFailure('CONTROL_HANDLER_FAILED', err));
+  return '算力插件处理请求失败';
+}
 
 const controlBodySchema = PluginActionOptionsSchema.pick({}).passthrough().optional().default({});
 
@@ -12,6 +20,7 @@ export interface ControlApiDeps {
   db: StelaxisDatabase;
   registry: CoreCapabilityRegistry;
   plugins: PluginManager;
+  runs: RunOrchestrator;
   dataDir: string;
   launchId: string;
 }
@@ -82,6 +91,8 @@ export function registerControlApi(
       if (!reply.raw.writableEnded) abortCtrl.abort();
     };
     reply.raw.on('close', onClose);
+    const signal = AbortSignal.any([abortCtrl.signal, matched.signal]);
+    const bridge = controlReply(reply, signal);
     try {
       const result = await matched.route.handler({
         method,
@@ -90,21 +101,22 @@ export function registerControlApi(
         params: matched.params,
         body,
         headers: typeof contentType === 'string' ? { 'content-type': contentType } : {},
-        rawRequest: req,
-        rawReply: reply,
-        signal: AbortSignal.any([abortCtrl.signal, matched.signal]),
+        rawReply: bridge.response,
+        signal,
       });
-      if (result.handled || reply.sent) return { handled: true };
+      if (reply.sent) return { handled: true };
+      if (result.handled) throw new Error('控制响应未发出');
       if (!matched.signal.aborted) return result;
       return { status: 409, body: { ok: false, code: 'PLUGIN_LIFECYCLE_CHANGED', message: '插件状态已变更' } };
-    } catch {
+    } catch (error) {
       if (reply.sent) return { handled: true };
-      req.log.error({ code: 'CONTROL_HANDLER_FAILED' });
+      req.log.error(handlerFailure('CONTROL_HANDLER_FAILED', error));
       if (matched.signal.aborted) {
         return { status: 409, body: { ok: false, code: 'PLUGIN_LIFECYCLE_CHANGED', message: '插件状态已变更' } };
       }
       return { status: 500, body: { ok: false, error: { code: 'internal_error', message: '算力插件处理请求失败' } } };
     } finally {
+      bridge.close();
       reply.raw.off('close', onClose);
     }
   };
@@ -127,7 +139,7 @@ export function registerControlApi(
         try {
           providerData = { overview: await provider.getOverview() };
         } catch (err) {
-          providerData = { error: err instanceof Error ? err.message : String(err) };
+          providerData = { error: controlError(req, err) };
         }
       }
     }
@@ -157,7 +169,7 @@ export function registerControlApi(
       const ov = await provider.getOverview();
       return { ok: true, providerId: provider.id, data: { accounts: ov.accounts ?? [], active: ov.activeAccountId ?? null } };
     } catch (err) {
-      return reply.code(500).send({ ok: false, error: { code: 'internal_error', message: err instanceof Error ? err.message : String(err) } });
+      return reply.code(500).send({ ok: false, error: { code: 'internal_error', message: controlError(req, err) } });
     }
   });
 
@@ -170,7 +182,7 @@ export function registerControlApi(
       const ov = await provider.getOverview();
       return { ok: true, providerId: provider.id, data: { sessions: ov.sessions ?? [], forwards: ov.forwards ?? [] } };
     } catch (err) {
-      return reply.code(500).send({ ok: false, error: { code: 'internal_error', message: err instanceof Error ? err.message : String(err) } });
+      return reply.code(500).send({ ok: false, error: { code: 'internal_error', message: controlError(req, err) } });
     }
   });
 
@@ -191,7 +203,7 @@ export function registerControlApi(
         },
       };
     } catch (err) {
-      return reply.code(500).send({ ok: false, error: { code: 'internal_error', message: err instanceof Error ? err.message : String(err) } });
+      return reply.code(500).send({ ok: false, error: { code: 'internal_error', message: controlError(req, err) } });
     }
   });
 
@@ -208,7 +220,7 @@ export function registerControlApi(
       const ov = await provider.getOverview({ bypassCache: true });
       return { ...ov, ok: true, providerId: provider.id };
     } catch (err) {
-      return reply.code(500).send({ ok: false, error: { code: 'internal_error', message: err instanceof Error ? err.message : String(err) } });
+      return reply.code(500).send({ ok: false, error: { code: 'internal_error', message: controlError(req, err) } });
     }
   });
 
@@ -245,13 +257,9 @@ export function registerControlApi(
       // Generic ComputeProvider SDK fallback for non-Colab compute plugins
       try {
         if (item.route === '/api/control/stop') {
-          const ov = await provider.getOverview();
-          const target = ov.sessions.find(
-            (s) => s.name === body.sessionName || (body.endpoint && s.endpoint === body.endpoint),
-          );
-          if (!target) return reply.code(404).send({ ok: false, error: { code: 'not_found', message: '找不到目标会话' } });
-          await provider.release(target);
-          return { ok: true };
+          const stop = ComputeStopRequestSchema.passthrough().safeParse(body);
+          if (!stop.success) return reply.code(400).send({ ok: false, error: '缺少 providerId 或 session 参数' });
+          return releaseVerifiedCompute(deps.registry, deps.runs, stop.data, reply, provider);
         }
         if (item.route === '/api/control/extend') {
           const ov = await provider.getOverview();
@@ -279,7 +287,7 @@ export function registerControlApi(
       } catch (err) {
         return reply.code(500).send({
           ok: false,
-          error: { code: 'internal_error', message: err instanceof Error ? err.message : String(err) },
+          error: { code: 'internal_error', message: controlError(req, err) },
         });
       }
     });

@@ -12,7 +12,6 @@ import {
   hashCaptionBytes,
   INVALID_UTF8_ERROR_CODE,
   UnsafeCaptionPathError,
-  writeCaptionAtomically,
   type CaptionReadFailure,
 } from './captionFs.js';
 import {
@@ -22,7 +21,6 @@ import {
 } from './captionIoAsync.js';
 import {
   CaptionUndoConflictError,
-  restoreCaptionUndoEntry,
   type CaptionUndoConflict,
   type CaptionUndoConflictReason,
   type CaptionUndoEntry,
@@ -30,6 +28,10 @@ import {
   type CaptionUndoSnapshot,
   type CaptionUndoStore,
 } from './captionUndo.js';
+
+import {normalizePathForCmp} from './pathSafety.js';
+import {captionVersion,undoChanged} from './captionBatchCommit.js';
+import {applyCaptionSnapshot,checkCaptionWrite,restoreIfOwned,withCaptionMutation,type CaptionChecks} from './captionTransactions.js';
 
 const MAX_PREVIEW_ITEMS = 5;
 
@@ -53,13 +55,16 @@ export async function runCaptionBatchAsync(
   datasetDir: string,
   payload: CaptionBatchPayload,
   undoStore?: CaptionUndoStore,
+  checks: CaptionChecks = {},
 ): Promise<CaptionBatchResult> {
   const walked = await walkDatasetFilesAsync(datasetDir);
   const unsafeFiles: string[] = [];
   const readFailures: CaptionReadFailure[] = [];
   const planned: (CaptionDiffPreview & { capPath: string; previousBytes: Buffer | null })[] = [];
 
+  const seen=new Set<string>();
   for (const img of walked.images) {
+    checks.signal?.throwIfAborted();
     const cap = await readSafeCaptionFileAsync(datasetDir, img.fullPath);
     if (cap.readError) {
       readFailures.push({ filename: img.filename, capPath: cap.capPath ?? img.fullPath, code: cap.readError.code, message: cap.readError.message });
@@ -69,6 +74,9 @@ export async function runCaptionBatchAsync(
       unsafeFiles.push(img.filename);
       continue;
     }
+    const key=normalizePathForCmp(cap.capPath);
+    if(seen.has(key))continue;
+    seen.add(key);
     const transformed = transformCaptionTokens(cap.exists ? cap.content : null, payload);
     if (!transformed.changed) continue;
     planned.push({
@@ -105,40 +113,16 @@ export async function runCaptionBatchAsync(
   }
   for (const plan of planned) assertSafeCaptionTarget(datasetDir, plan.capPath);
 
-  const applied: CaptionUndoEntry[] = [];
-  try {
-    for (const plan of planned) {
-      const afterBytes = Buffer.from(plan.after, 'utf8');
-      writeCaptionAtomically(datasetDir, plan.capPath, afterBytes);
-      const prevBytes = plan.hadCaptionFile ? (plan.previousBytes ?? Buffer.from(plan.before, 'utf8')) : null;
-      applied.push({
-        filename: plan.filename,
-        capPath: plan.capPath,
-        existed: plan.hadCaptionFile,
-        previousContent: plan.before,
-        previousBytesBase64: prevBytes ? prevBytes.toString('base64') : null,
-        previousSha256: prevBytes ? hashCaptionBytes(prevBytes) : null,
-        afterExisted: true,
-        afterContent: plan.after,
-        afterBytesBase64: afterBytes.toString('base64'),
-        afterSha256: hashCaptionBytes(afterBytes),
-      });
-    }
-  } catch (err) {
-    for (let i = applied.length - 1; i >= 0; i--) {
-      const entry = applied[i];
-      if (!entry) continue;
-      try { restoreCaptionUndoEntry(datasetDir, entry); } catch { /* best-effort rollback */ }
-    }
-    if (applied.length > 0) invalidateDatasetHealthCache(datasetDir);
-    throw err;
-  }
-
-  let snapshotId: string | undefined;
-  if (undoStore && applied.length > 0) {
-    snapshotId = `undo-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
-    undoStore.push(datasetDir, { snapshotId, action: payload.action, createdAt: Date.now(), entries: applied });
-  }
+  const applied:CaptionUndoEntry[]=planned.map(plan=>{
+    const afterBytes=Buffer.from(plan.after);
+    const previous=plan.previousBytes;
+    return {filename:plan.filename,capPath:plan.capPath,existed:plan.hadCaptionFile,previousContent:plan.before,
+      previousBytesBase64:previous?.toString('base64')??null,previousSha256:previous?hashCaptionBytes(previous):null,
+      afterExisted:true,afterContent:plan.after,afterBytesBase64:afterBytes.toString('base64'),afterSha256:hashCaptionBytes(afterBytes)};
+  });
+  const snapshotId=undoStore&&applied.length?'undo-'+crypto.randomUUID():undefined;
+  if(applied.length)await applyCaptionSnapshot(datasetDir,{snapshotId:snapshotId??crypto.randomUUID(),
+    action:payload.action,createdAt:Date.now(),entries:applied},undoStore,checks);
   if (applied.length > 0) invalidateDatasetHealthCache(datasetDir);
 
   return {
@@ -149,11 +133,14 @@ export async function runCaptionBatchAsync(
   };
 }
 
-async function verifyCaptionUndoSnapshotAsync(datasetDir: string, snapshot: CaptionUndoSnapshot): Promise<void> {
+async function verifyCaptionUndoSnapshotAsync(datasetDir: string, snapshot: CaptionUndoSnapshot,signal?:AbortSignal) {
+  const versions=new Map<CaptionUndoEntry,string|null>();
   const unsafePaths: string[] = [];
   const conflicts: CaptionUndoConflict[] = [];
 
   for (const entry of snapshot.entries) {
+    signal?.throwIfAborted();
+    versions.set(entry,captionVersion(datasetDir,entry));
     const cap = await readCaptionFileAtPathAsync(datasetDir, entry.capPath);
     if (cap.readError) {
       conflicts.push({
@@ -184,17 +171,34 @@ async function verifyCaptionUndoSnapshotAsync(datasetDir: string, snapshot: Capt
 
   if (unsafePaths.length > 0) throw new UnsafeCaptionPathError(`检测到越权或符号链接标注文件，已拒绝撤销：${unsafePaths.join(', ')}`, unsafePaths);
   if (conflicts.length > 0) throw new CaptionUndoConflictError(formatConflictSummary(conflicts), snapshot.snapshotId, conflicts);
-  for (const entry of snapshot.entries) assertSafeCaptionTarget(datasetDir, entry.capPath);
+  return ()=>{
+    for (const entry of snapshot.entries) {
+      assertSafeCaptionTarget(datasetDir,entry.capPath);
+      if(captionVersion(datasetDir,entry)!==versions.get(entry))undoChanged(snapshot,entry);
+    }
+  };
 }
 
 export async function undoLastCaptionBatchAsync(
   datasetDir: string,
   undoStore: CaptionUndoStore,
+  checks: CaptionChecks = {},
 ): Promise<CaptionUndoResult | null> {
+  return withCaptionMutation(datasetDir,()=>restoreSnapshot(datasetDir,undoStore,checks));
+}
+
+async function restoreSnapshot(datasetDir:string,undoStore:CaptionUndoStore,checks:CaptionChecks):Promise<CaptionUndoResult|null>{
   const snapshot = undoStore.peek(datasetDir);
   if (!snapshot) return null;
 
-  await verifyCaptionUndoSnapshotAsync(datasetDir, snapshot);
+  const current=()=>{
+    if(undoStore.peek(datasetDir)!==snapshot)throw new Error('撤销记录已变化，请重新核对');
+  };
+  const unchanged=await verifyCaptionUndoSnapshotAsync(datasetDir,snapshot,checks.signal);
+  await checkCaptionWrite(checks);
+  current();
+  // Catch changes to earlier entries while the asynchronous preflight was still reading later ones.
+  unchanged();
 
   const remaining = [...snapshot.entries];
   let restoredCount = 0;
@@ -203,7 +207,7 @@ export async function undoLastCaptionBatchAsync(
     while (remaining.length > 0) {
       const entry = remaining[remaining.length - 1];
       if (!entry) { remaining.pop(); continue; }
-      if (restoreCaptionUndoEntry(datasetDir, entry)) restoredCount++;
+      if (await restoreIfOwned(datasetDir,snapshot,entry,checks,current)) restoredCount++;
       remaining.pop();
       completedAny = true;
     }
